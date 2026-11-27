@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 import sqlite3
 
 import numpy as np
@@ -2748,7 +2749,7 @@ class _FakeCycleLedger:
         return {"ideas": len(self.ids)}
 
 
-def test_one_ideas_unexpected_error_in_the_weekly_cycle_is_recorded_and_the_next_idea_is_still_developed(tmp_path, monkeypatch):
+def test_one_ideas_unexpected_error_in_the_weekly_cycle_is_recorded_and_the_next_idea_is_still_developed(tmp_path, monkeypatch, capsys):
     import types
     from valedia_trader.research_loop import LoopPaths
     from valedia_trader.research_loop import revision as rv
@@ -2783,7 +2784,10 @@ def test_one_ideas_unexpected_error_in_the_weekly_cycle_is_recorded_and_the_next
     paths = LoopPaths(tmp_path).ensure()
     out = cli.run_cycle(args, paths, _FakeCycleLedger([2, 1]))          # newest first: idea 1 is developed first
     assert developed == [1, 2]
-    assert out["tested"][1] == "refused: internal error: KeyError: 'placeholder_rule'"
+    assert re.fullmatch(r"refused: internal error: KeyError: 'placeholder_rule' at test_cli\.py:\d+", out["tested"][1])
+    captured = capsys.readouterr()
+    assert "Traceback" in captured.err and "KeyError: 'placeholder_rule'" in captured.err
+    assert "Traceback" not in captured.out
     assert out["tested"][2] == "fail after 2 revisions"
 
 

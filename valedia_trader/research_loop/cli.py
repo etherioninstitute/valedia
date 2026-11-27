@@ -1051,7 +1051,10 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
         except (GauntletError, LedgerError, SpecError) as exc:
             tested[h["id"]] = f"refused: {exc}"
         except Exception as exc:                            # one idea's unexpected failure must not end the whole week
-            tested[h["id"]] = f"refused: internal error: {type(exc).__name__}: {exc}"
+            import traceback
+            where = traceback.extract_tb(exc.__traceback__)[-1]      # the innermost frame: where it broke
+            tested[h["id"]] = f"refused: internal error: {type(exc).__name__}: {exc} at {Path(where.filename).name}:{where.lineno}"
+            traceback.print_exc(file=sys.stderr)                      # the full trace goes to the log; stdout stays the JSON
     out["tested"] = tested
     book = strategies_to_step(paths, ledger)            # T38-1b: one that can hold a short is not stepped
     active = book.stepped
