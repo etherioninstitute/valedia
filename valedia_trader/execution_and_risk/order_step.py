@@ -6339,8 +6339,8 @@ class _Run:
                     continue
             tag = f"{self.batch}-{sym}" + (".r" if c.get("leg") == "remainder" else "")
             watch = _SubmitWatch(self.venue, {"fractional_live": True} if market and self.live is not None else None,
-                                 guard=lambda s=sym: self._at_transmission(s),   # CF-G: the quote's age once more
-                                 live=self.live is not None)
+                                 guard=lambda s=sym, m=market, cc=c: self._at_transmission(s, m, cc),   # CF-G: the
+                                 live=self.live is not None)     # last look's freshness rules once more, for this leg
             if self.mode == "approve":                   # the line's tag, on file before its intend
                 self.tickets.note_tag(self.ticket["day"], self.ticket["number"], c["line"], tag, self.batch)
                 c["tag_noted"] = tag
@@ -6386,9 +6386,7 @@ class _Run:
                     elif self.mode == "approve" and self._ticket_expired(now):
                         late = "the ticket expired before the order was sent"
                     elif market:                         # T51 R5 (B4, B1): a MARKET leg, on that same reading
-                        late_collar, late = next(((n, w) for n, w in (("clock", self._market_clock(now)),
-                                                                      ("quote_age", self._market_quote_age(sym, now)))
-                                                  if w is not None), (None, None))
+                        late_collar, late = self._market_send_check(sym, now)
                 if late is not None:
                     self.state.note_outcome(tag, "not sent")             # it stays intended, never sent
                     if late_by is not None:              # CF-G: a sale above its cap at the last look is refused
@@ -6411,7 +6409,7 @@ class _Run:
             outcome = rec["state"] if rec.get("state") in STATES else "unknown"
             self.state.note_outcome(tag, outcome)
             if watch.held is not None and outcome == "refused":   # CF-G: held at transmission; the venue was not called
-                self._leave(c, watch.held)
+                self._leave(c, watch.held, collar=c.pop("held_collar", None))
                 if watch.stop is not None:
                     self._hold_remainders(c, queue[i + 1:], tag)
                     raise watch.stop
@@ -6476,13 +6474,33 @@ class _Run:
             raise _Stop("prices", f"the broker equity is not a usable number ({_EQUITY_BOUNDS}); nothing more is sent")
         return equity
 
-    def _at_transmission(self, sym: str) -> str | None:
-        """CF-G: the check the venue call waits behind (_SubmitWatch's guard): the order's quote still within
-        PRIMARY_QUOTE_MAX_AGE_SECONDS on the clock now, after the ledger's write lock (up to BUSY_SECONDS) was waited
-        for, and again after the venue's pacer (`before_send`). Why the order is not transmitted, or None."""
-        if not self._quote_fresh(sym, PRIMARY_QUOTE_MAX_AGE_SECONDS):
+    def _at_transmission(self, sym: str, market: bool = False, c: dict | None = None) -> str | None:
+        """CF-G: the check the venue call waits behind (_SubmitWatch's guard), after the ledger's write lock (up to
+        BUSY_SECONDS) was waited for and again after the venue's pacer (`before_send`): the same freshness rules the
+        last look applies to this leg, on one reading of the clock now. Every order's quote within
+        PRIMARY_QUOTE_MAX_AGE_SECONDS and not more than QUOTE_MAX_AHEAD_SECONDS ahead (QUOTE_STALE_AT_TRANSMISSION);
+        a MARKET leg (`market`) also within its own window and MARKET_QUOTE_MAX_AGE_SECONDS (_market_send_check, the
+        last look's own function; the check's name is kept on `c` as "held_collar"). Why it is not transmitted, or
+        None."""
+        now = self._now()
+        if not self._quote_fresh(sym, PRIMARY_QUOTE_MAX_AGE_SECONDS, now):
             return QUOTE_STALE_AT_TRANSMISSION
+        if market:
+            collar, why = self._market_send_check(sym, now)
+            if why is not None:
+                if c is not None:
+                    c["held_collar"] = collar
+                return why
         return None
+
+    def _market_send_check(self, sym: str, now: float) -> tuple[str | None, str | None]:
+        """T51 R5 (B4, B1) at the moment of sending, on the reading `now`: (the check's name, words) for a MARKET leg
+        held back by its window ("clock") or its quote's age ("quote_age"), else (None, None). The last look and the
+        check at transmission (_at_transmission) both ask this, so the two cannot differ."""
+        for name, why in (("clock", self._market_clock(now)), ("quote_age", self._market_quote_age(sym, now))):
+            if why is not None:
+                return name, why
+        return None, None
 
     def _last_look(self, sym: str, reduces: bool, units: float = 0.0) -> tuple[str | None, str | None]:
         """Why an intended order may not be sent after all, as (who refuses it, words): (None, words) leaves it over
