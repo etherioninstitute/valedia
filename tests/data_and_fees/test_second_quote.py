@@ -907,10 +907,25 @@ def test_a_0931_trade_does_not_approve_a_price_at_1559():
 
 
 @pytest.mark.parametrize("age,ok", [(0, True), (1, True), (1799, True), (1800, True), (1801, False), (7200, False),
-                                    (-1, True), (-299, True), (-300, True), (-301, False), (-3600, False)])
-def test_the_trade_must_be_at_most_1800_seconds_before_now_and_300_after(age, ok):
+                                    (-1, True), (-4, True), (-5, True), (-6, False), (-300, False), (-3600, False)])
+def test_the_trade_must_be_at_most_1800_seconds_before_now_and_5_after(age, ok):
     out = judge(100.0, sec(99.98, 100.02, ltt=at(age)))
     assert out["verdict"] == ("agree" if ok else "no second quote")
+
+
+def test_the_cboe_path_accepts_exactly_5_seconds_ahead_and_refuses_5_001():
+    now = datetime(2026, 11, 13, 15, 59, 0, tzinfo=NY)
+    t = now.timestamp()
+    def why(ahead):
+        second = sec(99.98, 100.02, last=100.0, ltt=(datetime.fromtimestamp(t + ahead, NY)).strftime("%Y-%m-%dT%H:%M:%S"),
+                     fetched=t - 1, snapshot=t - 10)
+        return sq._why_not_fresh(second, t, 1800.0)
+    assert why(5) is None
+    assert why(6) is not None and "5 seconds ahead" in why(6)
+    # the sub-second edge, on the function the verdict uses (the trade time itself has whole-second resolution)
+    second = sec(99.98, 100.02, last=100.0, ltt="2026-11-13T15:59:05", fetched=t - 1, snapshot=t - 10)
+    assert sq._why_not_fresh(second, t, 1800.0) is None
+    assert sq._why_not_fresh(second, t - 0.001, 1800.0) is not None
 
 
 def test_the_age_limit_is_the_callers_to_set():
@@ -1009,6 +1024,10 @@ def test_daylight_saving_change_days_fall_back():
     assert v((6, 20, 0), "2026-11-01T01:10:00") == "no second quote"    # read as EDT it would be 70 minutes old
     assert v((6, 20, 0), "2026-11-01T01:10:00", max_age_seconds=7200) == "agree"
     assert v((5, 20, 0), "2026-11-01T00:50:00") == "agree"              # 04:50 UTC: exactly 1800 s
+    # the repeated hour (05:10 and 06:10 UTC) fits the window only from an age limit of 3595 s (3595 + 5 = 3600)
+    assert v((6, 9, 55), "2026-11-01T01:10:00", max_age_seconds=3595) == "agree"
+    assert v((6, 9, 55), "2026-11-01T01:10:00", max_age_seconds=3594) == "no second quote"
+    assert v((6, 9, 54), "2026-11-01T01:10:00", max_age_seconds=3595) == "no second quote"
     assert v((7, 5, 0), "2026-11-01T02:00:00") == "agree"               # 07:00 UTC
     assert v((7, 5, 0), "2026-11-01T01:50:00") == "no second quote"     # ambiguous: 05:50 UTC is 75 minutes old
 
@@ -1171,7 +1190,7 @@ def test_four_thousand_generated_cases_of_the_age_rule_including_the_daylight_sa
     seen = {"agree": 0, "no second quote": 0, "ambiguous": 0, "missing": 0}
     for i in range(4000):
         max_age = rng.choice([1800, 1800, 1800, 60, 3600, rng.randint(1, 7200)])
-        edge = rng.choice([-max_age - 1, -max_age, -max_age + 1, 301, 300, 299, 0, rng.randint(-max_age - 600, 600)])
+        edge = rng.choice([-max_age - 1, -max_age, -max_age + 1, 6, 5, 4, 0, rng.randint(-max_age - 600, 600)])
         if rng.random() < 0.3:
             # a wall time read straight off the clock around a change, whatever it means; now placed relative to it
             centre = rng.choice([DST_START, DST_END])
@@ -1185,7 +1204,7 @@ def test_four_thousand_generated_cases_of_the_age_rule_including_the_daylight_sa
             wall = float(int(trade_u + _wall_offset(trade_u)))
             instants = _instants_of(wall)
         text = datetime.fromtimestamp(wall, UTC).strftime("%Y-%m-%dT%H:%M:%S")
-        ok_a = all(now_u - max_age <= u <= now_u + 300 for u in instants)
+        ok_a = all(now_u - max_age <= u <= now_u + 5 for u in instants)
         fetched_before = rng.choice([-1, 0, 1, 119, 120, 121, rng.randint(-60, 300)])
         fetched = now_u - fetched_before
         ok_b = 0 <= fetched_before <= 120
@@ -1746,7 +1765,7 @@ def jq(first, q, tol=0.01, now=NOW_DT, symbol="SPY", **kw):
 
 def test_the_named_constants_of_the_rules():
     assert sq.BAND_MAX_AGE_SECONDS == 120 and sq.BAND_FUTURE_SLACK_SECONDS == 5 and sq.BAND_MAX_WIDTH == 0.005
-    assert sq.MAX_FETCH_AGE_SECONDS == 120 and sq.DEFAULT_MAX_AGE_SECONDS == 1800 and sq.FUTURE_SLACK_SECONDS == 300
+    assert sq.MAX_FETCH_AGE_SECONDS == 120 and sq.DEFAULT_MAX_AGE_SECONDS == 1800 and sq.FUTURE_SLACK_SECONDS == 5
     assert sq.OVERALL_DEADLINE_SECONDS == 25.0
 
 
@@ -1788,12 +1807,20 @@ def test_a_band_too_wide_or_too_old_gives_way_to_a_usable_last_price():
     assert jq(100.0, nq(62.81, 66.86, band_t=-5, last=None))["verdict"] == "no second quote"
 
 
-@pytest.mark.parametrize("age,ok", [(-300, True), (-301, False), (0, True), (1800, True), (1801, False), (7200, False)])
-def test_the_last_trade_must_be_within_the_age_limit_and_300_ahead(age, ok):
+@pytest.mark.parametrize("age,ok", [(-5, True), (-6, False), (-300, False), (0, True), (1800, True), (1801, False), (7200, False)])
+def test_the_last_trade_must_be_within_the_age_limit_and_5_ahead(age, ok):
     out = jq(100.0, nq(last=100.0, last_t=-age))
     assert out["verdict"] == ("agree" if ok else "no second quote")
     assert jq(100.0, nq(last=100.0, last_t=-60), max_age_seconds=60)["verdict"] == "agree"
     assert jq(100.0, nq(last=100.0, last_t=-61), max_age_seconds=60)["verdict"] == "no second quote"
+
+
+def test_the_last_trade_5_seconds_ahead_is_usable_and_5_001_is_not_judged_at_the_later_of_now_and_the_fetch():
+    assert jq(100.0, nq(last=100.0, last_t=5))["verdict"] == "agree"
+    assert jq(100.0, nq(last=100.0, last_t=5.001))["verdict"] == "no second quote"
+    # fetched 20 s after `now`: judged 20 s later, so a trade 25 s ahead of `now` is 5 s ahead of `at`
+    assert jq(100.0, nq(last=100.0, last_t=25, fetched_t=20))["verdict"] == "agree"
+    assert jq(100.0, nq(last=100.0, last_t=25.001, fetched_t=20))["verdict"] == "no second quote"
 
 
 @pytest.mark.parametrize("fetched_before,ok", [(120, True), (121, False), (0, True), (-1, True), (-30, True), (-31, False), (3600, False)])
@@ -1878,7 +1905,7 @@ def _ref_judge(first_c, bid_c, ask_c, band_off, last_c, last_off, fetch_before, 
         return "no second quote", None
     band_ok = (bid_c is not None and ask_c is not None and band_off is not None and -5 <= eff - band_off <= 120
                and 400 * (ask_c - bid_c) <= (ask_c + bid_c))
-    last_ok = last_c is not None and last_off is not None and -300 <= eff - last_off <= max_age
+    last_ok = last_c is not None and last_off is not None and -5 <= eff - last_off <= max_age
     if not band_ok and not last_ok:
         return "no second quote", None
     T = Fraction(tol_t, 10000)
@@ -1921,7 +1948,7 @@ def test_five_thousand_generated_cases_of_the_licensed_judgement_agree_with_the_
             last_c = max(last_c, 1)
         else:
             last_c = rng.randint(100, 2_000_000) if rng.random() < 0.8 else None
-        last_off = rng.choice([-max_age - 1, -max_age, -max_age + 1, 300, 301, 299, 0, rng.randint(-max_age - 100, 400)]) if rng.random() < 0.9 else None
+        last_off = rng.choice([-max_age - 1, -max_age, -max_age + 1, 5, 6, 4, 0, rng.randint(-max_age - 100, 400)]) if rng.random() < 0.9 else None
         fetch_before = rng.choice([121, 120, 119, 0, -1, -30, -31, rng.randint(-40, 130)])
         if bid_c is not None and ask_c is not None and bid_c <= ask_c and rng.random() < 0.6:
             T = Fraction(tol_t, 10000)
@@ -2794,7 +2821,7 @@ def test_the_probe_prints_every_reason_without_a_key_or_anything_a_server_chose(
 def test_the_docstring_states_the_finnhub_symbol_rule_and_the_reach_of_judging_at_the_later_time():
     doc = " ".join(sq.__doc__.split())
     assert "a Finnhub answer carries no symbol" in doc and "only because the request, with that symbol, went to its verified host" in doc
-    assert "band time up to 35 seconds" in doc and "last time up to 330 seconds ahead of the caller's `now`" in doc
+    assert "a band time and a last time up to 35 seconds ahead of the caller's `now`" in doc and "330" not in doc
     assert "a redirect" in doc and "one request" in doc and "no key" in doc and "request failed (HTTP" in doc
     assert "status code and the service's name only" in doc
 
