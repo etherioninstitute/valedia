@@ -1052,10 +1052,20 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
             tested[h["id"]] = f"refused: {exc}"
         except Exception as exc:                            # one idea's unexpected failure must not end the whole week
             import traceback
-            tb = traceback.extract_tb(exc.__traceback__)             # empty when the exception carries no traceback
-            at = f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""   # the innermost frame: where it broke
-            tested[h["id"]] = f"refused: internal error: {type(exc).__name__}: {exc}{at}"
-            traceback.print_exc(file=sys.stderr)                      # the full trace goes to the log; stdout stays the JSON
+            try:                                                      # an exception can fail to print itself: that must not end the week either
+                text = f"refused: internal error: {type(exc).__name__}: {exc}"
+                try:
+                    tb = traceback.extract_tb(exc.__traceback__)      # empty when the exception carries no traceback
+                    text += f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""   # the innermost frame: where it broke
+                except Exception:
+                    pass                                              # the location is lost, the rest stands
+            except Exception:
+                text = "refused: internal error: <unprintable exception>"
+            tested[h["id"]] = text
+            try:
+                traceback.print_exc(file=sys.stderr)                  # the full trace goes to the log; stdout stays the JSON
+            except Exception:
+                pass
     out["tested"] = tested
     book = strategies_to_step(paths, ledger)            # T38-1b: one that can hold a short is not stepped
     active = book.stepped

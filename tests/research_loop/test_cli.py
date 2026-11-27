@@ -2834,6 +2834,75 @@ def test_an_internal_error_that_carries_no_traceback_is_recorded_without_a_locat
     assert out["tested"][2] == "fail after 2 revisions"
 
 
+class _RaisingStr(Exception):
+    def __str__(self):
+        raise RuntimeError("placeholder: str fails")
+
+
+class _RaisingNameMeta(type):
+    @property
+    def __name__(cls):
+        raise RuntimeError("placeholder: name fails")
+
+
+class _RaisingName(Exception, metaclass=_RaisingNameMeta):
+    pass
+
+
+class _RaisingTraceback(Exception):
+    @property
+    def __traceback__(self):
+        raise RuntimeError("placeholder: traceback fails")
+
+
+@pytest.mark.parametrize("error, expected", [
+    (_RaisingStr, "refused: internal error: <unprintable exception>"),
+    (_RaisingName, "refused: internal error: <unprintable exception>"),
+    (_RaisingTraceback, "refused: internal error: _RaisingTraceback: placeholder failure"),
+], ids=["str raises", "type name raises", "traceback raises"])
+def test_an_exception_that_cannot_describe_itself_is_still_recorded_and_the_next_idea_goes_on(tmp_path, monkeypatch, error, expected):
+    import types
+    from valedia_trader.research_loop import LoopPaths
+    from valedia_trader.research_loop import revision as rv
+    developed = []
+
+    class FakeGauntlet:
+        def __init__(self, *a, **k):
+            self.dev_prices = self.dev_dollar_volume = None
+
+        def develop(self, hid, strategy, file):
+            developed.append(hid)
+            return {"verdict": "fail"}
+
+    class FakeEngine:
+        def __init__(self, *a, **k):
+            pass
+
+        def revise(self, hid, strategy):
+            if hid == 1:
+                raise error("placeholder failure")
+            return {"passed": False, "revisions_used": 2}
+
+    monkeypatch.setattr(cli, "refuse_a_book_that_can_short", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_left_out_names", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_market", lambda args: (prices(), None, None))
+    monkeypatch.setattr(cli, "Gauntlet", FakeGauntlet)
+    monkeypatch.setattr(cli, "_strategy_for", lambda paths, ledger, hid, file: (strat(), f"strategies/{hid}.json"))
+    monkeypatch.setattr(cli, "strategies_to_step", lambda paths, ledger: types.SimpleNamespace(stepped=[], left_out=[], loaded={}))
+    monkeypatch.setattr(cli.critic_mod, "weekly_review", lambda *a, **k: {"path": "critic.md"})
+    monkeypatch.setattr(rv, "RevisionEngine", FakeEngine)
+    args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
+    escaped, out = False, None
+    try:
+        out = cli.run_cycle(args, LoopPaths(tmp_path).ensure(), _FakeCycleLedger([2, 1]))
+    except BaseException:                        # not described, not chained: pytest would call its broken str or name
+        escaped = True
+    assert not escaped, "the exception escaped the weekly cycle"
+    assert developed == [1, 2]
+    assert out["tested"][1] == expected
+    assert out["tested"][2] == "fail after 2 revisions"
+
+
 def test_the_weekly_cycle_does_not_swallow_a_keyboard_interrupt(tmp_path, monkeypatch):
     import types
     from valedia_trader.research_loop import LoopPaths
