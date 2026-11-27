@@ -55,6 +55,7 @@ from valedia_trader.execution_and_risk.order_step_cli import (BROKER_BOOK_SHOWN,
                                                               paper_book_words)
 
 MARKET = "us-etf+crypto"
+EXIT_INTERNAL_ERROR = 3   # `cycle` finished and wrote everything, but one or more ideas ended in an unexpected error
 
 # What the 2026-11-10 walk-forward already tried on this market, in one sentence each. These go into
 # the ledger so the research agents do not rediscover them and the Deflated Sharpe counts them.
@@ -316,13 +317,15 @@ def paper_trader(paths: LoopPaths, venue=None) -> PaperTrader:
                        panel_horizon_days=int(cfg.get("horizon_days", 5)), tax_rules=_tax_rules(paths))
 
 
-def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
+def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | None = None) -> dict:
     """One pass of the loop. Each stage is the same code the single commands run, in the order the
     rules require: research sees the development period only; every untested idea gets its
     development test; failures are revised within the cap; an idea that passes gets its one sealed
     test; whatever has passed that is paper traded for the day; the critic reports on Sundays. A
     paper night the book cannot price (`PaperBookNoPrice`) ends the pass there: the critic does not
-    review a book that stopped short, and `main` prints the refusal in one line and exits 2."""
+    review a book that stopped short, and `main` prints the refusal in one line and exits 2. `signal`, when given, is
+    filled with the per-idea counts (`internal_errors`, `stranded`) as soon as the idea loop ends, so `main` can still
+    report them if a later step raises a refusal."""
     from valedia_trader.research_loop.paper import Journal
     from valedia_trader.research_loop.revision import RevisionEngine
     out: dict = {"date": str(pd.Timestamp.today().date())}
@@ -341,12 +344,31 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
                                         _asker(args.skeptic, args.agent_timeout) if args.skeptic else None,
                                         account_limits=_account_limits(paths), reading=_reading(paths))
         out["research"] = {k: v.get("accepted", v.get("objections")) for k, v in res["roles"].items()}
-    tested = {}
+    tested: dict = {}
+    awaiting_seal: list = []    # passed development (stored pass, same version): the operator runs `seal`; nothing is done here
+    stranded: list = []         # untested with attempts and not resumable: nothing is written for them; said every cycle
+    internal: list = []         # ids whose test ended in an unexpected error this cycle: the operator signal (exit code 3)
     for h in reversed(ledger.search(market=MARKET, status="untested")):
-        if h["variations_tried"] or ledger.prediction(h["id"]) is None:
-            continue                                        # already in progress, or has no prediction and cannot be tested
+        if ledger.prediction(h["id"]) is None:
+            continue                                        # no prediction: it cannot be tested
+        if h["variations_tried"]:
+            # Attempts exist but the idea is still untested: a pass left for a manual `seal`, or a run that stopped
+            # part-way (a crash, an internal error). Nothing is re-developed or sealed here: a repeating fault would add
+            # counted attempts every week, and a manual seal is the operator's. The cycle only says where each one stands.
+            if ledger.sealed_used(h["id"]):                 # the single sealed use is claimed and spent: never run again
+                stranded.append({"id": h["id"], "why": "the sealed period was claimed and no result was recorded; "
+                                                       "it is not run a second time"})
+                continue
         try:
             strategy, file = _strategy_for(paths, ledger, h["id"], None)
+            if h["variations_tried"]:
+                if (str((h.get("backtest_result") or {}).get("verdict", "")).startswith("pass")
+                        and h.get("strategy_version") == strategy.version):
+                    awaiting_seal.append({"id": h["id"], "why": "passed development; the operator runs seal"})
+                else:
+                    stranded.append({"id": h["id"], "why": f"development interrupted after {h['variations_tried']} attempts; "
+                                                            "the operator decides (re-run or retire)"})
+                continue
             report = g.develop(h["id"], strategy, file)
             verdict = report["verdict"]
             if verdict == "fail" and hasattr(strategy, "to_spec"):
@@ -358,6 +380,26 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
             tested[h["id"]] = verdict
         except (GauntletError, LedgerError, SpecError) as exc:
             tested[h["id"]] = f"refused: {exc}"
+        except Exception as exc:                            # one idea's unexpected failure must not end the whole week
+            import traceback
+            internal.append(h["id"])                        # no status is written: the idea stays untested and is retried next cycle
+            try:                                                      # an exception can fail to print itself: that must not end the week either
+                text = f"refused: internal error: {type(exc).__name__}: {exc}"
+                try:
+                    tb = traceback.extract_tb(exc.__traceback__)      # empty when the exception carries no traceback
+                    text += f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""   # the innermost frame: where it broke
+                except Exception:
+                    pass                                              # the location is lost, the rest stands
+            except Exception:
+                text = "refused: internal error: <unprintable exception>"
+            tested[h["id"]] = text
+            try:
+                traceback.print_exc(file=sys.stderr)                  # the full trace goes to the log; stdout stays the JSON
+            except Exception:
+                pass
+    out["awaiting_seal"], out["stranded"], out["internal_errors"] = awaiting_seal, stranded, internal
+    if signal is not None:
+        signal.update(stranded=stranded, internal_errors=internal)
     out["tested"] = tested
     book = strategies_to_step(paths, ledger)            # T38-1b: one that can hold a short is not stepped
     active = book.stepped
@@ -429,6 +471,7 @@ def main(argv=None) -> int:
     data = Path(args.data) if Path(args.data).is_absolute() else paths.root / args.data
     args.data = str(data)
     ledger = HypothesisLedger(paths.ledger)
+    exit_code = 0
     try:
         if args.cmd == "init":
             created = risk_gate.write_default_limits(paths.risk_limits)
@@ -530,7 +573,21 @@ def main(argv=None) -> int:
             for f in out["findings"]:
                 print(" -", f)
         elif args.cmd == "cycle":
-            print(json.dumps(run_cycle(args, paths, ledger), indent=2, default=str))
+            loop_counts: dict = {}
+            counted = loop_counts                              # what the operator lines report on
+            try:
+                cycle_out = run_cycle(args, paths, ledger, loop_counts)
+                counted = cycle_out
+                print(json.dumps(cycle_out, indent=2, default=str))
+            finally:        # written first; then the operator is told. If run_cycle raised, `counted` is the counts so far
+                if counted.get("internal_errors"):
+                    print(f"research loop: {len(counted['internal_errors'])} idea(s) refused with an internal error; see the log",
+                          file=sys.stderr)
+                if counted.get("stranded"):
+                    print(f"research loop: {len(counted['stranded'])} idea(s) stranded with attempts and no result; "
+                          "see stranded in the output", file=sys.stderr)
+            if counted.get("internal_errors") or counted.get("stranded"):
+                exit_code = EXIT_INTERNAL_ERROR
         elif args.cmd == "reset-kill-switch":
             trader = PaperTrader(paths.journal, paths.risk_limits)
             print("latch cleared" if trader.reset_latch(args.who, pd.Timestamp.today()) else "the latch was not set")
@@ -543,4 +600,4 @@ def main(argv=None) -> int:
         return 2
     finally:
         ledger.close()
-    return 0
+    return exit_code
