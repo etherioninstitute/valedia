@@ -9,7 +9,9 @@
   - in live mode a venue whose submit cannot re-check the quote after its pacer (no before_send) is not called;
   - a quote stamped more than QUOTE_MAX_AHEAD_SECONDS (5 s) after now is not believed, where it is read and where its
     freshness is judged again;
-  - only the value True itself of the test-only keyword lets a live run that is not shared by.
+  - only the value True itself of the test-only keyword lets a live run that is not shared by;
+  - CF-H: a run that is not shared buys nothing while a sale not settled today has units without a price;
+  - CF-H: the halt file and, for an order that adds risk, the drawdown latch hold an order at transmission too.
 Offline: stand-in venues, fake clocks and quotes, temporary folders."""
 import pytest
 
@@ -118,9 +120,10 @@ def test_a_quote_fresh_at_the_last_look_but_past_300_seconds_when_the_guard_runs
 
 # ---- 3. a run that is not shared: the book's usable cash bounds its purchases
 
-def friday_sale_world(tmp):
+def friday_sale_world(tmp, sale_priced=True):
     """Bought 10 SPY on Thursday 2026-10-08, sold them on Friday 2026-10-09 (the proceeds settle on Tuesday 10-13:
-    Columbus Day, Monday 10-12, is an exchange session but not a settlement day)."""
+    Columbus Day, Monday 10-12, is an exchange session but not a settlement day). CF-H: `sale_priced` False, the
+    venue reports the sale's fills with no average price, so its units have no price in the ledger."""
     w = World(tmp)
     w.venue.cash_value = 6000.0
     w.venue.fill_at_once = 1.0
@@ -128,6 +131,15 @@ def friday_sale_world(tmp):
     w.paper = paper({"a": {"SPY": 10.0}})
     assert w.run()["orders_sent"] == 1
     w.next_day()
+    if not sale_priced:
+        real = w.venue.order_status
+
+        def order_status(tag):
+            st = real(tag)
+            if st is not None and w.venue.book[tag]["units"] < 0:
+                st = {**st, "avg_price": None}
+            return st
+        w.venue.order_status = order_status
     w.paper = paper({"a": {"SPY": 0.0}})
     out = w.run()
     assert [s["units"] for s in out["sent"]] == [-10.0], out
@@ -610,3 +622,144 @@ def test_the_command_line_and_the_library_refuse_in_the_same_words():
     asked = argparse.Namespace(live=True, check=False, shared=False, fractional=False, capital=None, propose=True,
                                approve=None)
     assert cli._live_args_refusal(asked) == osx.LIVE_NEEDS_SHARED
+
+
+# ---- CF-H 1. a run that is not shared: a sale not settled today with units without a price buys nothing
+
+def test_a_not_shared_run_buys_up_to_its_cash_less_a_fully_priced_unsettled_sales_proceeds(tmp_path):
+    w = friday_sale_world(tmp_path / "w")
+    w.venue.cash_value += 5000.0                                       # cash less Friday's 4900: room for 10 QQQ
+    out = w.run()
+    assert out["status"] == "done" and [s["symbol"] for s in out["sent"]] == ["QQQ"], out
+
+
+def test_a_not_shared_run_buys_nothing_while_an_unsettled_sale_has_units_without_a_price(tmp_path):
+    w = friday_sale_world(tmp_path / "w", sale_priced=False)
+    assert any(f["units"] < 0 and f["price"] is None for f in w.fills())          # the sale's units: no price
+    w.venue.cash_value += 5000.0                                       # the same cash as the priced case above
+    out = w.run()
+    assert out["status"] == "done" and out["orders_sent"] == 0, out
+    assert not [t for t in w.venue.submits() if t.endswith("-QQQ")], w.venue.submits()
+    (left,) = [e for e in out["left_over"] if e["symbol"] == "QQQ"]
+    assert left["reason"].startswith("the purchases would exceed the book's usable cash") and "(0.00)" in left["reason"]
+
+
+class _Rows:
+    def __init__(self, fills, orders):
+        self._fills, self._orders = fills, orders
+
+    def fills(self):
+        return [dict(f) for f in self._fills]
+
+    def orders(self):
+        return [dict(o) for o in self._orders]
+
+
+def _usable(day, limit, priced, cash=6000.0, calendar="cal"):
+    """_unshared_usable on one sale of 10 SPY sent Friday 2026-10-09 (proceeds settle Tuesday 10-13), its fill row
+    priced at 495 or not, its limit `limit` (None: no limit), asked on `day` at 10:00."""
+    from test_order_step import CAL, Clock
+    sent = ny("2026-10-09 10:00")
+    orders = [{"tag": "b1-SPY", "symbol": "SPY", "units": -10.0, "order_type": "LIMIT", "limit_price": limit,
+               "collar_price": None, "fee": 0.0, "sent_at": sent, "state": "filled", "batch": "b1"}]
+    fills = [{"id": 1, "tag": "b1-SPY", "symbol": "SPY", "units": -10.0, "price": 495.0 if priced else None,
+              "price_covers_units": 10.0 if priced else None, "fee": 0.0, "time": sent + 60.0}]
+    clock = Clock(ny(f"{day} 10:00"))
+    run = osx._Run(_Rows(fills, orders), None, None, None, None, None, None, clock, CAL if calendar else None, None,
+                   None, None, False)
+    run.day, run.entries = day, []
+    return run._unshared_usable(cash)
+
+
+@pytest.mark.parametrize("limit", [None, 490.0])
+def test_an_unsettled_sale_with_units_without_a_price_leaves_no_usable_cash_with_or_without_a_limit(limit):
+    assert _usable("2026-10-12", limit, priced=False) is None
+
+
+@pytest.mark.parametrize("limit", [None, 490.0])
+def test_a_fully_priced_unsettled_sale_leaves_the_cash_less_its_proceeds(limit):
+    assert _usable("2026-10-12", limit, priced=True) == pytest.approx(6000.0 - 4950.0)
+
+
+@pytest.mark.parametrize("limit", [None, 490.0])
+def test_a_settled_sale_with_units_without_a_price_leaves_the_cash_whole(limit):
+    assert _usable("2026-10-13", limit, priced=False) == pytest.approx(6000.0)    # its proceeds are in the cash
+
+
+def test_with_no_calendar_a_sale_with_units_without_a_price_leaves_no_usable_cash():
+    assert _usable("2026-10-13", 490.0, priced=False, calendar=None) is None
+
+
+# ---- CF-H 2. the halt file and the drawdown latch at transmission
+
+def _writes_in(w, where, path, only=None):
+    """Writes `path` inside the ledger's write-lock wait (submit_once) or the venue's pacer (before before_send),
+    for the orders `only` picks (by units; all when None); returns the ledger patch (or None)."""
+    def due(units):
+        return only is None or only(units)
+    if where == "ledger lock":
+        def patch(led):
+            real = led.submit_once
+
+            def submit_once(venue, tag, *a, **k):
+                if due(led.order(tag)["units"]):
+                    path.write_text("{}")
+                return real(venue, tag, *a, **k)
+            led.submit_once = submit_once
+        return patch
+    real = w.venue.submit
+
+    def submit(symbol, units, tag, *a, before_send=None, **k):
+        if due(units):
+            path.write_text("{}")
+        return real(symbol, units, tag, *a, before_send=before_send, **k)
+    w.venue.submit = submit
+    return None
+
+
+@pytest.mark.parametrize("where", ["ledger lock", "pacer"])
+def test_a_halt_file_that_appears_after_the_last_look_holds_the_order_at_transmission(tmp_path, where):
+    w = spy_world(tmp_path / "w")
+    w.halt = w.tmp / "HALT"
+    out = w.run(patch=_writes_in(w, where, w.halt))
+    assert out["status"] == "done" and out["orders_sent"] == 0, out
+    assert w.venue.submits() == [] and w.venue.book == {}, out          # the venue was never called
+    assert [o["state"] for o in w.orders()] == ["refused"]            # the ledger: not sent (NotTransmitted)
+    (left,) = [e for e in out["left_over"] if e["symbol"] == "SPY"]
+    assert left["reason"].startswith("the operator halt file is there at transmission"), left
+    assert [e["reason"] for e in w.entries("left_over")] == [left["reason"]]
+
+
+@pytest.mark.parametrize("where", ["ledger lock", "pacer"])
+def test_a_latch_that_appears_after_the_last_look_holds_a_purchase_at_transmission(tmp_path, where):
+    w = spy_world(tmp_path / "w")
+    out = w.run(patch=_writes_in(w, where, w.latch))
+    assert out["status"] == "done" and out["orders_sent"] == 0 and w.venue.submits() == [], out
+    assert [o["state"] for o in w.orders()] == ["refused"]
+    (left,) = out["left_over"]
+    assert left["reason"].startswith("the drawdown latch is there at transmission"), left
+
+
+@pytest.mark.parametrize("where", ["ledger lock", "pacer"])
+def test_a_latch_that_appears_after_the_last_look_does_not_hold_a_reducing_sale(tmp_path, where):
+    w = spy_world(tmp_path / "w")
+    w.venue.fill_at_once = 1.0
+    assert w.run()["orders_sent"] == 1
+    w.next_day()
+    w.paper = paper({"a": {"SPY": 0.0}})
+    out = w.run(patch=_writes_in(w, where, w.latch))
+    assert w.latch.exists()
+    assert out["status"] == "done" and [s["units"] for s in out["sent"]] == [-10.0], out
+
+
+def test_the_last_look_and_the_transmission_check_ask_the_same_halt_and_latch_function(monkeypatch):
+    run = bare_run(lambda: 1_000.0)
+    run.quote_times["SPY"] = 1_000.0
+    asked = []
+    monkeypatch.setattr(osx._Run, "_halt_or_latch", lambda self, reduces, at: asked.append(reduces) or "held")
+    assert run._at_transmission("SPY", False, {}, True) == "held"
+    assert run._last_look("SPY", True) == (None, "held")
+    assert run._at_transmission("SPY", False, {}, False) == "held"
+    assert asked == [True, True, False]
+    monkeypatch.undo()
+    assert run._at_transmission("SPY", False, {}) is None             # no halt file watched, no latch: passes

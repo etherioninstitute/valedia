@@ -6339,8 +6339,8 @@ class _Run:
                     continue
             tag = f"{self.batch}-{sym}" + (".r" if c.get("leg") == "remainder" else "")
             watch = _SubmitWatch(self.venue, {"fractional_live": True} if market and self.live is not None else None,
-                                 guard=lambda s=sym, m=market, cc=c: self._at_transmission(s, m, cc),   # CF-G: the
-                                 live=self.live is not None)     # last look's freshness rules once more, for this leg
+                                 guard=lambda s=sym, m=market, cc=c, r=reduces: self._at_transmission(s, m, cc, r),
+                                 live=self.live is not None)     # CF-G/CF-H: the last look's rules once more, this leg
             if self.mode == "approve":                   # the line's tag, on file before its intend
                 self.tickets.note_tag(self.ticket["day"], self.ticket["number"], c["line"], tag, self.batch)
                 c["tag_noted"] = tag
@@ -6451,15 +6451,32 @@ class _Run:
     def _unshared_usable(self, cash: float) -> float | None:
         """CF-G: a run that is not shared, whose account cash is all the book's: the book's usable cash, the venue's
         `cash` less what book_figures (on the run's calendar) counts as the proceeds of the book's sales not settled
-        today (its `cash_low` less its `usable_cash`). None (no purchase: fail closed) when the figures cannot be had."""
+        today (its `cash_low` less its `usable_cash`). None (no purchase: fail closed) when the figures cannot be had.
+        CF-H: book_figures counts a sale's units without a price at its limit (or at 0 with none), the LEAST its
+        proceeds can be, so the difference may take away too little; None too when any order whose bound is open
+        (`open_orders`) is not a sale all of whose fill rows have settled on the run's day (on the run's calendar; no
+        calendar, or a row whose settlement cannot be established, is not settled). A settled sale's proceeds are in
+        the venue's cash already, so its open bound does not matter; a purchase's open bound leaves `cash_low` None."""
         try:
-            fig = book_figures(self.ledger.fills(), self.ledger.orders(), self.entries, {}, self.day, now=self._now(),
-                               calendar=self.calendar)
+            fills, orders = self.ledger.fills(), self.ledger.orders()
+            fig = book_figures(fills, orders, self.entries, {}, self.day, now=self._now(), calendar=self.calendar)
         except _Stop:
             raise
         except Exception:
             return None
         if fig.cash_low is None or fig.usable_cash is None:
+            return None
+        try:                                             # CF-H: an open bound on proceeds not settled today: none
+            by_tag, settles = {o["tag"]: o for o in orders}, {}
+            for tag in fig.open_orders:
+                o, rows = by_tag.get(tag), [f for f in fills if f["tag"] == tag]
+                if (o is None or not rows or not _dec(o["units"], f"the units of order {_cut(tag)}") < 0
+                        or self.calendar is None
+                        or any(_unsettled_on(self.day, r, o, self.calendar, settles) for r in rows)):
+                    return None
+        except _Stop:
+            raise
+        except Exception:
             return None
         try:
             usable = float(Decimal(repr(float(cash))) - (fig.cash_low - fig.usable_cash))
@@ -6474,14 +6491,20 @@ class _Run:
             raise _Stop("prices", f"the broker equity is not a usable number ({_EQUITY_BOUNDS}); nothing more is sent")
         return equity
 
-    def _at_transmission(self, sym: str, market: bool = False, c: dict | None = None) -> str | None:
+    def _at_transmission(self, sym: str, market: bool = False, c: dict | None = None,
+                         reduces: bool = False) -> str | None:
         """CF-G: the check the venue call waits behind (_SubmitWatch's guard), after the ledger's write lock (up to
         BUSY_SECONDS) was waited for and again after the venue's pacer (`before_send`): the same freshness rules the
         last look applies to this leg, on one reading of the clock now. Every order's quote within
         PRIMARY_QUOTE_MAX_AGE_SECONDS and not more than QUOTE_MAX_AHEAD_SECONDS ahead (QUOTE_STALE_AT_TRANSMISSION);
         a MARKET leg (`market`) also within its own window and MARKET_QUOTE_MAX_AGE_SECONDS (_market_send_check, the
-        last look's own function; the check's name is kept on `c` as "held_collar"). Why it is not transmitted, or
-        None."""
+        last look's own function; the check's name is kept on `c` as "held_collar"). CF-H: first, the operator halt
+        file and, for an order that adds risk (not `reduces`), the drawdown latch (_halt_or_latch, the last look's own
+        function). Why it is not transmitted, or None."""
+        why = self._halt_or_latch(reduces, "at transmission (it appeared after the last look, while the order waited "
+                                           "for the ledger's write lock or the venue's pacer)")
+        if why is not None:
+            return why
         now = self._now()
         if not self._quote_fresh(sym, PRIMARY_QUOTE_MAX_AGE_SECONDS, now):
             return QUOTE_STALE_AT_TRANSMISSION
@@ -6502,6 +6525,17 @@ class _Run:
                 return name, why
         return None, None
 
+    def _halt_or_latch(self, reduces: bool, at: str) -> str | None:
+        """CF-H: why an order is held by the operator's files, the moment `at` named in the words: the halt file is
+        there, or, for an order that adds risk (not `reduces`), the drawdown latch is; else None. A file that cannot
+        be looked at counts as there (_present). The last look and the check at transmission (_at_transmission) both
+        ask this, so the two cannot differ."""
+        if _present(self.halt_file):
+            return f"the operator halt file is there {at}"
+        if not reduces and _present(self.latch_file):
+            return f"the drawdown latch is there {at}"
+        return None
+
     def _last_look(self, sym: str, reduces: bool, units: float = 0.0) -> tuple[str | None, str | None]:
         """Why an intended order may not be sent after all, as (who refuses it, words): (None, words) leaves it over
         (its quote is too old now, the halt file or, for an order that adds risk, the latch has appeared); CF-G:
@@ -6509,10 +6543,9 @@ class _Run:
         A file that cannot be looked at counts as there."""
         if not self._quote_fresh(sym, PRIMARY_QUOTE_MAX_AGE_SECONDS):
             return None, "the quote went stale before the order was sent"
-        if _present(self.halt_file):
-            return None, "the operator halt file is there at the last look before sending"
-        if not reduces and _present(self.latch_file):
-            return None, "the drawdown latch is there at the last look before sending"
+        why = self._halt_or_latch(reduces, "at the last look before sending")
+        if why is not None:
+            return None, why
         if units < 0:                                    # CF-G: the sale cap again (defence in depth): fail closed
             cap, settled, account, why = self._sale_cap(sym)
             if abs(units) > cap + UNITS_EPS:
