@@ -41,6 +41,7 @@ from valedia_trader.research_loop.paper import AlpacaPaperVenue, LatchResetError
 from valedia_trader.research_loop.strategy import SpecError, Strategy, can_hold_shorts, load_strategy
 
 MARKET = "us-etf+crypto"
+EXIT_INTERNAL_ERROR = 3   # `cycle` finished and wrote everything, but one or more ideas ended in an unexpected error
 PAPER_STATUSES = ("passed backtest only", "passed paper")
 
 # What the 2026-11-10 walk-forward already tried on this market, in one sentence each. These go into
@@ -1033,18 +1034,34 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
                                         _asker(args.skeptic, args.agent_timeout) if args.skeptic else None,
                                         account_limits=_account_limits(paths), reading=_reading(paths))
         out["research"] = {k: v.get("accepted", v.get("objections")) for k, v in res["roles"].items()}
-    tested = {}
+    tested: dict = {}
+    resumed: list = []          # untested ideas that already had attempts: an earlier run stopped part-way; they are taken up again
+    stranded: list = []         # ... and the ones that cannot be taken up, said every cycle, never skipped silently
+    internal: list = []         # ids whose test ended in an unexpected error this cycle: the operator signal (exit code 3)
     for h in reversed(ledger.search(market=MARKET, status="untested")):
-        if h["variations_tried"] or ledger.prediction(h["id"]) is None:
-            continue                                        # already in progress, or has no prediction and cannot be tested
+        if ledger.prediction(h["id"]) is None:
+            continue                                        # no prediction: it cannot be tested
+        awaiting_seal = False
+        if h["variations_tried"]:
+            # Attempts exist but the idea is still untested: a development pass waiting for its sealed test, or a run
+            # that stopped part-way (a crash, an internal error). The attempts stay counted; the idea is not abandoned.
+            if ledger.sealed_used(h["id"]):                 # the single sealed use is claimed and spent: never run again
+                stranded.append({"id": h["id"], "why": "the sealed period was claimed and no result was recorded; "
+                                                       "it is not run a second time"})
+                continue
+            resumed.append(h["id"])
+            awaiting_seal = str((h.get("backtest_result") or {}).get("verdict", "")).startswith("pass")
         try:
             strategy, file = _strategy_for(paths, ledger, h["id"], None)
-            report = g.develop(h["id"], strategy, file)
-            verdict = report["verdict"]
-            if verdict == "fail" and hasattr(strategy, "to_spec"):
-                revised = RevisionEngine(g, ledger, paths).revise(h["id"], strategy)
-                verdict = f"{'pass' if revised['passed'] else 'fail'} after {revised['revisions_used']} revisions"
-                strategy, file = _strategy_for(paths, ledger, h["id"], None)
+            if awaiting_seal and h.get("strategy_version") == strategy.version:
+                verdict = "pass"                            # its development test already passed: only the sealed test is owed
+            else:
+                report = g.develop(h["id"], strategy, file)
+                verdict = report["verdict"]
+                if verdict == "fail" and hasattr(strategy, "to_spec"):
+                    revised = RevisionEngine(g, ledger, paths).revise(h["id"], strategy)
+                    verdict = f"{'pass' if revised['passed'] else 'fail'} after {revised['revisions_used']} revisions"
+                    strategy, file = _strategy_for(paths, ledger, h["id"], None)
             if verdict.startswith("pass"):
                 verdict = "sealed test: " + g.seal(h["id"], strategy, file)["verdict"]
             tested[h["id"]] = verdict
@@ -1052,6 +1069,7 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
             tested[h["id"]] = f"refused: {exc}"
         except Exception as exc:                            # one idea's unexpected failure must not end the whole week
             import traceback
+            internal.append(h["id"])                        # no status is written: the idea stays untested and is retried next cycle
             try:                                                      # an exception can fail to print itself: that must not end the week either
                 text = f"refused: internal error: {type(exc).__name__}: {exc}"
                 try:
@@ -1066,6 +1084,7 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
                 traceback.print_exc(file=sys.stderr)                  # the full trace goes to the log; stdout stays the JSON
             except Exception:
                 pass
+    out["resumed"], out["stranded"], out["internal_errors"] = resumed, stranded, internal
     out["tested"] = tested
     book = strategies_to_step(paths, ledger)            # T38-1b: one that can hold a short is not stepped
     active = book.stepped
@@ -1199,6 +1218,7 @@ def main(argv=None) -> int:
     data = Path(args.data) if Path(args.data).is_absolute() else paths.root / args.data
     args.data = str(data)
     ledger = HypothesisLedger(paths.ledger)
+    exit_code = 0
     try:
         if args.cmd == "init":
             created = risk_gate.write_default_limits(paths.risk_limits)
@@ -1302,7 +1322,12 @@ def main(argv=None) -> int:
             for f in out["findings"]:
                 print(" -", f)
         elif args.cmd == "cycle":
-            print(json.dumps(run_cycle(args, paths, ledger), indent=2, default=str))
+            cycle_out = run_cycle(args, paths, ledger)
+            print(json.dumps(cycle_out, indent=2, default=str))
+            if cycle_out.get("internal_errors"):            # everything is written first; then the operator is told
+                print(f"research loop: {len(cycle_out['internal_errors'])} idea(s) refused with an internal error; see the log",
+                      file=sys.stderr)
+                exit_code = EXIT_INTERNAL_ERROR
         elif args.cmd == "reset-kill-switch":
             trader = PaperTrader(paths.journal, paths.risk_limits)
             print("latch cleared" if trader.reset_latch(args.who, pd.Timestamp.today()) else "the latch was not set")
@@ -1315,4 +1340,4 @@ def main(argv=None) -> int:
         return 2
     finally:
         ledger.close()
-    return 0
+    return exit_code
