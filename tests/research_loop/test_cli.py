@@ -2963,7 +2963,8 @@ def _cycle_world(tmp_path, monkeypatch, develop, seal=None):
     monkeypatch.setattr(cli, "strategies_to_step", lambda paths, ledger: types.SimpleNamespace(stepped=[], left_out=[], loaded={}))
     args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
     paths = LoopPaths(tmp_path).ensure()
-    return ledger, calls, lambda: cli.run_cycle(args, paths, ledger)
+    real_cycle = cli.run_cycle                              # bound now: a test may later patch cli.run_cycle to go through main
+    return ledger, calls, lambda: real_cycle(args, paths, ledger)
 
 
 def _idea(ledger, text="placeholder idea one"):
@@ -2990,29 +2991,39 @@ def test_rl1b_an_internal_error_before_any_attempt_leaves_the_idea_untested_and_
     assert len(ledger.attempt_sharpes()) == k_before                           # +0 K for the error itself
 
 
-def test_rl1b_an_idea_an_internal_error_left_with_attempts_is_visible_and_retried_next_cycle_and_counts_in_k(tmp_path, monkeypatch, capsys):
-    state = {"fail": True}
-
-    def develop(ledger, hid):                               # the error comes AFTER record_attempt, as in the gauntlet
+def test_rl1b_a_deterministic_internal_error_after_an_attempt_adds_no_trial_in_later_cycles_and_is_stranded_and_loud(tmp_path, monkeypatch, capsys):
+    def develop(ledger, hid):                               # the error comes AFTER record_attempt, every time
         ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {"variant": "base", "sha": "x"})
-        if state["fail"]:
-            raise KeyError("placeholder_rule")
-        return {"verdict": "fail"}
+        raise KeyError("placeholder_rule")
 
     ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
     hid = _idea(ledger)
     first = cycle()
     capsys.readouterr()
-    assert first["internal_errors"] == [hid] and first["resumed"] == []
+    assert first["internal_errors"] == [hid] and first["stranded"] == []
+    k_after_first = len(ledger.attempt_sharpes())
+    assert k_after_first == 1 and ledger.get(hid)["status"] == "untested"       # the attempt stays counted, no tombstone
+    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: cycle())              # the second cycle runs through main
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    second = json.loads(captured.out)
+    assert calls["develop"] == [hid]                                            # not re-developed
+    assert len(ledger.attempt_sharpes()) == k_after_first                       # K unchanged after cycle 2
+    assert second["resumed"] == [] and second["internal_errors"] == [] and hid not in second["tested"]
+    assert [x["id"] for x in second["stranded"]] == [hid]
+    assert second["stranded"][0]["why"] == "development interrupted after 1 attempts; the operator decides (re-run or retire)"
+    assert status == 3 and "1 idea(s) stranded with attempts and no result" in captured.err
     row = ledger.get(hid)
-    assert row["status"] == "untested" and row["variations_tried"] == 1        # the attempt stays counted, the idea untested
-    assert len(ledger.attempt_sharpes()) == 1
-    state["fail"] = False
-    second = cycle()                                                            # next cycle: not skipped forever
-    assert calls["develop"] == [hid, hid]
-    assert second["resumed"] == [hid] and second["internal_errors"] == [] and second["stranded"] == []
-    assert second["tested"][hid] == "fail after 2 revisions"
-    assert len(ledger.attempt_sharpes()) == 2                                   # the retry's attempt counts, as usual
+    assert row["status"] == "untested" and row["variations_tried"] == 1         # nothing written for it
+
+
+def test_rl1b_an_untested_idea_with_attempts_and_a_stored_pass_of_another_version_is_stranded_not_developed(tmp_path, monkeypatch):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    ledger.record_attempt(hid, "backtest", 0.05, 100, "0.9.0", {})
+    ledger.record_backtest(hid, {"verdict": "pass"}, REGIME, "strategies/x.json", "0.9.0", "untested")   # strat() is 1.0.0
+    out = cycle()
+    assert [x["id"] for x in out["stranded"]] == [hid] and out["resumed"] == [] and calls == {"develop": [], "seal": []}
 
 
 def test_rl1b_an_idea_whose_sealed_use_is_claimed_but_never_recorded_is_reported_every_cycle_and_never_rerun(tmp_path, monkeypatch):
@@ -3053,19 +3064,24 @@ def test_rl1b_an_idea_that_passed_development_and_lost_its_seal_to_an_error_is_s
     assert len(ledger.attempt_sharpes()) == 1
 
 
-@pytest.mark.parametrize("failures,line", [([1], "research loop: 1 idea(s) refused with an internal error; see the log"),
-                                           ([4, 7], "research loop: 2 idea(s) refused with an internal error; see the log")])
-def test_rl1b_the_cycle_writes_everything_then_says_so_on_stderr_and_exits_with_the_internal_error_code(tmp_path, monkeypatch, capsys, failures, line):
+ERR = "research loop: {} idea(s) refused with an internal error; see the log"
+STR = "research loop: {} idea(s) stranded with attempts and no result; see stranded in the output"
+
+
+@pytest.mark.parametrize("failures,stranded,lines", [([1], [], [ERR.format(1)]), ([4, 7], [], [ERR.format(2)]),
+                                                     ([], [{"id": 3, "why": "w"}], [STR.format(1)]),
+                                                     ([4], [{"id": 3, "why": "w"}, {"id": 5, "why": "w"}], [ERR.format(1), STR.format(2)])])
+def test_rl1b_the_cycle_writes_everything_then_says_so_on_stderr_and_exits_with_the_internal_error_code(tmp_path, monkeypatch, capsys, failures, stranded, lines):
     assert cli.EXIT_INTERNAL_ERROR == 3
-    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: {"tested": {}, "internal_errors": failures})
+    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: {"tested": {}, "internal_errors": failures, "stranded": stranded})
     status = cli.main(["--root", str(tmp_path), "cycle"])
     captured = capsys.readouterr()
     assert status == 3
     assert json.loads(captured.out)["internal_errors"] == failures              # the full output was written first
-    assert captured.err.strip().splitlines()[-1] == line
+    assert captured.err.strip().splitlines()[-len(lines):] == lines
 
 
-@pytest.mark.parametrize("result", [{"tested": {"1": "refused: placeholder"}, "internal_errors": []}, {"tested": {}}])
+@pytest.mark.parametrize("result", [{"tested": {"1": "refused: placeholder"}, "internal_errors": [], "stranded": []}, {"tested": {}}])
 def test_rl1b_a_cycle_with_no_internal_error_keeps_its_exit_code_and_says_nothing_extra(tmp_path, monkeypatch, capsys, result):
     monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: result)
     assert cli.main(["--root", str(tmp_path), "cycle"]) == 0
