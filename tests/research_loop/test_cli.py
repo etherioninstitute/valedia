@@ -3284,6 +3284,47 @@ def test_rl1c_an_unexpected_error_in_a_read_of_an_idea_with_attempts_is_an_inter
     assert calls["develop"] == [fresh] and fresh in out["tested"]              # the idea with attempts is not developed; the other is
 
 
+class _OrderedStreams:
+    """stdout that is block-buffered (its text reaches the shared log only on flush) and stderr that is not: one ordered log."""
+    def __init__(self):
+        self.log, self.pending = [], []
+
+    def stream(self, name):
+        owner = self
+
+        class S:
+            def write(self, text):
+                (owner.pending if name == "out" else owner.log).append((name, text) if name == "err" else text)
+                return len(text)
+
+            def flush(self):
+                if name == "out":
+                    owner.log.extend(("out", t) for t in owner.pending)
+                    owner.pending.clear()
+
+        return S()
+
+
+@pytest.mark.parametrize("late_refusal", [False, True])
+def test_rl1c_the_json_reaches_stdout_before_the_stderr_lines_when_stdout_is_block_buffered(tmp_path, monkeypatch, late_refusal):
+    from valedia_trader.research_loop.strategy import SpecError
+    streams = _OrderedStreams()
+    monkeypatch.setattr(cli.sys, "stdout", streams.stream("out"))
+    monkeypatch.setattr(cli.sys, "stderr", streams.stream("err"))
+
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=[{"id": 4, "why": "w"}], internal_errors=[7])
+        if late_refusal:
+            raise SpecError("placeholder refusal")
+        return {"tested": {}, "stranded": [{"id": 4, "why": "w"}], "internal_errors": [7]}
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 3
+    assert streams.pending == []                                               # nothing is left unflushed
+    names = [n for n, t in streams.log if t.strip()]
+    assert names.count("out") >= 1 and names.index("err") > max(i for i, n in enumerate(names) if n == "out")
+
+
 ERR = "research loop: {} idea(s) refused with an internal error; see the log"
 STR = "research loop: {} idea(s) stranded with attempts and no result; see stranded in the output"
 
