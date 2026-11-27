@@ -42,13 +42,13 @@ class LegVenue(Booked):
         self.rng, self.refuse = rng, refuse
         self.args = []
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
         self.args.append({"symbol": symbol, "units": units, "tag": tag, "price": price, "limit_price": limit_price,
                           "session": session})
         if self.rng is not None:
             r = self.rng.random()
             self.submit_mode = "refuse" if r < self.refuse / 2 else "reject" if r < self.refuse else "accept"
-        return super().submit(symbol, units, tag, price, limit_price, session)
+        return super().submit(symbol, units, tag, price, limit_price, session, before_send=before_send)
 
 
 def leg_world(tmp, rng=None, refuse=0.0, held=None, cap=40, fill=0.0):

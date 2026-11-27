@@ -536,7 +536,8 @@ def test_the_state_files_latch_refuses_a_live_run_that_is_not_shared_and_a_share
     assert out["status"] == "stopped" and out["stage"] == "targets" and "opening entry" in out["reason"], out
     assert lw.venue.calls == [] and out["stage"] in stake_ladder.SKIP_STAGES
     lw.open_book("10000")
-    out = lw.run(**lw.live_kw({"propose": True, "capital": 5000.0}))              # not shared: the state holds an entry
+    out = lw.run(**lw.live_kw({"propose": True, "capital": 5000.0,                # not shared: the state holds an entry
+                               "_unshared_live_test_only": True}))                # (CF-G: the library's refusal let by)
     assert out["status"] == "stopped" and out["stage"] == "state" and "--shared" in out["reason"], out
     assert lw.venue.calls == [] and lw.sql("SELECT COUNT(*) AS n FROM equity") == [{"n": 0}]
 

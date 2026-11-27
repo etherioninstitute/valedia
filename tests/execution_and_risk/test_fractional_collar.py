@@ -403,14 +403,14 @@ class FillVenue(LegVenue):
         self.meta, self.pieces, self.how = {}, [], "at once"
         self.day, self.cancelled_on = 0, {}
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
         market = limit_price is None
         bound = osx.limit_price(units, price, units < 0) if market else limit_price
         self.meta[tag] = {"quote": price, "bound": bound, "market": market,
                           "breach": market and self.prng.random() < self.beyond}
         self.fill_at_once = self.prng.choice([0.0, 0.0, 0.3, 1.0])
         self.how = "at once"
-        return super().submit(symbol, units, tag, price, limit_price, session)
+        return super().submit(symbol, units, tag, price, limit_price, session, before_send=before_send)
 
     def _price(self, tag):
         m = self.meta[tag]
@@ -593,12 +593,12 @@ class ModeVenue(LegVenue):
         super().__init__(**kw)
         self.modes, self.last = list(modes), None
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
         mode = self.modes.pop(0) if self.modes else "accept"
         self.last = mode
         self.fill_at_once = {"fill_part": 0.5, "fill_all": 1.0}.get(mode, 0.0)
         self.submit_mode = mode if mode in ("refuse", "reject", "raise", "lose") else "accept"
-        return super().submit(symbol, units, tag, price, limit_price, session)
+        return super().submit(symbol, units, tag, price, limit_price, session, before_send=before_send)
 
 
 def read_after_submit(w, states, in_flight=()):

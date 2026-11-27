@@ -314,10 +314,12 @@ class FracVenue(T.LiveVenue):
         super().__init__(**kw)
         self.sent = []
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", fractional_live=False):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", fractional_live=False,
+               before_send=None):
         self.sent.append({"symbol": symbol, "units": units, "tag": tag, "price": price, "limit_price": limit_price,
                           "session": session, "fractional_live": fractional_live})
-        return super().submit(symbol, units, tag, price, None, session)   # every order fills at the quote it was judged on
+        return super().submit(symbol, units, tag, price, None, session,    # every order fills at the quote it was judged on
+                              before_send=before_send)
 
     def limitless(self):
         return [s for s in self.sent if s["limit_price"] is None]
@@ -896,7 +898,8 @@ def test_b3_a_live_run_that_is_not_the_shared_book_holds_its_remainders_though_c
     lw = mkl(conf={CONSENT: True})                        # no owner's entry: the book is not opened, the state is not latched
     practice_record(lw)
     lw.paper = paper({"a": {"SPY": 125.0}})
-    out = lw.run(**lw.live_kw({"propose": True, "capital": 5000.0, "fractional": True}))
+    out = lw.run(**lw.live_kw({"propose": True, "capital": 5000.0, "fractional": True,
+                               "_unshared_live_test_only": True}))   # CF-G: the library's own refusal let by
     assert out["status"] == "done" and out["live_fractions"]["open"] is False, out
     assert "shared" in out["live_fractions"]["why"] and out["live_fractions"]["consent"] is True
     assert all("leg" not in ln for ln in out["ticket"]["orders"]) and "residuals" not in out

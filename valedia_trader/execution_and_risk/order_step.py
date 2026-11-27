@@ -343,11 +343,12 @@ SESSION_BEFORE_CLOSE = pd.Timedelta(minutes=15)   # 15:45 on a 16:00 close, 12:4
 QUOTE_MAX_AGE_SECONDS = 20 * 60                   # a quote read at all (holdings valued, owner marks) at most this old
 PRIMARY_QUOTE_MAX_AGE_SECONDS = 300               # CF-Q2: the quote an order is priced from at most this old (step 10)
 SETTLEMENT_SEARCH_DAYS = 14                       # CF-C: a lot's settlement day (T+1) looked for this many days on, at most
-QUOTE_MAX_AHEAD_SECONDS = 60                      # a quote stamped later than this after now is not believed
+QUOTE_MAX_AHEAD_SECONDS = 5.0                     # CF-G: a quote stamped more than this after now is not believed
 QUOTE_ASK_GAP_SECONDS = 60                        # a holding is not asked for again sooner than this in one run
 CLOCK_BACK_TOLERANCE_SECONDS = 1.0                # CF-G: a clock reading more than this below the run's highest stops it
 QUOTE_STALE_AT_TRANSMISSION = ("the quote went stale before the order was transmitted (it waited for the ledger's "
                                "write lock or the venue's pacer)")
+VENUE_CANNOT_RECHECK = "the venue cannot re-check the quote after its pacer"   # CF-G: live mode fails closed
 LIVE_NEEDS_SHARED = ("a live run is always the shared account's book (the owner also trades that account): add --shared, "
                      "as in order-step --live --shared --propose; it is not implied, so that the command says what it runs")
 MAX_CASH = 1e12                                   # cash and equity outside 0 to this are unusable, like a non-finite one
@@ -3770,10 +3771,13 @@ class _SubmitWatch:
     marked the order sent, immediately before the venue is called: words (or a stop, or any failure of its own) mean
     the venue is not called and NotTransmitted is raised, which the ledger records as not sent (`held` says why). A
     venue whose submit takes `before_send` (the Webull adapter) is handed the same check, which it asks after its
-    pacer's wait, immediately before the order request: words there and it raises NotTransmitted itself."""
+    pacer's wait, immediately before the order request: words there and it raises NotTransmitted itself. In live mode
+    (`live`) a venue whose submit does not take `before_send` is not called: the order is held, VENUE_CANNOT_RECHECK."""
 
-    def __init__(self, venue, extra: dict | None = None, guard: Callable[[], str | None] | None = None) -> None:
+    def __init__(self, venue, extra: dict | None = None, guard: Callable[[], str | None] | None = None,
+                 live: bool = False) -> None:
         self._venue = venue
+        self._live = bool(live)                          # CF-G: live mode, where the re-check after the pacer is required
         self._extra = dict(extra or {})                  # T51 B3: arguments added to every submit (the live remainder's flag)
         self._guard = guard
         self.called, self.error, self.answer = False, None, None
@@ -3799,6 +3803,9 @@ class _SubmitWatch:
                 raise NotTransmitted(self.held)
             if _takes_before_send(self._venue):          # CF-G: again after the venue's pacer, just before its request
                 extra["before_send"] = self._check
+            elif self._live:                             # CF-G: live mode fails closed on a venue that cannot re-check
+                self.held = VENUE_CANNOT_RECHECK
+                raise NotTransmitted(self.held)
         self.called = True
         try:
             self.answer = self._venue.submit(*args, **{**kwargs, **extra})
@@ -3859,8 +3866,9 @@ def run_order_step(*, ledger: OrderLedger, venue, paper, quotes: Callable, journ
     notes, "The shared run"). `practice_ledger` (T51 B1; a live fractional run only): the PRACTICE order ledger's path, read
     read-only for the proof reading; None: the practice ledger beside this run's own ledger file. CF-G: a live run that
     is not shared raises ValueError (LIVE_NEEDS_SHARED) before anything is built or any venue call; only the tests'
-    own live worlds pass the keyword after `practice_ledger`, never the command line or any other caller."""
-    if live is not None and not shared and not _unshared_live_test_only:
+    own live worlds pass the keyword after `practice_ledger`, never the command line or any other caller, and only
+    the value True itself lets such a run by (`is True`: 1, "x" or any other truthy value still raises)."""
+    if live is not None and not shared and _unshared_live_test_only is not True:
         raise ValueError(LIVE_NEEDS_SHARED)
     mode = "propose" if propose else ("approve" if approve is not None else None)
     run = _Run(ledger, venue, paper, quotes, journal, limits_file, state, clock, calendar, halt_file, latch_file,
@@ -6331,7 +6339,8 @@ class _Run:
                     continue
             tag = f"{self.batch}-{sym}" + (".r" if c.get("leg") == "remainder" else "")
             watch = _SubmitWatch(self.venue, {"fractional_live": True} if market and self.live is not None else None,
-                                 guard=lambda s=sym: self._at_transmission(s))   # CF-G: the quote's age once more
+                                 guard=lambda s=sym: self._at_transmission(s),   # CF-G: the quote's age once more
+                                 live=self.live is not None)
             if self.mode == "approve":                   # the line's tag, on file before its intend
                 self.tickets.note_tag(self.ticket["day"], self.ticket["number"], c["line"], tag, self.batch)
                 c["tag_noted"] = tag

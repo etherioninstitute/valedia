@@ -52,8 +52,8 @@ class Lag(T.Booked):
         super().__init__(*a, **k)
         self.lag, self.lag_after_submit, self.reads = {}, {}, 0
 
-    def submit(self, *a, **k):
-        out = super().submit(*a, **k)
+    def submit(self, *a, before_send=None, **k):         # CF-G: the venue's before_send, passed on
+        out = super().submit(*a, before_send=before_send, **k)
         if self.lag_after_submit:
             self.lag = dict(self.lag_after_submit)
         return out

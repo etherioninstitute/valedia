@@ -145,7 +145,11 @@ class _Venue:
         self.calls.append("cash")
         return {"cash": 1_000_000.0}
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
+        why = before_send() if before_send is not None else None   # CF-G: as Webull asks it, just before its request
+        if why is not None:
+            from valedia_trader.venues.webull import NotTransmitted
+            raise NotTransmitted(f"not sent: {why}")
         self.calls.append("submit")
         self.book[tag] = {"symbol": symbol, "units": units, "limit": limit_price, "state": "open"}
         return {"status": "accepted"}

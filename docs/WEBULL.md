@@ -663,12 +663,12 @@ for a `units_out` or a `split`, is asked of the order step's OWN quote source (t
 one-minute bar, stamped at the bar's start) and read with the run's own reader and age rule. Inside the session
 (from the exchange's open to its close on that New York day, by the calendar the order step already reads, through
 its `_window` with no offsets) a quote more than `QUOTE_MAX_AGE_SECONDS` old, stamped more than
-`QUOTE_MAX_AHEAD_SECONDS` ahead, or missing refuses, naming the fund and why. Outside the session the last session's
+`QUOTE_MAX_AHEAD_SECONDS` (5 seconds) ahead, or missing refuses, naming the fund and why. Outside the session the last session's
 close serves: the latest close at or before the clock (today's once it has passed, else the calendar's own
 `previous_close`), and a quote is taken when the same age rule, judged AT that close, finds it usable: at most
 `QUOTE_MAX_AGE_SECONDS` before the close, and, with the order step's own allowance for a stamp ahead, at most
-`QUOTE_MAX_AHEAD_SECONDS` after it (so the last bar of the session, stamped a minute before the close, serves; a bar
-stamped 30 seconds after the close is taken, and one stamped 61 seconds after it is refused; a quote from an earlier
+`QUOTE_MAX_AHEAD_SECONDS` (5 seconds) after it (so the last bar of the session, stamped a minute before the close,
+serves; a bar stamped 4 seconds after the close is taken, and one stamped 6 seconds after it is refused; a quote from an earlier
 day does not serve); its time is shown. A book holding no units asks for no quote (the opening `cash_in` works with the
 network down). No new age limit, band or lifetime exists: only the order step's constants.
 

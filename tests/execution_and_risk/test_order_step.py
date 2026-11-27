@@ -3,6 +3,7 @@
 Every test uses a stand-in venue, a ledger and a state file in a temporary folder, a fake clock and fake quotes.
 Nothing here builds a Webull client or touches the network."""
 import dataclasses
+import functools
 import json
 import math
 import random
@@ -46,6 +47,15 @@ class Clock:
         return self.t
 
 
+def ask_before_send(check):
+    """CF-G: the Webull adapter's contract for submit's `before_send`, for every stand-in venue: asked immediately
+    before the order would be transmitted; its words are NotTransmitted (None: nothing to ask)."""
+    if check is not None:
+        why = check()
+        if why is not None:
+            raise NotTransmitted(f"not sent: {why}")
+
+
 class StandIn:
     """A stand-in for the Webull adapter in its test environment: the public names the order step uses, no network.
     `held` is the account's truth; `book` holds every order the venue has, by tag; `calls` lists every call made."""
@@ -73,7 +83,8 @@ class StandIn:
         if self.fill_at_once:
             self.fill(tag, self.fill_at_once * abs(units))
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
+        ask_before_send(before_send)                 # CF-G: as Webull asks it, just before its request
         self.calls.append(("submit", tag))
         if limit_price is None:                      # T51 A2: a MARKET order (no limit) fills at its reference price,
             self.__dict__.setdefault("no_limit", set()).add(tag)   # kept as the stand-in's fill price for it
@@ -1054,12 +1065,12 @@ class RandomVenue(StandIn):
         elif r < 0.4:
             self.fill(tag, self.rng.randint(1, max(1, int(abs(units)))) * 0.5)
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
         if self.nice:
             self.submit_mode = "accept"
         else:
             self.submit_mode = self.rng.choices(["accept", "refuse", "reject", "raise", "lose"], [70, 8, 7, 7, 8])[0]
-        return super().submit(symbol, units, tag, price, limit_price, session)
+        return super().submit(symbol, units, tag, price, limit_price, session, before_send=before_send)
 
     def _maybe_raise(self, method):
         if not self.nice and self.rng.random() < {"order_status": 0.03, "positions": 0.03, "cash": 0.03, "cancel": 0.08}[method]:
@@ -1263,7 +1274,8 @@ class Leaky(StandIn):
         if method in self.raise_on:
             raise ConnectionError(f"{method} failed: {MARK}")
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
+        ask_before_send(before_send)
         mode = self.submit_mode.pop(0) if isinstance(self.submit_mode, list) and self.submit_mode else "accept"
         self.calls.append(("submit", tag))
         if mode == "accept":
@@ -2266,6 +2278,7 @@ def test_every_gate_verdict_matches_my_own_evaluation_at_the_quotes_in_hand(tmp_
         opened = set()
         real_submit = w.venue.submit
 
+        @functools.wraps(real_submit)                # CF-G: its signature is the venue's (before_send passed on in **kw)
         def submit(symbol, units, *a, held=held, opened=opened, real_submit=real_submit, **kw):
             answer = real_submit(symbol, units, *a, **kw)
             if units > 0 and not held.get(symbol):
@@ -2562,6 +2575,7 @@ def test_every_gate_call_prices_every_holding_at_a_fresh_quote_in_slow_runs(tmp_
         opened = set()
         real_submit = w.venue.submit
 
+        @functools.wraps(real_submit)                # CF-G: its signature is the venue's (before_send passed on in **kw)
         def submit(symbol, units, *a, held=held, opened=opened, real_submit=real_submit, **kw):
             answer = real_submit(symbol, units, *a, **kw)
             if units > 0 and not held.get(symbol):
@@ -3046,9 +3060,9 @@ class KillVenue(Watched):
         self._tick("order_status")
         return super().order_status(tag)
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
         self._tick("submit")
-        out = super().submit(symbol, units, tag, price, limit_price, session)
+        out = super().submit(symbol, units, tag, price, limit_price, session, before_send=before_send)
         self._tick("after submit")
         return out
 
@@ -3983,6 +3997,7 @@ def test_an_order_the_venue_took_before_the_process_died_is_completed_as_sent_by
     _, number = _proposed(tw, {"a": {"SPY": 10.0}})
     real = tw.venue.submit
 
+    @functools.wraps(real)                               # CF-G: its signature is the venue's
     def submit(*a, **k):
         real(*a, **k)
         raise Crash("killed after the venue took it")
@@ -4081,7 +4096,8 @@ class FileVenue:
         finally:
             con.close()
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
+        ask_before_send(before_send)
         con = self._con()
         try:
             con.execute("BEGIN IMMEDIATE")
@@ -5639,6 +5655,7 @@ def test_once_a_reading_is_past_the_expiry_no_later_reading_makes_the_ticket_liv
     if where == "after the first send":
         real_submit = tw.venue.submit
 
+        @functools.wraps(real_submit)                    # CF-G: its signature is the venue's
         def submit(*a, **k):
             answer = real_submit(*a, **k)
             go_past()
@@ -6333,6 +6350,7 @@ def _later_submit(w, minutes, then=None):
     file that goes): what a slow broker call and the world outside do between two orders of one run."""
     real = w.venue.submit
 
+    @functools.wraps(real)                               # CF-G: its signature is the venue's
     def submit(*a, **k):
         out = real(*a, **k)
         w.clock.t += minutes * 60
@@ -7316,6 +7334,7 @@ def test_t34b2_a_live_final_reconcile_sets_aside_only_a_race_with_an_open_order_
     if what == "race and an anomaly":
         real = w.venue.submit
 
+        @functools.wraps(real)                                        # CF-G: its signature is the venue's
         def submit(*a, **k):                                          # TLT's status reads odd from its submit on
             out = real(*a, **k)
             w.venue.odd = ("TLT",)
@@ -7370,6 +7389,7 @@ def _t34_after_last_submit(w, sends, then):
     """`then(w, tag)` right after the run's `sends`-th submit, with that submit's tag."""
     real, count = w.venue.submit, [0]
 
+    @functools.wraps(real)                               # CF-G: its signature is the venue's
     def submit(*a, **k):
         out = real(*a, **k)
         count[0] += 1

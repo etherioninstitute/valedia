@@ -44,6 +44,8 @@ What is masked, and why (nothing else is):
   admitted in the returned summary and on journal summary lines only, absent on the base, with no unit held back
   (`sales_left_unsettled` empty, each cap's `units` its `wanted`); otherwise they are a difference (`_m6_strip`).
   The cap itself is tested in test_sale_cap.py.
+- M7 (CF-G) the `before_send` keyword this tree hands every submit (the base hands none): passed on to the stand-in,
+  which asks it as the Webull adapter does, and left out of the venue's record of what it was handed (`_recording`).
 - M2 (the order ledger's layout: 33ace6f wrote layout 3, this tree layout 4) and M3 (the order step's state file's
   layout: 33ace6f wrote layout 1, this tree layout 2) are REMOVED. 75a51f5 writes layout 4 and layout 2 as this tree
   does, so the ledger file and the state file are compared byte for byte like every other file; a difference in
@@ -320,9 +322,12 @@ def _recording(base_cls):
         cent (by a hash of the tag, so both revisions' worlds behave alike)."""
         through_pct = 0
 
-        def submit(self, *a, **kw):
+        def submit(self, *a, before_send=None, **kw):
+            # CF-G: this tree hands the venue its `before_send` check (a callable, asked just before the order is
+            # transmitted, as the Webull adapter does); the base hands none. It is passed on, and is the one argument
+            # not kept in `handed`; every other argument of every submit is.
             self.__dict__.setdefault("handed", []).append(json.dumps([list(a), sorted(kw.items())], default=repr))
-            return super().submit(*a, **kw)
+            return super().submit(*a, before_send=before_send, **kw)
 
         def order_status(self, tag):
             out = super().order_status(tag)

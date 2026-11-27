@@ -198,7 +198,8 @@ def template(tmp_path):
 _RANDOM = [(re.compile(r"os-\d{8}-\d{6}-[0-9a-f]{4,16}"), "os-BATCH"),          # the batch id's random tail
            (re.compile(r"ticket number: \d{6}"), "ticket number: NNNNNN"),
            (re.compile(r"(--confirm |code: )\d{6}"), r"\1NNNNNN"),            # an owner's entry's confirm code
-           (re.compile(r'"(ticket|code|ticket_ends)": "\d+"'), r'"\1": "N"')]
+           (re.compile(r'"(ticket|code|ticket_ends)": "\d+"'), r'"\1": "N"'),
+           (re.compile(r'^\{"timestamp": "[^"]*"', re.M), '{"timestamp": "T"')]   # the journal's own write time
 
 
 def _plain(text: str) -> str:

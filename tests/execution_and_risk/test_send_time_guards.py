@@ -5,7 +5,11 @@
   - the quote's age once more after the ledger's write lock, just before the venue is called: stale, the order is
     not transmitted;
   - a run that is not shared spends at most the cash less the book's sale proceeds not settled today;
-  - a sale's cap is read again at its last look: a sale above it then is refused.
+  - a sale's cap is read again at its last look: a sale above it then is refused;
+  - in live mode a venue whose submit cannot re-check the quote after its pacer (no before_send) is not called;
+  - a quote stamped more than QUOTE_MAX_AHEAD_SECONDS (5 s) after now is not believed, where it is read and where its
+    freshness is judged again;
+  - only the value True itself of the test-only keyword lets a live run that is not shared by.
 Offline: stand-in venues, fake clocks and quotes, temporary folders."""
 import pytest
 
@@ -247,20 +251,213 @@ def test_a_quote_past_300_seconds_after_the_venues_pacer_is_not_transmitted_and_
     assert [e["reason"] for e in w.entries("left_over")] == [osx.QUOTE_STALE_AT_TRANSMISSION]
 
 
+# ---- 2c. live mode fails closed on a venue that cannot re-check the quote after its pacer
+
+@pytest.mark.parametrize("hook", [False, True])
+def test_a_live_venue_whose_submit_takes_no_before_send_is_never_called(tmp_path, hook):
+    from test_order_step import LiveVenue, lapprove, live_world, _live_proposed
+
+    class NoHook(LiveVenue):                                           # no before_send in its submit's signature
+        def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+            return super().submit(symbol, units, tag, price=price, limit_price=limit_price, session=session)
+    w = live_world(tmp_path / "w", venue=LiveVenue() if hook else NoHook())
+    _, number = _live_proposed(w, {"a": {"IWM": 3.0, "TLT": 4.0}})
+    w.later(1)
+    out = lapprove(w, number)
+    assert out["status"] == "done", out
+    if hook:                                                           # the control: the same run with the hook sends
+        assert out["orders_sent"] == 2 and len(w.venue.submits()) == 2, out
+        return
+    assert out["orders_sent"] == 0 and w.venue.submits() == [] and w.venue.book == {}, out
+    assert [o["state"] for o in w.orders()] == ["refused", "refused"]
+    assert [e["reason"] for e in w.entries("left_over")] == [osx.VENUE_CANNOT_RECHECK] * 2
+
+
+def _no_hook_live_venue():
+    from test_order_step import LiveVenue
+
+    class NoHook(LiveVenue):
+        def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+            return super().submit(symbol, units, tag, price=price, limit_price=limit_price, session=session)
+    return NoHook()
+
+
+@pytest.mark.parametrize("wrapper, inner, sent", [("declared", "hook", True), ("bare", "hook", False),
+                                                  ("declared", "no hook", False), ("bare", "no hook", False)])
+def test_a_wrapper_over_the_venue_sends_only_when_it_declares_a_venue_that_takes_before_send(tmp_path, wrapper, inner,
+                                                                                            sent):
+    """A submit of only *a/**kw says nothing of where the keyword goes, so in live mode it is held; one that declares
+    what it wraps (functools.wraps) is judged by the wrapped venue's own signature, and passes before_send on."""
+    import functools
+    from test_order_step import LiveVenue, lapprove, live_world, _live_proposed
+    w = live_world(tmp_path / "w", venue=LiveVenue() if inner == "hook" else _no_hook_live_venue())
+    _, number = _live_proposed(w, {"a": {"IWM": 3.0, "TLT": 4.0}})
+    real, asked = w.venue.submit, []
+
+    def submit(*a, **k):
+        asked.append("before_send" in k)
+        return real(*a, **k)
+    w.venue.submit = functools.wraps(real)(submit) if wrapper == "declared" else submit
+    w.later(1)
+    out = lapprove(w, number)
+    assert out["status"] == "done", out
+    if sent:
+        assert out["orders_sent"] == 2 and len(w.venue.submits()) == 2 and asked == [True, True], out
+        return
+    assert out["orders_sent"] == 0 and w.venue.submits() == [] and asked == [], out
+    assert [e["reason"] for e in w.entries("left_over")] == [osx.VENUE_CANNOT_RECHECK] * 2
+
+
+def test_the_before_send_hook_s_words_keep_a_live_order_from_the_venue(tmp_path):
+    from test_order_step import LiveVenue, lapprove, live_world, _live_proposed
+    w = live_world(tmp_path / "w", venue=LiveVenue())
+    _, number = _live_proposed(w, {"a": {"IWM": 3.0}})
+    real = w.venue.submit
+
+    def submit(*a, before_send=None, **k):                             # the pacer's wait: the quote goes stale in it
+        w.clock.t += osx.PRIMARY_QUOTE_MAX_AGE_SECONDS
+        return real(*a, before_send=before_send, **k)
+    w.venue.submit = submit
+    w.later(1)
+    out = lapprove(w, number)
+    assert out["status"] == "done" and out["orders_sent"] == 0 and w.venue.submits() == [], out
+    assert [e["reason"] for e in w.entries("left_over")] == [osx.QUOTE_STALE_AT_TRANSMISSION]
+
+
+def test_paper_mode_still_calls_a_venue_whose_submit_takes_no_before_send(tmp_path):
+    from test_order_step import StandIn
+
+    class NoHook(StandIn):
+        def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+            return super().submit(symbol, units, tag, price, limit_price, session)
+    w = spy_world(tmp_path / "w")
+    w.venue = NoHook()
+    out = w.run()
+    assert out["status"] == "done" and out["orders_sent"] == 1 and len(w.venue.submits()) == 1, out
+
+
+# ---- 2d. a quote stamped ahead of now: at most QUOTE_MAX_AHEAD_SECONDS (5 s), at both places it is judged
+
+def test_the_allowance_for_a_quote_stamped_ahead_is_five_seconds():
+    assert osx.QUOTE_MAX_AHEAD_SECONDS == 5.0
+
+
+@pytest.mark.parametrize("ahead, priced", [(4.9, True), (5.1, False)])
+def test_a_quote_read_is_priced_up_to_five_seconds_ahead_of_now(ahead, priced):
+    price, t, why = osx._read_quote({"price": 10.0, "time": 1_000.0 + ahead}, 1_000.0)
+    if priced:
+        assert (price, t, why) == (10.0, 1_000.0 + ahead, None)
+    else:
+        assert price is None and t is None and "after now" in why, why
+
+
+@pytest.mark.parametrize("ahead, fresh", [(4.9, True), (5.1, False)])
+def test_a_quote_in_hand_is_fresh_up_to_five_seconds_ahead_of_now(ahead, fresh):
+    run = bare_run(lambda: 1_000.0)
+    run.quote_times["SPY"] = 1_000.0 + ahead
+    assert run._quote_fresh("SPY", now=1_000.0) is fresh
+    assert run._quote_fresh("SPY") is fresh                            # on the run's own clock as well
+
+
+@pytest.mark.parametrize("ahead, sent", [(4.9, True), (5.1, False)])
+def test_a_run_prices_an_order_on_a_quote_up_to_five_seconds_ahead_and_not_beyond(tmp_path, ahead, sent):
+    w = spy_world(tmp_path / "w", age=-ahead)                         # stamped `ahead` seconds after the clock
+    out = w.run()
+    assert out["status"] == "done", out
+    if sent:
+        assert out["orders_sent"] == 1 and len(w.venue.submits()) == 1, out
+        return
+    assert out["orders_sent"] == 0 and w.venue.submits() == [], out
+
+
+@pytest.mark.parametrize("ahead, sent", [(4.4, True), (4.7, False)])
+def test_a_quote_ahead_by_more_than_five_seconds_at_transmission_is_not_transmitted(tmp_path, ahead, sent):
+    """Read `ahead` s after the clock (usable, and at the last look), then the clock reads 0.5 s lower (within its
+    tolerance) inside the ledger's submit_once: at the guard the quote is `ahead` + 0.5 s ahead (_quote_fresh)."""
+    w = spy_world(tmp_path / "w", age=-ahead)
+    real = w.quotes
+
+    def quotes(symbols):                                               # as in the clock test above: a second passes
+        w.clock.t += 1.0                                               # after the reconcile
+        return real(symbols)
+    w.quotes = quotes
+    out = w.run(patch=waits_for_the_ledger(w, -0.5))
+    assert out["status"] == "done", out
+    if sent:
+        assert out["orders_sent"] == 1 and len(w.venue.submits()) == 1, out
+        return
+    assert out["orders_sent"] == 0 and w.venue.submits() == [], out
+    assert [o["state"] for o in w.orders()] == ["refused"]
+    assert [e["reason"] for e in w.entries("left_over")] == [osx.QUOTE_STALE_AT_TRANSMISSION]
+
+
 # ---- 5. the library refuses a live run that is not shared
+
+_KEYWORD = "_unshared_live_test_only"
+_SETTINGS_SUFFIXES = (".sh", ".zsh", ".toml", ".yaml", ".yml", ".json", ".plist", ".cfg", ".ini")
+_NOT_SCANNED = {"tests", ".git", ".venv", "node_modules", "__pycache__"}
+
+
+def _keyword_in_settings_and_scripts(repo):
+    """{path: count} of every file under `repo`, outside tests/ (and .git, .venv), ending in one of
+    _SETTINGS_SUFFIXES, that names the test-only keyword: a script, launchd job or config could pass it on."""
+    from pathlib import Path
+    found = {}
+    for f in sorted(Path(repo).rglob("*")):
+        rel = f.relative_to(repo)
+        if _NOT_SCANNED & set(rel.parts) or not f.is_file() or not f.name.endswith(_SETTINGS_SUFFIXES):
+            continue
+        n = f.read_text(encoding="utf-8", errors="replace").count(_KEYWORD)
+        if n:
+            found[rel.as_posix()] = n
+    return found
+
 
 def test_the_test_only_keyword_is_named_nowhere_in_the_program_but_its_definition_and_its_check():
     from pathlib import Path
     root = Path(osx.__file__).resolve().parents[1]                     # valedia_trader/
     found = {}
     for f in sorted(root.rglob("*.py")):
-        n = f.read_text(encoding="utf-8", errors="replace").count("_unshared_live_test_only")
+        n = f.read_text(encoding="utf-8", errors="replace").count(_KEYWORD)
         if n:
             found[f.relative_to(root).as_posix()] = n
     assert found == {"execution_and_risk/order_step.py": 2}, found
-    lines = [x.strip() for x in Path(osx.__file__).read_text().splitlines() if "_unshared_live_test_only" in x]
+    lines = [x.strip() for x in Path(osx.__file__).read_text().splitlines() if _KEYWORD in x]
     assert lines == ["practice_ledger=None, _unshared_live_test_only: bool = False) -> dict:",
-                     "if live is not None and not shared and not _unshared_live_test_only:"], lines
+                     "if live is not None and not shared and _unshared_live_test_only is not True:"], lines
+    assert _keyword_in_settings_and_scripts(root.parent) == {}         # nor any script or settings file outside tests/
+
+
+def test_the_settings_scan_finds_the_keyword_in_each_kind_of_file_outside_tests(tmp_path):
+    for i, suffix in enumerate(_SETTINGS_SUFFIXES):
+        (tmp_path / "scripts").mkdir(exist_ok=True)
+        (tmp_path / "scripts" / f"f{i}{suffix}").write_text(f"x {_KEYWORD} y")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "conf.toml").write_text(_KEYWORD)            # tests/ may name it
+    (tmp_path / "scripts" / "note.txt").write_text(_KEYWORD)           # not a settings or script file
+    found = _keyword_in_settings_and_scripts(tmp_path)
+    assert found == {f"scripts/f{i}{suffix}": 1 for i, suffix in enumerate(_SETTINGS_SUFFIXES)}, found
+
+
+@pytest.mark.parametrize("value", [1, "x", {"a": 1}, [True], 1.0])
+def test_a_truthy_value_other_than_true_never_lets_a_live_run_that_is_not_shared_by(tmp_path, value):
+    from test_order_step import live_world
+    w = live_world(tmp_path / "w")
+    w.paper = paper({"a": {"SPY": 10.0}})
+    w.venue.calls.clear()
+    with pytest.raises(ValueError) as refused:
+        w.run(live=w.live, shared=False, propose=True, capital=5000.0, second_opinion=w.second,
+              _unshared_live_test_only=value)
+    assert str(refused.value) == osx.LIVE_NEEDS_SHARED
+    assert w.venue.calls == [] and w.venue.sellable_calls == []
+
+
+def test_the_value_true_itself_lets_the_tests_own_unshared_live_world_by(tmp_path):
+    from test_order_step import live_world, lpropose
+    w = live_world(tmp_path / "w")
+    w.paper = paper({"a": {"SPY": 10.0}})
+    out = lpropose(w, shared=False, _unshared_live_test_only=True)
+    assert out["status"] == "done", out
 
 
 def test_a_live_run_that_is_not_shared_raises_before_any_venue_call(tmp_path):
