@@ -24,6 +24,7 @@ from decimal import Decimal as D
 import pytest
 
 import test_order_step as T
+from test_order_step import every_lot_settled  # noqa: F401  (CF-C: the fixture, for the tests that name it)
 from valedia_trader.core import alerts
 from valedia_trader.execution_and_risk import order_step as osx
 from valedia_trader.execution_and_risk import stake_ladder
@@ -51,8 +52,8 @@ class Lag(T.Booked):
         super().__init__(*a, **k)
         self.lag, self.lag_after_submit, self.reads = {}, {}, 0
 
-    def submit(self, *a, **k):
-        out = super().submit(*a, **k)
+    def submit(self, *a, before_send=None, **k):         # CF-G: the venue's before_send, passed on
+        out = super().submit(*a, before_send=before_send, **k)
         if self.lag_after_submit:
             self.lag = dict(self.lag_after_submit)
         return out
@@ -473,6 +474,7 @@ def test_a_purchase_filled_in_the_run_whose_position_the_venue_reports_late_is_s
     assert out["status"] == "done" and "faults" not in out and "reconcile_pending" not in out, out
 
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: it sells lots bought the same day; the cap: test_sale_cap.py
 def test_a_sale_whose_holding_falls_before_its_status_says_filled_is_set_aside_not_a_fault(mk):
     w = mk(Lag())
     w.open_book()
@@ -761,7 +763,7 @@ def test_the_command_lines_shared_flag_reaches_the_run_and_is_refused_where_it_c
         "pending": [], "history": [{"day": "2026-11-12", "equity": 100_000.0, "capital_per_strategy": 100_000.0}],
         "peak_equity": 100_000.0, "last_day": "2026-11-12", "realized": {}, "panel_cases": []}))
     venue, now = T.Booked(), T.ny("2026-11-13 10:00")
-    monkeypatch.setattr(cli, "_order_step_build", lambda: venue)
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_build", lambda: venue)
     monkeypatch.setattr(osx, "wall_clock", lambda: now)
     monkeypatch.setattr(osx, "minute_quotes", lambda symbols: {s: (500.0, now - 60) for s in symbols})
     monkeypatch.setattr(risk_gate, "HALT_FILE", tmp_path / "no-halt.json")

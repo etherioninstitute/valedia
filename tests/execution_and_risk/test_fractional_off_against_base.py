@@ -34,6 +34,18 @@ What is masked, and why (nothing else is):
   tree and a real bool, absent on the base, last on a journal line, and the summary or line is otherwise the base's own
   text. Any other key, in either direction, any other event's line, or a `held_lock` that is missing or not a bool on this
   tree is a difference. The tests `test_r2_m4_...` show both sides of this.
+- M5 (CF-Q2) the two keys `quote_ts` and `quote_age_s` that end every journal `order` line of this tree (the time of
+  the quote the order was priced from, ISO 8601 in UTC, and its age then, a real number from -QUOTE_MAX_AHEAD_SECONDS
+  to PRIMARY_QUOTE_MAX_AGE_SECONDS): such a line, with the two taken out, must be the base's own line. On any other
+  line, out of place, malformed or out of range, they are a difference (`test_r2_m5_...`).
+- M6 (CF-C) the two summary keys `sale_caps` and `sales_left_unsettled` that a run of this tree with a sale gives,
+  just before `held_lock`. This tree's side counts every lot of its book as settled (side_main: the real
+  book_settled_units asked for a day far ahead), so its sales are bounded as the base's are; the two keys are then
+  admitted in the returned summary and on journal summary lines only, absent on the base, with no unit held back
+  (`sales_left_unsettled` empty, each cap's `units` its `wanted`); otherwise they are a difference (`_m6_strip`).
+  The cap itself is tested in test_sale_cap.py.
+- M7 (CF-G) the `before_send` keyword this tree hands every submit (the base hands none): passed on to the stand-in,
+  which asks it as the Webull adapter does, and left out of the venue's record of what it was handed (`_recording`).
 - M2 (the order ledger's layout: 33ace6f wrote layout 3, this tree layout 4) and M3 (the order step's state file's
   layout: 33ace6f wrote layout 1, this tree layout 2) are REMOVED. 75a51f5 writes layout 4 and layout 2 as this tree
   does, so the ledger file and the state file are compared byte for byte like every other file; a difference in
@@ -41,7 +53,7 @@ What is masked, and why (nothing else is):
 - Random ids are NOT masked: the batch ids and the state file's account key (os.urandom) and the ticket numbers
   (secrets.randbelow) are drawn on both sides from the same seeded source, so they must be equal too.
 Every other file (ledger, state, ticket file, the live owner's files, the limits file) is compared byte for byte, and
-every other byte of a journal file is compared (apart from M1 and M4).
+every other byte of a journal file is compared (apart from M1, M4 and M5).
 
 A sanity pair shows the comparison can fail: two different worlds, and one world with a single input changed by a
 cent, are each reported as different.
@@ -50,6 +62,7 @@ Nothing here opens a socket or reaches the real second price source (the autouse
 import hashlib
 import io
 import json
+import math
 import os
 import pickle
 import random
@@ -60,6 +73,7 @@ import subprocess
 import sys
 import tarfile
 import zlib
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -68,7 +82,7 @@ from valedia_trader.data_and_fees import second_quote
 from valedia_trader.execution_and_risk import order_step as osx
 from valedia_trader.execution_and_risk import orders as _orders
 from valedia_trader.venues import webull as _wb
-from test_order_step import Booked, GENEROUS, LiveVenue, _run_with, live_world, paper, ticket_world
+from test_order_step import Booked, CF_C_KEYS, GENEROUS, LiveVenue, _run_with, cf_c_strip, live_world, paper, ticket_world
 
 BASE = "75a51f5"
 # What may differ between the base and this tree: the modules T51 build B changes on purpose, each for a reason, and
@@ -189,6 +203,10 @@ def side_main(spec_path):
     second_quote.second_opinion = tripwire
     if hasattr(osx, "_load_second_source"):
         osx._load_second_source = tripwire
+    if hasattr(osx, "book_settled_units"):                               # M6 (CF-C): every lot of the book settled
+        real_settled = osx.book_settled_units
+        osx.book_settled_units = lambda fills, orders, entries, calendar, day: real_settled(fills, orders, entries,
+                                                                                            calendar, "9999-12-31")
     if spec["cent"]:                                                     # the sanity pair: one input off by a cent
         real = osx.limit_price
         osx.limit_price = lambda *a, **k: round(real(*a, **k) - 0.01, 2)
@@ -304,9 +322,12 @@ def _recording(base_cls):
         cent (by a hash of the tag, so both revisions' worlds behave alike)."""
         through_pct = 0
 
-        def submit(self, *a, **kw):
+        def submit(self, *a, before_send=None, **kw):
+            # CF-G: this tree hands the venue its `before_send` check (a callable, asked just before the order is
+            # transmitted, as the Webull adapter does); the base hands none. It is passed on, and is the one argument
+            # not kept in `handed`; every other argument of every submit is.
             self.__dict__.setdefault("handed", []).append(json.dumps([list(a), sorted(kw.items())], default=repr))
-            return super().submit(*a, **kw)
+            return super().submit(*a, before_send=before_send, **kw)
 
         def order_status(self, tag):
             out = super().order_status(tag)
@@ -468,6 +489,8 @@ def _summary_same_but_held_lock(b, m):
         return b == m
     if "held_lock" in bs or type(ms.pop("held_lock", None)) is not bool:
         return False
+    if any(k in bs for k in M6_KEYS) or _m6_strip(ms) is None:
+        return False
     return json.dumps(ms, sort_keys=True, default=str) == b
 
 
@@ -487,12 +510,38 @@ def _journal_same_but_held_lock(b, m):
             e = json.loads(y)
         except ValueError:
             return False
+        if isinstance(e, dict) and e.get("event") == "order" and list(e)[-2:] == ["quote_ts", "quote_age_s"]:
+            if not (_m5_fields_ok(e) and json.dumps({k: v for k, v in e.items() if k not in M5_KEYS},
+                                                     default=str).encode() == x):
+                return False
+            continue
         if not (isinstance(e, dict) and e.get("event") == "summary" and list(e)[-1] == "held_lock"
                 and type(e["held_lock"]) is bool):
             return False
-        if json.dumps({k: v for k, v in e.items() if k != "held_lock"}, default=str).encode() != x:
+        e = {k: v for k, v in e.items() if k != "held_lock"}
+        if list(e)[-len(M6_KEYS):] == list(M6_KEYS) and _m6_strip(e) is None:
+            return False
+        if json.dumps(e, default=str).encode() != x:
             return False
     return True
+
+
+M6_KEYS = CF_C_KEYS                                  # M6: the keys, and their check, are test_order_step's
+_m6_strip = cf_c_strip
+
+
+M5_KEYS = ("quote_ts", "quote_age_s")
+
+
+def _m5_fields_ok(e):
+    """M5: an order line's `quote_ts` is ISO 8601 text in UTC and its `quote_age_s` a real number in its range."""
+    ts, age = e["quote_ts"], e["quote_age_s"]
+    try:
+        when = datetime.fromisoformat(ts) if type(ts) is str else None
+    except ValueError:
+        when = None
+    return (when is not None and when.utcoffset() == timedelta(0) and type(age) in (int, float) and math.isfinite(age)
+            and -osx.QUOTE_MAX_AHEAD_SECONDS <= age <= osx.PRIMARY_QUOTE_MAX_AGE_SECONDS)
 
 
 def differences(b_runs, m_runs):
@@ -686,3 +735,37 @@ def test_r2_m4_held_lock_on_a_line_of_another_event_and_every_other_part_of_the_
     other = next(r for r, (how, _) in sorted(m["files"].items()) if how == "bytes")     # a file that is not a journal
     assert (0, other) in differences([b], [dict(m, files={**m["files"], other: ("bytes", m["files"][other][1] + b"x")})])
     assert differences([b], [dict(m, files={r: v for r, v in m["files"].items() if r != other})])[0][1][0] == "file names"
+
+
+# ---- M5 (CF-Q2): the order line's quote time and age, and nothing beside them
+
+def _order_line(snap):
+    for rel, (how, data) in sorted(snap["files"].items()):
+        if how == "journal":
+            for n, text in enumerate(data.split(b"\n")):
+                if text.strip() and json.loads(text).get("event") == "order":
+                    return rel, n, json.loads(text)
+    pytest.fail("the run journaled no order line")
+
+
+def test_r2_m5_the_quote_time_and_age_end_every_order_line_and_nothing_else_is_admitted(sides):
+    b, m = _first_done(sides)
+    rel, n, e = _order_line(m)
+    assert list(e)[-2:] == list(M5_KEYS) and differences([b], [m]) == []
+    line = lambda d: json.dumps(d, default=str).encode()
+    other = {k: v for k, v in e.items() if k not in M5_KEYS}
+    for good in (0.0, 1.5, osx.PRIMARY_QUOTE_MAX_AGE_SECONDS, -osx.QUOTE_MAX_AHEAD_SECONDS):
+        assert differences([b], [_put_line(m, rel, n, line({**other, "quote_ts": e["quote_ts"], "quote_age_s": good}))]) == []
+    ts = e["quote_ts"]
+    for bad in ({**other, "quote_ts": ts, "quote_age_s": osx.PRIMARY_QUOTE_MAX_AGE_SECONDS + 0.001},
+                {**other, "quote_ts": ts, "quote_age_s": True}, {**other, "quote_ts": ts, "quote_age_s": "1"},
+                {**other, "quote_ts": ts, "quote_age_s": float("nan")},
+                {**other, "quote_ts": ts.replace("+00:00", "-05:00"), "quote_age_s": e["quote_age_s"]},
+                {**other, "quote_ts": "not a time", "quote_age_s": e["quote_age_s"]},
+                {**other, "quote_ts": 1.0, "quote_age_s": e["quote_age_s"]},
+                {"quote_ts": ts, "quote_age_s": e["quote_age_s"], **other},           # not at the line's end
+                {**other, "quote_age_s": e["quote_age_s"], "quote_ts": ts},           # the two the other way round
+                {**other, "units": -1, "quote_ts": ts, "quote_age_s": e["quote_age_s"]},   # another key differs
+                {**other, "extra": 1, "quote_ts": ts, "quote_age_s": e["quote_age_s"]},    # a key beside them
+                {**other, "event": "fill", "quote_ts": ts, "quote_age_s": e["quote_age_s"]}):  # not an order line
+        assert (0, rel) in differences([b], [_put_line(m, rel, n, line(bad))]), bad

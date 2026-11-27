@@ -3,6 +3,7 @@
 Every test uses a stand-in venue, a ledger and a state file in a temporary folder, a fake clock and fake quotes.
 Nothing here builds a Webull client or touches the network."""
 import dataclasses
+import functools
 import json
 import math
 import random
@@ -46,6 +47,15 @@ class Clock:
         return self.t
 
 
+def ask_before_send(check):
+    """CF-G: the Webull adapter's contract for submit's `before_send`, for every stand-in venue: asked immediately
+    before the order would be transmitted; its words are NotTransmitted (None: nothing to ask)."""
+    if check is not None:
+        why = check()
+        if why is not None:
+            raise NotTransmitted(f"not sent: {why}")
+
+
 class StandIn:
     """A stand-in for the Webull adapter in its test environment: the public names the order step uses, no network.
     `held` is the account's truth; `book` holds every order the venue has, by tag; `calls` lists every call made."""
@@ -61,6 +71,8 @@ class StandIn:
         self.cancel_answer = "cancel requested"
         self.fill_at_once = 0.0                      # share of each accepted order filled at once
         self.raise_on = set()
+        self.sellable_calls = []                     # CF-C: kept apart from `calls`, so the pinned call lists stand
+        self.sellable_answer = {}                    # CF-C: a symbol's sellable answer given as is (an exception raised)
 
     def _maybe_raise(self, method):
         if method in self.raise_on:
@@ -71,7 +83,8 @@ class StandIn:
         if self.fill_at_once:
             self.fill(tag, self.fill_at_once * abs(units))
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
+        ask_before_send(before_send)                 # CF-G: as Webull asks it, just before its request
         self.calls.append(("submit", tag))
         if limit_price is None:                      # T51 A2: a MARKET order (no limit) fills at its reference price,
             self.__dict__.setdefault("no_limit", set()).add(tag)   # kept as the stand-in's fill price for it
@@ -123,6 +136,22 @@ class StandIn:
         self.calls.append(("cash", None))
         self._maybe_raise("cash")
         return {"cash": self.cash_value, "settled_cash": None, "buying_power": None, "currency": "USD"}
+
+    def sellable(self, symbol):
+        """CF-C: Webull's rule (venues/webull.py "Selling"): the holding less the unfilled remainder of every open sell."""
+        self.sellable_calls.append(symbol)
+        if "sellable" in self.raise_on:                  # not _maybe_raise: a random venue's draws stay as they were
+            raise ConnectionError("sellable is down")
+        if symbol in self.sellable_answer:
+            answer = self.sellable_answer[symbol]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        held = self.held.get(symbol, 0.0)
+        for o in self.book.values():
+            if o["symbol"] == symbol and o["units"] < 0 and o["state"] in ("open", "partly_filled"):
+                held -= abs(o["units"]) - o["filled"]
+        return max(held, 0.0)
 
     def cancel(self, tag):
         self.calls.append(("cancel", tag))
@@ -407,6 +436,7 @@ def test_a_run_that_outlasts_the_window_leaves_the_rest_over(world):
 
 # ---- outcome 4: the broker book, the baseline
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_the_baseline_is_recorded_once_never_sold_and_never_counted_as_owned(world):
     world.venue.held = {"SPY": 7.0, "OWN": 2.0}
     world.venue.fill_at_once = 1.0
@@ -539,6 +569,7 @@ def test_opposite_orders_of_two_strategies_in_one_fund_net_to_one_order_or_none(
     assert out["status"] == "done" and w2.orders() == [] and w2.venue.submits() == []
 
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_the_parts_follow_each_strategys_own_fills(world):
     world.venue.fill_at_once = 1.0
     world.paper = paper({"a": {"SPY": 6.0}, "b": {"SPY": 4.0}})
@@ -593,10 +624,12 @@ def test_a_quote_that_is_stale_missing_or_not_a_positive_finite_number_means_no_
     assert [s["symbol"] for s in out["skipped"]] == ["SPY"] and world.entries("no_quote")[-1]["symbol"] == "SPY"
 
 
-def test_quotes_exactly_twenty_minutes_old_or_given_as_times_with_a_zone_are_used(world):
+def test_quotes_exactly_at_the_primary_limit_or_given_as_times_with_a_zone_are_used(world):
+    # CF-Q2: was "exactly twenty minutes old"; an order is now priced only from a quote at most
+    # PRIMARY_QUOTE_MAX_AGE_SECONDS old, so the edge case moved there
     world.paper = paper({"a": {"SPY": 10.0, "QQQ": 5.0, "IWM": 1.0}})
-    world.quote_age["SPY"] = 20 * 60
-    world.quote_override["QQQ"] = {"price": 400.0, "time": pd.Timestamp("2026-11-13 09:55", tz="America/New_York")}
+    world.quote_age["SPY"] = osx.PRIMARY_QUOTE_MAX_AGE_SECONDS
+    world.quote_override["QQQ"] = {"price": 400.0, "time": pd.Timestamp("2026-11-13 09:55", tz="America/New_York")}   # 300 s
     world.quote_override["IWM"] = (200.0, pd.Timestamp("2026-11-13 14:58", tz="UTC").to_pydatetime())
     world.run()
     assert units_sent(world) == {"SPY": 10.0, "QQQ": 5.0, "IWM": 1.0}
@@ -613,6 +646,7 @@ def test_rounding_is_toward_zero_whole_shares_or_five_decimals():
             osx.round_units(bad)
 
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_differences_are_rounded_toward_zero_and_a_sale_never_exceeds_the_broker_book(world):
     world.venue.held = {"SPY": 100.0}                                     # the owner's: never sold
     world.venue.fill_at_once = 1.0
@@ -674,6 +708,7 @@ def test_equity_is_the_venues_cash_plus_every_holding_at_the_quotes(world):
     assert out["status"] == "stopped" and out["stage"] == "prices" and "no usable quote for OWN" in out["reason"]
 
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_a_halt_file_refuses_everything_and_a_latch_refuses_new_risk_only(world):
     world.venue.fill_at_once = 1.0
     world.paper = paper({"a": {"SPY": 10.0}})
@@ -740,6 +775,7 @@ def test_an_unusable_limits_file_refuses_every_order_with_its_own_error(world):
 
 # ---- outcome 10: order of sending, cash, the day's cap
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_sales_go_first_then_purchases_largest_value_first(world):
     world.venue.fill_at_once = 1.0
     world.paper = paper({"a": {"SPY": 2.0, "TLT": 30.0}})
@@ -800,6 +836,7 @@ def test_limit_prices_round_to_the_cent_on_the_cautious_side():
     assert osx.limit_price(0, 100.0) is None
 
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_each_order_is_a_day_limit_order_through_the_ledger_with_its_parts_and_one_batch_per_run(world):
     world.venue.fill_at_once = 1.0
     world.prices["SPY"] = 123.456
@@ -1028,12 +1065,12 @@ class RandomVenue(StandIn):
         elif r < 0.4:
             self.fill(tag, self.rng.randint(1, max(1, int(abs(units)))) * 0.5)
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
         if self.nice:
             self.submit_mode = "accept"
         else:
             self.submit_mode = self.rng.choices(["accept", "refuse", "reject", "raise", "lose"], [70, 8, 7, 7, 8])[0]
-        return super().submit(symbol, units, tag, price, limit_price, session)
+        return super().submit(symbol, units, tag, price, limit_price, session, before_send=before_send)
 
     def _maybe_raise(self, method):
         if not self.nice and self.rng.random() < {"order_status": 0.03, "positions": 0.03, "cash": 0.03, "cancel": 0.08}[method]:
@@ -1191,10 +1228,10 @@ def _slow_venue(world, minutes, after_first=None):
 
 def test_a_quote_that_ages_past_the_limit_while_the_run_sends_is_asked_for_again(world):
     world.paper = paper({"a": {"SPY": 1.0, "QQQ": 1.0, "IWM": 1.0}})          # sent SPY, QQQ, IWM (largest value first)
-    _slow_venue(world, 15, after_first=lambda: world.prices.update(IWM=210.0))
-    out = world.run()
+    _slow_venue(world, 3.75, after_first=lambda: world.prices.update(IWM=210.0))   # CF-Q2: 15 minutes against the old
+    out = world.run()                                                          # 20, scaled to the primary 300 s
     assert out["status"] == "done" and out["orders_sent"] == 3
-    assert world.quote_calls == [["IWM", "QQQ", "SPY"], ["IWM"]]               # QQQ at 16 minutes is still good; IWM at 31 is not
+    assert world.quote_calls == [["IWM", "QQQ", "SPY"], ["IWM"]]               # QQQ at 285 s is still good; IWM at 510 is not
     by = {o["symbol"]: o for o in world.orders()}
     assert (by["SPY"]["reference_price"], by["QQQ"]["reference_price"]) == (500.0, 400.0)
     assert (by["IWM"]["reference_price"], by["IWM"]["limit_price"]) == (210.0, 212.1)   # the limit comes from the quote in hand
@@ -1218,7 +1255,7 @@ def test_a_quote_asked_for_again_that_is_unusable_leaves_its_order_over(world, a
                 world.quote_override["IWM"] = (float("nan"), world.clock.t)
         return first(symbols)
     world.quotes = quotes
-    _slow_venue(world, 15)
+    _slow_venue(world, 3.75)                                                   # CF-Q2: scaled to the primary limit
     out = world.run()
     assert out["status"] == "done" and out["orders_sent"] == 2 and len(world.quote_calls) == 2
     assert [x["symbol"] for x in out["left_over"]] == ["IWM"] and out["left_over"][0]["reason"].startswith("the quote is older than")
@@ -1237,7 +1274,8 @@ class Leaky(StandIn):
         if method in self.raise_on:
             raise ConnectionError(f"{method} failed: {MARK}")
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
+        ask_before_send(before_send)
         mode = self.submit_mode.pop(0) if isinstance(self.submit_mode, list) and self.submit_mode else "accept"
         self.calls.append(("submit", tag))
         if mode == "accept":
@@ -1881,8 +1919,8 @@ def test_the_bounds_are_named_constants():
 
 def test_a_slow_risk_gate_never_leaves_a_quote_older_than_the_limit_at_intend(world, monkeypatch):
     world.paper = paper({"a": {"SPY": 1.0, "QQQ": 1.0}})
-    world.quote_age.update(SPY=600.0, QQQ=600.0)
-    stamped, first = {}, world.quotes
+    world.quote_age.update(SPY=150.0, QQQ=150.0)                             # CF-Q2: 600 s and a 15-minute gate against
+    stamped, first = {}, world.quotes                                        # the old 20, scaled to the primary 300 s
 
     def quotes(symbols):
         out = first(symbols)
@@ -1895,7 +1933,7 @@ def test_a_slow_risk_gate_never_leaves_a_quote_older_than_the_limit_at_intend(wo
     real_gate = osx.risk_gate.check_order
 
     def slow_gate(*a, **k):
-        world.clock.t += 15 * 60
+        world.clock.t += 225
         return real_gate(*a, **k)
     monkeypatch.setattr(osx.risk_gate, "check_order", slow_gate)
     ages = []
@@ -1904,7 +1942,7 @@ def test_a_slow_risk_gate_never_leaves_a_quote_older_than_the_limit_at_intend(wo
         real = led.intend
         led.intend = lambda tag, sym, *a, **k: ages.append(world.clock.t - stamped[sym]) or real(tag, sym, *a, **k)
     out = world.run(patch=watch)
-    assert out["orders_sent"] == 2 and ages and max(ages) <= osx.QUOTE_MAX_AGE_SECONDS
+    assert out["orders_sent"] == 2 and ages and max(ages) <= osx.PRIMARY_QUOTE_MAX_AGE_SECONDS
 
 
 def test_a_slow_environment_read_never_lets_submit_once_begin_after_the_window(world):
@@ -1975,14 +2013,14 @@ def test_a_quote_asked_for_again_is_judged_by_the_risk_gate(world):
 
 def test_a_slow_environment_read_after_the_gate_sends_the_order_back_for_a_fresh_quote(world, monkeypatch):
     world.paper = paper({"a": {"SPY": 1.0}})
-    world.quote_age["SPY"] = 600.0
+    world.quote_age["SPY"] = 150.0                      # CF-Q2: 600 s and an 11-minute read against the old 20, scaled
     stamped = _stamping(world, after_first=lambda s: world.quote_age.update(SPY=60.0))
     slow = {"on": False}
 
     class V(StandIn):                                   # slow to read; a plain str by static lookup (rev 6)
         def __getattribute__(self, name):
             if name == "environment" and slow["on"]:
-                world.clock.t += 11 * 60
+                world.clock.t += 165
                 slow["on"] = False                      # once: a later slow read is rev 6's last look, below
             return super().__getattribute__(name)
     world.venue = V()
@@ -1991,7 +2029,7 @@ def test_a_slow_environment_read_after_the_gate_sends_the_order_back_for_a_fresh
     seen, patch = _intends(world)
     out = world.run(patch=patch)
     assert out["orders_sent"] == 1 and len(world.quote_calls) == 2
-    assert all(t - stamped[sym] <= osx.QUOTE_MAX_AGE_SECONDS for sym, _, _, t in seen)
+    assert all(t - stamped[sym] <= osx.PRIMARY_QUOTE_MAX_AGE_SECONDS for sym, _, _, t in seen)
 
 
 def test_a_quote_that_goes_stale_twice_while_the_order_is_checked_leaves_it_over(world, monkeypatch):
@@ -2240,6 +2278,7 @@ def test_every_gate_verdict_matches_my_own_evaluation_at_the_quotes_in_hand(tmp_
         opened = set()
         real_submit = w.venue.submit
 
+        @functools.wraps(real_submit)                # CF-G: its signature is the venue's (before_send passed on in **kw)
         def submit(symbol, units, *a, held=held, opened=opened, real_submit=real_submit, **kw):
             answer = real_submit(symbol, units, *a, **kw)
             if units > 0 and not held.get(symbol):
@@ -2536,6 +2575,7 @@ def test_every_gate_call_prices_every_holding_at_a_fresh_quote_in_slow_runs(tmp_
         opened = set()
         real_submit = w.venue.submit
 
+        @functools.wraps(real_submit)                # CF-G: its signature is the venue's (before_send passed on in **kw)
         def submit(symbol, units, *a, held=held, opened=opened, real_submit=real_submit, **kw):
             answer = real_submit(symbol, units, *a, **kw)
             if units > 0 and not held.get(symbol):
@@ -2730,7 +2770,8 @@ def test_a_holding_with_no_fresh_quote_is_asked_again_at_most_once_a_minute(worl
 
 
 def test_a_holding_is_asked_again_after_a_minute(world, monkeypatch):
-    _held_stale_world(world, 150.0, monkeypatch, again_age=1100.0)       # usable when asked, too old 100 s later
+    _held_stale_world(world, 80.0, monkeypatch, again_age=1150.0)        # usable when asked, too old 50 s later (CF-Q2:
+                                                                         # a 150 s gate aged the orders' own quotes past 300)
     world.paper = paper({"a": {"QQQ": 1.0, "IWM": 1.0}}, equity=1_000_000.0)
     out = world.run()
     assert out["orders_sent"] == 2 and sum(1 for q in world.quote_calls[1:] if "SPY" in q) == 2
@@ -3019,9 +3060,9 @@ class KillVenue(Watched):
         self._tick("order_status")
         return super().order_status(tag)
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
         self._tick("submit")
-        out = super().submit(symbol, units, tag, price, limit_price, session)
+        out = super().submit(symbol, units, tag, price, limit_price, session, before_send=before_send)
         self._tick("after submit")
         return out
 
@@ -3207,6 +3248,7 @@ def test_a_quote_asked_for_again_during_the_approve_is_the_one_compared_with_the
     assert tw.venue.submits() == []
 
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_an_order_the_risk_gate_now_refuses_is_dropped_and_a_reducing_sale_still_goes(tw):
     tw.venue.held = {}
     tw.paper = paper({"a": {"SPY": 4.0}})
@@ -3607,6 +3649,42 @@ def test_the_ticket_file_refuses_a_file_that_is_not_its_own(tmp_path):
     assert osx.TicketBook(tmp_path / "t.sqlite").layout() == osx.TICKET_LAYOUT
 
 
+CF_C_KEYS = ("sale_caps", "sales_left_unsettled")   # CF-C: the summary keys a run with a sale adds (just before held_lock)
+
+
+def cf_c_strip(summary):
+    """CF-C: take `sale_caps` and `sales_left_unsettled` out of `summary` (a dict, changed in place) when both are
+    there, well formed and held nothing back: every cap's `units` equal to its `wanted` (a sale below 0) and no unit
+    left unsettled. Returns the summary, or None when they are there and are not so (one alone included)."""
+    present = [k for k in CF_C_KEYS if k in summary]
+    if not present:
+        return summary
+    caps, left = summary.pop("sale_caps", None), summary.pop("sales_left_unsettled", None)
+    if len(present) != 2 or not isinstance(caps, dict) or not caps or left != {}:
+        return None
+    for c in caps.values():
+        if not (isinstance(c, dict) and "why" not in c and type(c.get("wanted")) is float and c["wanted"] < 0
+                and c.get("units") == c["wanted"] and c.get("cap") is not None and c["cap"] >= -c["wanted"]):
+            return None
+    return summary
+
+
+@pytest.fixture
+def every_lot_settled():
+    """CF-C, for a test of something other than the sale cap: every lot of the book whose trade date can be
+    established counts as settled (the real book_settled_units, asked for a day far ahead), so a sale is bounded by
+    the book and the account's sellable quantity alone, as before the cap. Its own MonkeyPatch, so a scenario's
+    monkeypatch.undo() leaves it in place. The cap itself is tested in test_sale_cap.py. CF-G: every sale's proceeds
+    count as settled too (a run that is not shared spends the venue's cash, as before the book's bound), tested in
+    test_send_time_guards.py."""
+    real = osx.book_settled_units
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(osx, "book_settled_units",
+                   lambda fills, orders, entries, calendar, day: real(fills, orders, entries, calendar, "9999-12-31"))
+        mp.setattr(osx._Run, "_unshared_usable", lambda self, cash: float(cash))   # CF-G: and every sale's proceeds
+        yield
+
+
 @pytest.fixture(scope="module")
 def base_osx(tmp_path_factory):
     """The order step of T22a's base commit, from git, loaded under its own name."""
@@ -3740,6 +3818,9 @@ def _run_with(mod, w, **kw):
         if book.day == AUTO:
             prev = CAL.sessions[CAL.sessions.searchsorted(ny_day(w.clock.t)) - 1]
             book = dataclasses.replace(book, day=str(prev.date()))
+    import inspect                                                 # CF-G: these live worlds are not shared (a base
+    if kw.get("live") is not None and "_unshared_live_test_only" in inspect.signature(mod.run_order_step).parameters:
+        kw.setdefault("_unshared_live_test_only", True)            # commit's order step takes no such keyword)
     try:
         return mod.run_order_step(ledger=led, venue=w.venue, paper=book, quotes=w.quotes, journal=w.journal,
                                   limits_file=w.limits, state=w.state_path, clock=w.clock, calendar=CAL,
@@ -3830,6 +3911,7 @@ def _scenario(mod, tmp, seed, monkeypatch, whole_only=False):
 
 
 @pytest.mark.parametrize("seed_block", range(6))
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_a_run_without_the_new_flags_is_the_base_byte_for_byte_over_generated_scenarios(tmp_path, monkeypatch, base_osx,
                                                                                         seed_block):
     """50 scenarios per block, 300 in all, each driven through the base and through this revision."""
@@ -3915,6 +3997,7 @@ def test_an_order_the_venue_took_before_the_process_died_is_completed_as_sent_by
     _, number = _proposed(tw, {"a": {"SPY": 10.0}})
     real = tw.venue.submit
 
+    @functools.wraps(real)                               # CF-G: its signature is the venue's
     def submit(*a, **k):
         real(*a, **k)
         raise Crash("killed after the venue took it")
@@ -4013,7 +4096,8 @@ class FileVenue:
         finally:
             con.close()
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
+        ask_before_send(before_send)
         con = self._con()
         try:
             con.execute("BEGIN IMMEDIATE")
@@ -4273,9 +4357,12 @@ def test_no_order_is_sent_on_a_reading_past_the_tickets_expiry(tw, start, step):
             box["checks"] = tw.clock.readings[box["from"]:]               # every reading between intend and here
             return real_submit(*a, **k)
         led.intend, led.submit_once = intend, submit_once
-    approve(tw, number, patch=patch)
+    out = approve(tw, number, patch=patch)
     if tw.venue.submits():
         assert box["checks"] and max(box["checks"]) <= ticket["expires"], box
+    elif [o["state"] for o in tw.orders()] == ["refused"]:            # CF-G: held at transmission, the quote stale by
+        assert box["checks"] and max(box["checks"]) <= ticket["expires"], box   # then; the venue never called
+        assert [e["reason"] for e in out["left_over"]] == [osx.QUOTE_STALE_AT_TRANSMISSION], out
     else:
         assert [o["state"] for o in tw.orders()] == ["intended"]
 
@@ -4849,6 +4936,7 @@ def _follow_the_book(w):
 
 def lrun(w, **kw):
     kw.setdefault("live", w.live)
+    kw.setdefault("_unshared_live_test_only", True)                # CF-G: these live worlds are not shared
     kw.setdefault("second_opinion", w.second)
     if "follow" not in kw:                                         # T32: decided when the run is made, from the book
         kw["follow"] = _follow_the_book(w)
@@ -5550,7 +5638,7 @@ def test_once_a_reading_is_past_the_expiry_no_later_reading_makes_the_ticket_liv
     tw.clock = BackClock(tw.clock.t)
     _, number = _proposed(tw, {"a": {"SPY": 10.0, "QQQ": 5.0, "IWM": 4.0}})
     (ticket,) = ticket_rows(tw, "tickets")
-    tw.clock.t = ticket["expires"] - 300
+    tw.clock.t = ticket["expires"] - 200                 # CF-Q2: was 300; see the report
     log = []
     real = osx._Run._ticket_expired
 
@@ -5562,11 +5650,12 @@ def test_once_a_reading_is_past_the_expiry_no_later_reading_makes_the_ticket_liv
         return answer
     monkeypatch.setattr(osx._Run, "_ticket_expired", judged)
 
-    def go_past():
-        tw.clock.past, tw.clock.back = ticket["expires"] + 1, ticket["expires"] - 200
+    def go_past():                                       # CF-G: set back by less than CLOCK_BACK_TOLERANCE_SECONDS
+        tw.clock.past, tw.clock.back = ticket["expires"] + 0.5, ticket["expires"] - 0.4   # (further stops the run)
     if where == "after the first send":
         real_submit = tw.venue.submit
 
+        @functools.wraps(real_submit)                    # CF-G: its signature is the venue's
         def submit(*a, **k):
             answer = real_submit(*a, **k)
             go_past()
@@ -5673,6 +5762,7 @@ def _flow_scenario(mod, tmp, seed, monkeypatch, whole_only=False):
 
 
 @pytest.mark.parametrize("seed_block", range(6))
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_without_live_the_scheduled_run_and_the_paper_ticket_flow_are_t22bs_base_byte_for_byte(tmp_path, monkeypatch,
                                                                                                t22b_base, seed_block):
     """50 scenarios per block, 300 in all, each driven through T22b's base and through this revision."""
@@ -5811,6 +5901,7 @@ def test_t32_the_targets_function_follows_only_the_names_given_on_their_own_shar
                                               H26: {"SPY": 24.0 * 0.3, "TLT": 60.0 * 0.3}}       # book, on the equity
 
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_t32_what_an_unfollowed_strategy_holds_at_the_broker_is_sold_to_zero_and_attributed_to_it(world):
     world.venue.fill_at_once = 1.0
     world.paper = two_book()
@@ -6071,6 +6162,7 @@ def t32_base(tmp_path_factory):
 
 
 @pytest.mark.parametrize("seed_block", range(6))
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_t32_without_a_follow_list_the_step_is_its_bases_byte_for_byte(tmp_path, monkeypatch, t32_base, seed_block):
     """50 scenarios per block, 300 in all, of the scheduled run and the paper ticket flow, through 76295f7 and here."""
     sends = 0
@@ -6258,6 +6350,7 @@ def _later_submit(w, minutes, then=None):
     file that goes): what a slow broker call and the world outside do between two orders of one run."""
     real = w.venue.submit
 
+    @functools.wraps(real)                               # CF-G: its signature is the venue's
     def submit(*a, **k):
         out = real(*a, **k)
         w.clock.t += minutes * 60
@@ -6534,12 +6627,27 @@ def test_t22d1_a_fifteen_symbol_book_asks_once_per_symbol_in_the_usual_run(tmp_p
     assert sorted(c["symbol"] for c in w.second.calls) == list(FIFTEEN)
 
 
+def _own_answered_fresh(w, stale_age):
+    """CF-Q2: the world's quotes, every answer `stale_age` seconds old except, after the run's first ask, the first
+    symbol asked, which is answered 60 s old: the order's own quote, asked first by the refresh, must be at most
+    PRIMARY_QUOTE_MAX_AGE_SECONDS old to price its order, while a holding's goes stale past QUOTE_MAX_AGE_SECONDS."""
+    real, seen = w.quotes, []
+
+    def quotes(symbols):
+        for k, s in enumerate(symbols):
+            w.quote_age[s] = 60.0 if seen and k == 0 else stale_age
+        seen.append(list(symbols))
+        return real(symbols)
+    w.quotes = quotes
+
+
 def test_t22d1_a_slow_fifteen_symbol_run_asks_once_per_symbol_per_quote_and_no_more(tmp_path):
     w = _fifteen_world(tmp_path / "w")
     number = lpropose(w)["ticket_number"]
     w.later(0.1)
     for s in FIFTEEN:
         w.quote_age[s] = 19.5 * 60                                 # every quote goes stale after each slow submit
+    _own_answered_fresh(w, 19.5 * 60)                              # CF-Q2: but each order's own, asked first, fresh
     real, answered = w.quotes, []
 
     def quotes(symbols):                                           # every answer a new quote, a cent higher
@@ -6556,7 +6664,10 @@ def test_t22d1_a_slow_fifteen_symbol_run_asks_once_per_symbol_per_quote_and_no_m
     asked = [(c["symbol"], c["price"]) for c in w.second.calls]
     assert len(asked) == len(set(asked))                           # never the same quote twice
     assert _Counter(asked) == _Counter(answered)                   # every quote answered, once
-    assert len(asked) == 15 + 14 * 15                              # 225: every holding again before each later order
+    # CF-Q2: was 15 + 14 * 15 (225). Every order's own quote is now asked (it is older than the primary limit) and
+    # answered fresh, so it is no longer stale as a holding: the k-th order asks its own and the 14 - k holdings
+    # still unordered (the first order asks its own alone, the holdings then 19.6 minutes old)
+    assert len(asked) == 15 + 1 + sum(15 - k for k in range(1, 15))     # 121
 
 
 # ---- outcome 6: nothing else moves (practice runs byte for byte; live runs apart from the marks asked)
@@ -6589,6 +6700,7 @@ def t22d1_base(tmp_path_factory):
 
 
 @pytest.mark.parametrize("seed_block", range(2))
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_t22d1_practice_runs_are_the_bases_byte_for_byte(tmp_path, monkeypatch, t22d1_base, seed_block):
     """25 scenarios per block, 50 in all (each 4 to 8 runs: scheduled, propose, approve, wrong numbers, kills, partial
     fills, refusals), through 7c2ec4a and here: venue calls, summaries, journal lines, ledger, state and tickets."""
@@ -6657,6 +6769,7 @@ def _live_flow(mod, tmp, seed, monkeypatch):
 
 
 @pytest.mark.parametrize("seed_block", range(2))
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_t22d1_live_runs_that_meet_none_of_the_five_are_the_bases_apart_from_the_marks_asked(tmp_path, monkeypatch,
                                                                                             t22d1_base, seed_block):
     """25 scenarios per block, 50 in all, of up to six live runs each, through 7c2ec4a and here."""
@@ -7221,6 +7334,7 @@ def test_t34b2_a_live_final_reconcile_sets_aside_only_a_race_with_an_open_order_
     if what == "race and an anomaly":
         real = w.venue.submit
 
+        @functools.wraps(real)                                        # CF-G: its signature is the venue's
         def submit(*a, **k):                                          # TLT's status reads odd from its submit on
             out = real(*a, **k)
             w.venue.odd = ("TLT",)
@@ -7275,6 +7389,7 @@ def _t34_after_last_submit(w, sends, then):
     """`then(w, tag)` right after the run's `sends`-th submit, with that submit's tag."""
     real, count = w.venue.submit, [0]
 
+    @functools.wraps(real)                               # CF-G: its signature is the venue's
     def submit(*a, **k):
         out = real(*a, **k)
         count[0] += 1
@@ -7695,6 +7810,7 @@ def test_t34b2_the_day_stop_trips_at_the_look_where_the_loss_first_reaches_the_w
     w.later(1)
     for s in ("OWN", "IWM", "TLT", "GLD"):
         w.quote_age[s] = 19.5 * 60                                    # stale after the first send: asked again
+    _own_answered_fresh(w, 19.5 * 60)                                 # CF-Q2: each order's own, asked first, fresh
 
     def own_falls(w):
         w.prices["OWN"] = own_after
@@ -7982,7 +8098,9 @@ def _t34b3_undo(b, m, counts=None):
     `counts`: the `verdict` field at the end of a fill line (with `judged_avg` and `judged_on` before it), the `notice`
     and `verdict` lines, the summary keys
     `notices` and `cap_refs`, and the stage `venue_read` where `b` stopped at `reconcile` (with its reason, in the
-    returned summary, the summary line and the stopped line). Anything else is left for the caller to find."""
+    returned summary, the summary line and the stopped line). CF-Q2: also the `quote_ts` and `quote_age_s` fields at
+    the end of an order line, judged first (UTC; an age within PRIMARY_QUOTE_MAX_AGE_SECONDS). Anything else is left
+    for the caller to find."""
     def bump(kind):
         if counts is not None:
             counts[kind] = counts.get(kind, 0) + 1
@@ -8015,6 +8133,13 @@ def _t34b3_undo(b, m, counts=None):
                                 e.pop(k)
                                 bump(f"{k} field")
                         line = json.dumps(e, default=str).encode()
+                    elif e.get("event") == "order" and list(e)[-2:] == ["quote_ts", "quote_age_s"]:
+                        age = e.pop("quote_age_s")               # CF-Q2: the priced quote's time and age, at the end of
+                        when = pd.Timestamp(e.pop("quote_ts"))   # every order line; judged, then taken out
+                        assert when.tzinfo is not None and when.utcoffset() == pd.Timedelta(0), when
+                        assert -osx.QUOTE_MAX_AHEAD_SECONDS <= age <= osx.PRIMARY_QUOTE_MAX_AGE_SECONDS, age
+                        bump("quote_ts field")
+                        line = json.dumps(e, default=str).encode()
                     elif e.get("event") == "summary" and any(k in e for k in T34B3_KEYS):
                         line = json.dumps({k: v for k, v in e.items() if k not in T34B3_KEYS}, default=str).encode()
                 kept.append(line)
@@ -8039,7 +8164,7 @@ def _t34_same_but(b, m, keys, where, skip=(), counts=None):
     T34b-3: what it adds (`_t34b3_undo`) is taken out of `m` first, counted in `counts`."""
     m = _t34b3_undo(b, m, counts)
     added = {}
-    keys = (*keys, "held_lock")                          # BR-E: every summary of this revision says whether the run held
+    keys = (*keys, *CF_C_KEYS, "held_lock")              # BR-E: every summary of this revision says whether the run held
     for key in b:                                        # the lock; the earlier revisions' never do, and it is the last key
         if key in skip:
             continue
@@ -8047,6 +8172,8 @@ def _t34_same_but(b, m, keys, where, skip=(), counts=None):
             bs, ms = json.loads(b[key]), json.loads(m[key])
             added = {k: ms.pop(k) for k in keys if k in ms and k not in bs}
             held = added.pop("held_lock", None)          # always there, a real bool (a crashed run has no summary at all)
+            caps = {k: added.pop(k) for k in CF_C_KEYS if k in added}   # CF-C: every lot settled (every_lot_settled),
+            assert cf_c_strip(caps) is not None, (where, caps)            # so no cap ever held a unit back
             assert type(held) is bool or "crashed" in ms, (where, key)
             assert json.dumps(ms, sort_keys=True, default=str) == b[key], (where, key)
         elif key == "journal":
@@ -8060,6 +8187,8 @@ def _t34_same_but(b, m, keys, where, skip=(), counts=None):
                     e = json.loads(y)
                     extra = [k for k in e if k in keys]
                     assert extra and e.get("event") == "summary" and list(e)[-len(extra):] == extra, (where, name)
+                    caps = {k: e[k] for k in CF_C_KEYS if k in e}   # CF-C: the journaled summaries too, the same
+                    assert cf_c_strip(caps) is not None, (where, name, caps)   # strict check as the returned one
                     assert json.dumps({k: v for k, v in e.items() if k not in keys}, default=str).encode() == x, (where, name)
         elif key == "state" and isinstance(b[key], dict) and b[key].get("version") == 1:
             assert _t51c_layout1_view(m[key]) == b[key], (where, key)   # T51c S3: layout 2, its new table empty
@@ -8119,6 +8248,7 @@ def t34b2_base(tmp_path_factory):
 
 
 @pytest.mark.parametrize("seed_block", range(6))
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_t34b2_practice_runs_are_the_bases_but_for_faults_where_a_fault_marks_them(tmp_path, monkeypatch, t34b2_base,
                                                                                    seed_block):
     """50 scenarios per block, 300 in all, of the scheduled run and the paper ticket flow (kills, partial fills,
@@ -8234,6 +8364,7 @@ def _t34_live_scenario(mod, base_mod, tmp, seed, monkeypatch, venue=None, before
 
 
 @pytest.mark.parametrize("seed_block", range(6))
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_t34b2_live_runs_send_a_subset_of_the_bases_orders_and_the_same_without_a_day_stop(tmp_path, monkeypatch,
                                                                                          t34b2_base, seed_block):
     """50 scenarios per block, 300 in all, each of two or three New York days with losses, walls and paper records
@@ -8248,7 +8379,7 @@ def test_t34b2_live_runs_send_a_subset_of_the_bases_orders_and_the_same_without_
             if not r["stop"]:                                                           # and without a day stop, the same
                 assert r["mine"] == r["base"] and mine_lines == base_lines, where
                 assert r["status"][0] == r["status"][1] and r["status"][2] == r["status"][3], (where, r["status"])
-            assert set(r["added"]) <= {*T34B2_LIVE_KEYS, "held_lock"} and "ceiling" in r["added"], (where, r["added"])   # BR-E: held_lock
+            assert set(r["added"]) <= {*T34B2_LIVE_KEYS, *CF_C_KEYS, "held_lock"} and "ceiling" in r["added"], (where, r["added"])   # BR-E: held_lock
             stats["runs"] += 1
             stats["stopped days"] += r["stop"]
             stats["fewer sent"] += r["mine"] != r["base"]
@@ -8371,6 +8502,7 @@ def test_t34b3_every_limit_the_order_step_can_send_is_a_whole_number_of_cents():
 
 @pytest.mark.parametrize("side", ["buy", "sell"])
 @pytest.mark.parametrize("off, fault", [(0.0, False), (1.0, False), (1.0 + 2e-9, True), (20.0, True)])
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_t34b3_the_limit_band_is_one_part_in_a_million_of_the_limit_at_its_exact_edge(tmp_path, side, off, fault):
     # E and ruling 14: `off` in units of LIMIT_SAME x limit through the limit; 1.0 is the edge (LIMIT_EDGE: no breach);
     # 20 is 0.004 on 202 or 0.0039 on 196, a breach now, inside the half cent the old band allowed
@@ -8953,6 +9085,7 @@ def _t34b3_ledger(dump, counts=None):
 
 
 @pytest.mark.parametrize("seed_block", range(6))
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_t34b3_practice_runs_equal_the_bases_but_for_the_allowed_differences(tmp_path, monkeypatch, t34b3_base, seed_block):
     """50 scenarios per block, 300 in all (the scheduled run and the paper ticket flow, kills, partial fills, refusals,
     outages), through ed4d96f and here: venue calls, journal lines, ledger, state and tickets equal but for what T34b-3
@@ -9027,6 +9160,7 @@ class _T34b3Live(LiveVenue):
 
 
 @pytest.mark.parametrize("seed_block", range(6))
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_t34b3_live_runs_against_the_base_subset_equal_and_the_same_cap_marks(tmp_path, monkeypatch, t34b3_base,
                                                                               seed_block):
     """50 live scenarios per block, 300 in all, every run made from the same inputs through ed4d96f and here, with
@@ -9064,7 +9198,7 @@ def test_t34b3_live_runs_against_the_base_subset_equal_and_the_same_cap_marks(tm
                     assert b.get("stage") == "reconcile" and m["orders_sent"] == b["orders_sent"] == 0, where
                 else:
                     assert r["status"][0] == r["status"][1] and r["status"][2] == r["status"][3], (where, r["status"])
-                assert set(r["added"]) <= {"notices", "cap_refs", "held_lock"}, (where, r["added"])   # BR-E: held_lock, always there
+                assert set(r["added"]) <= {"notices", "cap_refs", *CF_C_KEYS, "held_lock"}, (where, r["added"])   # BR-E: held_lock, always there
             else:
                 stats["runs after a notice"] += 1
                 stats["runs sending more than the base after a notice"] += bool(r["mine"] - r["base"])

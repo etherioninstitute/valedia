@@ -25,7 +25,8 @@ One run, in order. A failure in steps 1 to 6 sends nothing; the reason is journa
     lock         one run at a time per state file. Only the venue's name, environment, host and (when it is not a
                  property) account class are read before the lock; everything below runs under it, and once it is held a summary is always journaled: a fault
                  of the run's own stops it at stage "unexpected" rather than raising. A run stopped before the lock
-                 (clock, environment, lock taken) only returns its summary: it writes nothing anywhere. Every
+                 (clock, environment, lock taken) only returns its summary: it writes nothing anywhere. CF-G: a
+                 clock reading more than CLOCK_BACK_TOLERANCE_SECONDS below the run's highest stops it ("clock"). Every
                  journal write happens under the lock, after the journal scan.
     journal      every journal file is read line by line before any venue call. A torn last line of the newest file
                  (a crash mid-write) is skipped, recorded once and reported in the summary (`torn_lines`); a torn
@@ -54,7 +55,8 @@ One run, in order. A failure in steps 1 to 6 sends nothing; the reason is journa
                  and is judged with the locks, before anything is read from the account.
  6. prices       one quote per symbol with its time; older than QUOTE_MAX_AGE_SECONDS, missing, a time whose
                  timestamp() is not finite or raises, or a price not above 0 or above MAX_QUOTE_PRICE: no order for
-                 that symbol. The venue's cash, and the broker equity (cash
+                 that symbol (a quote older than PRIMARY_QUOTE_MAX_AGE_SECONDS values a holding but never prices an
+                 order: step 10 asks for it again). The venue's cash, and the broker equity (cash
                  plus holdings at the quotes), must be finite numbers from 0 to MAX_CASH; the venue's settled cash,
                  when it gives one (the key present and not None), a finite number from 0 to MAX_CASH and at most
                  the cash plus SETTLED_ABOVE_CASH (a cent); and every held symbol must
@@ -62,16 +64,29 @@ One run, in order. A failure in steps 1 to 6 sends nothing; the reason is journa
                  position above MAX_UNITS in size is unusable too (the baseline is not recorded; a broker book that
                  large stops the run).
  7. differences  target minus broker book, rounded toward zero (whole shares, or FRACTIONAL_DECIMALS decimals with
-                 `fractional`); a sale never exceeds the broker book; less than the paper trader's smallest trade
-                 is dropped. The strategies' parts of each order sum to it exactly (order_parts).
+                 `fractional`); a sale never exceeds the broker book, nor (CF-C) its settled-quantity cap: the
+                 smaller of the book's settled units of the fund (book_settled_units: the ledger's OWN lots whose
+                 settlement day, T+1 from the New York day the lot's DAY order was sent (the first day after the
+                 trade date that is both an exchange session and a settlement day: not a US settlement holiday),
+                 has come; a lot whose trade date cannot be established is unsettled; the owner's own units at
+                 the account are never in it) and the account's sellable quantity (the venue's `sellable`, read
+                 once per sale; Webull: the holding less open sells and sales in flight). A sale over the cap is cut
+                 to it, toward zero to the run's step (a fractional run's split never sells beyond it, its zero
+                 rule included); a cap of 0, or one either input of which cannot be had (fail closed: 0), sends
+                 nothing for that fund and the run skips it with the reason. The summary's `sale_caps` gives, per
+                 sale, the cap, its two inputs (`book_settled`, `account_sellable`), the units wanted and the units
+                 kept, and `why` when an input failed; `sales_left_unsettled` the units each cap held back. A run
+                 with no sale has neither key. The account holding less than the book counts as its own still stops
+                 the run at the reconcile (step 4), before any cap is worked out. Less than the paper trader's
+                 smallest trade is dropped. The strategies' parts of each order sum to it exactly (order_parts).
  8. risk gate    risk_gate.check_order against the broker account as it is at that moment, priced at the quotes in
                  hand (equity = the venue's cash as read plus every holding, the baseline and the broker book with
                  this run's fills so far, at its latest usable quote, so a quote asked for again in step 10 prices
                  the account too; before each call every holding whose quote in hand is older than
                  QUOTE_MAX_AGE_SECONDS is asked for again, in the same single ask as the order's own quote, but not
                  within QUOTE_ASK_GAP_SECONDS of its last ask in the run (the order's own quote is always asked when
-                 too old), so a run makes at most 1 + 2 requests per order considered; when a holding still has no
-                 usable fresh quote the account cannot be priced: an order that adds risk is left over with that
+                 older than PRIMARY_QUOTE_MAX_AGE_SECONDS), so a run makes at most 1 + 2 requests per order
+                 considered; when a holding still has no usable fresh quote the account cannot be priced: an order that adds risk is left over with that
                  reason, a sale that reduces risk is still judged, the stale holding kept at its last usable price;
                  the day's loss against the equity recorded at the last run on an earlier day; the
                  fall from the peak of the earlier runs and this equity; positions held), latch and halt files
@@ -88,22 +103,30 @@ One run, in order. A failure in steps 1 to 6 sends nothing; the reason is journa
                  `purchases_left_unsettled`; over the cash budget only, "cash"; over both, the one with less left;
                  one that fits both after purchases stopped keeps the label of the purchase that stopped them. The
                  summary also gives the `cash` and `settled_cash` read; at most max_orders_per_day sent in one New
-                 York day across runs. What is not sent is journaled, not queued.
+                 York day across runs. What is not sent is journaled, not queued. CF-G: a run that is not shared is
+                 also bounded by the venue's cash less the book's sale proceeds not settled on the run's calendar
+                 (book_figures' cash_low less its usable_cash); nothing is bought when those figures cannot be read.
 10. send         an order above MAX_UNITS in size is left over, never sent. For each other order, in this order:
-                  a. the quote's age on the clock: older than QUOTE_MAX_AGE_SECONDS, the quote function is asked
-                     once more for that symbol (with the holdings of step 8, in one ask), and an unusable answer
-                     leaves the order over;
+                  a. the quote's age on the clock: older than PRIMARY_QUOTE_MAX_AGE_SECONDS (the quote an order is
+                     priced from; a holding's limit stays QUOTE_MAX_AGE_SECONDS), the quote function is asked once
+                     more for that symbol (with the holdings of step 8, in one ask), and an answer that is unusable
+                     or itself older than PRIMARY_QUOTE_MAX_AGE_SECONDS leaves the order over;
                   b. the risk gate, at that quote (the limit price, order value, cash check and position value all
                      come from it);
                   c. the environment and host read;
-                  d. the quote's age again: too old, back to (a) once; too old the second time, the order is left
-                     over. What is sent always uses the quote of the last round's (b), the one the gate judged;
+                  d. the quote's age again (PRIMARY_QUOTE_MAX_AGE_SECONDS): too old, back to (a) once; too old the
+                     second time, the order is left over. What is sent always uses the quote of the last round's (b), the one the gate judged;
                   e. the window check, then ledger.intend;
                   f. the environment and host read; a last look: the quote's age once more, the halt file and (for an
-                     order that adds risk) the latch file; the window check again, then ledger.submit_once.
+                     order that adds risk) the latch file, and (CF-G) a sale's cap read again (a sale above it is
+                     refused); the window check again, then ledger.submit_once, whose venue call waits behind the
+                     quote's age once more (CF-G: after the ledger's write lock, and in the Webull adapter after its
+                     pacer, just before the request; stale, it is not transmitted).
                  Nothing that can take time sits between a window check and the call it guards; an order failing the
                  last look or the second window check stays `intended`, never sent, and is reported left over with
-                 the reason. A day limit order in the regular session. A refusal is journaled and the run goes on;
+                 the reason. A day limit order in the regular session. Each `order` line of the journal carries
+                 `quote_ts`, the time of the quote it was priced from (ISO 8601, UTC), and `quote_age_s`, that quote's
+                 age in seconds on the clock reading of (d) that judged it. A refusal is journaled and the run goes on;
                  an unknown outcome stops the run at once. Nothing a venue or the quote function returns or raises makes the run raise: it becomes a
                  stop or a left-over order, in the order step's own words.
 11. after        reconcile once more, journal the fills, return and journal a summary.
@@ -196,7 +219,9 @@ run at stage `shortfall` (a skipped session for the ladder); the baseline is nev
 come first and the book's value at them is the capital (`--capital` is refused); a held fund far from its last
 `book_nav` mark stops at `marks`; the position limit, the count of positions, the day's loss and the drawdown are the
 book's (the loss and the drawdown on the value per unit, from `book_nav`; the old `equity` table is neither read nor
-written); purchases are bounded by the book's usable cash too; a ticket binds the book's value.
+written); purchases are bounded by the book's usable cash too (R8a: its cash less the proceeds of its sales not yet
+settled, each settling on the first day after its trade date that is both an exchange session and a settlement day, on
+the run's own calendar); a ticket binds the book's value.
 In live mode (S4d: the command line takes `--live` only with `--shared`, and never a capital) the same run holds, with
 lock 1's `max_capital` binding the book's value at its UPPER bound (stage `lock`, before any order), the day stop
 judged on the loss of the value per unit, a live ticket marked shared as well, and the state file's counters read from
@@ -288,7 +313,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal, DecimalException, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Callable
@@ -315,9 +340,17 @@ NOT_SENT = (NotTransmitted, OrderRejected)        # the adapter's answers that m
 NEW_YORK = "America/New_York"
 SESSION_AFTER_OPEN = pd.Timedelta(minutes=5)      # 09:35 on a 09:30 open
 SESSION_BEFORE_CLOSE = pd.Timedelta(minutes=15)   # 15:45 on a 16:00 close, 12:45 on a 13:00 half-day
-QUOTE_MAX_AGE_SECONDS = 20 * 60
-QUOTE_MAX_AHEAD_SECONDS = 60                      # a quote stamped later than this after now is not believed
+QUOTE_MAX_AGE_SECONDS = 20 * 60                   # a quote read at all (holdings valued, owner marks) at most this old
+PRIMARY_QUOTE_MAX_AGE_SECONDS = 300               # CF-Q2: the quote an order is priced from at most this old (step 10)
+SETTLEMENT_SEARCH_DAYS = 14                       # CF-C: a lot's settlement day (T+1) looked for this many days on, at most
+QUOTE_MAX_AHEAD_SECONDS = 5.0                     # CF-G: a quote stamped more than this after now is not believed
 QUOTE_ASK_GAP_SECONDS = 60                        # a holding is not asked for again sooner than this in one run
+CLOCK_BACK_TOLERANCE_SECONDS = 1.0                # CF-G: a clock reading more than this below the run's highest stops it
+QUOTE_STALE_AT_TRANSMISSION = ("the quote went stale before the order was transmitted (it waited for the ledger's "
+                               "write lock or the venue's pacer)")
+VENUE_CANNOT_RECHECK = "the venue cannot re-check the quote after its pacer"   # CF-G: live mode fails closed
+LIVE_NEEDS_SHARED = ("a live run is always the shared account's book (the owner also trades that account): add --shared, "
+                     "as in order-step --live --shared --propose; it is not implied, so that the command says what it runs")
 MAX_CASH = 1e12                                   # cash and equity outside 0 to this are unusable, like a non-finite one
 MAX_QUOTE_PRICE = 1e7                             # a quote price must be above 0 and at most this
 MAX_UNITS = 1e12                                  # a position size above this (in size) is unusable
@@ -703,8 +736,11 @@ class BookFigures:
     """The book's own figures (R4). `cash` is the cautious figure, `cash_low`; `cash_low` and `cash_high` bound the
     cash (None: no bound on that side), equal when every price and fee is known and an order's fee total and its rows'
     fees agree within REL_TOL (`cash_bounded` False; otherwise the bounds hold both fee figures). `usable_cash`
-    (R8a) is `cash_low` less the proceeds (at that bound) of the book's sales with a fill on the given New York day
-    or later, which are unsettled until the next session. `value` is `cash_low` plus every unit at its mark (None
+    (R8a) is `cash_low` less the proceeds (at that bound) of the book's sales not settled on the given New York day:
+    a sale settles on its settlement day (CF-C3: settlement_day of lot_trade_day, the first day after the New York day
+    its DAY order was sent that is both an exchange session and a settlement day), and one any of whose fill rows has
+    no trade date or settlement day that can be established, or ANY sale when no calendar is given, is unsettled (fail
+    closed). `value` is `cash_low` plus every unit at its mark (None
     when the cash has no lower bound or a symbol held has no mark: `unmarked`); `value_high` is the same at
     `cash_high`. `units_outstanding` are the book's units issued and redeemed by the owner's entries;
     `value_per_unit` is `value` over them (None with none outstanding). `fees_taken_as_none` counts the purchases
@@ -790,11 +826,12 @@ def _fee_window_closed(o: dict, now: float) -> bool:
     return at < now - LEDGER_RECHECK_SECONDS
 
 
-def book_figures(fills, orders, entries, marks, day: str, *, now: float) -> BookFigures:
+def book_figures(fills, orders, entries, marks, day: str, *, now: float, calendar=None) -> BookFigures:
     """T51c S2 (R4, R5, R8a): the book's figures from this ledger's own `fills` and `orders` rows (as
     OrderLedger.fills() and .orders() give them), the owner's `entries` (as the state file holds them, each with the
     figures next_entry gave it) and `marks` {symbol: price}; `day` is today's New York day (YYYY-MM-DD), for the
-    unsettled proceeds of R8a; `now` is the present time in seconds on that day (addendum 7, R22: the reading `day`
+    unsettled proceeds of R8a, judged on `calendar` (the run's exchange calendar; CF-C3: a sale's proceeds are usable
+    from its settlement day on, and with no calendar no sale's are: the most cautious figure); `now` is the present time in seconds on that day (addendum 7, R22: the reading `day`
     was taken from; one that is not a finite reading on `day` is refused), against which each order's recheck window
     is judged. Pure: it reads no file, clock, venue or global (the window's length is the ledger's own
     `recheck_seconds` default), and the order in which rows are given changes nothing (fills and entries are taken by
@@ -835,6 +872,7 @@ def book_figures(fills, orders, entries, marks, day: str, *, now: float) -> Book
         low: Decimal | None = Decimal(0)
         high: Decimal | None = Decimal(0)
         today_low = Decimal(0)
+        settles: dict[str, str | None] = {}       # CF-C3: each trade day's settlement day, asked of the calendar once
         none_taken = 0
         bounded: list[str] = []
         opened: list[str] = []                    # R32: the lines of orders that leave a bound OPEN (not merely bounded)
@@ -871,8 +909,8 @@ def book_figures(fills, orders, entries, marks, day: str, *, now: float) -> Book
                 least = priced + open_units * (bound or 0)
                 low = None if low is None else low + least
                 high = None if high is None or open_units > 0 else high + priced
-                if any(_ny_day(r.get("time")) is None or _ny_day(r.get("time")) >= day for r in rs):
-                    today_low += least
+                if calendar is None or any(_unsettled_on(day, r, o, calendar, settles) for r in rs):
+                    today_low += least       # CF-C3: proceeds not settled on `day` (fail closed) are not usable
             fees = sum((_dec(r["fee"], f"the fee of fill row {r.get('id')}") for r in rs if r.get("fee") is not None),
                        Decimal(0))
             fees_least = fees_most = fees                # addendum 5 (R17): the order's total and its rows' sum as a
@@ -2349,16 +2387,142 @@ def _split_number(x, name: str, low: float, high: float, low_ok: bool) -> Decima
     return Decimal(repr(v))
 
 
-def split_difference(difference, quote, side: str, held) -> Split:
+# ---- CF-C: the settled-quantity sale cap (pure; the run's _sale_cap uses it)
+
+def lot_trade_day(fill: dict, order: dict | None) -> str | None:
+    """CF-C: the New York trade date (YYYY-MM-DD) of the lot a purchase fill row opened, or None when it cannot be
+    established. Every order the order step sends is a DAY order for the regular session, so it can execute only on
+    the New York day it was sent (`sent_at`); that day is the fill's own trade date, whenever a reconcile saw the fill
+    (the fill row's `time` is the moment the ledger recorded it, never the trade date: a 15:58 fill first seen at the
+    next morning's reconcile is still of the day before). None, so the lot counts as unsettled (fail closed), when the
+    order is not known, its `sent_at` is not a finite time, or the fill row's time is not a finite time at or after
+    it."""
+    if not isinstance(order, dict):
+        return None
+    sent, seen = _as_float(order.get("sent_at")), _as_float(fill.get("time"))
+    if sent is None or seen is None or seen < sent:
+        return None
+    return _ny_day(sent)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    """The n-th `weekday` (Monday 0) of the month; n = -1 is the last one."""
+    if n > 0:
+        first = date(year, month, 1)
+        return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    last = date(year + month // 12, month % 12 + 1, 1) - timedelta(days=1)
+    return last - timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def us_settlement_holiday(day) -> bool:
+    """CF-C2: is `day` (a date or YYYY-MM-DD) a US settlement holiday? Source: the Federal Reserve's holiday schedule
+    (the Fed's 11 holidays); DTCC follows it for US equities, so on such a day nothing settles even when NYSE trades
+    (Columbus Day, Veterans Day). A fixed-date holiday on a Sunday is observed the following Monday; one on a Saturday
+    is NOT moved: the Friday before is a settlement day (the Fed is open; unlike pandas' nearest_workday). Pure."""
+    d = pd.Timestamp(day).date()
+    y = d.year
+    fixed = [date(y, 1, 1), date(y, 7, 4), date(y, 11, 11), date(y, 12, 25)]
+    if y >= 2022:                              # Juneteenth: the Federal Reserve Banks first observed it in 2022
+        fixed.append(date(y, 6, 19))
+    observed = {f + timedelta(days=1) if f.weekday() == 6 else f for f in fixed}
+    observed |= {_nth_weekday(y, 1, 0, 3),     # Martin Luther King Jr. Day: 3rd Monday of January
+                 _nth_weekday(y, 2, 0, 3),     # Washington's Birthday: 3rd Monday of February
+                 _nth_weekday(y, 5, 0, -1),    # Memorial Day: last Monday of May
+                 _nth_weekday(y, 9, 0, 1),     # Labor Day: 1st Monday of September
+                 _nth_weekday(y, 10, 0, 2),    # Columbus Day: 2nd Monday of October
+                 _nth_weekday(y, 11, 3, 4)}    # Thanksgiving: 4th Thursday of November
+    return d in observed
+
+
+def settlement_day(calendar, trade_day: str) -> str | None:
+    """CF-C: the day a lot traded on `trade_day` settles: T+1, the first day after the trade date that is both an
+    exchange session and a settlement day (CF-C2: a session on the exchange's calendar that is not a US settlement
+    holiday, us_settlement_holiday; a half day is a session, so it settles; an exchange holiday, or a Columbus or
+    Veterans Day the exchange trades on, is not). None when `trade_day` is not a session, or the calendar cannot
+    answer (the lot then counts as unsettled)."""
+    try:
+        day = pd.Timestamp(trade_day)
+        if not calendar.is_session(str(day.date())):
+            return None
+        for k in range(1, SETTLEMENT_SEARCH_DAYS + 1):
+            nxt = str((day + pd.Timedelta(days=k)).date())
+            if calendar.is_session(nxt) and not us_settlement_holiday(nxt):
+                return nxt
+    except Exception:
+        return None
+    return None
+
+
+def _unsettled_on(day: str, fill: dict, order: dict | None, calendar, settles: dict) -> bool:
+    """CF-C3: has the sale `fill` row (of `order`) NOT settled on the New York day `day`? True when its trade date
+    (lot_trade_day) or its settlement day (settlement_day) cannot be established, or the settlement day is after
+    `day`. `settles` caches settlement days by trade day."""
+    trade = lot_trade_day(fill, order)
+    if trade is None:
+        return True
+    if trade not in settles:
+        settles[trade] = settlement_day(calendar, trade)
+    on = settles[trade]
+    return on is None or on > day
+
+
+def book_settled_units(fills, orders, entries, calendar, day: str) -> dict[str, float]:
+    """CF-C: per symbol, the units of the book's OWN lots that have settled on the New York day `day`: every purchase
+    fill row whose lot's settlement day (settlement_day of lot_trade_day: the first day after the trade date that is
+    both an exchange session and a settlement day) is on or before `day`, less every sale fill
+    row and every owner's `units_out` in full, each `split` multiplying what came before it, walked in the book's own
+    order (book_figures: by time, a fill before an entry of the same time, then by id). A sale is taken from the
+    settled lots first, so the figure is the least the settled holding can be; it is then held between 0 and the
+    book's units. Only this ledger's fills and the owner's entries count: units the owner holds by hand at the
+    account are never in it. A lot whose trade date or settlement cannot be established is unsettled. Pure."""
+    by_tag = {o["tag"]: o for o in orders}
+    settles: dict[str, str | None] = {}
+    steps = [((_dec(f["time"], "a fill's time"), 0, int(f.get("id") or 0)), "fill", f) for f in fills]
+    steps += [((_dec(e["time"], "an entry's time"), 1, int(e["id"])), "entry", e) for e in entries]
+    settled: dict[str, Decimal] = {}
+    held: dict[str, Decimal] = {}
+    with localcontext() as ctx:
+        ctx.prec = _BOOK_PREC
+        for _, what, x in sorted(steps, key=lambda s: s[0]):
+            sym = x["symbol"] if what == "fill" or x.get("kind") in ("units_out", "split") else None
+            if sym is None:
+                continue
+            s, h = settled.get(sym, Decimal(0)), held.get(sym, Decimal(0))
+            if what == "fill":
+                u = _dec(x["units"], f"the units of fill row {x.get('id')}")
+                h += u
+                if u < 0:
+                    s += u
+                else:
+                    trade = lot_trade_day(x, by_tag.get(x["tag"]))
+                    if trade is not None and trade not in settles:
+                        settles[trade] = settlement_day(calendar, trade)
+                    on = settles.get(trade) if trade is not None else None
+                    if on is not None and on <= day:
+                        s += u
+            elif x["kind"] == "units_out":
+                out = _dec(x["units"], f"entry {x['id']}'s units")
+                s, h = s - out, h - out
+            else:
+                ratio = _dec(x["ratio"], f"entry {x['id']}'s ratio")
+                s, h = s * ratio, h * ratio
+            settled[sym], held[sym] = s, h
+    return {sym: float(max(Decimal(0), min(settled[sym], max(held[sym], Decimal(0))))) for sym in settled}
+
+
+def split_difference(difference, quote, side: str, held, cap=None) -> Split:
     """T51 R1: one fund's difference between target and the ledger's own book, in units, split into a whole-share
     LIMIT leg and a MARKET remainder leg by QUANTITY, at the judged `quote`. A pure function: it reads nothing but
     its arguments and the module's constants, and writes nothing.
 
     `difference` is target less `held` (signed, not zero); `side` is "buy" or "sell" and must agree with its sign;
-    `held` is the LEDGER'S OWN holding (never the baseline, never the venue's). The rule, exact in Decimal:
-      (i)   a sale is capped at `held`, and the difference is rounded toward zero to FRACTIONAL_DECIMALS decimals;
+    `held` is the LEDGER'S OWN holding (never the baseline, never the venue's); `cap` (CF-C, optional) the most a
+    sale may sell (the run's settled-quantity sale cap), None for no cap beyond `held`. The rule, exact in Decimal:
+      (i)   a sale is capped at `held` (and at `cap` when given), and the difference is rounded toward zero to
+            FRACTIONAL_DECIMALS decimals;
       (ii)  a target (held + difference) of LESS THAN ONE SHARE worth less than FRACTIONAL_MIN_VALUE at the quote is
-            a target of zero: the holding (itself under one share) is sold as far as the minimum allows; a target of
+            a target of zero: the holding (itself under one share) is sold as far as the minimum allows, never more
+            than `cap`; a target of
             one share or more is never changed by this rule (T51 addendum 3), so a purchase never yields a sale leg
             and a sale never a purchase leg;
       (iii) a = |rounded difference|, W = floor(a), r = a - W;
@@ -2367,12 +2531,14 @@ def split_difference(difference, quote, side: str, held) -> Split:
             is held back as the residual (never a fault).
     Refuses in words (OrderStepError) a difference, quote or holding that is not a plain finite number, a
     difference of zero or above MAX_UNITS in size, a quote not above zero or above MAX_QUOTE_PRICE, a holding below
-    zero or above MAX_UNITS, and a side that is not "buy" or "sell" or disagrees with the difference."""
+    zero or above MAX_UNITS, a cap that is not None or a plain finite number from 0 to MAX_UNITS, and a side that is
+    not "buy" or "sell" or disagrees with the difference."""
     with localcontext() as ctx:
         ctx.prec = 100                                     # every product below is exact
         d = _split_number(difference, "difference", -MAX_UNITS, MAX_UNITS, True)
         q = _split_number(quote, "quote", 0.0, MAX_QUOTE_PRICE, False)
         h = _split_number(held, "held (the ledger's own holding)", 0.0, MAX_UNITS, True)
+        limit = h if cap is None else min(h, _split_number(cap, "cap (the sale cap)", 0.0, MAX_UNITS, True))
         if d == 0:
             raise OrderStepError("the split's difference is zero: there is nothing to split")
         if side not in ("buy", "sell") or type(side) is not str:
@@ -2381,14 +2547,14 @@ def split_difference(difference, quote, side: str, held) -> Split:
             raise OrderStepError(f"the split's side {side!r} disagrees with the difference {d} "
                                  f"(a {'purchase' if d > 0 else 'sale'}); nothing is split")
         step = Decimal(1).scaleb(-FRACTIONAL_DECIMALS)
-        rounded = max(d, -h).quantize(step, rounding=ROUND_DOWN)
+        rounded = max(d, -limit).quantize(step, rounding=ROUND_DOWN)
         why = []
         target = h + d
         target_value = target * q
         zeroed = target < 1 and target_value < FRACTIONAL_MIN_VALUE   # T51 addendum 3: one share or more never zeroed
         effective = rounded
         if zeroed:
-            effective = (-h).quantize(step, rounding=ROUND_DOWN)
+            effective = (-limit).quantize(step, rounding=ROUND_DOWN)
             why.append(f"the target of less than one share is worth {target_value.quantize(CENT, rounding=ROUND_DOWN)}, "
                        f"less than the minimum of {FRACTIONAL_MIN_VALUE}, and is taken as zero")
         size = abs(effective)
@@ -2625,16 +2791,27 @@ def _quote_time(t) -> float | None:
     return None
 
 
-def _read_quote(raw, now: float) -> tuple[float | None, float | None, str | None]:
-    """(price, time, None) for a usable quote, else (None, None, why), in the order step's own words. Never raises,
+def _age_words(seconds: float) -> str:
+    """CF-Q2: an age limit in words, whole minutes when it is whole minutes ("5 minutes"), else seconds."""
+    return f"{seconds // 60:g} minutes" if seconds % 60 == 0 else f"{seconds:g} seconds"
+
+
+def _iso_utc(seconds: float) -> str:
+    """CF-Q2: an instant in seconds as ISO 8601 in UTC (the journal's quote_ts)."""
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+
+
+def _read_quote(raw, now: float, max_age: float = QUOTE_MAX_AGE_SECONDS) -> tuple[float | None, float | None, str | None]:
+    """(price, time, None) for a usable quote (at most `max_age` old: QUOTE_MAX_AGE_SECONDS, or for the quote an order
+    is priced from PRIMARY_QUOTE_MAX_AGE_SECONDS), else (None, None, why), in the order step's own words. Never raises,
     whatever the quote's methods do."""
     try:
-        return _read_quote_unguarded(raw, now)
+        return _read_quote_unguarded(raw, now, max_age)
     except Exception:
         return None, None, "the quote could not be read"
 
 
-def _read_quote_unguarded(raw, now: float) -> tuple[float | None, float | None, str | None]:
+def _read_quote_unguarded(raw, now: float, max_age: float = QUOTE_MAX_AGE_SECONDS) -> tuple[float | None, float | None, str | None]:
     if raw is None:
         return None, None, "no quote"
     try:
@@ -2651,8 +2828,8 @@ def _read_quote_unguarded(raw, now: float) -> tuple[float | None, float | None, 
     if t is None:
         return None, None, "the quote's time is not usable"
     age = now - t
-    if age > QUOTE_MAX_AGE_SECONDS:
-        return None, None, f"the quote is {age / 60:.1f} minutes old, more than {QUOTE_MAX_AGE_SECONDS // 60}"
+    if age > max_age:
+        return None, None, f"the quote is {age / 60:.1f} minutes old, more than {max_age / 60:g}"
     if age < -QUOTE_MAX_AHEAD_SECONDS:
         return None, None, f"the quote is stamped {-age:.0f} s after now"
     return price, t, None
@@ -3589,17 +3766,49 @@ class _Stop(Exception):
 
 class _SubmitWatch:
     """The venue as handed to ledger.submit_once: it remembers the call's exception or answer, so that what the run
-    writes about the outcome comes from the order step's own words, not from the venue's text in the ledger's note."""
+    writes about the outcome comes from the order step's own words, not from the venue's text in the ledger's note.
+    CF-G: `guard` (the run's check at transmission) is asked first, after the ledger has taken its write lock and
+    marked the order sent, immediately before the venue is called: words (or a stop, or any failure of its own) mean
+    the venue is not called and NotTransmitted is raised, which the ledger records as not sent (`held` says why). A
+    venue whose submit takes `before_send` (the Webull adapter) is handed the same check, which it asks after its
+    pacer's wait, immediately before the order request: words there and it raises NotTransmitted itself. In live mode
+    (`live`) a venue whose submit does not take `before_send` is not called: the order is held, VENUE_CANNOT_RECHECK."""
 
-    def __init__(self, venue, extra: dict | None = None) -> None:
+    def __init__(self, venue, extra: dict | None = None, guard: Callable[[], str | None] | None = None,
+                 live: bool = False) -> None:
         self._venue = venue
+        self._live = bool(live)                          # CF-G: live mode, where the re-check after the pacer is required
         self._extra = dict(extra or {})                  # T51 B3: arguments added to every submit (the live remainder's flag)
+        self._guard = guard
         self.called, self.error, self.answer = False, None, None
+        self.held: str | None = None                     # CF-G: why the guard kept the order from the venue
+        self.stop: _Stop | None = None                   # ... and the run's stop, when the guard's check raised one
+
+    def _check(self) -> str | None:
+        """The guard's words (kept in `held`), or None; a stop or any failure of the check is words (fail closed)."""
+        try:
+            why = self._guard()
+        except _Stop as stop:
+            self.stop, why = stop, stop.reason
+        except Exception as exc:                         # fail closed: a check that cannot be made holds the order
+            why = f"the check at transmission failed: {_local_error(exc)}"
+        if why is not None:
+            self.held = str(why)
+        return self.held if why is not None else None
 
     def submit(self, *args, **kwargs):
+        extra = dict(self._extra)
+        if self._guard is not None:
+            if self._check() is not None:
+                raise NotTransmitted(self.held)
+            if _takes_before_send(self._venue):          # CF-G: again after the venue's pacer, just before its request
+                extra["before_send"] = self._check
+            elif self._live:                             # CF-G: live mode fails closed on a venue that cannot re-check
+                self.held = VENUE_CANNOT_RECHECK
+                raise NotTransmitted(self.held)
         self.called = True
         try:
-            self.answer = self._venue.submit(*args, **{**kwargs, **self._extra})
+            self.answer = self._venue.submit(*args, **{**kwargs, **extra})
         except BaseException as exc:
             self.error = exc
             raise
@@ -3607,6 +3816,15 @@ class _SubmitWatch:
 
     def __getattr__(self, name):
         return getattr(self._venue, name)
+
+
+def _takes_before_send(venue) -> bool:
+    """CF-G: whether the venue's submit names a `before_send` keyword (the Webull adapter's does); False when its
+    signature cannot be read."""
+    try:
+        return "before_send" in inspect.signature(venue.submit).parameters
+    except Exception:
+        return False
 
 
 class _NoSend:
@@ -3632,7 +3850,7 @@ def run_order_step(*, ledger: OrderLedger, venue, paper, quotes: Callable, journ
                    clock: Callable[[], float] = wall_clock, calendar=None, halt_file=risk_gate.HALT_FILE,
                    latch_file=None, capital: float | None = None, fractional: bool = False, propose: bool = False,
                    approve: str | None = None, live=None, second_opinion=None, follow=None, shared: bool = False,
-                   practice_ledger=None) -> dict:
+                   practice_ledger=None, _unshared_live_test_only: bool = False) -> dict:
     """One order step (see the module notes). `paper` is PaperTargets or a callable giving them; `quotes(symbols)`
     gives {symbol: (price, time)}; `state` is an OrderStepState or the path of its file; `calendar` answers
     is_session, session_open and session_close (default: the XNYS calendar). Returns the summary, also journaled.
@@ -3646,7 +3864,12 @@ def run_order_step(*, ledger: OrderLedger, venue, paper, quotes: Callable, journ
     whole book, except in live mode, which stops without one. `shared` (T51c S4c; live mode takes it from S4d, and the
     command line requires it there) is the shared-account mode: the book is judged on its own figures (see the module
     notes, "The shared run"). `practice_ledger` (T51 B1; a live fractional run only): the PRACTICE order ledger's path, read
-    read-only for the proof reading; None: the practice ledger beside this run's own ledger file."""
+    read-only for the proof reading; None: the practice ledger beside this run's own ledger file. CF-G: a live run that
+    is not shared raises ValueError (LIVE_NEEDS_SHARED) before anything is built or any venue call; only the tests'
+    own live worlds pass the keyword after `practice_ledger`, never the command line or any other caller, and only
+    the value True itself lets such a run by (`is True`: 1, "x" or any other truthy value still raises)."""
+    if live is not None and not shared and _unshared_live_test_only is not True:
+        raise ValueError(LIVE_NEEDS_SHARED)
     mode = "propose" if propose else ("approve" if approve is not None else None)
     run = _Run(ledger, venue, paper, quotes, journal, limits_file, state, clock, calendar, halt_file, latch_file,
                capital, fractional)
@@ -3760,6 +3983,9 @@ class _Run:
         self.wall: float | None = None                   # ... the limits' max_daily_loss_pct as this run loaded them
         self.day_stop: dict | None = None                # T34b-2 (S2, S4, live): set, the run is in the day stop
         self.residuals: list[dict] = []                  # T51 R1 (fractional): what each fund's split held back
+        self.sale_caps: dict[str, dict] = {}             # CF-C: each sale's settled-quantity cap and its two inputs
+        self.sales_left_unsettled: dict[str, float] = {}  # CF-C: the units of each sale its cap held back
+        self._settled_book: tuple[dict, str | None] | None = None   # CF-C: the book's settled units, worked out once
         self.whole_passed: dict[str, float] = {}         # T51 R4: fund -> its LIMIT leg's units accepted (proposed) this run
         self.whole_fate: dict[str, str] = {}             # T51 A3 (a): fund -> what became of its LIMIT leg that did not pass
         self.second_load = None                          # T51 ruling C: practice, fractional: how to load the second source
@@ -3781,6 +4007,8 @@ class _Run:
         self.shortfalls: dict = {}                       # ... the shortfalls the run saw and did not set aside
         self.journaled_units: dict[str, float] = {}      # ... the units of the fills this run journaled, per symbol
         self.owner_surplus: set[str] = set()             # ... the latest reconcile's symbols the owner holds beyond the book
+        self.clock_peak: float | None = None             # CF-G: the highest clock reading of this run
+        self.clock_fault: str | None = None              # ... why the clock stepped back too far, once it has
 
     # -- helpers
     def _follow_view(self) -> dict:
@@ -3819,10 +4047,30 @@ class _Run:
             _sync_file(path)
 
     def _now(self) -> float:
+        """The clock's reading: a finite number of seconds, and (CF-G) never more than CLOCK_BACK_TOLERANCE_SECONDS
+        below the highest reading of this run (one within it is used as is, never clamped). A step back further stops
+        the run at stage "clock", and every later reading of the run stops it again."""
+        self._clock_back(None)
         now = self.clock()
         if not _finite(now):
             raise _Stop("clock", f"the clock gave {now!r}, not a finite number of seconds")
-        return float(now)
+        now = float(now)
+        self._clock_back(now)
+        return now
+
+    def _clock_back(self, now: float | None) -> None:
+        """CF-G, for _now: raise the run's clock stop when the clock has stepped back too far, earlier in the run
+        (`now` None) or on the reading `now`, which otherwise may raise the run's highest reading. It never stops a
+        run's first reading, so never a run before its lock (there is no earlier reading then)."""
+        if self.clock_fault is None and now is not None:
+            peak = self.clock_peak
+            if peak is not None and now < peak - CLOCK_BACK_TOLERANCE_SECONDS:
+                self.clock_fault = (f"the clock went back {peak - now:.3f} seconds from its highest reading in this run, "
+                                    f"more than {CLOCK_BACK_TOLERANCE_SECONDS:g}; nothing more is sent")
+            elif peak is None or now > peak:
+                self.clock_peak = now
+        if self.clock_fault is not None:
+            raise _Stop("clock", self.clock_fault)
 
     def _live_place(self) -> str | None:
         """Live mode reads the owner's files and the paper record only from the repository (go_live.live_repo()): the
@@ -4136,7 +4384,8 @@ class _Run:
 
     def _book_look(self, marks: dict) -> BookFigures:
         """The book's figures at the marks in hand, from the ledger as it is now; the value must be known."""
-        figures = book_figures(self.ledger.fills(), self.ledger.orders(), self.entries, marks, self.day, now=self._now())
+        figures = book_figures(self.ledger.fills(), self.ledger.orders(), self.entries, marks, self.day, now=self._now(),
+                               calendar=self.calendar)    # CF-C3: last_fig's usable_cash bounds the run's purchases
         if figures.value is None or figures.value_per_unit is None:
             why = _value_unknown_why(figures) if figures.value is None else "no units outstanding"
             raise _Stop("prices", f"the book's value is not known ({why}); nothing more is sent")
@@ -5598,21 +5847,23 @@ class _Run:
         return prices, why_not
 
     def _quote_fresh(self, sym: str, max_age: float = QUOTE_MAX_AGE_SECONDS, now: float | None = None) -> bool:
-        """Whether the quote in hand for `sym` is within `max_age` (QUOTE_MAX_AGE_SECONDS; a MARKET leg's
-        MARKET_QUOTE_MAX_AGE_SECONDS) on the clock now, or on the reading `now` when given."""
+        """Whether the quote in hand for `sym` is within `max_age` (QUOTE_MAX_AGE_SECONDS for a holding; the order's
+        own quote PRIMARY_QUOTE_MAX_AGE_SECONDS; a MARKET leg's collar MARKET_QUOTE_MAX_AGE_SECONDS) on the clock now, or
+        on the reading `now` when given."""
         t, now = self.quote_times.get(sym), (self._now() if now is None else now)
         return t is not None and -QUOTE_MAX_AHEAD_SECONDS <= now - t <= max_age
 
     def _refresh(self, sym: str, quote: float, held: dict, in_hand: dict,
                  market: bool = False) -> tuple[float | None, str | None, list[str]]:
         """At most one ask of the quote function before an order is judged: the order's own symbol when its quote in
-        hand is older than QUOTE_MAX_AGE_SECONDS (always: it is the quote the order is judged and sent on), and every
-        holding whose quote in hand is too old and was last asked for QUOTE_ASK_GAP_SECONDS or more ago. Returns
+        hand is older than PRIMARY_QUOTE_MAX_AGE_SECONDS (always: it is the quote the order is priced, judged and sent
+        on; the answer is usable only within that same age), and every holding whose quote in hand is older than
+        QUOTE_MAX_AGE_SECONDS and was last asked for QUOTE_ASK_GAP_SECONDS or more ago. Returns
         (the order's quote, None, the holdings still without a fresh quote), or (None, why, []) when the order's own
         quote asked for again is not usable. Usable answers go into `in_hand` with their times. T51 R5 (B1): a MARKET
         leg (`market`) also asks for its own symbol when its quote is older than MARKET_QUOTE_MAX_AGE_SECONDS and takes
         the answer only when it is usable and newer; otherwise it keeps the quote in hand (the collar then judges it)."""
-        own = not self._quote_fresh(sym)
+        own = not self._quote_fresh(sym, PRIMARY_QUOTE_MAX_AGE_SECONDS)
         fresher = market and not own and not self._quote_fresh(sym, MARKET_QUOTE_MAX_AGE_SECONDS)
         now = self._now()
         holdings = [s for s, u in sorted(held.items()) if u > UNITS_EPS and s != sym and not self._quote_fresh(s)
@@ -5633,10 +5884,10 @@ class _Run:
             if price is not None:
                 self.quote_times[s], in_hand[s] = t, price
         if own:
-            old = f"the quote is older than {QUOTE_MAX_AGE_SECONDS // 60} minutes"
+            old = f"the quote is older than {_age_words(PRIMARY_QUOTE_MAX_AGE_SECONDS)}"
             if failed is not None:
                 return None, f"{old} and asking for it again failed: {_venue_error(failed)}", []
-            price, t, why = _read_quote(raw.get(sym), now)
+            price, t, why = _read_quote(raw.get(sym), now, PRIMARY_QUOTE_MAX_AGE_SECONDS)
             if price is None:
                 return None, f"{old} and the quote asked for again is not usable: {why}", []
             self.quote_times[sym], quote = t, price
@@ -5692,6 +5943,51 @@ class _Run:
         return cash
 
     # -- 7
+    def _sale_cap(self, sym: str) -> tuple[float, float, float | None, str | None]:
+        """CF-C: (cap, book settled, account sellable, why) for a sale of `sym`: the cap is the smaller of the book's
+        settled units of it (book_settled_units on the run's calendar and New York day, worked out once a run) and
+        the quantity the account lets a sale draw on (the venue's `sellable`, read when the sale is cut and again at its
+        last look, CF-G). Either one that
+        cannot be had makes the cap 0 (fail closed), and `why` says which: a venue without `sellable`, one whose read
+        raises or gives anything but a finite number from 0 to MAX_UNITS, or a book whose figures cannot be read."""
+        if self._settled_book is None:
+            try:
+                got = book_settled_units(self.ledger.fills(), self.ledger.orders(), self.entries, self.calendar, self.day)
+                self._settled_book = (got, None)
+            except Exception as exc:
+                self._settled_book = ({}, f"the book's settled units could not be worked out: {_local_error(exc)}")
+        figures, why = self._settled_book
+        settled = float(figures.get(sym, 0.0))
+        account = None
+        try:
+            answer = self.venue.sellable(sym)
+            account = None if isinstance(answer, bool) else _as_float(answer)
+            if account is None or not 0.0 <= account <= MAX_UNITS:
+                account = None
+                why = why or "the account's sellable quantity is not a finite number from 0 to the largest size"
+        except Exception as exc:
+            why = why or f"the account's sellable quantity could not be read: {_venue_error(exc)}"
+        cap = 0.0 if why is not None or account is None else min(settled, account)
+        return cap, settled, account, why
+
+    def _capped_sale(self, sym: str, units: float) -> tuple[float | None, float]:
+        """CF-C: a sale of `units` (below 0) cut to its cap (_sale_cap), rounded toward zero to the run's step; the
+        cap and its inputs go into the summary's `sale_caps`, the units held back into `sales_left_unsettled`. A sale
+        cut to nothing is skipped with the reason and gives (None, cap); otherwise (the units, cap)."""
+        cap, settled, account, why = self._sale_cap(sym)
+        cut = round_units(max(units, -cap), self.fractional)
+        self.sale_caps[sym] = {"cap": cap, "book_settled": settled, "account_sellable": account, "wanted": units,
+                               "units": cut, **({"why": why} if why is not None else {})}
+        if cut != units:
+            self.sales_left_unsettled[sym] = float(Decimal(repr(cut)) - Decimal(repr(units)))
+        if abs(cut) > UNITS_EPS:
+            return cut, cap
+        inputs = f"the book's settled units {settled:g}, the account's sellable quantity " + \
+            ("not known" if account is None else f"{account:g}")
+        self.skipped.append({"symbol": sym, "units": units, "reason": f"the sale cap is {cap:g} ({inputs}"
+                                                                     f"{'; ' + why if why else ''}): nothing is sold"})
+        return None, cap
+
     def _differences(self, book, per_strategy, prices, why_not, min_value) -> list[dict]:
         holdings = strategy_holdings(self.ledger.orders())
         out = []
@@ -5711,8 +6007,13 @@ class _Run:
                 self.skipped.append({"symbol": sym, "reason": "crypto is not traded by the order step"})
                 continue
             units = round_units(delta, self.fractional)
+            cap = None
             if units < 0:
                 units = round_units(max(units, -max(owned, 0.0)), self.fractional)   # a sale never exceeds the book
+                if units < 0:                            # CF-C: ... nor its settled-quantity cap
+                    units, cap = self._capped_sale(sym, units)
+                    if units is None:
+                        continue
             if abs(units) <= UNITS_EPS:
                 continue
             if sym in clash:                             # refused before anything is sent for either fund
@@ -5742,7 +6043,7 @@ class _Run:
                 if not netted:
                     raise OrderError("no strategy has a part in this order")
                 if self.fractional:                      # T51 R4: the split decides the legs, and nothing else
-                    split = split_difference(delta, quote, "buy" if delta > 0 else "sell", max(owned, 0.0))
+                    split = split_difference(delta, quote, "buy" if delta > 0 else "sell", max(owned, 0.0), cap=cap)
                     if float(split.difference) != units:
                         raise OrderStepError(f"the split's difference {split.difference} is not the order step's "
                                              f"{units!r}")
@@ -5876,12 +6177,19 @@ class _Run:
             usable = self.last_fig.usable_cash
             book_budget = float(usable) * (1.0 - CASH_KEPT) if usable is not None and usable > 0 else 0.0
             budget = min(budget, book_budget)
+        else:                                            # CF-G: not shared, the account's cash is the book's; its usable
+            usable = self._unshared_usable(cash)         # part is that cash less the book's sale proceeds not settled
+            book_budget = usable * (1.0 - CASH_KEPT) if usable is not None and usable > 0 else 0.0
+            budget = min(budget, book_budget)
         words = {"cash": f"the purchases would exceed the cash the venue reports less {CASH_KEPT:.0%} ({cash_budget:.2f})",
                  "settled": f"the purchases would exceed the settled cash the venue reports less {CASH_KEPT:.0%} "
                             f"({(settled_budget or 0.0):.2f})"}
-        if book_budget is not None:
+        if self.shared:
             words["book"] = (f"the purchases would exceed the book's usable cash less {CASH_KEPT:.0%} ({book_budget:.2f}): "
                              "the account may hold more, but the book spends only its own")
+        else:
+            words["book"] = (f"the purchases would exceed the book's usable cash less {CASH_KEPT:.0%} ({book_budget:.2f}): "
+                             "the cash the venue reports less the proceeds of the book's sales not settled today")
         spent = 0.0
         purchases_stopped = None
 
@@ -5893,7 +6201,7 @@ class _Run:
             when it fits both."""
             cash_left = cash_budget - spent - self.purchases_left_unsettled
             settled_left = math.inf if settled_budget is None else settled_budget - spent
-            if book_budget is not None and cost > book_budget - spent:   # the book's own bound: the one with least left
+            if self.shared and cost > book_budget - spent:   # the book's own bound: the one with least left
                 lefts = {"cash": cash_left, "settled": settled_left, "book": book_budget - spent}
                 return min((k for k in lefts if cost > lefts[k]), key=lambda k: lefts[k])
             over_cash, over_settled = cost > cash_left, cost > settled_left
@@ -5904,6 +6212,8 @@ class _Run:
                 return "cash"
             if over_cash:
                 return "settled" if settled_left < cash_left else "cash"
+            if cost > book_budget - spent:               # CF-G, not shared: it fits the cash and the settled cash but
+                return "book"                            # not the book's usable cash
             return None
         if self.mode == "approve":                       # the sending stage: the ticket is used before the first intend
             try:
@@ -5994,14 +6304,15 @@ class _Run:
                     self._leave(c, words[purchases_stopped], collar="value" if market else None)   # T51 R5 (B5)
                     break
                 self._check_environment()                # 3. the environment and host, read again
-                if self._quote_fresh(sym):               # 4. the quote still fresh on the clock: judged at it
-                    judged = (quote, limit, order, cost)
+                priced_at = self._now()                  # CF-Q2: the moment the order is priced, on the clock
+                if self._quote_fresh(sym, PRIMARY_QUOTE_MAX_AGE_SECONDS, priced_at):   # 4. the quote still fresh: judged at it
+                    judged = (quote, limit, order, cost, self.quote_times[sym], priced_at)
                     break
                 if round_ == 2:                          # ... stale again: back to 1 once, then left over
                     self._leave(c, "the quote went stale again while the order was checked")
             if judged is None:
                 continue
-            quote, limit, order, cost = judged
+            quote, limit, order, cost, quote_t, priced_at = judged
             if self.mode == "approve":                   # the ticket: live, the same size, the quote within its band
                 why = self._ticket_check(c, quote)
                 if why is not None:
@@ -6027,7 +6338,9 @@ class _Run:
                     self._leave(c, held_back[1], collar=held_back[0])
                     continue
             tag = f"{self.batch}-{sym}" + (".r" if c.get("leg") == "remainder" else "")
-            watch = _SubmitWatch(self.venue, {"fractional_live": True} if market and self.live is not None else None)
+            watch = _SubmitWatch(self.venue, {"fractional_live": True} if market and self.live is not None else None,
+                                 guard=lambda s=sym: self._at_transmission(s),   # CF-G: the quote's age once more
+                                 live=self.live is not None)
             if self.mode == "approve":                   # the line's tag, on file before its intend
                 self.tickets.note_tag(self.ticket["day"], self.ticket["number"], c["line"], tag, self.batch)
                 c["tag_noted"] = tag
@@ -6059,7 +6372,8 @@ class _Run:
                     self.ledger.intend(tag, sym, units, quote, limit_price=limit, batch=self.batch, parts=c["parts"])
                 self.state.note_sending(tag, self.day)
                 self._check_environment()                # 6. the environment and host again ...
-                late = self._last_look(sym, reduces)     # ... the quote's age, the halt and latch files ...
+                late_by, late = self._last_look(sym, reduces, units)   # ... the quote's age, the halt and latch
+                                                         # files, a sale's cap (CF-G) ...
                 if late is None and self.mode == "approve":
                     late = self._ticket_held()           # ... the ticket still this run's ...
                 lost = late_collar = None
@@ -6077,6 +6391,9 @@ class _Run:
                                                   if w is not None), (None, None))
                 if late is not None:
                     self.state.note_outcome(tag, "not sent")             # it stays intended, never sent
+                    if late_by is not None:              # CF-G: a sale above its cap at the last look is refused
+                        self._refuse(c, late_by, late)
+                        continue
                     self._leave(c, late, collar=late_collar)
                     if lost is not None:                 # the lock gone: the run stops here
                         self._hold_remainders(c, queue[i + 1:])
@@ -6093,6 +6410,12 @@ class _Run:
                                     "reconcile settles it") from None
             outcome = rec["state"] if rec.get("state") in STATES else "unknown"
             self.state.note_outcome(tag, outcome)
+            if watch.held is not None and outcome == "refused":   # CF-G: held at transmission; the venue was not called
+                self._leave(c, watch.held)
+                if watch.stop is not None:
+                    self._hold_remainders(c, queue[i + 1:], tag)
+                    raise watch.stop
+                continue
             if outcome == "refused":
                 why = f"the venue did not take it: {_venue_error(watch.error)}" if watch.error is not None else "the venue did not take it"
                 self._refuse(c, "venue", why, tag=tag)
@@ -6123,8 +6446,28 @@ class _Run:
                     entry["limit_price"], entry["collar_price"] = None, limit
                 entry["order_type"], entry["leg"] = c["order_type"], c["leg"]
             self.sent.append(entry)
-            self._write({"event": "order", **entry, "state": outcome})
+            self._write({"event": "order", **entry, "state": outcome,   # CF-Q2, at the line's end: the quote's own
+                         "quote_ts": _iso_utc(quote_t), "quote_age_s": round(priced_at - quote_t, 3)})   # time, its age priced
             self._ticket_note(c, "sent", tag=tag)
+
+    def _unshared_usable(self, cash: float) -> float | None:
+        """CF-G: a run that is not shared, whose account cash is all the book's: the book's usable cash, the venue's
+        `cash` less what book_figures (on the run's calendar) counts as the proceeds of the book's sales not settled
+        today (its `cash_low` less its `usable_cash`). None (no purchase: fail closed) when the figures cannot be had."""
+        try:
+            fig = book_figures(self.ledger.fills(), self.ledger.orders(), self.entries, {}, self.day, now=self._now(),
+                               calendar=self.calendar)
+        except _Stop:
+            raise
+        except Exception:
+            return None
+        if fig.cash_low is None or fig.usable_cash is None:
+            return None
+        try:
+            usable = float(Decimal(repr(float(cash))) - (fig.cash_low - fig.usable_cash))
+        except (ArithmeticError, TypeError, ValueError):
+            return None
+        return usable if math.isfinite(usable) else None
 
     def _equity(self, cash: float, held: dict, in_hand: dict) -> float:
         """The venue's cash plus every holding at its quote in hand; a number outside 0 to MAX_CASH stops the run."""
@@ -6133,16 +6476,33 @@ class _Run:
             raise _Stop("prices", f"the broker equity is not a usable number ({_EQUITY_BOUNDS}); nothing more is sent")
         return equity
 
-    def _last_look(self, sym: str, reduces: bool) -> str | None:
-        """Why an intended order may not be sent after all (its quote is too old now, the halt file or, for an order
-        that adds risk, the latch has appeared), or None. A file that cannot be looked at counts as there."""
-        if not self._quote_fresh(sym):
-            return "the quote went stale before the order was sent"
-        if _present(self.halt_file):
-            return "the operator halt file is there at the last look before sending"
-        if not reduces and _present(self.latch_file):
-            return "the drawdown latch is there at the last look before sending"
+    def _at_transmission(self, sym: str) -> str | None:
+        """CF-G: the check the venue call waits behind (_SubmitWatch's guard): the order's quote still within
+        PRIMARY_QUOTE_MAX_AGE_SECONDS on the clock now, after the ledger's write lock (up to BUSY_SECONDS) was waited
+        for, and again after the venue's pacer (`before_send`). Why the order is not transmitted, or None."""
+        if not self._quote_fresh(sym, PRIMARY_QUOTE_MAX_AGE_SECONDS):
+            return QUOTE_STALE_AT_TRANSMISSION
         return None
+
+    def _last_look(self, sym: str, reduces: bool, units: float = 0.0) -> tuple[str | None, str | None]:
+        """Why an intended order may not be sent after all, as (who refuses it, words): (None, words) leaves it over
+        (its quote is too old now, the halt file or, for an order that adds risk, the latch has appeared); CF-G:
+        ("sale cap", words) refuses a sale of more units than its cap (_sale_cap) read again now; (None, None) passes.
+        A file that cannot be looked at counts as there."""
+        if not self._quote_fresh(sym, PRIMARY_QUOTE_MAX_AGE_SECONDS):
+            return None, "the quote went stale before the order was sent"
+        if _present(self.halt_file):
+            return None, "the operator halt file is there at the last look before sending"
+        if not reduces and _present(self.latch_file):
+            return None, "the drawdown latch is there at the last look before sending"
+        if units < 0:                                    # CF-G: the sale cap again (defence in depth): fail closed
+            cap, settled, account, why = self._sale_cap(sym)
+            if abs(units) > cap + UNITS_EPS:
+                inputs = f"the book's settled units {settled:g}, the account's sellable quantity " + \
+                    ("not known" if account is None else f"{account:g}")
+                return "sale cap", (f"at the last look the sale of {abs(units):g} units is above its cap of {cap:g} "
+                                    f"({inputs}{'; ' + why if why else ''}); nothing is sold")
+        return None, None
 
     def _leave(self, c: dict, reason: str, collar: str | None = None) -> None:
         """Left over, with its reason; `collar` names the check of T51 R5 that held a MARKET leg back (B1 quote_age,
@@ -6364,6 +6724,9 @@ class _Run:
                 summary["working_stop"] = dict(self.working_stop)
             if self.day_stop is not None:
                 summary["day_stop"] = dict(self.day_stop)
+        if self.sale_caps:                               # CF-C: each sale's cap, its two inputs, the units it held back
+            summary["sale_caps"] = {sym: dict(c) for sym, c in sorted(self.sale_caps.items())}
+            summary["sales_left_unsettled"] = dict(sorted(self.sales_left_unsettled.items()))
         summary["held_lock"] = bool(self._locked)        # BR-E: always the last key; False for a stop before the lock
         try:
             if not self._locked:                         # stopped before the lock: returned (and printed) only
