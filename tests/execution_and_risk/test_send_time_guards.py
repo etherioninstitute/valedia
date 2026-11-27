@@ -395,21 +395,39 @@ def test_a_quote_ahead_by_more_than_five_seconds_at_transmission_is_not_transmit
 
 _KEYWORD = "_unshared_live_test_only"
 _SETTINGS_SUFFIXES = (".sh", ".zsh", ".toml", ".yaml", ".yml", ".json", ".plist", ".cfg", ".ini")
-_NOT_SCANNED = {"tests", ".git", ".venv", "node_modules", "__pycache__"}
+_NOT_SCANNED = {"tests", "node_modules"}
+
+
+def _tracked_files(repo):
+    """The repository's git-tracked files (`git ls-files -z`, fixed argv, a timeout), as paths relative to `repo`;
+    the test fails in words when git cannot list them (it never passes on an empty list it could not read)."""
+    import shutil
+    import subprocess
+    git = shutil.which("git")
+    if git is None:
+        pytest.fail("the keyword scan needs git to list the tracked files, and git is not on PATH")
+    try:
+        done = subprocess.run([git, "-C", str(repo), "ls-files", "-z"], capture_output=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.fail(f"the keyword scan could not run git ls-files in {repo}: {exc!r}")
+    if done.returncode != 0:
+        pytest.fail(f"git ls-files failed in {repo} ({done.returncode}): {done.stderr.decode(errors='replace')}")
+    return [x for x in done.stdout.decode("utf-8", errors="surrogateescape").split("\0") if x]
 
 
 def _keyword_in_settings_and_scripts(repo):
-    """{path: count} of every file under `repo`, outside tests/ (and .git, .venv), ending in one of
-    _SETTINGS_SUFFIXES, that names the test-only keyword: a script, launchd job or config could pass it on."""
+    """{path: count} of every git-tracked file of `repo`, outside tests/, ending in one of _SETTINGS_SUFFIXES, that
+    names the test-only keyword: a committed script, launchd job or config could pass it on. An untracked file (a
+    scratch file) is never read."""
     from pathlib import Path
     found = {}
-    for f in sorted(Path(repo).rglob("*")):
-        rel = f.relative_to(repo)
-        if _NOT_SCANNED & set(rel.parts) or not f.is_file() or not f.name.endswith(_SETTINGS_SUFFIXES):
+    for rel in sorted(_tracked_files(repo)):
+        f = Path(repo) / rel
+        if _NOT_SCANNED & set(Path(rel).parts) or not rel.endswith(_SETTINGS_SUFFIXES) or not f.is_file():
             continue
         n = f.read_text(encoding="utf-8", errors="replace").count(_KEYWORD)
         if n:
-            found[rel.as_posix()] = n
+            found[Path(rel).as_posix()] = n
     return found
 
 
@@ -428,15 +446,30 @@ def test_the_test_only_keyword_is_named_nowhere_in_the_program_but_its_definitio
     assert _keyword_in_settings_and_scripts(root.parent) == {}         # nor any script or settings file outside tests/
 
 
-def test_the_settings_scan_finds_the_keyword_in_each_kind_of_file_outside_tests(tmp_path):
+def test_the_settings_scan_finds_the_keyword_in_each_kind_of_tracked_file_outside_tests_and_no_untracked_one(tmp_path):
+    import shutil
+    import subprocess
+    git = shutil.which("git")
+    assert git is not None, "the keyword scan needs git"
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    subprocess.run([git, "init", "-q", str(repo)], check=True, timeout=60, capture_output=True)
     for i, suffix in enumerate(_SETTINGS_SUFFIXES):
-        (tmp_path / "scripts").mkdir(exist_ok=True)
-        (tmp_path / "scripts" / f"f{i}{suffix}").write_text(f"x {_KEYWORD} y")
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests" / "conf.toml").write_text(_KEYWORD)            # tests/ may name it
-    (tmp_path / "scripts" / "note.txt").write_text(_KEYWORD)           # not a settings or script file
-    found = _keyword_in_settings_and_scripts(tmp_path)
+        (repo / "scripts" / f"f{i}{suffix}").write_text(f"x {_KEYWORD} y")
+    (repo / "tests" / "conf.toml").write_text(_KEYWORD)                # tests/ may name it
+    (repo / "scripts" / "note.txt").write_text(_KEYWORD)               # not a settings or script file
+    subprocess.run([git, "-C", str(repo), "add", "-A"], check=True, timeout=60, capture_output=True)
+    (repo / "scripts" / "scratch.sh").write_text(_KEYWORD)             # untracked: never read
+    (repo / "notes.json").write_text(_KEYWORD)
+    found = _keyword_in_settings_and_scripts(repo)
     assert found == {f"scripts/f{i}{suffix}": 1 for i, suffix in enumerate(_SETTINGS_SUFFIXES)}, found
+
+
+def test_the_settings_scan_fails_in_words_where_git_cannot_list_the_files(tmp_path):
+    with pytest.raises(pytest.fail.Exception) as failed:
+        _keyword_in_settings_and_scripts(tmp_path / "not-a-repo")
+    assert "git ls-files failed" in str(failed.value), failed.value
 
 
 @pytest.mark.parametrize("value", [1, "x", {"a": 1}, [True], 1.0])
