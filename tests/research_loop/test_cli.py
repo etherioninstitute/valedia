@@ -3233,6 +3233,57 @@ def test_rl1c_a_refusal_after_the_idea_loop_with_empty_lists_exits_2_and_prints_
     assert captured.err.splitlines()[-1].startswith("refused: ")
 
 
+@pytest.mark.parametrize("lists,code,json_first", [(([{"id": 4, "why": "w"}], [7]), 3, True), (([], []), 2, False)])
+def test_rl1c_a_short_after_step_after_the_idea_loop_reports_the_lists_then_its_own_line_and_exits_3_or_2(tmp_path, monkeypatch, capsys, lists, code, json_first):
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=lists[0], internal_errors=lists[1])
+        raise cli.ShortAfterStep("placeholder short")
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert status == code
+    if json_first:
+        assert json.loads(captured.out) == {"stranded": lists[0], "internal_errors": lists[1], "incomplete": "ShortAfterStep"}
+        assert captured.err.splitlines()[-3:] == [ERR.format(1), STR.format(1), "placeholder short"]
+    else:
+        assert captured.out == "" and captured.err.splitlines() == ["placeholder short"]
+
+
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, lambda: SystemExit(5)])
+def test_rl1c_an_interrupt_after_the_idea_loop_still_prints_the_lists_and_propagates_unchanged(tmp_path, monkeypatch, capsys, raised):
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=[{"id": 4, "why": "w"}], internal_errors=[])
+        raise raised()
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    with pytest.raises((KeyboardInterrupt, SystemExit)) as info:
+        cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert (info.type is KeyboardInterrupt) or info.value.code == 5            # unchanged: not turned into an exit code
+    assert json.loads(captured.out)["stranded"] == [{"id": 4, "why": "w"}]
+    assert json.loads(captured.out)["incomplete"] == info.type.__name__ and STR.format(1) in captured.err
+
+
+def test_rl1c_an_unexpected_error_in_a_read_of_an_idea_with_attempts_is_an_internal_error_and_stranded_and_never_developed(tmp_path, monkeypatch, capsys):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch)
+    with_attempts, fresh = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    ledger.record_attempt(with_attempts, "backtest", 0.05, 100, "1.0.0", {})
+
+    def sealed_used(hid):
+        if hid == with_attempts:
+            raise KeyError("placeholder_row")
+        return False
+
+    ledger.sealed_used = sealed_used
+    out = cycle()
+    capsys.readouterr()
+    assert out["internal_errors"] == [with_attempts] and [x["id"] for x in out["stranded"]] == [with_attempts]
+    assert out["stranded"][0]["why"] == out["tested"][with_attempts] and "KeyError" in out["stranded"][0]["why"]
+    assert len(ledger.attempt_sharpes()) == 1 and ledger.get(with_attempts)["status"] == "untested"
+    assert calls["develop"] == [fresh] and fresh in out["tested"]              # the idea with attempts is not developed; the other is
+
+
 ERR = "research loop: {} idea(s) refused with an internal error; see the log"
 STR = "research loop: {} idea(s) stranded with attempts and no result; see stranded in the output"
 

@@ -1089,6 +1089,8 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | N
             except Exception:
                 text = "refused: internal error: <unprintable exception>"
             tested[h["id"]] = text
+            if h["variations_tried"]:                       # attempts exist: it is never developed again, so it is stranded as well
+                stranded.append({"id": h["id"], "why": text})
             try:
                 traceback.print_exc(file=sys.stderr)                  # the full trace goes to the log; stdout stays the JSON
             except Exception:
@@ -1340,7 +1342,7 @@ def main(argv=None) -> int:
                 cycle_out = run_cycle(args, paths, ledger, loop_counts)
                 counted = cycle_out
                 print(json.dumps(cycle_out, indent=2, default=str))
-            except Exception as exc:
+            except BaseException as exc:                       # an interrupt too: the lists are reported, then it propagates unchanged
                 incomplete = type(exc).__name__
                 raise                                          # still the refusal's own line below; only the code can change
             finally:        # written first; then the operator is told. If run_cycle raised, `counted` is the counts so far
