@@ -391,6 +391,106 @@ def test_a_quote_ahead_by_more_than_five_seconds_at_transmission_is_not_transmit
     assert [e["reason"] for e in w.entries("left_over")] == [osx.QUOTE_STALE_AT_TRANSMISSION]
 
 
+# ---- 2e. a MARKET leg at transmission: its own age bound and window, as at the last look
+
+def _market_world(tmp, age):
+    from test_fractional_collar import collar_world                   # LIMIT 2 SPY and a MARKET remainder of 0.5
+    w = collar_world(tmp)
+    w.quote_age["SPY"] = age
+    return w
+
+
+def _remainder_waits_for_the_ledger(w, seconds):
+    """A ledger patch: `seconds` pass inside submit_once for the MARKET remainder only (its write lock waited for)."""
+    def patch(led):
+        real = led.submit_once
+
+        def submit_once(venue, tag, *a, **k):
+            if tag.endswith(".r"):
+                w.clock.t += seconds
+            return real(venue, tag, *a, **k)
+        led.submit_once = submit_once
+    return patch
+
+
+def _remainder_waits_for_the_pacer(w, seconds):
+    """The venue's submit: `seconds` pass in its pacer for the MARKET remainder, before it asks before_send."""
+    real = w.venue.submit
+
+    def submit(symbol, units, tag, *a, before_send=None, **k):
+        if tag.endswith(".r"):
+            w.clock.t += seconds
+        return real(symbol, units, tag, *a, before_send=before_send, **k)
+    w.venue.submit = submit
+
+
+@pytest.mark.parametrize("where", ["ledger lock", "pacer"])
+@pytest.mark.parametrize("wait, sent", [(0.0, True), (2.0, False)])
+def test_a_market_leg_119_seconds_old_at_the_last_look_and_121_at_transmission_is_held_its_limit_leg_goes(
+        tmp_path, where, wait, sent):
+    w = _market_world(tmp_path / "w", 119.0)
+    patch = None
+    if where == "ledger lock":
+        patch = _remainder_waits_for_the_ledger(w, wait)
+    else:
+        _remainder_waits_for_the_pacer(w, wait)
+    out = w.run(patch=patch, fractional=True)
+    b = out["batch"]
+    assert out["status"] == "done" and "faults" not in out, out
+    states = {o["tag"]: o["state"] for o in w.orders()}
+    assert states[f"{b}-SPY"] == "accepted"                           # the LIMIT leg goes (300 s bound)
+    if sent:
+        assert states[f"{b}-SPY.r"] == "accepted" and [a["tag"] for a in w.venue.args] == [f"{b}-SPY", f"{b}-SPY.r"]
+        return
+    assert states[f"{b}-SPY.r"] == "refused" and f"{b}-SPY.r" not in w.venue.book, (states, w.venue.book)
+    (left,) = [e for e in out["left_over"] if e.get("leg") == "remainder"]
+    assert left["collar"] == "quote_age" and f"{osx.MARKET_QUOTE_MAX_AGE_SECONDS} seconds" in left["reason"], left
+
+
+@pytest.mark.parametrize("where", ["ledger lock", "pacer"])
+def test_a_limit_leg_121_seconds_old_at_transmission_still_goes(tmp_path, where):
+    w = spy_world(tmp_path / "w", age=119.0)
+    if where == "ledger lock":
+        out = w.run(patch=waits_for_the_ledger(w, 2.0))
+    else:
+        real = w.venue.submit
+
+        def submit(*a, before_send=None, **k):
+            w.clock.t += 2.0
+            return real(*a, before_send=before_send, **k)
+        w.venue.submit = submit
+        out = w.run()
+    assert out["status"] == "done" and out["orders_sent"] == 1 and len(w.venue.submits()) == 1, out
+
+
+@pytest.mark.parametrize("where", ["ledger lock", "pacer"])
+def test_a_market_leg_whose_window_closes_between_the_last_look_and_transmission_is_held(tmp_path, where):
+    import pandas as pd
+    w = _market_world(tmp_path / "w", 60.0)
+    w.clock.t = pd.Timestamp("2026-11-13 15:29:59", tz="America/New_York").timestamp()
+    patch = None
+    if where == "ledger lock":
+        patch = _remainder_waits_for_the_ledger(w, 2.0)
+    else:
+        _remainder_waits_for_the_pacer(w, 2.0)
+    out = w.run(patch=patch, fractional=True)
+    b = out["batch"]
+    assert out["status"] == "done" and "faults" not in out, out
+    assert {o["tag"]: o["state"] for o in w.orders()} == {f"{b}-SPY": "accepted", f"{b}-SPY.r": "refused"}
+    (left,) = [e for e in out["left_over"] if e.get("leg") == "remainder"]
+    assert left["collar"] == "clock" and "30 minutes" in left["reason"], left
+
+
+def test_the_last_look_and_the_transmission_check_ask_the_same_market_function(monkeypatch):
+    run = bare_run(lambda: 1_000.0)
+    run.quote_times["SPY"] = 1_000.0
+    asked = []
+    monkeypatch.setattr(osx._Run, "_market_send_check", lambda self, sym, now: asked.append((sym, now)) or ("x", "w"))
+    c = {}
+    assert run._at_transmission("SPY", True, c) == "w" and c == {"held_collar": "x"} and asked == [("SPY", 1_000.0)]
+    assert run._at_transmission("SPY", False, {}) is None and len(asked) == 1     # a LIMIT leg: not asked
+
+
 # ---- 5. the library refuses a live run that is not shared
 
 _KEYWORD = "_unshared_live_test_only"
