@@ -3329,6 +3329,38 @@ def test_rl1c_the_json_reaches_stdout_before_the_stderr_lines_when_stdout_is_blo
     assert names.count("out") >= 1 and names.index("err") > max(i for i, n in enumerate(names) if n == "out")
 
 
+class _BrokenStdout:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def write(self, text):
+        return len(text)
+
+    def flush(self):
+        raise self.exc
+
+
+@pytest.mark.parametrize("exc", [BrokenPipeError("placeholder"), ValueError("placeholder closed")])
+@pytest.mark.parametrize("mode,code", [("stranded", 3), ("late_refusal_with_lists", 3), ("late_refusal_no_lists", 2)])
+def test_rl1c_a_stdout_that_cannot_flush_costs_neither_the_operator_lines_nor_the_refusal_nor_the_exit_code(tmp_path, monkeypatch, capsys, exc, mode, code):
+    from valedia_trader.research_loop.strategy import SpecError
+    lists = ([{"id": 4, "why": "w"}], [7]) if mode != "late_refusal_no_lists" else ([], [])
+
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=lists[0], internal_errors=lists[1])
+        if mode != "stranded":
+            raise SpecError("placeholder refusal")
+        return {"tested": {}, "stranded": lists[0], "internal_errors": lists[1]}
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    monkeypatch.setattr(cli.sys, "stdout", _BrokenStdout(exc))
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    err = capsys.readouterr().err.splitlines()
+    assert status == code
+    assert (ERR.format(1) in err and STR.format(1) in err) == bool(lists[0])
+    assert (err[-1] == "refused: placeholder refusal") == (mode != "stranded")
+
+
 ERR = "research loop: {} idea(s) refused with an internal error; see the log"
 STR = "research loop: {} idea(s) stranded with attempts and no result; see stranded in the output"
 
