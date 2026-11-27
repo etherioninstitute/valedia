@@ -1009,13 +1009,15 @@ def live_order_step_command(args, paths: LoopPaths, environ=None, build_venue=No
     return _run_live(args, paths, venue, files, second_opinion)
 
 
-def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
+def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | None = None) -> dict:
     """One pass of the loop. Each stage is the same code the single commands run, in the order the
     rules require: research sees the development period only; every untested idea gets its
     development test; failures are revised within the cap; an idea that passes gets its one sealed
     test; whatever has passed that is paper traded for the day; the critic reports on Sundays. A
     paper night the book cannot price (`PaperBookNoPrice`) ends the pass there: the critic does not
-    review a book that stopped short, and `main` prints the refusal in one line and exits 2."""
+    review a book that stopped short, and `main` prints the refusal in one line and exits 2. `signal`, when given, is
+    filled with the per-idea counts (`internal_errors`, `stranded`) as soon as the idea loop ends, so `main` can still
+    report them if a later step raises a refusal."""
     from valedia_trader.research_loop.paper import Journal
     from valedia_trader.research_loop.revision import RevisionEngine
     out: dict = {"date": str(pd.Timestamp.today().date())}
@@ -1035,38 +1037,36 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
                                         account_limits=_account_limits(paths), reading=_reading(paths))
         out["research"] = {k: v.get("accepted", v.get("objections")) for k, v in res["roles"].items()}
     tested: dict = {}
-    resumed: list = []          # passed development earlier and owed only the sealed test: it is run now, no new attempt
+    awaiting_seal: list = []    # passed development (stored pass, same version): the operator runs `seal`; nothing is done here
     stranded: list = []         # untested with attempts and not resumable: nothing is written for them; said every cycle
     internal: list = []         # ids whose test ended in an unexpected error this cycle: the operator signal (exit code 3)
     for h in reversed(ledger.search(market=MARKET, status="untested")):
         if ledger.prediction(h["id"]) is None:
             continue                                        # no prediction: it cannot be tested
-        awaiting_seal = False
         if h["variations_tried"]:
-            # Attempts exist but the idea is still untested: a development pass waiting for its sealed test, or a run
-            # that stopped part-way (a crash, an internal error). The attempts stay counted and nothing is re-developed
-            # here: a fault that repeats would add counted attempts every week. Only a stored pass goes on to its seal.
+            # Attempts exist but the idea is still untested: a pass left for a manual `seal`, or a run that stopped
+            # part-way (a crash, an internal error). Nothing is re-developed or sealed here: a repeating fault would add
+            # counted attempts every week, and a manual seal is the operator's. The cycle only says where each one stands.
             if ledger.sealed_used(h["id"]):                 # the single sealed use is claimed and spent: never run again
                 stranded.append({"id": h["id"], "why": "the sealed period was claimed and no result was recorded; "
                                                        "it is not run a second time"})
                 continue
-            awaiting_seal = str((h.get("backtest_result") or {}).get("verdict", "")).startswith("pass")
         try:
             strategy, file = _strategy_for(paths, ledger, h["id"], None)
             if h["variations_tried"]:
-                if not (awaiting_seal and h.get("strategy_version") == strategy.version):
+                if (str((h.get("backtest_result") or {}).get("verdict", "")).startswith("pass")
+                        and h.get("strategy_version") == strategy.version):
+                    awaiting_seal.append({"id": h["id"], "why": "passed development; the operator runs seal"})
+                else:
                     stranded.append({"id": h["id"], "why": f"development interrupted after {h['variations_tried']} attempts; "
                                                             "the operator decides (re-run or retire)"})
-                    continue
-                resumed.append(h["id"])
-                verdict = "pass"                            # its development test already passed: only the sealed test is owed
-            else:
-                report = g.develop(h["id"], strategy, file)
-                verdict = report["verdict"]
-                if verdict == "fail" and hasattr(strategy, "to_spec"):
-                    revised = RevisionEngine(g, ledger, paths).revise(h["id"], strategy)
-                    verdict = f"{'pass' if revised['passed'] else 'fail'} after {revised['revisions_used']} revisions"
-                    strategy, file = _strategy_for(paths, ledger, h["id"], None)
+                continue
+            report = g.develop(h["id"], strategy, file)
+            verdict = report["verdict"]
+            if verdict == "fail" and hasattr(strategy, "to_spec"):
+                revised = RevisionEngine(g, ledger, paths).revise(h["id"], strategy)
+                verdict = f"{'pass' if revised['passed'] else 'fail'} after {revised['revisions_used']} revisions"
+                strategy, file = _strategy_for(paths, ledger, h["id"], None)
             if verdict.startswith("pass"):
                 verdict = "sealed test: " + g.seal(h["id"], strategy, file)["verdict"]
             tested[h["id"]] = verdict
@@ -1089,7 +1089,9 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
                 traceback.print_exc(file=sys.stderr)                  # the full trace goes to the log; stdout stays the JSON
             except Exception:
                 pass
-    out["resumed"], out["stranded"], out["internal_errors"] = resumed, stranded, internal
+    out["awaiting_seal"], out["stranded"], out["internal_errors"] = awaiting_seal, stranded, internal
+    if signal is not None:
+        signal.update(stranded=stranded, internal_errors=internal)
     out["tested"] = tested
     book = strategies_to_step(paths, ledger)            # T38-1b: one that can hold a short is not stepped
     active = book.stepped
@@ -1327,15 +1329,20 @@ def main(argv=None) -> int:
             for f in out["findings"]:
                 print(" -", f)
         elif args.cmd == "cycle":
-            cycle_out = run_cycle(args, paths, ledger)
-            print(json.dumps(cycle_out, indent=2, default=str))
-            if cycle_out.get("internal_errors") or cycle_out.get("stranded"):   # everything is written first; then the operator is told
-                if cycle_out.get("internal_errors"):
-                    print(f"research loop: {len(cycle_out['internal_errors'])} idea(s) refused with an internal error; see the log",
+            loop_counts: dict = {}
+            counted = loop_counts                              # what the operator lines report on
+            try:
+                cycle_out = run_cycle(args, paths, ledger, loop_counts)
+                counted = cycle_out
+                print(json.dumps(cycle_out, indent=2, default=str))
+            finally:        # written first; then the operator is told. If run_cycle raised, `counted` is the counts so far
+                if counted.get("internal_errors"):
+                    print(f"research loop: {len(counted['internal_errors'])} idea(s) refused with an internal error; see the log",
                           file=sys.stderr)
-                if cycle_out.get("stranded"):
-                    print(f"research loop: {len(cycle_out['stranded'])} idea(s) stranded with attempts and no result; "
+                if counted.get("stranded"):
+                    print(f"research loop: {len(counted['stranded'])} idea(s) stranded with attempts and no result; "
                           "see stranded in the output", file=sys.stderr)
+            if counted.get("internal_errors") or counted.get("stranded"):
                 exit_code = EXIT_INTERNAL_ERROR
         elif args.cmd == "reset-kill-switch":
             trader = PaperTrader(paths.journal, paths.risk_limits)

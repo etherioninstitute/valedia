@@ -2964,7 +2964,7 @@ def _cycle_world(tmp_path, monkeypatch, develop, seal=None):
     args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
     paths = LoopPaths(tmp_path).ensure()
     real_cycle = cli.run_cycle                              # bound now: a test may later patch cli.run_cycle to go through main
-    return ledger, calls, lambda: real_cycle(args, paths, ledger)
+    return ledger, calls, lambda signal=None: real_cycle(args, paths, ledger, signal)
 
 
 def _idea(ledger, text="placeholder idea one"):
@@ -3003,13 +3003,13 @@ def test_rl1b_a_deterministic_internal_error_after_an_attempt_adds_no_trial_in_l
     assert first["internal_errors"] == [hid] and first["stranded"] == []
     k_after_first = len(ledger.attempt_sharpes())
     assert k_after_first == 1 and ledger.get(hid)["status"] == "untested"       # the attempt stays counted, no tombstone
-    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: cycle())              # the second cycle runs through main
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))   # the second cycle runs through main
     status = cli.main(["--root", str(tmp_path), "cycle"])
     captured = capsys.readouterr()
     second = json.loads(captured.out)
     assert calls["develop"] == [hid]                                            # not re-developed
     assert len(ledger.attempt_sharpes()) == k_after_first                       # K unchanged after cycle 2
-    assert second["resumed"] == [] and second["internal_errors"] == [] and hid not in second["tested"]
+    assert second["awaiting_seal"] == [] and second["internal_errors"] == [] and hid not in second["tested"]
     assert [x["id"] for x in second["stranded"]] == [hid]
     assert second["stranded"][0]["why"] == "development interrupted after 1 attempts; the operator decides (re-run or retire)"
     assert status == 3 and "1 idea(s) stranded with attempts and no result" in captured.err
@@ -3023,7 +3023,7 @@ def test_rl1b_an_untested_idea_with_attempts_and_a_stored_pass_of_another_versio
     ledger.record_attempt(hid, "backtest", 0.05, 100, "0.9.0", {})
     ledger.record_backtest(hid, {"verdict": "pass"}, REGIME, "strategies/x.json", "0.9.0", "untested")   # strat() is 1.0.0
     out = cycle()
-    assert [x["id"] for x in out["stranded"]] == [hid] and out["resumed"] == [] and calls == {"develop": [], "seal": []}
+    assert [x["id"] for x in out["stranded"]] == [hid] and out["awaiting_seal"] == [] and calls == {"develop": [], "seal": []}
 
 
 def test_rl1b_an_idea_whose_sealed_use_is_claimed_but_never_recorded_is_reported_every_cycle_and_never_rerun(tmp_path, monkeypatch):
@@ -3034,34 +3034,76 @@ def test_rl1b_an_idea_whose_sealed_use_is_claimed_but_never_recorded_is_reported
     for _ in range(2):
         out = cycle()
         assert [s["id"] for s in out["stranded"]] == [hid] and "not run a second time" in out["stranded"][0]["why"]
-        assert out["resumed"] == [] and hid not in out["tested"]
+        assert out["awaiting_seal"] == [] and hid not in out["tested"]
     assert calls == {"develop": [], "seal": []}
     assert ledger.get(hid)["status"] == "untested"
 
 
-def test_rl1b_an_idea_that_passed_development_and_lost_its_seal_to_an_error_is_sealed_next_cycle_without_a_new_development_run(tmp_path, monkeypatch, capsys):
-    state = {"fail": True}
+def _passed_by_hand(ledger, hid, verdict="pass", version="1.0.0"):
+    ledger.record_attempt(hid, "backtest", 0.05, 100, version, {})
+    ledger.record_backtest(hid, {"verdict": verdict}, REGIME, "strategies/x.json", version, "untested")
+
+
+def test_rl1b_an_idea_passed_by_hand_is_never_sealed_by_the_cycle_and_is_listed_without_changing_the_exit_code(tmp_path, monkeypatch, capsys):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    _passed_by_hand(ledger, hid)
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert calls == {"develop": [], "seal": []}                                 # no seal, no development
+    assert out["awaiting_seal"] == [{"id": hid, "why": "passed development; the operator runs seal"}]
+    assert out["stranded"] == [] and out["internal_errors"] == [] and hid not in out["tested"]
+    assert status == 0 and "research loop:" not in captured.err                 # a pass waiting for the operator is not an alarm
+    row = ledger.get(hid)
+    assert row["status"] == "untested" and row["variations_tried"] == 1 and len(ledger.attempt_sharpes()) == 1
+
+
+def test_rl1b_a_stored_non_pass_of_the_same_version_is_stranded_not_awaiting_a_seal(tmp_path, monkeypatch):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    _passed_by_hand(ledger, hid, verdict="fail")                                # same version as strat(), but no pass
+    out = cycle()
+    assert [x["id"] for x in out["stranded"]] == [hid] and out["awaiting_seal"] == [] and calls == {"develop": [], "seal": []}
+
+
+def test_rl1b_a_seal_that_failed_internally_in_the_cycle_is_not_retried_by_the_next_cycle(tmp_path, monkeypatch, capsys):
+    def develop(ledger, hid):
+        _passed_by_hand(ledger, hid)
+        return {"verdict": "pass"}
 
     def seal(hid):
-        if state["fail"]:
-            raise KeyError("placeholder_rule")
-        return {"verdict": "pass"}
-
-    def develop(ledger, hid):
-        ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {})
-        ledger.record_backtest(hid, {"verdict": "pass"}, REGIME, "strategies/x.json", "1.0.0", "untested")
-        return {"verdict": "pass"}
+        raise KeyError("placeholder_rule")
 
     ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop, seal)
     hid = _idea(ledger)
     first = cycle()
     capsys.readouterr()
     assert first["internal_errors"] == [hid] and ledger.get(hid)["status"] == "untested"
-    state["fail"] = False
     second = cycle()
-    assert calls["develop"] == [hid] and calls["seal"] == [hid, hid]            # no second development run, no extra attempt
-    assert second["resumed"] == [hid] and second["tested"][hid] == "sealed test: pass"
-    assert len(ledger.attempt_sharpes()) == 1
+    assert calls == {"develop": [hid], "seal": [hid]}                           # the second cycle sealed nothing
+    assert [x["id"] for x in second["awaiting_seal"]] == [hid] and len(ledger.attempt_sharpes()) == 1
+
+
+def test_rl1b_a_refusal_after_the_idea_loop_still_prints_the_counts_and_the_exit_stays_2(tmp_path, monkeypatch, capsys):
+    from valedia_trader.research_loop.strategy import SpecError
+
+    def develop(ledger, hid):
+        raise KeyError("placeholder_rule")
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    stuck, broken = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    ledger.record_attempt(stuck, "backtest", 0.05, 100, "1.0.0", {})            # an interrupted idea: stranded
+    monkeypatch.setattr(cli, "strategies_to_step", lambda *a, **k: (_ for _ in ()).throw(SpecError("placeholder refusal")))
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert status == 2 and captured.out == ""                                   # the refusal's own code; no JSON was reached
+    lines = captured.err.splitlines()
+    assert "research loop: 1 idea(s) refused with an internal error; see the log" in lines
+    assert "research loop: 1 idea(s) stranded with attempts and no result; see stranded in the output" in lines
+    assert lines[-1] == "refused: placeholder refusal"                           # the refusal is still the last word
 
 
 ERR = "research loop: {} idea(s) refused with an internal error; see the log"
