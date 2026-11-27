@@ -1349,7 +1349,10 @@ def main(argv=None) -> int:
                 if incomplete and (counted.get("stranded") or counted.get("internal_errors")):
                     print(json.dumps({"stranded": counted.get("stranded", []), "internal_errors": counted.get("internal_errors", []),
                                       "incomplete": incomplete}, indent=2, default=str))
-                sys.stdout.flush()                             # a file or pipe is block-buffered: the output is out before any line below
+                try:
+                    sys.stdout.flush()                         # a file or pipe is block-buffered: the output is out before any line below
+                except (OSError, ValueError):
+                    pass                                       # a broken stdout must not cost the operator lines or the code
                 if counted.get("internal_errors"):
                     print(f"research loop: {len(counted['internal_errors'])} idea(s) refused with an internal error; see the log",
                           file=sys.stderr)
