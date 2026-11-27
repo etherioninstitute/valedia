@@ -2731,3 +2731,78 @@ def test_t50_a3_the_command_lines_own_flags_take_no_abbreviation_either(tmp_path
         cli.main(["--ro", str(tmp_path), "order-step", "--live"])
     assert exc.value.code == 2
     capsys.readouterr()
+
+
+class _FakeCycleLedger:
+    """Two untested ideas with a prediction each; `search` lists them newest first, the cycle works oldest first."""
+    def __init__(self, ids):
+        self.ids = ids
+
+    def search(self, market=None, status=None):
+        return [{"id": i, "variations_tried": 0} for i in self.ids]
+
+    def prediction(self, hid):
+        return object()
+
+    def summary(self):
+        return {"ideas": len(self.ids)}
+
+
+def test_one_ideas_unexpected_error_in_the_weekly_cycle_is_recorded_and_the_next_idea_is_still_developed(tmp_path, monkeypatch):
+    import types
+    from valedia_trader.research_loop import LoopPaths
+    from valedia_trader.research_loop import revision as rv
+    developed = []
+
+    class FakeGauntlet:
+        def __init__(self, *a, **k):
+            self.dev_prices = self.dev_dollar_volume = None
+
+        def develop(self, hid, strategy, file):
+            developed.append(hid)
+            return {"verdict": "fail"}
+
+    class FakeEngine:
+        def __init__(self, *a, **k):
+            pass
+
+        def revise(self, hid, strategy):
+            if hid == 1:
+                raise KeyError("placeholder_rule")
+            return {"passed": False, "revisions_used": 2}
+
+    monkeypatch.setattr(cli, "refuse_a_book_that_can_short", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_left_out_names", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_market", lambda args: (prices(), None, None))
+    monkeypatch.setattr(cli, "Gauntlet", FakeGauntlet)
+    monkeypatch.setattr(cli, "_strategy_for", lambda paths, ledger, hid, file: (strat(), f"strategies/{hid}.json"))
+    monkeypatch.setattr(cli, "strategies_to_step", lambda paths, ledger: types.SimpleNamespace(stepped=[], left_out=[], loaded={}))
+    monkeypatch.setattr(cli.critic_mod, "weekly_review", lambda *a, **k: {"path": "critic.md"})
+    monkeypatch.setattr(rv, "RevisionEngine", FakeEngine)
+    args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
+    paths = LoopPaths(tmp_path).ensure()
+    out = cli.run_cycle(args, paths, _FakeCycleLedger([2, 1]))          # newest first: idea 1 is developed first
+    assert developed == [1, 2]
+    assert out["tested"][1] == "refused: internal error: KeyError: 'placeholder_rule'"
+    assert out["tested"][2] == "fail after 2 revisions"
+
+
+def test_the_weekly_cycle_does_not_swallow_a_keyboard_interrupt(tmp_path, monkeypatch):
+    import types
+    from valedia_trader.research_loop import LoopPaths
+
+    class FakeGauntlet:
+        def __init__(self, *a, **k):
+            self.dev_prices = self.dev_dollar_volume = None
+
+        def develop(self, hid, strategy, file):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "refuse_a_book_that_can_short", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_left_out_names", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_market", lambda args: (prices(), None, None))
+    monkeypatch.setattr(cli, "Gauntlet", FakeGauntlet)
+    monkeypatch.setattr(cli, "_strategy_for", lambda paths, ledger, hid, file: (strat(), "s.json"))
+    args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_cycle(args, LoopPaths(tmp_path).ensure(), _FakeCycleLedger([1]))

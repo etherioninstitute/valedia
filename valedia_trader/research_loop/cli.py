@@ -1050,6 +1050,8 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger) -> dict:
             tested[h["id"]] = verdict
         except (GauntletError, LedgerError, SpecError) as exc:
             tested[h["id"]] = f"refused: {exc}"
+        except Exception as exc:                            # one idea's unexpected failure must not end the whole week
+            tested[h["id"]] = f"refused: internal error: {type(exc).__name__}: {exc}"
     out["tested"] = tested
     book = strategies_to_step(paths, ledger)            # T38-1b: one that can hold a short is not stepped
     active = book.stepped
