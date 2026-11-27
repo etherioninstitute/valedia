@@ -1041,17 +1041,19 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | N
     stranded: list = []         # untested with attempts and not resumable: nothing is written for them; said every cycle
     internal: list = []         # ids whose test ended in an unexpected error this cycle: the operator signal (exit code 3)
     for h in reversed(ledger.search(market=MARKET, status="untested")):
-        if ledger.prediction(h["id"]) is None:
-            continue                                        # no prediction: it cannot be tested
-        if h["variations_tried"]:
-            # Attempts exist but the idea is still untested: a pass left for a manual `seal`, or a run that stopped
-            # part-way (a crash, an internal error). Nothing is re-developed or sealed here: a repeating fault would add
-            # counted attempts every week, and a manual seal is the operator's. The cycle only says where each one stands.
-            if ledger.sealed_used(h["id"]):                 # the single sealed use is claimed and spent: never run again
-                stranded.append({"id": h["id"], "why": "the sealed period was claimed and no result was recorded; "
-                                                       "it is not run a second time"})
-                continue
-        try:
+        try:                                                # every read about this idea is inside its own error handling
+            if ledger.prediction(h["id"]) is None:
+                if h["variations_tried"]:                   # attempts and no prediction: nothing resumes it; the operator decides
+                    stranded.append({"id": h["id"], "why": "attempts recorded but no prediction; the operator decides"})
+                continue                                    # no attempts and no prediction: it cannot be tested
+            if h["variations_tried"]:
+                # Attempts exist but the idea is still untested: a pass left for a manual `seal`, or a run that stopped
+                # part-way (a crash, an internal error). Nothing is re-developed or sealed here: a repeating fault would add
+                # counted attempts every week, and a manual seal is the operator's. The cycle only says where each one stands.
+                if ledger.sealed_used(h["id"]):             # the single sealed use is claimed and spent: never run again
+                    stranded.append({"id": h["id"], "why": "the sealed period was claimed and no result was recorded; "
+                                                           "it is not run a second time"})
+                    continue
             strategy, file = _strategy_for(paths, ledger, h["id"], None)
             if h["variations_tried"]:
                 if (str((h.get("backtest_result") or {}).get("verdict", "")).startswith("pass")
@@ -1072,6 +1074,8 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | N
             tested[h["id"]] = verdict
         except (GauntletError, LedgerError, SpecError) as exc:
             tested[h["id"]] = f"refused: {exc}"
+            if h["variations_tried"]:                       # only reads and the strategy load can refuse an idea that has attempts
+                stranded.append({"id": h["id"], "why": f"refused: {exc}; attempts are recorded, the operator decides"})
         except Exception as exc:                            # one idea's unexpected failure must not end the whole week
             import traceback
             internal.append(h["id"])                        # no status is written: the idea stays untested and is retried next cycle
@@ -1331,29 +1335,36 @@ def main(argv=None) -> int:
         elif args.cmd == "cycle":
             loop_counts: dict = {}
             counted = loop_counts                              # what the operator lines report on
+            incomplete = None                                  # the type of a refusal that ended run_cycle after the idea loop
             try:
                 cycle_out = run_cycle(args, paths, ledger, loop_counts)
                 counted = cycle_out
                 print(json.dumps(cycle_out, indent=2, default=str))
+            except Exception as exc:
+                incomplete = type(exc).__name__
+                raise                                          # still the refusal's own line below; only the code can change
             finally:        # written first; then the operator is told. If run_cycle raised, `counted` is the counts so far
+                if incomplete and (counted.get("stranded") or counted.get("internal_errors")):
+                    print(json.dumps({"stranded": counted.get("stranded", []), "internal_errors": counted.get("internal_errors", []),
+                                      "incomplete": incomplete}, indent=2, default=str))
                 if counted.get("internal_errors"):
                     print(f"research loop: {len(counted['internal_errors'])} idea(s) refused with an internal error; see the log",
                           file=sys.stderr)
                 if counted.get("stranded"):
                     print(f"research loop: {len(counted['stranded'])} idea(s) stranded with attempts and no result; "
                           "see stranded in the output", file=sys.stderr)
-            if counted.get("internal_errors") or counted.get("stranded"):
-                exit_code = EXIT_INTERNAL_ERROR
+                if counted.get("internal_errors") or counted.get("stranded"):
+                    exit_code = EXIT_INTERNAL_ERROR            # a refusal below returns this code, not 2, when the lists are not empty
         elif args.cmd == "reset-kill-switch":
             trader = PaperTrader(paths.journal, paths.risk_limits)
             print("latch cleared" if trader.reset_latch(args.who, pd.Timestamp.today()) else "the latch was not set")
     except ShortAfterStep as exc:                       # T38-1b addendum 2 C: the day is journalled; said as it is
         print(exc, file=sys.stderr)
-        return 2
+        return EXIT_INTERNAL_ERROR if exit_code == EXIT_INTERNAL_ERROR else 2
     except (GauntletError, LedgerError, SpecError, risk_gate.RiskConfigError, LatchResetError, PaperBookNoPrice,
             PaperBookRefused) as exc:
         print(f"refused: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_INTERNAL_ERROR if exit_code == EXIT_INTERNAL_ERROR else 2
     finally:
         ledger.close()
     return exit_code

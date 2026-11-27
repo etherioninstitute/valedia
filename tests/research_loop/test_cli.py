@@ -3086,7 +3086,7 @@ def test_rl1b_a_seal_that_failed_internally_in_the_cycle_is_not_retried_by_the_n
     assert [x["id"] for x in second["awaiting_seal"]] == [hid] and len(ledger.attempt_sharpes()) == 1
 
 
-def test_rl1b_a_refusal_after_the_idea_loop_still_prints_the_counts_and_the_exit_stays_2(tmp_path, monkeypatch, capsys):
+def test_rl1b_a_refusal_after_the_idea_loop_still_prints_the_counts_and_the_refusal_is_the_last_word(tmp_path, monkeypatch, capsys):
     from valedia_trader.research_loop.strategy import SpecError
 
     def develop(ledger, hid):
@@ -3099,11 +3099,138 @@ def test_rl1b_a_refusal_after_the_idea_loop_still_prints_the_counts_and_the_exit
     monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
     status = cli.main(["--root", str(tmp_path), "cycle"])
     captured = capsys.readouterr()
-    assert status == 2 and captured.out == ""                                   # the refusal's own code; no JSON was reached
+    assert status == 3                                                          # RL-1c: the lists are not empty, so the signal code
     lines = captured.err.splitlines()
     assert "research loop: 1 idea(s) refused with an internal error; see the log" in lines
     assert "research loop: 1 idea(s) stranded with attempts and no result; see stranded in the output" in lines
     assert lines[-1] == "refused: placeholder refusal"                           # the refusal is still the last word
+
+
+def _stub_idea_loop(tmp_path, monkeypatch, develop=lambda ledger, hid: {"verdict": "fail"}):
+    return _cycle_world(tmp_path, monkeypatch, develop)
+
+
+def test_rl1c_a_ledger_error_in_a_per_idea_read_strands_an_idea_with_attempts_and_the_next_idea_is_still_visited(tmp_path, monkeypatch):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch)
+    with_attempts, later = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    ledger.record_attempt(with_attempts, "backtest", 0.05, 100, "1.0.0", {})
+
+    def sealed_used(hid):
+        if hid == with_attempts:
+            raise lg.LedgerError("placeholder ledger fault")
+        return False
+
+    ledger.sealed_used = sealed_used
+    out = cycle()
+    assert [x["id"] for x in out["stranded"]] == [with_attempts] and "placeholder ledger fault" in out["stranded"][0]["why"]
+    assert calls["develop"] == [later] and later in out["tested"]               # the loop went on past the failing read
+    assert ledger.get(with_attempts)["status"] == "untested" and len(ledger.attempt_sharpes()) == 1
+
+
+def test_rl1c_a_ledger_error_in_the_prediction_read_of_an_idea_without_attempts_is_only_refused(tmp_path, monkeypatch):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch)
+    first, later = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+
+    def prediction(hid):
+        if hid == first:
+            raise lg.LedgerError("placeholder ledger fault")
+        return object()
+
+    ledger.prediction = prediction
+    out = cycle()
+    assert out["tested"][first] == "refused: placeholder ledger fault" and out["stranded"] == [] and out["internal_errors"] == []
+    assert calls["develop"] == [later]
+
+
+def test_rl1c_an_unexpected_error_in_a_per_idea_read_is_an_internal_error_for_that_idea_and_the_loop_goes_on(tmp_path, monkeypatch, capsys):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch)
+    first, later = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+
+    def prediction(hid):
+        if hid == first:
+            raise KeyError("placeholder_row")
+        return object()
+
+    ledger.prediction = prediction
+    out = cycle()
+    capsys.readouterr()
+    assert out["internal_errors"] == [first] and out["tested"][first].startswith("refused: internal error: KeyError")
+    assert calls["develop"] == [later] and ledger.get(first)["status"] == "untested" and out["stranded"] == []
+
+
+@pytest.mark.parametrize("raised", [lambda: __import__("valedia_trader.research_loop.strategy", fromlist=["SpecError"]).SpecError("placeholder spec"),
+                                    lambda: cli.GauntletError("placeholder gauntlet"), lambda: lg.LedgerError("placeholder ledger")])
+def test_rl1c_an_idea_with_attempts_whose_strategy_cannot_be_loaded_is_refused_and_stranded_and_never_developed(tmp_path, monkeypatch, capsys, raised):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {})
+
+    def strategy_for(paths, ledger, hid, file):
+        raise raised()
+
+    monkeypatch.setattr(cli, "_strategy_for", strategy_for)
+    out = cycle()
+    assert out["tested"][hid].startswith("refused: placeholder") and out["awaiting_seal"] == []
+    assert [x["id"] for x in out["stranded"]] == [hid] and "placeholder" in out["stranded"][0]["why"]
+    assert calls == {"develop": [], "seal": []} and len(ledger.attempt_sharpes()) == 1
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 3                    # a stranded idea is a signal, not a clean exit
+    capsys.readouterr()
+
+
+def test_rl1c_an_idea_without_attempts_whose_strategy_cannot_be_loaded_is_only_refused_and_the_cycle_exits_0(tmp_path, monkeypatch, capsys):
+    from valedia_trader.research_loop.strategy import SpecError
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    monkeypatch.setattr(cli, "_strategy_for", lambda *a, **k: (_ for _ in ()).throw(SpecError("placeholder spec")))
+    out = cycle()
+    assert out["tested"][hid] == "refused: placeholder spec" and out["stranded"] == [] and out["internal_errors"] == []
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 0
+    capsys.readouterr()
+
+
+def test_rl1c_an_untested_idea_with_attempts_and_no_prediction_is_stranded_and_one_without_attempts_is_skipped_silently(tmp_path, monkeypatch, capsys):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    with_attempts, without = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    ledger.record_attempt(with_attempts, "backtest", 0.05, 100, "1.0.0", {})
+    ledger.prediction = lambda hid: None
+    out = cycle()
+    assert out["stranded"] == [{"id": with_attempts, "why": "attempts recorded but no prediction; the operator decides"}]
+    assert without not in out["tested"] and out["internal_errors"] == [] and calls == {"develop": [], "seal": []}
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 3
+    capsys.readouterr()
+
+
+def test_rl1c_a_refusal_after_the_idea_loop_prints_the_lists_as_json_first_and_exits_3(tmp_path, monkeypatch, capsys):
+    from valedia_trader.research_loop.strategy import SpecError
+
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=[{"id": 4, "why": "w"}], internal_errors=[7])
+        raise SpecError("placeholder refusal")
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert status == 3
+    assert json.loads(captured.out) == {"stranded": [{"id": 4, "why": "w"}], "internal_errors": [7], "incomplete": "SpecError"}
+    lines = captured.err.splitlines()
+    assert ERR.format(1) in lines and STR.format(1) in lines and lines[-1].startswith("refused: ")
+
+
+def test_rl1c_a_refusal_after_the_idea_loop_with_empty_lists_exits_2_and_prints_no_json(tmp_path, monkeypatch, capsys):
+    from valedia_trader.research_loop.strategy import SpecError
+
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=[], internal_errors=[])
+        raise SpecError("placeholder refusal")
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert status == 2 and captured.out == "" and "research loop:" not in captured.err
+    assert captured.err.splitlines()[-1].startswith("refused: ")
 
 
 ERR = "research loop: {} idea(s) refused with an internal error; see the log"
