@@ -99,7 +99,7 @@ BASE = "75a51f5"
 #     run through the live lock too, do not show: they differ only by M4's `held_lock` (tests/execution_and_risk/
 #     test_go_live*.py hold the reader itself);
 #   - data_and_fees/second_quote.py (Carbon round 61 Q3): a trade may be at most 5 s ahead of the reference time
-#     (was 300 s). The worlds pass their own stand-in `second_opinion`, so no run executes this module's checks;
+#     (was 300 s). Live worlds pass a stand-in `second_opinion`, the others ask none: no run executes its checks;
 # Not listed, each judged against 75a51f5: core/alerts.py (no run imports it; if one does and it changed, the test
 # fails in words), stake_ladder.py (byte-identical to the base), research_loop/cli.py (the command line is not what
 # these worlds drive; they call run_order_step).
