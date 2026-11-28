@@ -317,6 +317,48 @@ def paper_trader(paths: LoopPaths, venue=None) -> PaperTrader:
                        panel_horizon_days=int(cfg.get("horizon_days", 5)), tax_rules=_tax_rules(paths))
 
 
+def _exc_text(exc: BaseException, *, typed: bool = True, located: bool = True) -> str:
+    """The text of one exception for `tested` / `stranded`: the type name and the text (the text alone when `typed` is
+    false) and, when `located` and a traceback exists, the innermost frame. An exception can fail to print itself, or
+    to name its type or traceback: the text then is "<unprintable exception>" (a lost location leaves the rest)."""
+    try:
+        text = f"{type(exc).__name__}: {exc}" if typed else f"{exc}"
+    except Exception:
+        return "<unprintable exception>"
+    if located:
+        try:
+            import traceback
+            tb = traceback.extract_tb(exc.__traceback__)           # empty when the exception carries no traceback
+            text += f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""   # the innermost frame: where it broke
+        except Exception:
+            pass                                                   # the location is lost, the rest stands
+    return text
+
+
+class _Stdout:
+    """Writes to stdout and never raises: a missing, closed or broken stdout is remembered in `lost` (only when
+    something was meant to be written), so the operator lines and the exit code are decided as if it had worked."""
+    def __init__(self):
+        self.attempted = self.lost = False
+
+    def say(self, text: str) -> None:
+        self.attempted = True
+        try:
+            if sys.stdout is None:                                 # `>&-`: print() would silently do nothing
+                raise ValueError("stdout is closed")
+            print(text, file=sys.stdout)
+        except Exception:                                          # OSError, BrokenPipeError, ValueError, AttributeError ...
+            self.lost = True
+
+    def flush(self) -> None:
+        try:
+            if sys.stdout is None:
+                raise ValueError("stdout is closed")
+            sys.stdout.flush()                                     # a file or pipe is block-buffered: the output is out before any line below
+        except Exception:
+            self.lost = self.lost or self.attempted                # nothing was written: nothing is lost
+
+
 def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | None = None) -> dict:
     """One pass of the loop. Each stage is the same code the single commands run, in the order the
     rules require: research sees the development period only; every untested idea gets its
@@ -348,7 +390,10 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | N
     awaiting_seal: list = []    # passed development (stored pass, same version): the operator runs `seal`; nothing is done here
     stranded: list = []         # untested with attempts and not resumable: nothing is written for them; said every cycle
     internal: list = []         # ids whose test ended in an unexpected error this cycle: the operator signal (exit code 3)
+    if signal is not None:                                  # the loop's own lists, from before the first idea: an interrupt anywhere
+        signal.update(stranded=stranded, internal_errors=internal)   # in the loop reports everything stranded or errored so far
     for h in reversed(ledger.search(market=MARKET, status="untested")):
+        reached_develop = False
         try:                                                # every read about this idea is inside its own error handling
             if ledger.prediction(h["id"]) is None:
                 if h["variations_tried"]:                   # attempts and no prediction: nothing resumes it; the operator decides
@@ -371,6 +416,7 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | N
                     stranded.append({"id": h["id"], "why": f"development interrupted after {h['variations_tried']} attempts; "
                                                             "the operator decides (re-run or retire)"})
                 continue
+            reached_develop = True                          # from here the gauntlet may have counted an attempt or claimed the sealed use
             report = g.develop(h["id"], strategy, file)
             verdict = report["verdict"]
             if verdict == "fail" and hasattr(strategy, "to_spec"):
@@ -381,21 +427,23 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | N
                 verdict = "sealed test: " + g.seal(h["id"], strategy, file)["verdict"]
             tested[h["id"]] = verdict
         except (GauntletError, LedgerError, SpecError) as exc:
-            tested[h["id"]] = f"refused: {exc}"
+            text = "refused: " + _exc_text(exc, typed=False, located=False)
+            tested[h["id"]] = text
             if h["variations_tried"]:                       # only reads and the strategy load can refuse an idea that has attempts
-                stranded.append({"id": h["id"], "why": f"refused: {exc}; attempts are recorded, the operator decides"})
+                stranded.append({"id": h["id"], "why": f"{text}; attempts are recorded, the operator decides"})
+            elif reached_develop:                           # develop or seal ran: it may have counted an attempt or claimed the sealed use
+                try:                                        # re-read inside its own try; a failed re-read strands it as well
+                    recorded = bool(ledger.get(h["id"])["variations_tried"]) or bool(ledger.sealed_used(h["id"]))
+                    why = f"{text}; attempts are recorded, the operator decides"
+                except Exception:
+                    recorded = True
+                    why = f"{text}; the ledger could not be re-read, the operator decides"
+                if recorded:
+                    stranded.append({"id": h["id"], "why": why})
         except Exception as exc:                            # one idea's unexpected failure must not end the whole week
             import traceback
             internal.append(h["id"])                        # no status is written: the idea stays untested and is retried next cycle
-            try:                                                      # an exception can fail to print itself: that must not end the week either
-                text = f"refused: internal error: {type(exc).__name__}: {exc}"
-                try:
-                    tb = traceback.extract_tb(exc.__traceback__)      # empty when the exception carries no traceback
-                    text += f" at {Path(tb[-1].filename).name}:{tb[-1].lineno}" if tb else ""   # the innermost frame: where it broke
-                except Exception:
-                    pass                                              # the location is lost, the rest stands
-            except Exception:
-                text = "refused: internal error: <unprintable exception>"
+            text = "refused: internal error: " + _exc_text(exc)   # an exception can fail to print itself: that must not end the week either
             tested[h["id"]] = text
             if h["variations_tried"]:                       # attempts exist: it is never developed again, so it is stranded as well
                 stranded.append({"id": h["id"], "why": text})
@@ -404,8 +452,6 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | N
             except Exception:
                 pass
     out["awaiting_seal"], out["stranded"], out["internal_errors"] = awaiting_seal, stranded, internal
-    if signal is not None:
-        signal.update(stranded=stranded, internal_errors=internal)
     out["tested"] = tested
     book = strategies_to_step(paths, ledger)            # T38-1b: one that can hold a short is not stepped
     active = book.stepped
@@ -582,28 +628,28 @@ def main(argv=None) -> int:
             loop_counts: dict = {}
             counted = loop_counts                              # what the operator lines report on
             incomplete = None                                  # the type of a refusal that ended run_cycle after the idea loop
+            stdout = _Stdout()                                 # never raises: a stdout that cannot be written costs no line and no code
             try:
                 cycle_out = run_cycle(args, paths, ledger, loop_counts)
                 counted = cycle_out
-                print(json.dumps(cycle_out, indent=2, default=str))
+                stdout.say(json.dumps(cycle_out, indent=2, default=str))
             except BaseException as exc:                       # an interrupt too: the lists are reported, then it propagates unchanged
                 incomplete = type(exc).__name__
                 raise                                          # still the refusal's own line below; only the code can change
             finally:        # written first; then the operator is told. If run_cycle raised, `counted` is the counts so far
                 if incomplete and (counted.get("stranded") or counted.get("internal_errors")):
-                    print(json.dumps({"stranded": counted.get("stranded", []), "internal_errors": counted.get("internal_errors", []),
-                                      "incomplete": incomplete}, indent=2, default=str))
-                try:
-                    sys.stdout.flush()                         # a file or pipe is block-buffered: the output is out before any line below
-                except (OSError, ValueError):
-                    pass                                       # a broken stdout must not cost the operator lines or the code
+                    stdout.say(json.dumps({"stranded": counted.get("stranded", []), "internal_errors": counted.get("internal_errors", []),
+                                           "incomplete": incomplete}, indent=2, default=str))
+                stdout.flush()
                 if counted.get("internal_errors"):
                     print(f"research loop: {len(counted['internal_errors'])} idea(s) refused with an internal error; see the log",
                           file=sys.stderr)
                 if counted.get("stranded"):
                     print(f"research loop: {len(counted['stranded'])} idea(s) stranded with attempts and no result; "
                           "see stranded in the output", file=sys.stderr)
-                if counted.get("internal_errors") or counted.get("stranded"):
+                if stdout.lost:                                # the operator lost the output: one more line, and the signal code
+                    print("research loop: the output could not be written to stdout", file=sys.stderr)
+                if counted.get("internal_errors") or counted.get("stranded") or stdout.lost:
                     exit_code = EXIT_INTERNAL_ERROR            # a refusal below returns this code, not 2, when the lists are not empty
         elif args.cmd == "reset-kill-switch":
             trader = PaperTrader(paths.journal, paths.risk_limits)
