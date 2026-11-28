@@ -348,6 +348,13 @@ QUOTE_ASK_GAP_SECONDS = 60                        # a holding is not asked for a
 CLOCK_BACK_TOLERANCE_SECONDS = 1.0                # CF-G: a clock reading more than this below the run's highest stops it
 QUOTE_STALE_AT_TRANSMISSION = ("the quote went stale before the order was transmitted (it waited for the ledger's "
                                "write lock or the venue's pacer)")
+# CF-I: the last look's session window and ticket life, judged again at transmission (_at_transmission)
+WINDOW_CLOSED_AT_TRANSMISSION = ("the session window closed while the order waited for the ledger's write lock or "
+                                 "the venue's pacer")
+WINDOW_UNKNOWN_AT_TRANSMISSION = ("the session window's end is not known at transmission (the order waited for the "
+                                  "ledger's write lock or the venue's pacer)")
+TICKET_EXPIRED_AT_TRANSMISSION = ("the ticket expired while the order waited for the ledger's write lock or the "
+                                  "venue's pacer")
 VENUE_CANNOT_RECHECK = "the venue cannot re-check the quote after its pacer"   # CF-G: live mode fails closed
 LIVE_NEEDS_SHARED = ("a live run is always the shared account's book (the owner also trades that account): add --shared, "
                      "as in order-step --live --shared --propose; it is not implied, so that the command says what it runs")
@@ -6494,18 +6501,28 @@ class _Run:
     def _at_transmission(self, sym: str, market: bool = False, c: dict | None = None,
                          reduces: bool = False) -> str | None:
         """CF-G: the check the venue call waits behind (_SubmitWatch's guard), after the ledger's write lock (up to
-        BUSY_SECONDS) was waited for and again after the venue's pacer (`before_send`): the same freshness rules the
-        last look applies to this leg, on one reading of the clock now. Every order's quote within
-        PRIMARY_QUOTE_MAX_AGE_SECONDS and not more than QUOTE_MAX_AHEAD_SECONDS ahead (QUOTE_STALE_AT_TRANSMISSION);
-        a MARKET leg (`market`) also within its own window and MARKET_QUOTE_MAX_AGE_SECONDS (_market_send_check, the
-        last look's own function; the check's name is kept on `c` as "held_collar"). CF-H: first, the operator halt
-        file and, for an order that adds risk (not `reduces`), the drawdown latch (_halt_or_latch, the last look's own
-        function). Why it is not transmitted, or None."""
+        BUSY_SECONDS) was waited for and again after the venue's pacer (`before_send`): the rules the last look
+        applies to this leg, in this order, every clock rule on one reading of the clock now. CF-H: first, the operator
+        halt file and, for an order that adds risk (not `reduces`), the drawdown latch (_halt_or_latch, the last look's
+        own function). CF-I: then the session window: held when now is past `window_end`
+        (WINDOW_CLOSED_AT_TRANSMISSION), or when `window_end` is not a finite number (WINDOW_UNKNOWN_AT_TRANSMISSION,
+        fail closed); then, in an approve run, the ticket's life (_ticket_expired, as at the last look;
+        TICKET_EXPIRED_AT_TRANSMISSION). Then every order's quote within PRIMARY_QUOTE_MAX_AGE_SECONDS and not more
+        than QUOTE_MAX_AHEAD_SECONDS ahead (QUOTE_STALE_AT_TRANSMISSION); a MARKET leg (`market`) also within its own
+        window and MARKET_QUOTE_MAX_AGE_SECONDS (_market_send_check, the last look's own function; the check's name is
+        kept on `c` as "held_collar"). Why it is not transmitted, or None."""
         why = self._halt_or_latch(reduces, "at transmission (it appeared after the last look, while the order waited "
                                            "for the ledger's write lock or the venue's pacer)")
         if why is not None:
             return why
         now = self._now()
+        end = self.window_end
+        if isinstance(end, bool) or not isinstance(end, (int, float)) or not math.isfinite(end):
+            return WINDOW_UNKNOWN_AT_TRANSMISSION
+        if now > end:
+            return WINDOW_CLOSED_AT_TRANSMISSION
+        if self.mode == "approve" and self._ticket_expired(now):
+            return TICKET_EXPIRED_AT_TRANSMISSION
         if not self._quote_fresh(sym, PRIMARY_QUOTE_MAX_AGE_SECONDS, now):
             return QUOTE_STALE_AT_TRANSMISSION
         if market:

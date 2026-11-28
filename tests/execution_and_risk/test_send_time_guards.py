@@ -211,6 +211,7 @@ def test_a_quote_past_300_seconds_after_webulls_pacer_wait_is_never_requested(tm
     clock = Clock(1_000_000.0)
     run = bare_run(clock)
     run.quote_times["SPY"] = clock.t - 60.0                           # 60 s old at the ledger's guard
+    run.window_end = clock.t + 3_600.0                                 # CF-I: inside the session window
     real_wait = v._pacer.wait
 
     def wait(kind):                                                    # the place slot's wait takes 241 s
@@ -496,11 +497,107 @@ def test_a_market_leg_whose_window_closes_between_the_last_look_and_transmission
 def test_the_last_look_and_the_transmission_check_ask_the_same_market_function(monkeypatch):
     run = bare_run(lambda: 1_000.0)
     run.quote_times["SPY"] = 1_000.0
+    run.window_end = 2_000.0                                           # CF-I: inside the session window
     asked = []
     monkeypatch.setattr(osx._Run, "_market_send_check", lambda self, sym, now: asked.append((sym, now)) or ("x", "w"))
     c = {}
     assert run._at_transmission("SPY", True, c) == "w" and c == {"held_collar": "x"} and asked == [("SPY", 1_000.0)]
     assert run._at_transmission("SPY", False, {}) is None and len(asked) == 1     # a LIMIT leg: not asked
+
+
+# ---- 2f. CF-I: the session window and the ticket's life at transmission, as at the last look
+
+def _waits(w, where, seconds):
+    """`seconds` pass while the order waits for the ledger's write lock (a ledger patch, returned) or in the venue's
+    pacer, before it asks before_send (the venue's submit wrapped; None returned)."""
+    if where == "ledger lock":
+        return waits_for_the_ledger(w, seconds)
+    real = w.venue.submit
+
+    def submit(*a, before_send=None, **k):
+        w.clock.t += seconds
+        return real(*a, before_send=before_send, **k)
+    w.venue.submit = submit
+    return None
+
+
+def _held_at_transmission(w, out, reason):
+    assert out["status"] == "done" and out["orders_sent"] == 0, out
+    assert w.venue.submits() == [] and w.venue.book == {}, out         # the venue was never called
+    assert [o["state"] for o in w.orders()] == ["refused"]            # the ledger: not sent (NotTransmitted)
+    (left,) = [e for e in out["left_over"] if e["symbol"] == "SPY"]
+    assert left["reason"] == reason, left
+    assert [e["reason"] for e in w.entries("left_over")] == [reason]
+
+
+@pytest.mark.parametrize("where", ["ledger lock", "pacer"])
+@pytest.mark.parametrize("wait, sent", [(2.0, True), (10.0, False)])
+def test_a_limit_leg_whose_session_window_closes_while_it_waits_is_not_transmitted(tmp_path, where, wait, sent):
+    w = spy_world(tmp_path / "w")
+    w.clock.t = ny("2026-11-13 15:44:55")                             # the window ends at 15:45:00
+    out = w.run(patch=_waits(w, where, wait))
+    if sent:                                                           # 15:44:57: still inside it, it goes
+        assert out["status"] == "done" and out["orders_sent"] == 1 and len(w.venue.submits()) == 1, out
+        assert [o["state"] for o in w.orders()] == ["accepted"]
+        return
+    _held_at_transmission(w, out, osx.WINDOW_CLOSED_AT_TRANSMISSION)  # 15:45:05: held, the run goes on
+
+
+@pytest.mark.parametrize("where", ["ledger lock", "pacer"])
+@pytest.mark.parametrize("wait, sent", [(5.0, True), (20.0, False)])
+def test_an_approved_ticket_that_expires_while_its_order_waits_is_not_transmitted(tmp_path, where, wait, sent):
+    from test_order_step import _proposed, approve, ticket_world
+    w = ticket_world(tmp_path / "w")
+    _, number = _proposed(w, {"a": {"SPY": 10.0}})
+    w.clock.t += osx.TICKET_LIFE_SECONDS - 10.0                        # approved 10 s before the ticket expires
+    out = approve(w, number, patch=_waits(w, where, wait))
+    if sent:                                                           # 5 s later: still live, it goes
+        assert out["status"] == "done" and out["orders_sent"] == 1 and len(w.venue.submits()) == 1, out
+        assert [o["state"] for o in w.orders()] == ["accepted"]
+        return
+    _held_at_transmission(w, out, osx.TICKET_EXPIRED_AT_TRANSMISSION)  # 20 s later: expired, held
+
+
+def test_the_words_at_transmission_say_where_the_order_waited():
+    for words in (osx.WINDOW_CLOSED_AT_TRANSMISSION, osx.TICKET_EXPIRED_AT_TRANSMISSION):
+        assert "ledger's write lock" in words and "venue's pacer" in words, words
+    assert osx.WINDOW_CLOSED_AT_TRANSMISSION.startswith("the session window closed")
+    assert osx.TICKET_EXPIRED_AT_TRANSMISSION.startswith("the ticket expired")
+
+
+@pytest.mark.parametrize("end", [None, float("nan"), float("inf"), "2000", True])
+def test_a_window_end_that_is_not_a_finite_number_at_transmission_holds_the_order(end):
+    run = bare_run(lambda: 1_000.0)
+    run.quote_times["SPY"] = 1_000.0
+    run.window_end = end
+    assert run._at_transmission("SPY", False, {}) == osx.WINDOW_UNKNOWN_AT_TRANSMISSION
+
+
+def test_the_window_and_the_ticket_are_judged_on_the_one_reading_after_the_halt_and_before_the_quote(monkeypatch):
+    readings = []
+
+    def clock():
+        readings.append(1_000.0)
+        return 1_000.0
+    run = bare_run(clock)
+    run.quote_times["SPY"] = 1_000.0 - osx.PRIMARY_QUOTE_MAX_AGE_SECONDS - 1    # stale too: the window is named first
+    run.window_end = 999.0
+    assert run._at_transmission("SPY", False, {}) == osx.WINDOW_CLOSED_AT_TRANSMISSION and len(readings) == 1
+    run.window_end, run.mode = 2_000.0, "approve"
+    run.ticket = {"created": 0.0, "expires": 999.0}
+    readings.clear()
+    assert run._at_transmission("SPY", False, {}) == osx.TICKET_EXPIRED_AT_TRANSMISSION and len(readings) == 1
+    run.ticket = {"created": 900.0, "expires": 1_500.0}
+    run._ticket_expired_seen = False
+    readings.clear()
+    assert run._at_transmission("SPY", False, {}) == osx.QUOTE_STALE_AT_TRANSMISSION and len(readings) == 1
+    run.mode = None
+    run.ticket = {"created": 0.0, "expires": 999.0}                    # not an approve run: its ticket is not asked
+    run.quote_times["SPY"] = 1_000.0
+    assert run._at_transmission("SPY", False, {}) is None
+    run.halt_file = __file__                                           # the halt file first, before the window
+    run.window_end = None
+    assert "operator halt file" in run._at_transmission("SPY", False, {})
 
 
 # ---- 5. the library refuses a live run that is not shared
@@ -755,6 +852,7 @@ def test_a_latch_that_appears_after_the_last_look_does_not_hold_a_reducing_sale(
 def test_the_last_look_and_the_transmission_check_ask_the_same_halt_and_latch_function(monkeypatch):
     run = bare_run(lambda: 1_000.0)
     run.quote_times["SPY"] = 1_000.0
+    run.window_end = 2_000.0                                           # CF-I: inside the session window
     asked = []
     monkeypatch.setattr(osx._Run, "_halt_or_latch", lambda self, reduces, at: asked.append(reduces) or "held")
     assert run._at_transmission("SPY", False, {}, True) == "held"

@@ -2916,3 +2916,8 @@ def test_without_its_bundle_the_module_builds_no_context(monkeypatch, tmp_path):
     monkeypatch.setattr(sq, "ca_bundle", lambda: str(tmp_path / "gone.pem"))
     with pytest.raises((OSError, ssl.SSLError)):
         sq._tls_context()
+
+
+def test_the_ahead_bound_is_the_order_paths_own():
+    from valedia_trader.execution_and_risk import order_step
+    assert sq.FUTURE_SLACK_SECONDS == order_step.QUOTE_MAX_AHEAD_SECONDS == 5.0
