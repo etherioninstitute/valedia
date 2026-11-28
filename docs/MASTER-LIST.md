@@ -540,6 +540,13 @@ passing idea can trade at once.
     over in whole-book mode; approve keeps step-6 quotes (no 0.5% widening); no tickets-table column. To
     T22d-1b-core: approve's exact bound, the strategies/ traceback as a clean refusal. To T22d-1b-tests: the
     hand-worked expiry tests, a FIFO test.
+  - 2026-11-28 CARBON ROUND 71, THE T22d-1b TICKETS (specs only, built after order #1): T22d-1b-core in 5
+    parts, one branch and verifier each, strictly in the order 1 (the ledger and floor wirings, approve's exact
+    float bound), 2 (the broker adapter's dead statuses, Decimal zero, sale reservations, opener hooks, the lock's
+    volume note), 4 (the doctor, LoopPaths.ensure() as a clean refusal, WEBULL.md), 3 (ledger notices on the
+    alerts and owner pages, descriptor checks, `orders attention --close`), 5 (the outbox read-only, `_mark`
+    refusing booleans, the V108/V110 rest). V114 n6 ruled N = 0: no verdict reuse. T22d-1b-tests waits until
+    (b), (c) and (f) have merged.
 
 ## 4. Finding what makes money (tests and ideas)
 
