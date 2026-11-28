@@ -3774,3 +3774,18 @@ def test_rl1d_repair_the_team_file_warning_survives_an_exception_that_cannot_des
     monkeypatch.setattr(team, "backend", lambda role: (_ for _ in ()).throw(make()))
     assert cli._team_backend("proposer", "hermes:fallback") == "hermes:fallback"
     assert capsys.readouterr().err.splitlines() == [line]
+
+
+# ---- RL-1d repair: the tax-notes warning
+
+@pytest.mark.parametrize("make,detail", [(lambda: ValueError("placeholder  bad\n   rule\t one"), "ValueError: placeholder bad rule one"),
+                                         (lambda: ValueError(""), "ValueError: "),
+                                         (lambda: _RaisingStrError("x"), "<unprintable exception>")],
+                         ids=["printable-collapsed", "printable-empty", "unprintable"])
+def test_rl1d_repair_the_tax_notes_warning_collapses_whitespace_and_survives_an_exception_that_cannot_describe_itself(tmp_path, monkeypatch, capsys, make, detail):
+    from valedia_trader.research_loop import LoopPaths
+    paths = LoopPaths(tmp_path).ensure()
+    (paths.config / "tax_rules.json").write_text("{}")
+    monkeypatch.setattr(cli.TaxRules, "load", classmethod(lambda cls, path: (_ for _ in ()).throw(make())))
+    assert cli._tax_rules(paths) is None
+    assert capsys.readouterr().err == f"tax notes are off: {paths.config / 'tax_rules.json'} could not be loaded ({detail})\n"

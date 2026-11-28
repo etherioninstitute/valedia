@@ -303,7 +303,7 @@ def _tax_rules(paths: LoopPaths) -> TaxRules | None:
     try:
         return TaxRules.load(path)
     except Exception as exc:
-        print(f"tax notes are off: {path} could not be loaded ({type(exc).__name__}: {' '.join(str(exc).split())})", file=sys.stderr)
+        print(f"tax notes are off: {path} could not be loaded ({_exc_text(exc, located=False, collapsed=True)})", file=sys.stderr)
         return None
 
 
@@ -318,12 +318,13 @@ def paper_trader(paths: LoopPaths, venue=None) -> PaperTrader:
                        panel_horizon_days=int(cfg.get("horizon_days", 5)), tax_rules=_tax_rules(paths))
 
 
-def _exc_text(exc: BaseException, *, typed: bool = True, located: bool = True) -> str:
+def _exc_text(exc: BaseException, *, typed: bool = True, located: bool = True, collapsed: bool = False) -> str:
     """The text of one exception for `tested` / `stranded`: the type name and the text (the text alone when `typed` is
     false) and, when `located` and a traceback exists, the innermost frame. An exception can fail to print itself, or
     to name its type or traceback: the text then is "<unprintable exception>" (a lost location leaves the rest)."""
     try:
-        text = f"{type(exc).__name__}: {exc}" if typed else f"{exc}"
+        body = " ".join(f"{exc}".split()) if collapsed else f"{exc}"      # `collapsed`: runs of whitespace become one space
+        text = f"{type(exc).__name__}: {body}" if typed else body
     except Exception:
         return "<unprintable exception>"
     if located:
