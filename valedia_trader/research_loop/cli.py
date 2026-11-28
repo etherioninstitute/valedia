@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -335,9 +336,41 @@ def _exc_text(exc: BaseException, *, typed: bool = True, located: bool = True) -
     return text
 
 
+class _Discard:
+    """What stands in for a stdout that failed and has no file descriptor to redirect: it takes everything and keeps nothing."""
+    def write(self, text):
+        return len(text)
+
+    def flush(self):
+        return None
+
+
+def _discard_stdout() -> None:
+    """After a stdout failure: leave nothing in the stream's buffer for the shutdown flush to fail on (that flush would
+    end the process with status 120). The descriptor is pointed at the null device (Python's documented way), so the
+    buffered text is dropped there; a stdout with no descriptor is replaced by one that discards. Never raises."""
+    out = sys.stdout
+    if out is None:
+        return                                                     # `>&-`: there is no stream to flush
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, out.fileno())
+        finally:
+            os.close(null)
+        return
+    except Exception:
+        pass                                                       # no descriptor (or it is closed): the stream itself is replaced
+    try:
+        sys.stdout = _Discard()
+    except Exception:
+        pass
+
+
 class _Stdout:
     """Writes to stdout and never raises: a missing, closed or broken stdout is remembered in `lost` (only when
-    something was meant to be written), so the operator lines and the exit code are decided as if it had worked."""
+    something was meant to be written), so the operator lines and the exit code are decided as if it had worked.
+    After a failure the stream is discarded (`_discard_stdout`), so the shutdown flush cannot fail either."""
     def __init__(self):
         self.attempted = self.lost = False
 
@@ -349,6 +382,7 @@ class _Stdout:
             print(text, file=sys.stdout)
         except Exception:                                          # OSError, BrokenPipeError, ValueError, AttributeError ...
             self.lost = True
+            _discard_stdout()
 
     def flush(self) -> None:
         try:
@@ -357,6 +391,7 @@ class _Stdout:
             sys.stdout.flush()                                     # a file or pipe is block-buffered: the output is out before any line below
         except Exception:
             self.lost = self.lost or self.attempted                # nothing was written: nothing is lost
+            _discard_stdout()
 
 
 def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | None = None) -> dict:
@@ -377,7 +412,7 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | N
         try:
             out["prices"] = price_data.refresh(args.data)
         except Exception as exc:  # a failed download must not stop the week; the stored prices are used
-            out["prices"] = {"error": f"{type(exc).__name__}: {exc}", "note": "continuing with the stored prices"}
+            out["prices"] = {"error": _exc_text(exc, located=False), "note": "continuing with the stored prices"}
     prices, dollar, cost = _market(args)
     g = Gauntlet(prices, dollar, cost, ledger, paths, Criteria())
     if not args.no_research:
@@ -433,7 +468,8 @@ def run_cycle(args, paths: LoopPaths, ledger: HypothesisLedger, signal: dict | N
                 stranded.append({"id": h["id"], "why": f"{text}; attempts are recorded, the operator decides"})
             elif reached_develop:                           # develop or seal ran: it may have counted an attempt or claimed the sealed use
                 try:                                        # re-read inside its own try; a failed re-read strands it as well
-                    recorded = bool(ledger.get(h["id"])["variations_tried"]) or bool(ledger.sealed_used(h["id"]))
+                    row = ledger.get(h["id"])
+                    recorded = row["status"] == "untested" and (bool(row["variations_tried"]) or bool(ledger.sealed_used(h["id"])))   # a settled idea is not stranded
                     why = f"{text}; attempts are recorded, the operator decides"
                 except Exception:
                     recorded = True
@@ -655,11 +691,11 @@ def main(argv=None) -> int:
             trader = PaperTrader(paths.journal, paths.risk_limits)
             print("latch cleared" if trader.reset_latch(args.who, pd.Timestamp.today()) else "the latch was not set")
     except ShortAfterStep as exc:                       # T38-1b addendum 2 C: the day is journalled; said as it is
-        print(exc, file=sys.stderr)
+        print(_exc_text(exc, typed=False, located=False), file=sys.stderr)
         return EXIT_INTERNAL_ERROR if exit_code == EXIT_INTERNAL_ERROR else 2
     except (GauntletError, LedgerError, SpecError, risk_gate.RiskConfigError, LatchResetError, PaperBookNoPrice,
             PaperBookRefused) as exc:
-        print(f"refused: {exc}", file=sys.stderr)
+        print("refused: " + _exc_text(exc, typed=False, located=False), file=sys.stderr)
         return EXIT_INTERNAL_ERROR if exit_code == EXIT_INTERNAL_ERROR else 2
     finally:
         ledger.close()
