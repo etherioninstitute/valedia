@@ -7,7 +7,7 @@ T51 build B: whatever build B changes, a run with fractional off must still writ
 
 History of the pin: it was 33ace6f (T51's own base) until T51c S4c-2 changed go_live.py and stake_ladder.py on purpose;
 it was then re-pinned on purpose to 75a51f5 (T51c re-pin ticket). Today every module either side imports is
-byte-identical between the two sides except the four in MAY_DIFFER, each with its reason below (the big run's three
+byte-identical between the two sides except the five in MAY_DIFFER, each with its reason below (the big run's three
 changes to the order path, BR-A, BR-W and BR-E, are among them).
 
 How it is shown: seeded worlds of every kind of day (ordinary days, partial fills, refusals by the venue, an order
@@ -98,11 +98,14 @@ BASE = "75a51f5"
 #     world whose run this changed would show as a difference in its summary, journal or files, which these worlds,
 #     run through the live lock too, do not show: they differ only by M4's `held_lock` (tests/execution_and_risk/
 #     test_go_live*.py hold the reader itself);
+#   - data_and_fees/second_quote.py (Carbon round 61 Q3): a trade may be at most 5 s ahead of the reference time
+#     (was 300 s). The worlds pass their own stand-in `second_opinion`, so no run executes this module's checks;
 # Not listed, each judged against 75a51f5: core/alerts.py (no run imports it; if one does and it changed, the test
 # fails in words), stake_ladder.py (byte-identical to the base), research_loop/cli.py (the command line is not what
 # these worlds drive; they call run_order_step).
 MAY_DIFFER = ("valedia_trader/execution_and_risk/order_step.py", "valedia_trader/execution_and_risk/orders.py",
-              "valedia_trader/venues/webull.py", "valedia_trader/execution_and_risk/go_live.py")
+              "valedia_trader/venues/webull.py", "valedia_trader/execution_and_risk/go_live.py",
+              "valedia_trader/data_and_fees/second_quote.py")
 TESTS = Path(__file__).resolve().parent
 KINDS = ("ordinary", "partial", "refusal", "cap", "breach", "stopped", "approved", "expired", "second_run",
          "baseline", "live")
