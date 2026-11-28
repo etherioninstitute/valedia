@@ -565,7 +565,7 @@ def test_the_words_at_transmission_say_where_the_order_waited():
     assert osx.TICKET_EXPIRED_AT_TRANSMISSION.startswith("the ticket expired")
 
 
-@pytest.mark.parametrize("end", [None, float("nan"), float("inf"), "2000"])
+@pytest.mark.parametrize("end", [None, float("nan"), float("inf"), "2000", True])
 def test_a_window_end_that_is_not_a_finite_number_at_transmission_holds_the_order(end):
     run = bare_run(lambda: 1_000.0)
     run.quote_times["SPY"] = 1_000.0

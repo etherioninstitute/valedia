@@ -4369,6 +4369,7 @@ def test_no_order_is_sent_on_a_reading_past_the_tickets_expiry(tw, start, step):
     out = approve(tw, number, patch=patch)
     if tw.venue.submits():
         assert box["checks"] and max(box["checks"]) <= ticket["expires"], box
+        assert box["guards"] and max(r for g in box["guards"] for r in g) <= ticket["expires"], box   # CF-I: and at send
     elif [o["state"] for o in tw.orders()] == ["refused"]:            # CF-G: held at transmission; the venue never
         assert box["checks"] and max(box["checks"]) <= ticket["expires"], box   # called
         assert box["guards"] and all(len(g) == 1 for g in box["guards"]), box   # one reading per check
