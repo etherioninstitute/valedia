@@ -547,6 +547,12 @@ passing idea can trade at once.
     alerts and owner pages, descriptor checks, `orders attention --close`), 5 (the outbox read-only, `_mark`
     refusing booleans, the V108/V110 rest). V114 n6 ruled N = 0: no verdict reuse. T22d-1b-tests waits until
     (b), (c) and (f) have merged.
+  - 2026-11-28 CARBON ROUND 72, AN OUTSIDE DAY-TRADING SKILL PACK (day-trader-skill, MIT): the owner's five
+    questions answered from the code (owner's sheet, checked line by line). Recommendation, agreed: a paper-first
+    research layer; its replay method and scanner setups enter as ideas through the gate (needs an intraday bar
+    store and an intraday backtest with costs first, every variant logged); its risk, budget and broker pieces are
+    not taken; nothing new joins the order path's import closure. Facts recorded: today's order step allows no
+    same-day round trip (sales capped at settled units); daily prices are not second-sourced.
 
 ## 4. Finding what makes money (tests and ideas)
 
