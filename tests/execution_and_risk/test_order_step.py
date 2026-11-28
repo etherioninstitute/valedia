@@ -4353,16 +4353,29 @@ def test_no_order_is_sent_on_a_reading_past_the_tickets_expiry(tw, start, step):
             box["from"] = len(tw.clock.readings)
             return rec
 
-        def submit_once(*a, **k):
+        def submit_once(watch, *a, **k):
             box["checks"] = tw.clock.readings[box["from"]:]               # every reading between intend and here
-            return real_submit(*a, **k)
+            guard = watch._guard
+
+            def recorded():                                              # CF-I: the reading each check at
+                begin = len(tw.clock.readings)                           # transmission used, kept apart from the
+                try:                                                     # ledger's own and the refusal's readings
+                    return guard()
+                finally:
+                    box.setdefault("guards", []).append(tw.clock.readings[begin:])
+            watch._guard = recorded
+            return real_submit(watch, *a, **k)
         led.intend, led.submit_once = intend, submit_once
     out = approve(tw, number, patch=patch)
     if tw.venue.submits():
         assert box["checks"] and max(box["checks"]) <= ticket["expires"], box
-    elif [o["state"] for o in tw.orders()] == ["refused"]:            # CF-G: held at transmission, the quote stale by
-        assert box["checks"] and max(box["checks"]) <= ticket["expires"], box   # then; the venue never called
-        assert [e["reason"] for e in out["left_over"]] == [osx.QUOTE_STALE_AT_TRANSMISSION], out
+    elif [o["state"] for o in tw.orders()] == ["refused"]:            # CF-G: held at transmission; the venue never
+        assert box["checks"] and max(box["checks"]) <= ticket["expires"], box   # called
+        assert box["guards"] and all(len(g) == 1 for g in box["guards"]), box   # one reading per check
+        (held_at,) = box["guards"][-1]                                   # the check that held it (the last asked)
+        # CF-I: on that reading, past the ticket's expiry the ticket is named first, else the quote went stale
+        why = osx.TICKET_EXPIRED_AT_TRANSMISSION if held_at > ticket["expires"] else osx.QUOTE_STALE_AT_TRANSMISSION
+        assert [e["reason"] for e in out["left_over"]] == [why], (out, held_at, ticket["expires"])
     else:
         assert [o["state"] for o in tw.orders()] == ["intended"]
 
