@@ -553,6 +553,13 @@ passing idea can trade at once.
     store and an intraday backtest with costs first, every variant logged); its risk, budget and broker pieces are
     not taken; nothing new joins the order path's import closure. Facts recorded: today's order step allows no
     same-day round trip (sales capped at settled units); daily prices are not second-sourced.
+  - 2026-11-28 CARBON ROUND 73, THE INTRADAY RESEARCH-LAYER PLAN (topic intraday-layer, 1 of 2): plan reviewed,
+    no code yet. Scanner setups become gated ideas; the replay method is rebuilt as the no-edge null, never as
+    evidence; an optional research-only model is trained on a synthetic gym only. Four gate flaws fixed: no 60-day
+    recent-bar test (it would spend a later dataset's sealed period); the test is on session-clustered net R, not
+    per-trigger hits; the full breaker applies; the replay pool is causal. Rulings: a separate intraday ledger file,
+    edge tests at 0.05 / (N_daily + N_intraday), intraday/ gitignored, no pinned file touched. Phase 0 waits for
+    order #1, the (b), (c), (f) merges, T22d-1b-tests and T22d-1b-core Parts 1-5.
 
 ## 4. Finding what makes money (tests and ideas)
 
