@@ -233,7 +233,7 @@ def _account_limits(paths: LoopPaths) -> dict | None:
     try:
         return risk_gate.load_limits(paths.risk_limits)
     except risk_gate.RiskConfigError as exc:
-        print(f"warning: {exc}", file=sys.stderr)
+        print("warning: " + _exc_text(exc, typed=False, located=False), file=sys.stderr)
         return None
 
 
@@ -243,7 +243,7 @@ def _team_backend(role: str, fallback: str) -> str:
         from valedia_trader.agents import team
         return team.backend(role)
     except Exception as exc:                                  # the loop must still run paper trading with a broken team file
-        print(f"warning: team file unusable ({type(exc).__name__}: {exc}); using {fallback}", file=sys.stderr)
+        print(f"warning: team file unusable ({_exc_text(exc, located=False)}); using {fallback}", file=sys.stderr)
         return fallback
 
 

@@ -3745,3 +3745,32 @@ def test_rl1d_repair_main_prints_a_refusal_or_short_line_even_when_the_exception
     monkeypatch.setattr(cli, "run_cycle", run)
     status = cli.main(["--root", str(tmp_path), "cycle"])
     assert status == 2 and capsys.readouterr().err.splitlines()[-1] == line
+
+
+# ---- RL-1d repair: the two warning lines that build text from an exception inside their own handler
+
+class _UnprintableConfigError(cli.risk_gate.RiskConfigError):
+    def __str__(self):
+        raise RuntimeError("placeholder: str fails")
+
+
+@pytest.mark.parametrize("make,line", [(lambda: cli.risk_gate.RiskConfigError("placeholder limits"), "warning: placeholder limits"),
+                                       (lambda: _UnprintableConfigError("x"), "warning: <unprintable exception>")],
+                         ids=["printable", "unprintable"])
+def test_rl1d_repair_the_account_limits_warning_survives_an_exception_that_cannot_describe_itself(tmp_path, monkeypatch, capsys, make, line):
+    from valedia_trader.research_loop import LoopPaths
+    monkeypatch.setattr(cli.risk_gate, "load_limits", lambda path: (_ for _ in ()).throw(make()))
+    assert cli._account_limits(LoopPaths(tmp_path).ensure()) is None
+    assert capsys.readouterr().err.splitlines() == [line]
+
+
+@pytest.mark.parametrize("make,line", [(lambda: ValueError("placeholder boom"),
+                                        "warning: team file unusable (ValueError: placeholder boom); using hermes:fallback"),
+                                       (lambda: _RaisingStrError("x"),
+                                        "warning: team file unusable (<unprintable exception>); using hermes:fallback")],
+                         ids=["printable", "unprintable"])
+def test_rl1d_repair_the_team_file_warning_survives_an_exception_that_cannot_describe_itself_and_falls_back(monkeypatch, capsys, make, line):
+    from valedia_trader.agents import team
+    monkeypatch.setattr(team, "backend", lambda role: (_ for _ in ()).throw(make()))
+    assert cli._team_backend("proposer", "hermes:fallback") == "hermes:fallback"
+    assert capsys.readouterr().err.splitlines() == [line]
