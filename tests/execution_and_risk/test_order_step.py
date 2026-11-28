@@ -4335,7 +4335,7 @@ class ReadingClock(Clock):
         return now
 
 
-@pytest.mark.parametrize("start", [-160, -100, -60, -30, -10, 0])
+@pytest.mark.parametrize("start", [-300, -160, -100, -60, -30, -10, 0])
 @pytest.mark.parametrize("step", [20.0, 50.0, 450.0])
 def test_no_order_is_sent_on_a_reading_past_the_tickets_expiry(tw, start, step):
     tw.clock = ReadingClock(tw.clock.t)
