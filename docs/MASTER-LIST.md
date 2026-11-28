@@ -560,6 +560,14 @@ passing idea can trade at once.
     per-trigger hits; the full breaker applies; the replay pool is causal. Rulings: a separate intraday ledger file,
     edge tests at 0.05 / (N_daily + N_intraday), intraday/ gitignored, no pinned file touched. Phase 0 waits for
     order #1, the (b), (c), (f) merges, T22d-1b-tests and T22d-1b-core Parts 1-5.
+  - 2026-11-28 CARBON ROUNDS 74-75, AN OUTSIDE MNQ FUTURES PLAN (topic futures-plan, closed): folded into the
+    intraday layer, no code yet. Valedia already holds five of its six rules; new: 1-minute futures bars (NQ before
+    2019-05-06, MNQ after, at MNQ's point value and fees), a 2021-01-01 seal with 2021+ index data sealed too, both
+    nulls gating (random entries at max(2000, 400 x N) clones), and a second-model rebuild from a code-free spec
+    before the seal, on synthetic bars only. Data from a free download credit after a cost check; forward tests on
+    the broker's free futures paper account through a new venue file off the order path. Live futures need broker-
+    resident stops. Parked: the prop-firm simulator, all prop-firm and other broker pieces, chat-webhook alerts.
+    Built after order #1 and the T22d-1b queue, ahead of the optional research model.
 
 ## 4. Finding what makes money (tests and ideas)
 
