@@ -690,6 +690,21 @@ passing idea can trade at once.
     post-12-03 candle pull / Kalshi reads reopen 12-04): coverage() then score() once with a locked
     (store,nowcast_month,nowcast_year,commit) hash manifest and +1 in K_raw (pass False -> Candidate B closes);
     quote_mid candles strictly in (10:00 ET, 14:00 ET] by end_ts; read KXCPI contract_terms_url once to cite MoM SA.
+  - 2026-11-29 F2 FIRST REAL PRE-2021 RUN DONE (owner's go; `feat/intraday-f2` @ `5ae454a`, clean tree, 2010-06-06..
+    2020-12-31, after the Carbon r86/r87 roll-gap and zero-RTH rulings and a blind PASS WITH NOTES): **all three
+    setups FAIL their gates; none advances, so Seat B stays off.** orb30-v1 (attempt 2; 2467 trades): no edge, worse
+    than both nulls, 2/11 years positive, worst drawdown -92.5%. gapfade-v1 (1257 trades): beats both nulls (max p
+    0.0005 < alpha 0.00106) but per-session Sharpe -0.01, fails double costs, one-bar-late and walk-forward (4/11).
+    rsi2-sma200-v1 (156 trades): no better than the Time Machine null (p 0.50). N_intraday 4, N_global 48. Only
+    2014-12-31 dropped as a zero-RTH session. No 2021+ bar read. Open repairs (none could fire on this run): the cap
+    refusal truncates its date list; two fixture gaps; stray files after a re-read refusal; repo-map dirt.
+  - 2026-11-29 PAID TINKER C1 RUN DONE (owner's go; `feat/tinker-gym` @ `6e153a1` after six blind rounds on the $25
+    cap ledger): Inkling-2-Mini LoRA, 1 epoch, 235 steps, $4.42 metered against a $10 run cap (about $20 of the $25
+    owner cap left; Tinker billing had not posted the paid rows yet, re-check before any further paid run). Verdict
+    **TRAINING-GATES PASS, C1 PENDING PARITY**: held-out Call-1 BA 0.878 (base 0.713), held-out-class BA 0.847
+    (base 0.657), clean-twin false flags 0, anti-gaming pass. Weak spot: held-out `pit_audit` BA 0.775 with NLL 2.53
+    (confident misses). Adapter downloaded outside the repo. Parked for the owner: mini logit parity, the RAM record
+    and the GGUF converter run.
 
 ## 4. Finding what makes money (tests and ideas)
 
