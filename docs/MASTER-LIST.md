@@ -1796,7 +1796,8 @@ run beside MiroFish and Elephant-1):
 | Ohio VPS near Kalshi's servers | $5-10/mo | 1-3 ms to Kalshi instead of 55-75 ms; always-on WebSockets off the Mac | no; only after a speed-sensitive Kalshi test passes; location to verify behind the CDN (demo or an authenticated read, never live orders); a key on a remote host is his call |
 | Massive (Polygon) Stocks Starter | $29 for one month | full split history + 5 yrs of minute files | no; only if the Databento credit runs out or split edge cases exceed 2% |
 | Databento OPRA options slices | usage-priced (costed first) | 1-minute options quotes from 2013 for Candidate A | no; only if Candidate A is revived |
-| Not worth buying (Carbon round 9) | | TradingView, Finviz, EODHD, metered AI credits | no |
+| Not worth buying (Carbon round 9) | | Finviz, EODHD, metered AI credits | no |
+| TradingView (owner bought a plan, 2026-11-28) | paid | charts for the owner; the existing local MCP (`tradingview` server, 5 tools, CDP port 9333) | not in the research or order path: Databento, Coinbase and the Kalshi collector already supply licence-clean data. Never point it at NQ/MNQ/QQQ/SPX 2021+ (sealed for intraday). No unofficial websocket client (e.g. Tradingview-API): terms risk to the paid account, unlicensed data |
 
 ## 14. Closed log (newest first)
 
