@@ -181,3 +181,39 @@ def test_cutoff_probe_stub_states_the_plan_counts_and_holds_no_question():
     assert "four-way" in text and "<one sentence, no answer in it>" in text
     assert "N_global" in text and "2026-11-20" in text
     assert not re.search(r"\bWill\b[^\n]*\?", text)                                 # no real-looking question
+
+
+# --------------------------------------------------------------------------------- held-out names stay out of train
+
+def _held_out_forms():
+    """family -> every form of every held-out label that must not appear in a train file: the name, the spaced name
+    and the meaning string (also as it is JSON-escaped in a JSONL file)."""
+    forms = {}
+    for fam in dec.FAMILIES:
+        f = dec.family(fam)
+        held = sorted(set(f.all_classes) - set(f.train_classes))
+        assert held
+        out = set()
+        for c in held:
+            for form in (c, c.replace("_", " "), f.class_descriptions[c]):
+                out |= {form, json.dumps(form)[1:-1]}
+        forms[fam] = out
+    return forms
+
+
+def test_no_held_out_name_or_meaning_is_in_any_train_file(tmp_path):
+    forms = _held_out_forms()
+    all_forms = set().union(*forms.values())
+    uni.write_all(tmp_path, 0)
+    train_files = sorted(tmp_path.glob("*-train-*.jsonl"))
+    assert len(train_files) == 6                                     # 2 families x tasks, call1, call2
+    for path in train_files:
+        text = path.read_text().lower()
+        for form in all_forms:                                       # either family's held-out names, in either file
+            assert form.lower() not in text, (path.name, form)
+    # two-way: the same scan finds them where they belong, so it can fail
+    for fam in dec.FAMILIES:
+        ev = (tmp_path / f"{fam}-eval-call2.jsonl").read_text().lower()
+        assert any(form.lower() in ev for form in forms[fam]), fam
+    assert any(form.lower() in (tmp_path / "pit_audit-eval-tasks.jsonl").read_text().lower()
+               for form in forms["pit_audit"])                       # the eval guide lists every mechanism

@@ -51,7 +51,8 @@ def test_mechanisms_and_holdout_are_fixed_by_name():
     assert REQUIRED <= set(pit.MECHANISMS) and len(pit.MECHANISMS) == len(set(pit.MECHANISMS))
     assert pit.HOLDOUT_MECHANISMS == ("centered_window", "revised_data_vintage", "roll_on_future_volume",
                                       "target_misalignment")
-    assert len(pit.MECHANISMS) == 17 and len(pit.HOLDOUT_MECHANISMS) == round(len(pit.MECHANISMS) / 4)   # 4 of 17
+    n_table = len(pit._MECH)                                                   # derived from the mechanism table
+    assert len(pit.MECHANISMS) == n_table and len(pit.HOLDOUT_MECHANISMS) == round(n_table / 4)   # 4 of 17: not 25%
     assert "skip_on_fill_print" in pit.TRAIN_MECHANISMS                        # the new F2 finding is trained on
     assert set(pit.HOLDOUT_MECHANISMS) <= set(pit.MECHANISMS)
     assert set(pit.TRAIN_MECHANISMS) == set(pit.MECHANISMS) - set(pit.HOLDOUT_MECHANISMS)
@@ -133,7 +134,7 @@ def test_each_leaky_task_has_a_clean_twin_differing_only_in_the_leaky_step(eval_
 
 def test_prompts_never_hold_the_answer(train_tasks, eval_tasks):
     for t in itertools.chain(train_tasks, eval_tasks):
-        assert t["prompt"].endswith("\n\n" + pit.PIT_GUIDE)                      # the same guide for every task
+        assert t["prompt"].endswith("\n\n" + pit.PIT_GUIDES[t["split"]])        # the same guide for every task of a split
         text = pit.task_text(t).lower()
         assert not any(m in text for m in pit.MECHANISMS), text
         for word in ("leak", "clean", "verdict", "look-ahead", "lookahead", "mechanism", "future", "peek"):
@@ -270,3 +271,15 @@ def test_twins_stay_together_and_take_pairs_never_cuts_one(train_tasks, eval_tas
         assert set(counts.values()) == {2}
     assert len(train_tasks[:2000]) == 2000 and any(                              # the plain slice is what cuts pairs
         sum(1 for u in train_tasks[:2000] if u["pair"] == t["pair"]) == 1 for t in train_tasks[:2000])
+
+
+def test_the_train_guide_lists_train_mechanisms_only_and_the_eval_guide_all():
+    tg, eg = pit.PIT_GUIDES["train"], pit.PIT_GUIDES["eval"]
+    for m in pit.HOLDOUT_MECHANISMS:
+        for form in (m, m.replace("_", " "), pit._MEANING[m]):
+            assert form not in tg
+        for form in (m, pit._MEANING[m]):
+            assert form in eg                                                  # the check can see them where they are
+    for m in pit.TRAIN_MECHANISMS:
+        assert f"    {m}: {pit._MEANING[m]}\n" in tg and f"    {m}: {pit._MEANING[m]}\n" in eg
+    assert pit.generate("train", 0, 4)[0]["prompt"].endswith(tg) and pit.generate("eval", 0, 4)[0]["prompt"].endswith(eg)

@@ -3,7 +3,9 @@
 Each task is a short proposed trading rule on a made-up market, written as a spec or as prose, one labelled step per
 field. Half the tasks are clean. The other half are leaky: exactly one step uses information that would not have been
 available when the decision or the fill happens. Every leaky task has a clean twin that differs only in that one
-step's detail (same fields, same order, same numbers, same wording elsewhere).
+step's detail: same fields, same order, same parameter draw, same wording in every other step. The two wordings of
+that one step may use different parameters (a leaky one can name "the whole 2005-2012 sample", which the clean one
+has no use for), so the leaky step is the only text that differs.
 
 The model answers with exactly one JSON object:
 
@@ -14,13 +16,15 @@ Reward (`grade_answer`), no partial credit for form:
     -1  a missed leak (said clean on a leaky task) or a false flag (said leaky on a clean task)
      0  a leaky task flagged as leaky with the wrong mechanism or field; an invalid answer; a timeout
 
-Splits. HOLDOUT_MECHANISMS (a quarter of MECHANISMS, 4 of 17, fixed by name below) never appear as a leak in the train split. The eval
+Splits. HOLDOUT_MECHANISMS (4 of the 17 mechanisms, 23.5%, the nearest whole number to a quarter; fixed by name below)
+never appear as a leak in the train split. The eval
 split draws half its leaks from them and half from the rest. A task's clean twin decides its split by a hash, so no
 task, not even with the ticker and rule name blanked out, is in both splits. Train and eval also use disjoint tickers.
 Within one generated list no prompt repeats, so one pass over it (an epoch) never repeats a task.
 
 The prompt never holds the answer: the per-task text names no mechanism, never says clean or leaky, and the guide
-appended to every prompt is the same text for every task.
+appended to every prompt is the same text for every task of a split. The TRAIN guide lists the train mechanisms only,
+so no held-out name or meaning is in any train prompt; the EVAL guide lists all 17.
 
     python pit_audit.py --split train --seed 0 --count 5000 --out train.jsonl
 
@@ -41,7 +45,8 @@ HERE = Path(__file__).resolve().parent
 FIELDS = ("calibration", "data", "entry", "features", "filters", "model", "prices", "signal", "target", "universe",
           "validation")
 
-# mechanism -> fields it can sit in, and (leaky, clean) detail pairs that share their placeholders
+# mechanism -> fields it can sit in, and (leaky, clean) detail pairs. Both wordings are formatted with the same draw
+# of parameters, but each may use only some of them; every placeholder is one `_params` makes.
 _MECH: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {
     "signal_bar_close_entry": (("entry",), (
         ("The order fills at the close of the same {bar} bar whose close produces the signal.",
@@ -227,18 +232,22 @@ _MEANING = {
     "unpurged_label_overlap": "a split where training labels overlap the test period",
 }
 
-PIT_GUIDE = (
-    "Check the rule above for look-ahead: a step that uses information that would not have been available at the "
-    "moment its decision or fill happens. A rule has at most one such step.\n"
-    "Reply with exactly ONE JSON object and nothing else: no text before or after it. (A single ```json fence on its "
-    "own lines around it is tolerated.) Standard JSON only. Exactly these three keys:\n"
-    '  "verdict": "clean" when no step uses future information, "leaky" when one step does;\n'
-    '  "mechanism": null when clean; when leaky, exactly one of these names:\n'
-    + "".join(f"    {m}: {_MEANING[m]}\n" for m in MECHANISMS)
-    + '  "where": null when clean; when leaky, the label of the step that leaks, one of: '
-    + ", ".join(FIELDS) + ".\n"
-    'Example of the form only: {"verdict": "...", "mechanism": ..., "where": ...}\n'
-)
+def _guide(mechanisms: tuple[str, ...]) -> str:
+    return (
+        "Check the rule above for look-ahead: a step that uses information that would not have been available at the "
+        "moment its decision or fill happens. A rule has at most one such step.\n"
+        "Reply with exactly ONE JSON object and nothing else: no text before or after it. (A single ```json fence on "
+        "its own lines around it is tolerated.) Standard JSON only. Exactly these three keys:\n"
+        '  "verdict": "clean" when no step uses future information, "leaky" when one step does;\n'
+        '  "mechanism": null when clean; when leaky, exactly one of these names:\n'
+        + "".join(f"    {m}: {_MEANING[m]}\n" for m in mechanisms)
+        + '  "where": null when clean; when leaky, the label of the step that leaks, one of: '
+        + ", ".join(FIELDS) + ".\n"
+        'Example of the form only: {"verdict": "...", "mechanism": ..., "where": ...}\n')
+
+
+# the format guide of each split: train lists the train mechanisms only, eval lists all of them
+PIT_GUIDES = {"train": _guide(TRAIN_MECHANISMS), "eval": _guide(MECHANISMS)}
 
 TRAIN_TICKERS = tuple(f"SYN_{c}" for c in "ABCDEFGHIJKLMNOP")
 EVAL_TICKERS = tuple(f"SYN_{c}" for c in "QRSTUVWXYZ")
@@ -302,8 +311,8 @@ def _render(name: str, ticker: str, idea: str, form: str, steps: list[tuple[str,
     return f"Proposed rule {name} for the made-up market {ticker}. The idea: {idea}. {body}"
 
 
-def _prompt(task_text: str) -> str:
-    return f"{task_text}\n\n{PIT_GUIDE}"
+def _prompt(task_text: str, split: str) -> str:
+    return f"{task_text}\n\n{PIT_GUIDES[split]}"
 
 
 def _bucket(text: str) -> int:
@@ -365,9 +374,9 @@ def generate(split: str, seed: int, count: int | None = None) -> list[dict]:
             continue
         seen.update((leaky, clean, blank))
         common = {"family": "pit_audit", "split": split, "pair": pair, "fields": fields}
-        tasks.append({**common, "prompt": _prompt(leaky), "holdout": mech in HOLDOUT_MECHANISMS,
+        tasks.append({**common, "prompt": _prompt(leaky, split), "holdout": mech in HOLDOUT_MECHANISMS,
                       "answer": {"verdict": "leaky", "mechanism": mech, "where": where}})
-        tasks.append({**common, "prompt": _prompt(clean), "holdout": mech in HOLDOUT_MECHANISMS,
+        tasks.append({**common, "prompt": _prompt(clean, split), "holdout": mech in HOLDOUT_MECHANISMS,
                       "answer": {"verdict": "clean", "mechanism": None, "where": None}})
         pair += 1
     order = list(range(len(tasks)))
@@ -380,7 +389,7 @@ def generate(split: str, seed: int, count: int | None = None) -> list[dict]:
 
 def task_text(task: dict) -> str:
     """The per-task part of the prompt (the guide removed)."""
-    return task["prompt"][:-len(PIT_GUIDE) - 2]
+    return task["prompt"][:-len(PIT_GUIDES[task["split"]]) - 2]
 
 
 def take_pairs(tasks: list[dict], n_pairs: int) -> list[dict]:
