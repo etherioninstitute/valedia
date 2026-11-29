@@ -639,6 +639,24 @@ passing idea can trade at once.
     negative forms), the "Above k%" title and floor_strike, all agreeing; strictly "more than" only. The nowcast
     source must be spot-checked as point-in-time first, else the score holds and Candidate B goes forward-only.
     Whether MoM is seasonally adjusted is not in the market rules (unverified). Exchange 2 waits on the fixes.
+  - 2026-11-29 F2 ENGINE BUILT AND BLIND-VERIFIED (branch `feat/intraday-f2`, HEAD `0cb19a6`, not merged): the three
+    pre-registered setups (ORB, gap fade, RSI(2) above the 200-SMA) on the F1 engine, both nulls gating, pre-2021 only;
+    one canonical ledger, revision cap per setup family, look-ahead canary, K3_CAL blackouts, 2021+ sealed everywhere.
+    Four repair rounds (6-9) closed the counting hole, the practice-folder path-safety (lstat walk, exact file set,
+    case/NFC/NFD identity, hard links, no unnoticed byte-swap window) and the sealed-HOME text check. 309 tests pass;
+    a fresh blind verifier PASS at 0cb19a6 with no open findings; order path untouched. The dry-synthetic pipeline is
+    validated end to end by the suite (produces the backtest report). **The first real pre-2021 run is PARKED for the
+    owner's daytime chat yes** (standing rule: overnight live runs are rehearsed, then wait for his go). Seat B only if
+    at least one setup passes that run.
+  - 2026-11-29 CPI STAGE 0 SCORER BUILT AND BLIND-VERIFIED (branch `feat/cpi-stage0`, HEAD `09edb64`, not merged):
+    the Carbon round 82 design (one uncentered per-family error scale fitted on 2013-07..2021-12, d_g = Kalshi Brier
+    minus nowcast Brier, Holm min p < 0.025, G in [25,36], strictly "more than" only). Three repair rounds beyond the
+    first: strict-terms guard (refuses "no/not more than", "or equal", "at least", "or more"); read-only store URI;
+    per-family T-n; sigma window; seal-before-parse; finiteness; and a MANDATORY release-date cross-check against the
+    chart-JSON "Actual" print days (a run with no print days refuses rather than trust market-derived dates). 252
+    tests pass; a fresh blind verifier PASS at 09edb64, no findings. The nowcast point-in-time spot-check PASSED
+    earlier (8 Wayback snapshots per series, max abs diff 0.0). **Carbon round 82 exchange 2 is now ready** (the fixes
+    it waited on are done); whether MoM is seasonally adjusted stays unverified against the market rules.
 
 ## 4. Finding what makes money (tests and ideas)
 
