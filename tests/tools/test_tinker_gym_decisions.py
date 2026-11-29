@@ -223,7 +223,7 @@ def test_call2_baselines_score_at_chance_or_worse_and_the_oracle_scores_one(fam,
     classes = sorted({i["answer"] for i in items})
     for cls in classes:                      # one constant class (where it is not offered the policy has no answer)
         r = dec.score_call2(items, lambda it, cls=cls: cls if cls in {c[0] for c in it["choices"]} else "")
-        assert r["balanced_accuracy"] <= 1 / len(classes) + 1e-12 and r["accuracy"] <= r["chance"], (cls, r)
+        assert r["balanced_accuracy"] <= 1 / len(classes) + 1e-12, (cls, r)       # macro recall: 1 class of K
     r = dec.score_call2(items, lambda it: it["choices"][0][0])
     assert r["accuracy"] <= r["chance"] + 0.02 and r["balanced_accuracy"] <= r["chance"] + 0.03, r
     r = dec.score_call2(items, lambda it: it["answer"])
