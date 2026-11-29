@@ -265,10 +265,19 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   final.json `INVALID_LEDGER` and exits non-zero. A paid run may not lower `--checkpoint-usd` below 0.02 or
   `--unmetered-reserve-usd` below 0.25.
 - **The ledger's place is pinned.** The ledger's folder comes from the passwd database, not `$HOME`. The first
-  reservation writes `spend_ledger.pin` beside the runs folder; after that a paid run is refused if the ledger is at
-  another place (a moved or renamed runs folder), or is missing or empty with no `.bak`. Names that differ only in case
-  (APFS folds case) or share an inode count as the same file, so a free run cannot name the default ledger as
-  `Spend_Ledger.jsonl`.
+  reservation writes `spend_ledger.pin` beside the runs folder, and the paid gate also pins a healthy, non-blank,
+  unpinned ledger before it decides (so an install that already had a ledger is protected from the next paid
+  start, not only from the next reservation). After that a paid run is refused if the ledger is at another place (a
+  moved or renamed runs folder), or is missing or empty with no `.bak`. Names that differ only in case (APFS folds
+  case) or share an inode count as the same file, so a free run cannot name the default ledger, its `.bak`, `.bak.tmp`,
+  lock or pin (in any case) as `--spend-ledger`.
+- **Every file the guard writes or trusts** (the ledger, `.bak`, `.bak.tmp`, the lock, the pin and its temp file) must be
+  a regular file or absent; a symlink (even a dangling one) or a directory in any of those places is refused before
+  anything is written. Temp files are created with `O_CREAT|O_EXCL|O_NOFOLLOW` and swapped in with `os.replace`; a
+  leftover temp that is a regular file is unlinked first.
+- **"The ledger looks deleted"** (the ledger is missing or empty): a run folder with a paid prereg, an unreadable folder
+  or prereg (garbage, unknown model, mode 000), or any real spend (a cost line above zero, a checkpoint, a final.json
+  above zero, even with no prereg) blocks a paid run. A free run's all-zero cost lines do not.
 - **Recovery of a first run that stopped before it reserved:** `c1_train.py --mode clear-orphan --run-id <id>`. Under the
   ledger lock it refuses unless the run has NO ledger line of any kind (an open reservation or a close is never cleared),
   its folder shows no spend (no cost, eval or train line, no checkpoint, `final.json` at 0), and every other paid run

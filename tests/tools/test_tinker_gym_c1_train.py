@@ -1516,9 +1516,10 @@ def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path, capsy
     fresh = tmp_path / "fresh"
     (fresh / "c1-x").mkdir(parents=True)
     (fresh / "c1-x" / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    assert c1.ledger_looks_deleted(fresh, fresh / "spend_ledger.jsonl") is None              # free folders only
     (fresh / "c1-y").mkdir()
-    (fresh / "c1-y" / "prereg.json").write_text("not json")
-    assert c1.ledger_looks_deleted(fresh, fresh / "spend_ledger.jsonl") is None
+    (fresh / "c1-y" / "prereg.json").write_text("not json")                                  # an unreadable prereg is spend
+    assert c1.ledger_looks_deleted(fresh, fresh / "spend_ledger.jsonl") == "c1-y"
 
 
 def test_state_ttl_is_capped_at_168_hours():
@@ -2079,10 +2080,10 @@ def test_deeply_nested_json_is_a_clean_refusal_everywhere_it_is_read(tmp_path, c
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-deep")
     err = capsys.readouterr().err
     assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err and "refused:" in err
-    (tmp_path / "runs" / "c1-d1").mkdir()                                                   # a deeply nested prereg is ignored
+    (tmp_path / "runs" / "c1-d1").mkdir()                                                   # a deeply nested prereg is unreadable
     (tmp_path / "runs" / "c1-d1" / "prereg.json").write_text(deep)
     _ledger(tmp_path).write_text("")
-    assert c1.ledger_looks_deleted(tmp_path / "runs", _ledger(tmp_path)) is None
+    assert c1.ledger_looks_deleted(tmp_path / "runs", _ledger(tmp_path)) == "c1-d1"          # unreadable counts as spend
     (tmp_path / "runs" / "spend_ledger.jsonl.bak").unlink(missing_ok=True)
     pin = tmp_path / "spend_ledger.pin"
     pin.write_text(deep)
@@ -2278,6 +2279,237 @@ def test_a_free_run_may_not_name_the_ledgers_backup_lock_or_pin(tmp_path):
         assert (target.read_bytes() if target.exists() else None) == before
     code, _, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(tmp_path / "ok.jsonl"), *SMALL], run_id="c1-fy")
     assert code == 0
+
+
+# ------------------------------------------------------------------ repair round 8
+
+def test_a_planted_backup_temp_symlink_cannot_truncate_the_ledger(tmp_path):
+    ledger = _two_reservations(tmp_path)
+    before, bak_before = ledger.read_bytes(), _bak(tmp_path).read_bytes()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    tmp_link = ledger.with_name("spend_ledger.jsonl.bak.tmp")
+    for target in (ledger.name, str(victim), str(tmp_path / "does-not-exist")):          # the p5 shape, and others
+        tmp_link.symlink_to(target)
+        with pytest.raises(c1.LedgerRefused):
+            c1.reserve_spend(ledger, "c1-b", PAID, 1.0)
+        with pytest.raises(c1.LedgerRefused):
+            c1.backup_ledger(ledger)
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-pl")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0
+        assert ledger.read_bytes() == before and _bak(tmp_path).read_bytes() == bak_before     # nothing was appended or cut
+        assert victim.read_text() == "keep me" and not _bak(tmp_path).is_symlink()
+        tmp_link.unlink()
+    # a leftover temp that is a regular file is simply replaced
+    tmp_link.write_text("stale")
+    c1.backup_ledger(ledger)
+    assert not tmp_link.exists() and _bak(tmp_path).read_bytes() == before
+    # the direct writer: a symlink is a refusal (never followed, never truncated), a regular leftover is unlinked first
+    link = tmp_path / "link.tmp"
+    link.symlink_to(victim)
+    with pytest.raises(c1.LedgerRefused):
+        c1._write_new_file(link, b"x")
+    assert victim.read_text() == "keep me"
+    reg = tmp_path / "reg.tmp"
+    reg.write_text("old")
+    c1._write_new_file(reg, b"new")
+    assert reg.read_bytes() == b"new" and not reg.is_symlink()
+
+
+def test_every_file_the_guard_writes_or_trusts_must_be_a_regular_file_or_absent(tmp_path):
+    ledger = _two_reservations(tmp_path)
+    decoy = tmp_path / "decoy"
+    decoy.write_text("")
+    names = {"ledger": ledger, "backup": _bak(tmp_path), "backup temp": ledger.with_name("spend_ledger.jsonl.bak.tmp"),
+             "lock": ledger.parent / "spend_ledger.lock", "pin": tmp_path / "spend_ledger.pin",
+             "pin temp": tmp_path / "spend_ledger.pin.tmp"}
+    for what, path in names.items():
+        held = path.read_bytes() if path.exists() else None
+        if path.exists():
+            path.rename(path.with_name(path.name + ".held"))
+        path.symlink_to(decoy)
+        try:
+            with pytest.raises(c1.LedgerRefused):
+                c1.check_ledger_path(ledger)
+            code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-sy")
+            assert code == c1.EXIT_REFUSED and backend.opened == 0, what
+        finally:
+            path.unlink()
+            if held is not None:
+                path.with_name(path.name + ".held").rename(path)
+        assert decoy.read_text() == ""
+    for what, path in names.items():                                       # a directory is not a regular file either
+        if not path.exists():
+            path.mkdir()
+            try:
+                with pytest.raises(c1.LedgerRefused):
+                    c1.check_ledger_path(ledger)
+            finally:
+                path.rmdir()
+    c1.check_ledger_path(ledger)                                           # all regular or absent: fine
+
+
+def test_the_paid_gate_pins_a_healthy_unpinned_ledger_before_it_decides(tmp_path, capsys):
+    ledger = _ledger(tmp_path)
+    _seed(tmp_path, _close("old", 24.5, 0.5))                                # a live install: a close, no pin, no backup
+    pin = tmp_path / "spend_ledger.pin"
+    assert not pin.exists()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *SMALL], run_id="c1-g1")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                    # 25 + 1 > 25: the gate says no ...
+    assert pin.exists() and json.loads(pin.read_text())["ledger"] == os.path.realpath(ledger)   # ... after pinning the ledger
+    runs = tmp_path / "runs"
+    capsys.readouterr()
+    runs.rename(tmp_path / "runs.aside")                                     # now runs/ is moved aside
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-g2")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "pinned" in err and "missing or empty" in err
+    assert not (runs / "spend_ledger.jsonl").exists()
+    (tmp_path / "runs.aside").rename(runs)
+    assert c1.ensure_pin(ledger) is False                                    # already pinned: nothing to do
+    # an unhealthy ledger is NOT pinned: a ledger that lacks lines its backup holds, a blank one, an unreadable one
+    pin.unlink()
+    for name, setup in {"lacks bak lines": lambda: (_bak(tmp_path).write_text(ledger.read_text() + ledger.read_text())),
+                        "blank": lambda: (_bak(tmp_path).unlink(missing_ok=True), ledger.write_text("")),
+                        "unreadable": lambda: (_bak(tmp_path).unlink(missing_ok=True), ledger.write_text("not json\n"))}.items():
+        _seed(tmp_path, _close("old", 24.5, 0.5))
+        _bak(tmp_path).unlink(missing_ok=True)
+        setup()
+        assert c1.ensure_pin(ledger) is False and not pin.exists(), name
+    assert c1.ledger_healthy(ledger) is False
+
+
+def test_ensure_pin_never_creates_a_folder_a_lock_or_a_pin_for_a_ledger_that_is_not_there(tmp_path):
+    ledger = tmp_path / "gym" / "runs" / "spend_ledger.jsonl"                 # nothing exists yet
+    assert c1.ensure_pin(ledger) is False
+    assert not (tmp_path / "gym").exists()                                    # no folder, no lock, no pin
+    ledger.parent.mkdir(parents=True)
+    assert c1.ensure_pin(ledger) is False and list(ledger.parent.iterdir()) == [] and not (tmp_path / "gym" / "spend_ledger.pin").exists()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "25", "--eval-n", "20",
+                                     "--train-count", "100", "--eval-count", "100", "--unmetered-reserve-usd", "0.25",
+                                     "--max-steps", "1"], run_id="c1-first")   # a first-ever run: gate, then the reservation
+    assert code == 0 and (tmp_path / "spend_ledger.pin").exists()
+
+
+def test_the_paid_gate_counts_unreadable_folders_and_spend_without_a_prereg(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    ledger = _ledger(tmp_path)
+    assert c1.ledger_looks_deleted(runs, ledger) is None
+    cases = {}
+
+    def make(name, prereg=None, metrics=None, final=None, ckpt=False, mode=None):
+        d = runs / name
+        d.mkdir()
+        if prereg is not None:
+            (d / "prereg.json").write_text(prereg)
+        if metrics is not None:
+            (d / "metrics.jsonl").write_text(metrics)
+        if final is not None:
+            (d / "final.json").write_text(final)
+        if ckpt:
+            (d / "checkpoint_path.txt").write_text("tinker://x\n")
+        if mode is not None:
+            (d / "prereg.json").chmod(mode)
+        return d
+    specs = {"corrupt prereg": dict(prereg="not json"), "unknown model prereg": dict(prereg=json.dumps({"base_model": "x/y"})),
+             "mode 000 prereg": dict(prereg=json.dumps({"base_model": FREE}), mode=0),
+             "paid prereg": dict(prereg=json.dumps({"base_model": PAID})),
+             "cost without prereg": dict(metrics=json.dumps({"kind": "cost", "usd": 0.5}) + "\n"),
+             "final spend without prereg": dict(final=json.dumps({"spent_usd": 0.5})),
+             "checkpoint without prereg": dict(ckpt=True),
+             "garbage metrics without prereg": dict(metrics="not json\n"),
+             "spend in a free-model folder": dict(prereg=json.dumps({"base_model": FREE}),
+                                                  metrics=json.dumps({"kind": "cost", "usd": 0.25}) + "\n")}
+    for name, spec in specs.items():
+        d = make("c1-case", **spec)
+        try:
+            assert c1.ledger_looks_deleted(runs, ledger) == "c1-case", name
+            assert c1.ledger_missing_reason(runs, ledger) and "c1-case" in c1.ledger_missing_reason(runs, ledger), name
+            code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-gx")
+            err = capsys.readouterr().err
+            assert code == c1.EXIT_REFUSED and backend.opened == 0 and "c1-case" in err, name
+        finally:
+            (d / "prereg.json").chmod(0o644) if (d / "prereg.json").exists() else None
+            import shutil
+            shutil.rmtree(d)
+    # the folder itself unreadable (mode 000)
+    d = make("c1-case", prereg=json.dumps({"base_model": FREE}))
+    d.chmod(0)
+    try:
+        assert c1.ledger_looks_deleted(runs, ledger) == "c1-case"
+    finally:
+        d.chmod(0o755)
+    import shutil
+    shutil.rmtree(d)
+    # benign folders do not count: a free run with all-zero cost lines, a symlink, a plain file; and the asker's own folder
+    make("c1-free", prereg=json.dumps({"base_model": FREE}), metrics=json.dumps({"kind": "cost", "usd": 0.0}) + "\n",
+         final=json.dumps({"spent_usd": 0.0}))
+    (runs / "c1-link").symlink_to(runs / "c1-free")
+    (runs / "notes.txt").write_text("x")
+    assert c1.ledger_looks_deleted(runs, ledger) is None
+    make("c1-me", prereg=json.dumps({"base_model": PAID}))
+    assert c1.ledger_looks_deleted(runs, ledger, skip="c1-me") is None and c1.ledger_looks_deleted(runs, ledger) == "c1-me"
+
+
+def test_clear_orphan_refuses_when_another_folder_without_a_paid_prereg_shows_real_spend(tmp_path):
+    d = _orphan(tmp_path, "c1-b")
+    other = tmp_path / "runs" / "c1-other"
+    other.mkdir()
+    (other / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 2.0}) + "\n")       # no prereg at all
+    assert _clear(tmp_path, "c1-b")[0] == c1.EXIT_REFUSED and (d / "prereg.json").exists()
+    (other / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.0}) + "\n")       # zero cost: harmless
+    assert _clear(tmp_path, "c1-b")[0] == 0
+
+
+def test_a_self_looping_symlink_run_id_is_a_clean_refusal_in_clear_orphan(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    os.symlink("c1-loop", runs / "c1-loop")                                   # c1-loop -> c1-loop
+    os.symlink("c1-b2", runs / "c1-b1")
+    os.symlink("c1-b1", runs / "c1-b2")                                       # a two-step loop
+    for rid in ("c1-loop", "c1-b1"):
+        code, backend = _clear(tmp_path, rid)
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and "Traceback" not in err and "refused:" in err, rid
+    with pytest.raises(c1.LedgerRefused, match="cannot be resolved"):
+        c1.clear_orphan_prereg(runs, _ledger(tmp_path), "c1-loop")
+
+
+def test_same_run_covers_case_and_the_same_folder_independently(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    assert c1.same_run(runs, "c1-x", "c1-x") and c1.same_run(runs, "c1-x", "C1-X")        # no folders at all: case alone
+    assert not c1.same_run(runs, "c1-x", "c1-y")
+    (runs / "c1-real").mkdir()
+    (runs / "c1-alias").symlink_to(runs / "c1-real")
+    assert c1.same_run(runs, "c1-alias", "c1-real") and c1.same_run(runs, "c1-real", "c1-alias")   # one inode, two names
+    assert not c1.same_run(runs, "c1-alias", "c1-nothing")
+
+
+def test_lines_missing_counts_duplicates_not_just_kinds(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.write_text("A\nA\nB\n")
+    new.write_text("A\nB\n")
+    assert c1._lines_missing(old, new) == 1                                  # one A was lost: a set would say 0
+    new.write_text("B\n")
+    assert c1._lines_missing(old, new) == 2
+    new.write_text("A\nA\nB\nC\n")
+    assert c1._lines_missing(old, new) == 0
+    new.write_text("A \nA\n B\n")                                             # whitespace is trimmed
+    assert c1._lines_missing(old, new) == 0
+    # and through the guard: a ledger that lost a duplicated line is not healthy
+    ledger = _ledger(tmp_path)
+    c1.reserve_spend(ledger, "c1-a", PAID, 2.0)
+    line = ledger.read_text()
+    _bak(tmp_path).write_text(line + line)                                    # the backup knew a duplicate that the ledger lost
+    assert c1.ledger_healthy(ledger) is False and "restore from .bak" in c1.ledger_missing_reason(tmp_path / "runs", ledger)
+
+
+def test_a_case_alias_of_a_genuine_unreserved_orphan_is_refused_by_the_listing_alone(tmp_path):
+    w = _orphan(tmp_path, "c1-w2")                                            # nothing in the ledger knows this run
+    assert _clear(tmp_path, "C1-W2")[0] == c1.EXIT_REFUSED
+    assert (w / "prereg.json").exists() and not _ledger(tmp_path).exists()
+    assert _clear(tmp_path, "c1-w2")[0] == 0                                   # its true name works
 
 
 # ---------------------------------------------------------- the real cookbook (gym venv, offline)

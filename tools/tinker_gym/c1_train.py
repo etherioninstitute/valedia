@@ -29,6 +29,9 @@ Outputs, in ~/valedia-data/tinker_gym/runs/<run-id>/: prereg.json (written BEFOR
 eval point and one cost line per call), bench_step0.json, final.json, checkpoint_path.txt, train.log.
 
 Exit codes: 0 done; 1 error; 2 refused; 3 cost cap reached (final state written).
+
+Parked (known, not fixed here): a ledger line forged by someone who can already write the ledger, such as a $0 close
+carrying a reservation's token, cancels that reservation. The billing reconcile is the backstop.
 """
 from __future__ import annotations
 
@@ -42,6 +45,7 @@ import math
 import os
 import random
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -1308,15 +1312,47 @@ def default_ledger(runs_root: Path) -> Path:
     return Path(runs_root) / LEDGER_NAME
 
 
+def _only_regular(path: Path, what: str) -> None:
+    """A file the guard writes or trusts must be a regular file or absent: never a symlink, directory or device."""
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode):
+        raise LedgerRefused(f"{what} {Path(path).name} is not a regular file (a symbolic link or something else): refused")
+
+
 def check_ledger_path(ledger: Path) -> Path:
-    """The ledger's real path, or LedgerRefused if the ledger or the folder holding it is a symlink, or the ledger has
-    another hard link (a second name would get a second lock)."""
+    """The ledger's real path, or LedgerRefused if the ledger or the folder holding it is a symlink, the ledger has
+    another hard link (a second name would get a second lock), or any file the guard writes or trusts (ledger, .bak,
+    .bak.tmp, lock, pin, pin temp) exists and is not a regular file."""
     p = Path(ledger)
     if os.path.islink(p) or os.path.islink(p.parent):
         raise LedgerRefused(f"{p.name}: the ledger or its folder is a symbolic link")
     if p.exists() and p.stat().st_nlink > 1:
         raise LedgerRefused(f"{p.name}: the ledger has more than one hard link")
+    pin = p.parent.parent / PIN_NAME
+    for q, what in ((p, "the ledger"), (p.with_name(p.name + ".bak"), "the backup"),
+                    (p.with_name(p.name + ".bak.tmp"), "the backup's temp file"), (p.parent / LOCK_NAME, "the lock"),
+                    (pin, "the pin"), (pin.with_name(PIN_NAME + ".tmp"), "the pin's temp file")):
+        if q.name.endswith(".tmp") and os.path.lexists(q) and not os.path.islink(q) and stat.S_ISREG(os.lstat(q).st_mode):
+            continue                                       # a leftover temp that is a regular file is removed by its writer
+        _only_regular(q, what)
     return Path(os.path.realpath(p))
+
+
+def _write_new_file(path: Path, data: bytes) -> None:
+    """Write `path` fresh: a leftover regular temp file is unlinked first, a symlink there is a refusal, and the file is
+    created O_CREAT|O_EXCL|O_NOFOLLOW so nothing planted can be followed or truncated."""
+    if os.path.lexists(path):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise LedgerRefused(f"{Path(path).name} is not a regular file: refused")
+        os.unlink(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _amount(v, optional: bool = False):
@@ -1405,19 +1441,43 @@ def _blank(path: Path) -> bool:
         return False
 
 
+def _shows_money(folder: Path, free: bool = False) -> bool:
+    """Whether a run folder shows real spend: a checkpoint, a cost line above zero, or a final.json above zero. Anything
+    unreadable counts as money. (A free run's cost lines are all zero, and its checkpoints cost nothing: `free`.)"""
+    try:
+        if not free and (Path(folder) / "checkpoint_path.txt").exists():
+            return True
+        mp = Path(folder) / "metrics.jsonl"
+        if mp.exists():
+            for line in mp.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if rec.get("kind") == "cost" and rec.get("usd", 0) != 0:
+                    return True
+        fp = Path(folder) / "final.json"
+        if fp.exists():
+            spent = json.loads(fp.read_text(encoding="utf-8")).get("spent_usd", 0)
+            if isinstance(spent, bool) or not isinstance(spent, (int, float)) or spent != 0:
+                return True
+        return False
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return True
+
+
 def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
-    """The name of a run folder that proves a paid run happened, when the ledger is missing OR EMPTY (else None).
-    `skip` is the run asking, whose own folder (its prereg is written first) does not count."""
+    """The name of a run folder that proves a paid run happened (or cannot be shown not to have), when the ledger is
+    missing OR EMPTY (else None). The same rule as clear-orphan: a paid prereg, an unreadable folder or prereg, or any
+    sign of real spend (even with no prereg) counts. `skip` is the run asking, whose own folder (its prereg is written
+    first) does not count."""
     if not _blank(ledger) or not Path(runs_root).is_dir():
         return None
     for d in sorted(Path(runs_root).iterdir()):
-        try:
-            if d.name != skip and d.is_dir() and (d / "prereg.json").is_file():
-                m = json.loads((d / "prereg.json").read_text(encoding="utf-8")).get("base_model")
-                if isinstance(m, str) and m in PRICES and is_paid(m):
-                    return d.name
-        except (OSError, ValueError, AttributeError, RecursionError):
+        if d.name == skip or os.path.islink(d) or not d.is_dir():      # (is_dir never raises; _folder_status folds OSError in)
             continue
+        kind, _model = _folder_status(d)
+        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):
+            return d.name
     return None
 
 
@@ -1466,12 +1526,32 @@ def write_pin(ledger: Path) -> None:
     if pin.exists():
         return
     tmp = pin.with_name(pin.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"ledger": os.path.realpath(ledger),
-                             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    _write_new_file(tmp, (json.dumps({"ledger": os.path.realpath(ledger),
+                                      "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n").encode())
     os.replace(tmp, pin)
+
+
+def ledger_healthy(ledger: Path) -> bool:
+    """Non-blank, readable as a ledger, and holding every line of its `.bak` (the clear-orphan health rule)."""
+    try:
+        if _blank(ledger):
+            return False
+        _read_ledger(Path(ledger))
+        return not _lines_missing(Path(ledger).with_name(Path(ledger).name + ".bak"), ledger)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return False
+
+
+def ensure_pin(ledger: Path) -> bool:
+    """A live install with a healthy, non-blank ledger and no pin is pinned by the paid gate before it decides, so
+    renaming runs/ cannot reset the cap just because no reservation has been made since the pin existed. Under the lock."""
+    if pin_path(ledger).exists() or not Path(ledger).exists():      # nothing to pin: never create a folder or a lock here
+        return False
+    with ledger_lock(ledger):
+        if pin_path(ledger).exists() or not ledger_healthy(ledger):
+            return False
+        write_pin(ledger)
+        return True
 
 
 def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
@@ -1544,6 +1624,17 @@ def _folder_status(folder: Path) -> tuple[str, str | None]:
     return "unreadable", None
 
 
+def same_run(runs_root: Path, a: str, b: str) -> bool:
+    """Whether two run ids name one run: equal, equal ignoring case, or the same folder on disk (by inode)."""
+    if a == b or a.casefold() == b.casefold():
+        return True
+    pa, pb = Path(runs_root) / a, Path(runs_root) / b
+    try:
+        return pa.exists() and pb.exists() and os.path.samefile(pa, pb)
+    except OSError:
+        return False
+
+
 def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
     """Recovery for a first paid run that stopped between its prereg and its reservation. Under the ledger lock the
     ledger must be fully healthy: no pin problem; never blank or missing while `.bak` holds records; and every line of
@@ -1552,9 +1643,16 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
     or a case alias), and show no spend; every OTHER paid run folder missing from the ledger must show none either, and
     an unreadable folder or prereg counts as spend. Then the clearing is LOGGED in the ledger, the prereg is renamed to
     prereg.json.cleared, and the backup is refreshed (it can only grow). Returns the model id."""
-    folder = c0().checked_subdir(runs_root, run_id)          # (this is the RESOLVED path: a symlink shows as its target)
-    if os.path.islink(Path(runs_root) / run_id) or folder.name != run_id or run_id not in os.listdir(runs_root):
-        raise LedgerRefused(f"run folder {run_id!r} is not exactly named so, or is a symbolic link or an alias")
+    try:
+        folder = c0().checked_subdir(runs_root, run_id)      # the RESOLVED path: a symlink shows as its target
+    except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink ("Symlink loop")
+        raise LedgerRefused(f"run id {run_id!r} cannot be resolved: {type(exc).__name__}")
+    # (a symlink always resolves to a folder with another name, so the name test also refuses every symlink;
+    #  the listing test refuses a case alias that the file system resolves to the same folder)
+    if folder.name != run_id:
+        raise LedgerRefused(f"run folder {run_id!r} is a symbolic link or an alias of {folder.name!r}")
+    if run_id not in os.listdir(runs_root):
+        raise LedgerRefused(f"run folder {run_id!r} is not listed under exactly that name (a case alias)")
     with ledger_lock(ledger):
         problem = pin_problem(ledger)
         if problem:
@@ -1566,13 +1664,10 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
             raise LedgerRefused(f"the ledger lacks lines that {bak.name} holds: restore from .bak")
         recs = _read_ledger(ledger) if Path(ledger).exists() else []       # (the checks above make it a superset of .bak)
         ids = {r["run_id"] for r in recs if r["run_id"]}
-        if run_id in ids or any(i.casefold() == run_id.casefold() for i in ids):
-            raise LedgerRefused(f"run {run_id} has a line in the ledger or its backup (an open reservation, a close or a "
-                                f"clearing): never cleared")
         for i in ids:
-            other = Path(runs_root) / i
-            if other.exists() and same_path(other, folder):
-                raise LedgerRefused(f"run folder {run_id} is the same folder as ledger run {i}: never cleared")
+            if same_run(runs_root, i, run_id):
+                raise LedgerRefused(f"run {run_id} is, or is the same folder as, run {i} in the ledger (an open reservation, "
+                                    f"a close or a clearing): never cleared")
         kind, model = _folder_status(folder)
         if kind != "paid":
             raise LedgerRefused(f"run {run_id} has no readable paid prereg.json to clear")
@@ -1581,14 +1676,13 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
         for other in sorted(Path(runs_root).iterdir()):
             if other.name in ids or other.name == run_id:
                 continue
-            try:
-                if not other.is_dir() or os.path.islink(other):
-                    continue
-                okind, _m = _folder_status(other)
-            except OSError:
-                raise LedgerRefused(f"run folder {other.name} cannot be read: treated as spend; nothing is cleared")
+            if not other.is_dir() or os.path.islink(other):       # (is_dir never raises; _folder_status folds OSError in)
+                continue
+            okind, _m = _folder_status(other)
             if okind == "unreadable":
                 raise LedgerRefused(f"run folder {other.name} has an unreadable prereg: treated as spend; nothing is cleared")
+            if okind in ("none", "free") and _shows_money(other, free=okind == "free"):
+                raise LedgerRefused(f"run folder {other.name} shows real spend and is not in the ledger: nothing is cleared")
             if okind == "paid" and not _never_spent(other):
                 raise LedgerRefused(f"run {other.name} used a paid model, shows spend and is not in the ledger: the "
                                     f"ledger looks deleted; nothing is cleared")
@@ -1619,10 +1713,7 @@ def backup_ledger(ledger: Path) -> None:
     if missing:
         raise LedgerRefused(f"{real.name} lacks {missing} line(s) that {bak.name} holds: the backup is never shrunk or "
                             f"replaced by a smaller ledger")
-    with open(tmp, "wb") as fh:
-        fh.write(real.read_bytes())
-        fh.flush()
-        os.fsync(fh.fileno())
+    _write_new_file(tmp, real.read_bytes())
     os.replace(tmp, bak)
 
 
@@ -1669,6 +1760,8 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
     if RESERVE_TEST_HOOK is not None:
         RESERVE_TEST_HOOK()
     with ledger_lock(ledger):
+        if not pin_path(ledger).exists() and ledger_healthy(ledger):
+            write_pin(ledger)
         why = ledger_missing_reason(Path(ledger).parent, ledger, skip=run_id)
         if why:
             raise LedgerRefused(why)
@@ -2013,6 +2106,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         else:
             try:
                 check_ledger_path(args.ledger_path)
+                ensure_pin(args.ledger_path)                       # pin a healthy unpinned ledger BEFORE deciding
                 why = ledger_missing_reason(root, args.ledger_path)
                 if why:
                     problems.append(why)
