@@ -7,6 +7,7 @@ import copy
 import importlib.util
 import json
 import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -1289,8 +1290,9 @@ def test_an_open_reservation_counts_at_its_full_value_and_a_closed_run_at_actual
     assert code == 0                                                             # 20 + 5 = 25
     _seed(tmp_path, _reserve("r1", 10.0), _close("r1", 3.0, 0.5))                 # closed: 3 + 0.5, not the 10
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5
-    _seed(tmp_path, _reserve("r1", 10.0), _close("r1", -1.0, 0.5))                # a negative spend never lowers the sum
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 0.5
+    _seed(tmp_path, _reserve("r1", 10.0), _close("r1", -1.0, 0.5))                # a negative spend is not a record at all
+    with pytest.raises(ValueError):
+        c1.prior_paid_spend(_ledger(tmp_path))
     _seed(tmp_path, _reserve("r1", 10.0), _close("r1", 3.0), _reserve("r2", 7.0))    # one closed, one open
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5 + 7.0
     _seed(tmp_path, _reserve("dup", 4.0), _reserve("dup", 6.0), _close("dup", 1.0, 0.5))    # unmatched reservation counts in full
@@ -1316,7 +1318,7 @@ def test_the_recorded_total_includes_the_unmetered_reserve(tmp_path):
 def test_the_ledger_lock_is_exclusive_and_the_check_and_reservation_are_one_step(tmp_path):
     import fcntl
     ledger = _ledger(tmp_path)
-    lock = ledger.with_name(ledger.name + ".lock")
+    lock = ledger.parent / "spend_ledger.lock"                                     # a fixed name, beside the real ledger
     with c1.ledger_lock(ledger):
         with open(lock, "a") as other:
             with pytest.raises(BlockingIOError):                                 # another process cannot get in meanwhile
@@ -1360,6 +1362,8 @@ def test_a_failed_reservation_write_refuses_the_run_before_any_client(tmp_path, 
     def broken(path, rec):
         raise OSError("read-only file system")
     monkeypatch.setattr(c1, "append_ledger", broken)
+    _ledger(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    _ledger(tmp_path).write_text("")
     code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL])
     assert code == c1.EXIT_REFUSED and backend.opened == 0 and backend.trainers == []
     assert not any(e[0] == "score" for e in backend.events)
@@ -1385,21 +1389,173 @@ def test_a_failed_close_write_stamps_the_report_invalid_ledger(tmp_path, monkeyp
     assert "PASS" not in final["verdict"] and "gates" not in final
 
 
-def test_a_paid_run_cannot_point_at_a_fresh_ledger_but_may_use_a_non_empty_one(tmp_path):
-    other = tmp_path / "other.jsonl"
-    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--spend-ledger", str(other), *SMALL], run_id="c1-o1")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0 and not other.exists()         # does not exist
-    other.write_text("")
-    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--spend-ledger", str(other), *SMALL], run_id="c1-o2")
-    assert code == c1.EXIT_REFUSED                                                          # empty
-    other.write_text(json.dumps(_close("old", 1.0)) + "\n")
-    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--spend-ledger", str(other), *SMALL], run_id="c1-o3")
-    assert code == 0 and len(other.read_text().splitlines()) == 3                          # non-empty: used, and appended to
-    default = _ledger(tmp_path)
-    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--spend-ledger", str(default), *SMALL], run_id="c1-o4")
-    assert code == 0                                                                        # the default path itself is fine
-    code, _, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(tmp_path / "free.jsonl"), *SMALL], run_id="c1-o5")
-    assert code == 0                                                                        # a free run may log anywhere
+def test_a_paid_run_refuses_spend_ledger_entirely_and_a_free_run_may_log_anywhere(tmp_path):
+    cases = {"fresh": None, "empty": "", "newline": "\n", "free lines only": json.dumps(_close("f", 0.0, 0.0, FREE)) + "\n",
+             "non-empty": json.dumps(_close("old", 1.0)) + "\n"}
+    for name, content in cases.items():
+        other = tmp_path / f"{name.replace(' ', '_')}.jsonl"
+        if content is not None:
+            other.write_text(content)
+        code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--spend-ledger", str(other), *SMALL],
+                                    run_id="c1-sl")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and not run_dir.exists(), name
+        assert other.read_text() == (content or "") if content is not None else not other.exists()
+    for mode in ("bench", "train"):                              # even the default path, spelled out, is refused
+        code, backend, _ = go(tmp_path, ["--mode", mode, "--base-model", PAID, "--spend-ledger", str(_ledger(tmp_path)), *SMALL],
+                              run_id="c1-sl2")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0
+    free_ledger = tmp_path / "free.jsonl"
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(free_ledger), *SMALL], run_id="c1-free")
+    assert code == 0 and json.loads(free_ledger.read_text())["model"] == FREE and not _ledger(tmp_path).exists()
+    code, _, _ = go(tmp_path, ["--mode", "dry", "--base-model", PAID, "--spend-ledger", str(tmp_path / "x"), *SMALL], run_id="c1-d")
+    assert code == 0                                              # dry never touches a ledger
+
+
+def test_a_symlinked_or_hard_linked_ledger_is_refused_and_the_lock_follows_the_real_folder(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    ledger = real / "spend_ledger.jsonl"
+    ledger.write_text(json.dumps(_close("old", 1.0)) + "\n")
+    link_dir = tmp_path / "linkdir"
+    link_dir.symlink_to(real)
+    with pytest.raises(c1.LedgerRefused):                                          # the folder is a symlink
+        with c1.ledger_lock(link_dir / "spend_ledger.jsonl"):
+            pass
+    link_file = real / "alias.jsonl"
+    link_file.symlink_to(ledger)
+    with pytest.raises(c1.LedgerRefused):                                          # the file is a symlink
+        c1.check_ledger_path(link_file)
+    hard = tmp_path / "hard.jsonl"
+    os.link(ledger, hard)                                                          # a second name: st_nlink 2
+    for name in (ledger, hard):
+        with pytest.raises(c1.LedgerRefused):
+            c1.check_ledger_path(name)
+        with pytest.raises(c1.LedgerRefused):
+            c1.reserve_spend(name, "r", PAID, 1.0)
+    hard.unlink()
+    assert c1.check_ledger_path(ledger) == Path(os.path.realpath(ledger))
+    assert c1.prior_paid_spend(ledger) == 1.5
+    # through main: a paid run on a runs folder whose ledger is a symlink is refused before any client
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "spend_ledger.jsonl").symlink_to(ledger)
+    backend = FakeBackend()
+    backend.run_dir = runs / "c1-sym"
+    code = c1.main(["--mode", "bench", "--base-model", PAID, "--run-id", "c1-sym", *SMALL], backend=backend, environ=ENV,
+                   cwd=tmp_path, runs_dir=runs, git=GIT)
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+
+
+def test_two_paid_runs_racing_past_the_unlocked_check_reserve_exactly_one(tmp_path):
+    """Both runs read the ledger as empty before either has reserved (a barrier at the top of reserve_spend, before the
+    lock): exactly one may reserve, and the total stays within the limit. Fails if the re-check is not under the lock."""
+    import threading
+    barrier = threading.Barrier(2, timeout=20)
+    results = {}
+
+    def hook():
+        barrier.wait()
+    c1.RESERVE_TEST_HOOK = hook
+    try:
+        def one(run_id):
+            backend = FakeBackend()
+            backend.run_dir = tmp_path / "runs" / run_id
+            results[run_id] = c1.main(["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "16", "--run-id", run_id,
+                                       *SMALL], backend=backend, environ=ENV, cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+        threads = [threading.Thread(target=one, args=(r,)) for r in ("c1-ra", "c1-rb")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+    finally:
+        c1.RESERVE_TEST_HOOK = None
+    assert sorted(results.values()) == [0, c1.EXIT_REFUSED], results
+    recs = lines(_ledger(tmp_path))
+    assert sum(r["event"] == "reserve" for r in recs) == 1                          # exactly one reservation was written
+    assert c1.prior_paid_spend(_ledger(tmp_path)) <= c1.OWNER_C1_CAP_USD
+    assert c1.prior_paid_spend(_ledger(tmp_path)) < 16.6                            # one run's cap and a little, not two
+
+
+def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path):
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p1")
+    assert code == 0 and _ledger(tmp_path).exists()
+    _ledger(tmp_path).unlink()                                                      # the owner's record is gone
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p2")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    assert c1.ledger_looks_deleted(tmp_path / "runs", _ledger(tmp_path)) == "c1-p1"
+    code, _, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-f1")           # a free run is not held up
+    assert code == 0
+    _ledger(tmp_path).write_text("")                                                # the owner restores (here: empty) ...
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p3")
+    assert code == 0                                                                # ... and a paid run may go on
+    # only a PAID prereg counts: a folder of free runs does not
+    fresh = tmp_path / "fresh"
+    (fresh / "c1-x").mkdir(parents=True)
+    (fresh / "c1-x" / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (fresh / "c1-y").mkdir()
+    (fresh / "c1-y" / "prereg.json").write_text("not json")
+    assert c1.ledger_looks_deleted(fresh, fresh / "spend_ledger.jsonl") is None
+
+
+def test_state_ttl_is_capped_at_168_hours():
+    assert c1.parse_args(["--mode", "train", "--state-ttl-hours", "168"]).state_ttl_hours == 168
+    for bad in ("168.01", "1000", "0.99"):
+        with pytest.raises(SystemExit):
+            c1.parse_args(["--mode", "train", "--state-ttl-hours", bad])
+
+
+def test_ledger_fields_must_be_real_non_negative_numbers_and_strings_where_strings_belong(tmp_path, capsys):
+    good = {"event": "reserve", "run_id": "a", "model": PAID, "reserved_usd": 1.0}
+    bad_lines = [{**good, "reserved_usd": -0.01},                                   # neg_reserve_allowed
+                 {**good, "reserved_usd": True}, {**good, "reserved_usd": "5"}, {**good, "reserved_usd": None},
+                 {**good, "reserved_usd": float("inf")}, {**good, "reserved_usd": [1]},
+                 {**good, "model": 5}, {**good, "model": ["x"]}, {**good, "model": ""}, {**good, "run_id": 7},
+                 {**good, "run_id": ["a"]}, {**good, "run_id": {"a": 1}},
+                 {"event": "close", "run_id": "a", "model": PAID, "metered_spent_usd": True},
+                 {"event": "close", "run_id": "a", "model": PAID, "metered_spent_usd": "3"},
+                 {"event": "close", "run_id": "a", "model": PAID, "metered_spent_usd": 1, "unmetered_reserve_usd": "0.5"},
+                 {"event": "close", "run_id": "a", "model": PAID, "metered_spent_usd": 1, "unmetered_reserve_usd": -1},
+                 {"event": "close", "run_id": "a", "model": PAID, "metered_spent_usd": 1, "recorded_usd": "9"},
+                 {"event": "close", "run_id": "a", "model": PAID, "metered_spent_usd": 1, "recorded_usd": False}]
+    for rec in bad_lines:
+        _seed(tmp_path, rec)
+        with pytest.raises(ValueError):
+            c1.prior_paid_spend(_ledger(tmp_path))
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-bl")
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err and "refused:" in err, rec
+    _seed(tmp_path, good)
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 1.0                            # the good line is fine
+    _seed(tmp_path, {**good, "run_id": None})
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 1.0
+
+
+def test_a_type_error_while_reading_or_reserving_is_a_clean_refusal(tmp_path, monkeypatch, capsys):
+    def odd(*a, **k):
+        raise TypeError("unhashable type: 'list'")
+    monkeypatch.setattr(c1, "prior_paid_spend", odd)                                  # the pre-check in main
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-t1")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err and "refused:" in err
+    monkeypatch.undo()
+    monkeypatch.setattr(c1, "reserve_spend", odd)                                     # the reservation inside the run
+    code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-t2")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    assert "TypeError" in json.loads((run_dir / "final.json").read_text())["status"]
+
+
+def test_a_model_the_price_table_does_not_know_is_counted_not_skipped(tmp_path):
+    odd = "someone/else-1T"
+    _seed(tmp_path, _reserve("u1", 12.0, odd))
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 12.0                           # an open reservation, full value
+    _seed(tmp_path, _reserve("u1", 12.0, odd), _close("u1", 3.0, 0.5, odd))
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5
+    _seed(tmp_path, {"event": "close", "run_id": "u2", "model": odd, "metered_spent_usd": 1.0, "recorded_usd": 4.0})
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 4.0                            # the larger of the two figures
+    _seed(tmp_path, _reserve("u1", 24.0, odd))
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1.01", *SMALL], run_id="c1-u")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                          # 24 + 1.01 > 25
+    assert c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0                      # a one-model view still filters
 
 
 def test_a_paid_run_may_not_lower_the_checkpoint_price():
@@ -1471,9 +1627,16 @@ def test_an_unreadable_ledger_refuses_a_paid_run_and_not_a_free_one(tmp_path):
 def test_the_default_ledger_lives_in_the_runs_folder(tmp_path):
     backend = FakeBackend()
     backend.run_dir = tmp_path / "runs" / "c1-dl"
-    code = c1.main(["--mode", "bench", "--run-id", "c1-dl", *SMALL], backend=backend, environ=ENV, cwd=tmp_path,
-                   runs_dir=tmp_path / "runs", git=GIT)
+    code = c1.main(["--mode", "bench", "--base-model", PAID, "--run-id", "c1-dl", *SMALL], backend=backend, environ=ENV,
+                   cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
     assert code == 0 and (tmp_path / "runs" / "spend_ledger.jsonl").exists()
+    # a free run logs its zero line to an existing default ledger but never creates one (that would hide a deleted ledger)
+    solo = tmp_path / "solo"
+    b2 = FakeBackend()
+    b2.run_dir = solo / "c1-fr"
+    assert c1.main(["--mode", "bench", "--run-id", "c1-fr", *SMALL], backend=b2, environ=ENV, cwd=tmp_path,
+                   runs_dir=solo, git=GIT) == 0
+    assert not (solo / "spend_ledger.jsonl").exists()
     assert c1.OWNER_C1_CAP_USD == 25.0
 
 

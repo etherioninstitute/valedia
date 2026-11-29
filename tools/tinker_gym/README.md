@@ -244,16 +244,21 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   enforces the same number at run time. A training step keeps back the last eval point's saves and the export too.
 - **Storage is billed separately.** Saved states and samplers are billed in gigabyte-hours (the SDK's
   `StorageBillingEvent`), after the run, at a rate the meter does not know and does not count. `--state-ttl-hours`
-  (default 48, at least 1) sets how long each saved state and sampler is kept; nothing is deleted remotely by this driver.
-- **Spend ledger.** `<runs folder>/spend_ledger.jsonl`, append-only, with a lock file beside it. Before a paid run
-  opens any client it takes an exclusive `flock`, re-checks the total, and appends a RESERVATION of the full cost cap
+  (default 48, 1 to 168) sets how long each saved state and sampler is kept; nothing is deleted remotely by this driver.
+- **Spend ledger.** `<runs folder>/spend_ledger.jsonl`, append-only. A paid run (bench or train on a priced model)
+  ALWAYS uses this one ledger: `--spend-ledger` is refused on paid runs (a free run may log its zero line elsewhere, and
+  never creates the default one). Before opening any client a paid run takes an exclusive `flock` on `spend_ledger.lock`
+  in the ledger's real folder, re-reads the ledger inside the lock, and appends a RESERVATION of the full cost cap
   (unmetered reserve included, status "open"); at the end it appends a CLOSE line with the metered spend, the unmetered
-  reserve and the checkpoint figures. The total is conservative: an open reservation with no close counts its full cap
-  (a crash or a kill keeps it counted), a closed run counts max(metered, 0) plus its unmetered reserve. Prior total +
-  this run's cap must not pass 25 USD, the owner's total for C1; an unreadable ledger, or a reservation that cannot be
-  written, refuses the run before any client exists; a CLOSE line that cannot be written stamps final.json
-  `INVALID_LEDGER` and exits non-zero. A paid run accepts `--spend-ledger` only for the default path or an existing
-  non-empty file, and `--checkpoint-usd` below 0.02. The free id logs a zero close line and never counts.
+  reserve and the checkpoint figures. The total is conservative: an open reservation counts its full cap (a crash or a
+  kill keeps it counted), a closed run counts max(metered + unmetered reserve, recorded total), and a model id the price
+  table does not know is counted, never skipped. Prior total + this run's cap must not pass 25 USD, the owner's total for
+  C1. Refused before any client exists: an unreadable ledger, any amount that is not a finite non-negative number (a bool
+  or a string is not), a model or run id that is not a string, a ledger or folder that is a symlink or a ledger with a
+  second hard link, a reservation that cannot be written, and a missing ledger beside a run folder whose prereg names a
+  paid model (it looks deleted: restore it, or create it empty if no paid spend exists). A CLOSE line that cannot be
+  written stamps final.json `INVALID_LEDGER` and exits non-zero. `--checkpoint-usd` below 0.02 on a paid model is
+  refused.
 - **Eval slices** (`--eval-n` per slice per family): (a) in-distribution Call 1: neither a held-out class nor an
   eval-only phrasing frame; (b) held-out Call 1: a held-out class OR an eval-only frame (kalshi_traps'
   `eval_only_frame`); (c) unmixed Call 2, half train-class and half held-out-class answers; (d) a symmetric mixed

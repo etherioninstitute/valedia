@@ -317,8 +317,8 @@ def _usd(text: str) -> float:
 
 def _ttl_hours(text: str) -> float:
     v = _usd(text)
-    if v < 1:
-        raise argparse.ArgumentTypeError("the TTL is at least 1 hour (the service's minimum)")
+    if v < 1 or v > 168:
+        raise argparse.ArgumentTypeError("the TTL is from 1 hour (the service's minimum) to 168 hours")
     return v
 
 
@@ -359,10 +359,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-checkpoints", type=_max_ckpt, default=DEFAULT_MAX_CHECKPOINTS,
                     help=f"hard budget of checkpoints (default {DEFAULT_MAX_CHECKPOINTS}, never above {HARD_MAX_CHECKPOINTS})")
     ap.add_argument("--spend-ledger", default=None,
-                    help="the append-only spend ledger (default <runs dir>/spend_ledger.jsonl). A paid run accepts another "
-                         "path only if that file already exists and is not empty")
+                    help="where a FREE run logs its zero line. A paid run always uses the default ledger "
+                         "(<runs dir>/spend_ledger.jsonl) and refuses this flag")
     ap.add_argument("--state-ttl-hours", type=_ttl_hours, default=DEFAULT_STATE_TTL_HOURS,
-                    help="saved states and samplers expire after this many hours (default 48, at least 1); nothing "
+                    help="saved states and samplers expire after this many hours (default 48, 1 to 168); nothing "
                          "is deleted remotely")
     ap.add_argument("--download", action="store_true",
                     help="fetch the selected checkpoint into ~/valedia-data/tinker.noindex/<run-id>/ (<= 3 MB/s)")
@@ -1286,6 +1286,36 @@ class LedgerRefused(ValueError):
     """The owner's total for C1 would be passed (or the ledger cannot be trusted): the run does not start."""
 
 
+LEDGER_NAME = "spend_ledger.jsonl"
+LOCK_NAME = "spend_ledger.lock"            # fixed name, in the ledger's real folder
+RESERVE_TEST_HOOK = None                   # test-only: called first thing in reserve_spend, to line two runs up in a race
+
+
+def default_ledger(runs_root: Path) -> Path:
+    """The one ledger every paid run uses. The command line cannot change it (a paid run refuses --spend-ledger)."""
+    return Path(runs_root) / LEDGER_NAME
+
+
+def check_ledger_path(ledger: Path) -> Path:
+    """The ledger's real path, or LedgerRefused if the ledger or the folder holding it is a symlink, or the ledger has
+    another hard link (a second name would get a second lock)."""
+    p = Path(ledger)
+    if os.path.islink(p) or os.path.islink(p.parent):
+        raise LedgerRefused(f"{p.name}: the ledger or its folder is a symbolic link")
+    if p.exists() and p.stat().st_nlink > 1:
+        raise LedgerRefused(f"{p.name}: the ledger has more than one hard link")
+    return Path(os.path.realpath(p))
+
+
+def _amount(v, optional: bool = False):
+    """A real number (int or float, not bool, not str), finite and at least 0; None passes only when optional."""
+    if v is None and optional:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+        raise ValueError("bad amount")
+    return float(v)
+
+
 def _read_ledger(path: Path) -> list[dict]:
     recs = []
     for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
@@ -1294,50 +1324,70 @@ def _read_ledger(path: Path) -> list[dict]:
         try:
             rec = json.loads(line)
             event = rec.get("event")
-            model = rec["model"]
+            model, run_id = rec["model"], rec.get("run_id")
+            if not isinstance(model, str) or not model or not (run_id is None or isinstance(run_id, str)):
+                raise ValueError("model and run id are strings")
             if event == "reserve":
-                amount, unmetered = float(rec["reserved_usd"]), 0.0
+                amount, unmetered, recorded = _amount(rec["reserved_usd"]), 0.0, None
             elif event in ("close", None):                   # None: the old one-line format (metered spend only)
-                amount, unmetered = float(rec["metered_spent_usd"]), float(rec.get("unmetered_reserve_usd", 0.0))
+                amount = _amount(rec["metered_spent_usd"])
+                unmetered = _amount(rec.get("unmetered_reserve_usd", 0.0))
+                recorded = _amount(rec.get("recorded_usd"), optional=True)
             else:
-                raise KeyError(event)
-            run_id = rec.get("run_id")
+                raise ValueError("unknown event")
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ValueError(f"{Path(path).name} line {n} is not a spend record")
-        if not all(math.isfinite(x) for x in (amount, unmetered)) or unmetered < 0 or (event == "reserve" and amount < 0):
-            raise ValueError(f"{Path(path).name} line {n} has a bad amount")
-        recs.append({"event": event or "close", "run_id": run_id, "model": model, "amount": amount, "unmetered": unmetered})
+        recs.append({"event": event or "close", "run_id": run_id, "model": model, "amount": amount, "unmetered": unmetered,
+                     "recorded": recorded})
     return recs
 
 
 def prior_paid_spend(ledger: Path, model: str | None = None) -> float:
     """What the ledger says is already spoken for on paid models (all of them, or one model), conservatively:
-    a run with a RESERVATION and no close counts its full reserved cap; a closed run counts max(metered spend, 0) plus
-    its unmetered reserve; a close with no reservation (the old line format) counts the same. A line that cannot be
-    read refuses the run (fail closed): the owner's total is not guessed."""
+    a run with a RESERVATION and no close counts its full reserved cap; a closed run counts max(its metered spend plus
+    its unmetered reserve, its recorded total); a close with no reservation (the old line format) counts the same. A model
+    id the price table does not know is counted, never skipped; only a known free model counts nothing. A line that
+    cannot be read refuses the run (fail closed): the owner's total is not guessed."""
     path = Path(ledger)
     if not path.exists():
         return 0.0
     by_run: dict = {}
     total = 0.0
     for n, rec in enumerate(_read_ledger(path)):
-        if rec["model"] not in PRICES or not is_paid(rec["model"]) or (model is not None and rec["model"] != model):
+        m = rec["model"]
+        if (m in PRICES and not is_paid(m)) or (model is not None and m != model):
             continue
         key = rec["run_id"] if rec["run_id"] is not None else f"_anon{n}"
         by_run.setdefault(key, {"reserve": [], "close": []})[rec["event"]].append(rec)
     for runs in by_run.values():
-        total += sum(max(c["amount"], 0.0) + c["unmetered"] for c in runs["close"])
+        total += sum(max(c["amount"] + c["unmetered"], c["recorded"] or 0.0) for c in runs["close"])
         total += sum(r["amount"] for r in runs["reserve"][len(runs["close"]):])       # reservations never closed
     return total
 
 
+def ledger_looks_deleted(runs_root: Path, ledger: Path) -> str | None:
+    """The name of a run folder that proves a paid run happened, when the ledger itself is missing (else None)."""
+    if Path(ledger).exists() or not Path(runs_root).is_dir():
+        return None
+    for d in sorted(Path(runs_root).iterdir()):
+        try:
+            if d.is_dir() and (d / "prereg.json").is_file():
+                m = json.loads((d / "prereg.json").read_text(encoding="utf-8")).get("base_model")
+                if isinstance(m, str) and m in PRICES and is_paid(m):
+                    return d.name
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
+
+
 @contextlib.contextmanager
 def ledger_lock(ledger: Path):
-    """An exclusive flock on a lock file beside the ledger: the check and the reservation are one step."""
+    """An exclusive flock on `spend_ledger.lock` in the ledger's REAL folder (symlinks and hard links are refused, so
+    there is only one name and one lock): the check and the reservation are one step."""
     import fcntl
-    path = Path(ledger)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.with_name(path.name + ".lock"), "a") as fh:
+    real = check_ledger_path(ledger)
+    real.parent.mkdir(parents=True, exist_ok=True)
+    with open(real.parent / LOCK_NAME, "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield
@@ -1347,7 +1397,7 @@ def ledger_lock(ledger: Path):
 
 def append_ledger(ledger: Path, rec: dict) -> None:
     """One JSON line, appended and flushed. Append-only: nothing in this program rewrites or truncates the ledger."""
-    path = Path(ledger)
+    path = check_ledger_path(ledger)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, sort_keys=True, default=str, allow_nan=False) + "\n")
@@ -1356,8 +1406,11 @@ def append_ledger(ledger: Path, rec: dict) -> None:
 
 
 def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> None:
-    """Under the lock: re-check that prior spend + this run's full cap stays within the owner's total, then append a
-    RESERVATION of the whole cap (unmetered reserve included). Raises LedgerRefused or OSError; nothing is spent."""
+    """Under the lock: read the ledger and re-check that prior spend + this run's full cap stays within the owner's
+    total, then append a RESERVATION of the whole cap (unmetered reserve included). Raises LedgerRefused or OSError;
+    nothing is spent. The read is INSIDE the lock, so two runs cannot both pass on the same old total."""
+    if RESERVE_TEST_HOOK is not None:
+        RESERVE_TEST_HOOK()
     with ledger_lock(ledger):
         prior = prior_paid_spend(ledger)
         if prior + cap_usd > OWNER_C1_CAP_USD:
@@ -1473,7 +1526,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                     raise LedgerRefused("no spend ledger path")
                 reserve_spend(ledger, run_dir.name, args.base_model, args.cost_cap_usd)
                 reserved = True
-            except (LedgerRefused, OSError, ValueError) as exc:
+            except (LedgerRefused, OSError, ValueError, TypeError) as exc:
                 state["status"] = scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}")
                 log.error("%s", state["status"])
                 code = EXIT_REFUSED
@@ -1585,7 +1638,10 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
             if selected is not None and selected.get("state_path"):
                 (run_dir / "checkpoint_path.txt").write_text(selected["state_path"] + "\n", encoding="utf-8")
             ledger = getattr(args, "ledger_path", None)
-            if reserved or (not is_paid(args.base_model) and ledger):      # the CLOSE line: actual spend + the reserve
+            # a free run logs a zero line, but never CREATES the default ledger (that would hide a deleted one)
+            free_log = (not is_paid(args.base_model) and ledger
+                        and (getattr(args, "ledger_explicit", False) or Path(ledger).exists()))
+            if reserved or free_log:                                       # the CLOSE line: actual spend + the reserve
                 try:
                     paid = is_paid(args.base_model)
                     unmetered = args.unmetered_reserve_usd if paid else 0.0
@@ -1679,21 +1735,26 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     except ValueError as exc:
         problems.append(str(exc))
     root = Path(runs_dir) if runs_dir is not None else RUNS_DIR
-    args.ledger_path = Path(args.spend_ledger) if args.spend_ledger else root / "spend_ledger.jsonl"
+    args.ledger_path = default_ledger(root)
     if args.mode in ("bench", "train") and is_paid(args.base_model):       # the owner's total across runs
-        default_ledger = root / "spend_ledger.jsonl"
-        lp = args.ledger_path
-        if lp.resolve() != default_ledger.resolve() and not (lp.is_file() and lp.stat().st_size > 0):
-            problems.append(f"--spend-ledger {lp} is not the default ledger and is not an existing non-empty file: a paid "
-                            f"run may not start a fresh ledger")
-        try:
-            prior = prior_paid_spend(args.ledger_path)
-        except (OSError, ValueError) as exc:
-            problems.append(f"the spend ledger cannot be read: {exc}")
+        if args.spend_ledger:                                                # one ledger, always: never chosen by the CLI
+            problems.append("a paid run always uses the default spend ledger: --spend-ledger is refused")
         else:
-            if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:
-                problems.append(f"prior metered spend ${prior:.4f} on {args.base_model} + this cap ${args.cost_cap_usd:.2f} "
-                                f"is over the owner's ${OWNER_C1_CAP_USD:g} for C1")
+            try:
+                check_ledger_path(args.ledger_path)
+                gone = ledger_looks_deleted(root, args.ledger_path)
+                if gone:
+                    problems.append(f"the spend ledger is missing but run {gone} used a paid model: it looks deleted; "
+                                    f"restore it (or, if no paid spend exists, create it empty) before a paid run")
+                prior = prior_paid_spend(args.ledger_path)
+            except (OSError, ValueError, TypeError) as exc:
+                problems.append(f"the spend ledger cannot be used: {exc}")
+            else:
+                if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:
+                    problems.append(f"prior spend ${prior:.4f} + this cap ${args.cost_cap_usd:.2f} is over the owner's "
+                                    f"${OWNER_C1_CAP_USD:g} for C1")
+    elif args.spend_ledger:
+        args.ledger_path, args.ledger_explicit = Path(args.spend_ledger), True   # a free run's zero line may go anywhere
     if problems:
         for p in problems:
             print(f"refused: {p}", file=sys.stderr)
