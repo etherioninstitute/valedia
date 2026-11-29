@@ -568,6 +568,13 @@ passing idea can trade at once.
     the broker's free futures paper account through a new venue file off the order path. Live futures need broker-
     resident stops. Parked: the prop-firm simulator, all prop-firm and other broker pieces, chat-webhook alerts.
     Built after order #1 and the T22d-1b queue, ahead of the optional research model.
+  - 2026-11-28 CARBON ROUND 76, DEEPER HISTORY (topic daily-history, 1 of 2): the owner asked for the data now.
+    Outside the repo, nothing wired in: daily bars for 15 universe ETFs from inception to 2011 (raw and adjusted;
+    screened clean), a free academic daily factor file back to 1926 (2021 on locked unread), and the 1-minute
+    futures pull within the free credit, split by year, 2021 on locked unread, each piece gated on the collector
+    being idle. Ruled: older daily bars serve stress checks on fixed rules only; prepending them to the gate would
+    move its fraction-based sealed cut back over already-seen years, so any later use needs a fixed sealed date
+    and two gate repairs after order #1. No real or derived statistic may seed the research model's synthetic gym.
 
 ## 4. Finding what makes money (tests and ideas)
 
