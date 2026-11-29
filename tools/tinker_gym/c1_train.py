@@ -68,6 +68,10 @@ EXPORT_TTL_S = 3600
 RESULT_TIMEOUT_S = 900.0
 NLL_FLOOR = 1e-12                        # a probability below this counts as this in the mean NLL (finite JSON)
 EVAL_CUSHION_USD = 1e-5                  # added to the reserve for the final eval: float drift must not trip the cap
+OWNER_C1_CAP_USD = 25.0                 # the owner's total for C1: prior metered spend + this run's cap may not pass it
+DEFAULT_CHECKPOINT_USD = 0.02           # PLACEHOLDER per checkpoint: see the README (no published price)
+DEFAULT_MAX_CHECKPOINTS, HARD_MAX_CHECKPOINTS = 30, 60
+SAVES_PER_EVAL_POINT = 2                # save_state + save_weights_for_sampler
 DEFAULT_UNMETERED_RESERVE_USD = 0.50    # held back for what the meter does not count (see the README)
 LOGPROB_TOL = 1e-4                       # a logprob above this is not a logprob
 REASONING_EFFORT = 0.0                   # decisions are rendered at thinking effort 0 (a direct answer), train and eval
@@ -77,6 +81,8 @@ CHARS_PER_TOKEN_ESTIMATE = 3.5           # the dry-mode fallback when no tokeniz
 
 SLICE_A = "a_call1_indist"
 SLICE_B = "b_call1_heldout"
+SLICE_BC = "b_class_call1_heldout_class"     # part of b: items whose answer class is held out
+SLICE_BF = "b_frame_call1_frame_only"        # part of b: train-class items in an eval-only phrasing frame
 SLICE_C = "c_call2_unmixed"
 SLICE_D = "d_call2_mixed_balanced"
 SLICES = (SLICE_A, SLICE_B, SLICE_C, SLICE_D)
@@ -141,30 +147,57 @@ class CostCapReached(RuntimeError):
     """The next call would take the spend over the cap. Raised BEFORE the call is made."""
 
 
-class CostMeter:
-    """Real token counts times the price. `charge` is called before each call: it raises CostCapReached (and adds
-    nothing) when spent + this call's cost (+ `reserve_usd`) would pass the cap, so spent never exceeds the cap.
-    Tokens are priced as uncached prefill (cache hits are not observable here, so this is the upper bound)."""
+class CheckpointBudgetExceeded(RuntimeError):
+    """A save would be more checkpoints than `--max-checkpoints` allows."""
 
-    def __init__(self, price: Price, cap_usd: float, sink=None):
+
+class CostMeter:
+    """Real token counts times the price, plus a flat charge per checkpoint. `charge` and `charge_checkpoint` are
+    called before each call: they raise CostCapReached (and add nothing) when spent + this call's cost
+    (+ `reserve_usd`) would pass the cap, so spent never exceeds the cap. Tokens are priced as uncached prefill (cache
+    hits are not observable here, so this is the upper bound). Checkpoints are billed per checkpoint by the service
+    (the SDK's CheckpointBillingEvent) at a price nobody publishes: `checkpoint_usd` is a conservative placeholder."""
+
+    def __init__(self, price: Price, cap_usd: float, sink=None, checkpoint_usd: float = 0.0,
+                 max_checkpoints: int | None = None):
         self.price, self.cap, self.spent, self.sink = price, float(cap_usd), 0.0, sink
         self.calls = 0
+        self.checkpoint_usd, self.max_checkpoints, self.checkpoints = float(checkpoint_usd), max_checkpoints, 0
 
     def project(self, prefill: int = 0, sample: int = 0, train: int = 0) -> float:
         p = self.price
         return (prefill * p.prefill + sample * p.sample + train * p.train) / 1e6
 
-    def charge(self, call: str, *, prefill: int = 0, sample: int = 0, train: int = 0, reserve_usd: float = 0.0) -> float:
-        cost = self.project(prefill, sample, train)
+    def _spend(self, call: str, cost: float, reserve_usd: float, **extra) -> float:
         if self.spent + cost + reserve_usd > self.cap:
             raise CostCapReached(f"{call}: spent {self.spent:.6f} + {cost:.6f} (+ reserve {reserve_usd:.6f}) "
                                  f"would pass the cap {self.cap:.2f}")
         self.spent += cost
         self.calls += 1
         if self.sink:
-            self.sink({"kind": "cost", "call": call, "prefill_tokens": prefill, "sample_tokens": sample,
-                       "train_tokens": train, "usd": cost, "spent_usd": self.spent, "cap_usd": self.cap})
+            self.sink({"kind": "cost", "call": call, "usd": cost, "spent_usd": self.spent, "cap_usd": self.cap, **extra})
         return cost
+
+    def charge(self, call: str, *, prefill: int = 0, sample: int = 0, train: int = 0, reserve_usd: float = 0.0) -> float:
+        return self._spend(call, self.project(prefill, sample, train), reserve_usd, prefill_tokens=prefill,
+                           sample_tokens=sample, train_tokens=train)
+
+    def charge_checkpoint(self, call: str, reserve_usd: float = 0.0) -> float:
+        """Charged BEFORE a save_state, a sampler save or an export. Also enforces the checkpoint count budget."""
+        if self.max_checkpoints is not None and self.checkpoints + 1 > self.max_checkpoints:
+            raise CheckpointBudgetExceeded(f"{call}: checkpoint {self.checkpoints + 1} is over the budget of "
+                                           f"{self.max_checkpoints}")
+        cost = self._spend(call, self.checkpoint_usd, reserve_usd, checkpoint=self.checkpoints + 1)
+        self.checkpoints += 1
+        return cost
+
+
+def projected_checkpoints(n_train_items: int, args) -> int:
+    """The most checkpoints a train run can make: one eval point (state + sampler) per `--eval-every` steps of the
+    planned steps, one more point's worth for the last step, and the export of `--download`."""
+    steps = min(args.max_steps, args.epochs * math.ceil(n_train_items / args.batch_size))
+    points = math.ceil(steps / args.eval_every)
+    return points * SAVES_PER_EVAL_POINT + 1 + (1 if args.download else 0)
 
 
 _URL = re.compile(r"https?://[^\s'\"<>)]*")
@@ -281,6 +314,13 @@ def _usd(text: str) -> float:
     return v
 
 
+def _max_ckpt(text: str) -> int:
+    v = _pos_int(text)
+    if v > HARD_MAX_CHECKPOINTS:
+        raise argparse.ArgumentTypeError(f"--max-checkpoints may not be above {HARD_MAX_CHECKPOINTS}")
+    return v
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="C1: attention-only rank-16 LoRA on the decisions form (pit_audit + kalshi_traps)")
     ap.add_argument("--mode", choices=("dry", "bench", "train"), required=True)
@@ -305,6 +345,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="pass: clean-twin false-flag rate <= base + this (stricter only: at most 0.02)")
     ap.add_argument("--unmetered-reserve-usd", type=_usd, default=DEFAULT_UNMETERED_RESERVE_USD,
                     help="kept out of the metered budget for calls the meter does not count (default 0.50)")
+    ap.add_argument("--checkpoint-usd", type=_usd, default=DEFAULT_CHECKPOINT_USD,
+                    help="charged through the meter before every checkpoint save and export. A placeholder: the service "
+                         "bills checkpoints but publishes no price (default 0.02)")
+    ap.add_argument("--max-checkpoints", type=_max_ckpt, default=DEFAULT_MAX_CHECKPOINTS,
+                    help=f"hard budget of checkpoints (default {DEFAULT_MAX_CHECKPOINTS}, never above {HARD_MAX_CHECKPOINTS})")
+    ap.add_argument("--spend-ledger", default=None,
+                    help="the append-only spend ledger (default <runs dir>/spend_ledger.jsonl; for tests)")
     ap.add_argument("--download", action="store_true",
                     help="fetch the selected checkpoint into ~/valedia-data/tinker.noindex/<run-id>/ (<= 3 MB/s)")
     ap.add_argument("--max-download-mb", type=_pos_int, default=2048)
@@ -313,7 +360,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Bad arguments exit with code 2 (argparse): a cap above 25, epochs other than 1 or 2, an unknown model id."""
-    return build_parser().parse_args(argv)
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    if args.mode == "train":                     # a hard checkpoint budget, from the planned run, before anything else
+        n_items = 3 * (args.train_count or 5000)          # per family: call 1 = tasks, call 2 = the positive half
+        need = projected_checkpoints(n_items, args)
+        if need > args.max_checkpoints:
+            ap.error(f"this run would make up to {need} checkpoints, over --max-checkpoints {args.max_checkpoints}: "
+                     f"raise --eval-every or lower --max-steps/--epochs")
+    return args
 
 
 # ------------------------------------------------------------------------------------------ data and guards
@@ -432,7 +487,8 @@ def _take_pairs(items: list[dict], n_pairs: int | None) -> list[dict]:
 def build_eval_slices(data: dict, eval_n: int | None, seed: int = 0) -> dict[str, list[dict]]:
     """The four eval slices, `eval_n` items per family each (call-1 slices keep twin pairs whole):
     a in-distribution Call 1: neither a held-out class nor an eval-only phrasing frame;
-    b held-out Call 1: a held-out class, or an eval-only frame (half of b from each group when both exist);
+    b held-out Call 1: a held-out class, or an eval-only frame (half of b from each group when both exist); each b item
+    carries `b_group` "class" or "frame", and `evaluate_slices` reports b_class and b_frame beside the pooled b;
     c unmixed Call 2, half train-class answers and half held-out-class answers; d eval_mixed_balanced Call 2 on the
     same items. Raises ValueError unless every family is present in every slice, a and b hold both labels, b holds a
     held-out class, and c and d hold both answer groups."""
@@ -448,9 +504,9 @@ def build_eval_slices(data: dict, eval_n: int | None, seed: int = 0) -> dict[str
         b_class = [i for i in c1 if tasks[i["parent"]].get("holdout")]
         b_frame = [i for i in c1 if is_heldout_task(tasks[i["parent"]]) and not tasks[i["parent"]].get("holdout")]
         out[SLICE_A] += [{**i, "slice": SLICE_A} for i in _take_pairs(a_items, k)]
-        groups = [g for g in (b_class, b_frame) if g]
-        for n, g in enumerate(groups):
-            out[SLICE_B] += [{**i, "slice": SLICE_B} for i in _take_pairs(
+        groups = [(g, kind) for g, kind in ((b_class, "class"), (b_frame, "frame")) if g]
+        for n, (g, kind) in enumerate(groups):
+            out[SLICE_B] += [{**i, "slice": SLICE_B, "b_group": kind} for i in _take_pairs(
                 g, None if k is None else k // len(groups) + (1 if n < k % len(groups) else 0))]
         held2 = sorted((i for i in c2 if i["answer"] in held_classes), key=lambda i: (i["pair"], i["id"]))
         train2 = sorted((i for i in c2 if i["answer"] not in held_classes), key=lambda i: (i["pair"], i["id"]))
@@ -739,6 +795,11 @@ def evaluate_slices(slices: dict[str, list[dict]], scorer, renders, meter: CostM
         if sub:
             m = metrics_call1(sub, probs)
             flags[key] = {"rate": m["false_flag_rate"], "n_clean": m["n_clean"]}
+    if SLICE_B in slices:                       # b split: held-out CLASS items vs train-class items in held-out FRAMES
+        for key, grp in ((SLICE_BC, "class"), (SLICE_BF, "frame")):
+            sub = [i for i in slices[SLICE_B] if i.get("b_group") == grp]
+            if sub:
+                out[key] = metrics_call1(sub, probs)
     res = {"slices": out, "false_flag": flags}
     assert_finite(res)
     return res
@@ -852,9 +913,11 @@ def compute_gates(prereg: dict, step0: dict, selected: dict | None, anti: dict) 
     """PASS/FAIL of each training gate against the pre-registered margins. Parity is not computable here."""
     m = prereg["pass_margins"]
     gates: dict[str, Any] = {"anti_gaming": {"pass": bool(anti["pass"])}}
-    if selected is None or SLICE_B not in selected.get("slices", {}) or "all" not in selected.get("false_flag", {}):
+    if (selected is None or SLICE_B not in selected.get("slices", {}) or SLICE_BC not in selected.get("slices", {})
+            or "all" not in selected.get("false_flag", {})):
         why = "no trained checkpoint" if selected is None else "the selected checkpoint's full eval did not complete"
         gates["heldout_call1_ba"] = {"pass": False, "why": why}
+        gates["heldout_class_call1_ba"] = {"pass": False, "why": why}
         gates["clean_twin_false_flag"] = {"pass": False, "why": why}
     else:
         b0 = step0["slices"][SLICE_B]["balanced_accuracy"]
@@ -862,6 +925,11 @@ def compute_gates(prereg: dict, step0: dict, selected: dict | None, anti: dict) 
         need = m["heldout_call1_ba_min_gain"]
         gates["heldout_call1_ba"] = {"pass": round(b1 - b0, 12) >= round(need, 12), "base": b0, "selected": b1,
                                      "gain": b1 - b0, "required_gain": need}
+        need_c = m.get("heldout_class_call1_ba_min_gain", need)       # REQUIRED beside the pooled gate: frames alone
+        c0_ = step0["slices"][SLICE_BC]["balanced_accuracy"]           # must not carry the held-out result
+        c1_ = selected["slices"][SLICE_BC]["balanced_accuracy"]
+        gates["heldout_class_call1_ba"] = {"pass": round(c1_ - c0_, 12) >= round(need_c, 12), "base": c0_,
+                                           "selected": c1_, "gain": c1_ - c0_, "required_gain": need_c}
         f0 = step0["false_flag"]["all"]["rate"]
         f1 = selected["false_flag"]["all"]["rate"]
         room = m["clean_twin_false_flag_max_increase"]
@@ -935,6 +1003,9 @@ def write_prereg(run_dir: Path, args, adapter: dict, lr: float | None, git: dict
         "git": git,
         "code_sha256": {n: sha256_file(HERE / n) for n in ("c1_train.py", "decisions.py", "pit_audit.py", "kalshi_traps.py")},
         "pass_margins": {"heldout_call1_ba_min_gain": args.margin_heldout_ba,
+                         "heldout_class_call1_ba_min_gain": args.margin_heldout_ba,
+                         "required_gates": ["heldout_call1_ba (pooled b)", "heldout_class_call1_ba (b_class pooled)",
+                                            "clean_twin_false_flag", "anti_gaming"],
                          "clean_twin_false_flag_max_increase": args.margin_false_flag,
                          "selection": "lowest in-distribution Call-1 eval NLL (slice a) only",
                          "also_required": ["every anti-gaming baseline at or below chance, oracle 1.0",
@@ -942,7 +1013,9 @@ def write_prereg(run_dir: Path, args, adapter: dict, lr: float | None, git: dict
         "caps": {"cost_cap_usd": args.cost_cap_usd, "hard_cost_cap_usd": HARD_CAP_USD, "max_steps": args.max_steps,
                  "max_train_tokens": args.max_train_tokens, "epochs": args.epochs, "eval_every": args.eval_every,
                  "eval_n_per_slice_per_family": args.eval_n, "unmetered_reserve_usd": args.unmetered_reserve_usd,
-                 "metered_budget_usd": args.cost_cap_usd - args.unmetered_reserve_usd},
+                 "metered_budget_usd": args.cost_cap_usd - args.unmetered_reserve_usd,
+                 "checkpoint_usd": args.checkpoint_usd, "max_checkpoints": args.max_checkpoints,
+                 "owner_c1_cap_usd": OWNER_C1_CAP_USD},
         "rendering": render_info or {},
         "seed": args.seed,
         "base_model": args.base_model,
@@ -1176,6 +1249,8 @@ def run_dry(args, backend, data: dict, slices: dict) -> int:
     print(f"eval pass: {rep['eval_items_per_pass']} items, {rep['eval_tokens_per_pass']:,} tokens "
           f"(slices {', '.join(f'{k}={len(v)}' for k, v in slices.items())}; --eval-n {args.eval_n})")
     print(f"default learning rate (cookbook get_lr): {lr if lr is not None else 'unavailable offline'}")
+    print(f"projected checkpoints (train mode, these settings): {projected_checkpoints(rep['train_datums'], args)} "
+          f"of at most {args.max_checkpoints}; metered at ${args.checkpoint_usd} each on the paid model")
     for model, row in rep["models"].items():
         print(f"{model}: train ${row['train_usd_per_epoch']:.4f}/epoch, eval ${row['eval_usd_per_pass']:.4f}/pass, "
               f"slice-a-only ${row['eval_usd_slice_a_only']:.4f}/point, "
@@ -1187,13 +1262,53 @@ def run_dry(args, backend, data: dict, slices: dict) -> int:
 
 # --------------------------------------------------------------------------------------------- the run
 
-def _download_selected(trainer, selected: dict, last_step: int, dest: Path, max_bytes: int) -> dict:
+def is_paid(model: str) -> bool:
+    p = price_for(model)
+    return any((p.prefill, p.cached, p.sample, p.train))
+
+
+def prior_paid_spend(ledger: Path, model: str | None = None) -> float:
+    """Sum of the metered spend recorded for paid models in the ledger (all of them, or one model). A line that cannot
+    be read refuses the run (fail closed): the owner's total is not guessed."""
+    path = Path(ledger)
+    if not path.exists():
+        return 0.0
+    total = 0.0
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+            spent = float(rec["metered_spent_usd"])
+            m = rec["model"]
+        except (ValueError, KeyError, TypeError):
+            raise ValueError(f"{path.name} line {n} is not a spend record")
+        if not math.isfinite(spent) or spent < 0:
+            raise ValueError(f"{path.name} line {n} has a bad amount")
+        if m in PRICES and is_paid(m) and (model is None or m == model):
+            total += spent
+    return total
+
+
+def append_ledger(ledger: Path, rec: dict) -> None:
+    """One JSON line, appended and flushed. Append-only: nothing in this program rewrites or truncates the ledger."""
+    path = Path(ledger)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, sort_keys=True, default=str, allow_nan=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _download_selected(trainer, selected: dict, last_step: int, dest: Path, max_bytes: int, meter=None) -> dict:
     """Fetch the selected checkpoint's weights into `dest`, throttled to 3 MB/s, and write dest/manifest.json (sha256
     of every file). A failure is recorded, not raised: the saved state stays on the server. Every error text is
     scrubbed of URLs and query strings (a signed URL is a credential) before it is kept."""
     t = c0()
     cleanup = None
     try:
+        if meter is not None:
+            meter.charge_checkpoint("export_checkpoint")         # the export is a checkpoint too: charged BEFORE it
         urls, cleanup = trainer.export_urls(selected["state_path"], live=selected["step"] == last_step)
         rec = t.download_files(urls, dest, max_bytes)
         manifest = {"run_id": dest.name, "step": selected["step"], "state_path": selected["state_path"],
@@ -1212,6 +1327,10 @@ def _unique_items(slices: dict) -> list[dict]:
     return list({i["id"]: i for s in slices.values() for i in s}.values())
 
 
+class _Early(Exception):
+    """Leaves the run's try block with `code` already set (bench done, refused): the report is still written."""
+
+
 def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, download_dir: Path | None = None) -> int:
     """bench or train. Order of events: prereg.json, the anti-gaming precheck and the datum assert (local), the step-0
     eval of ALL slices on the base model, (train) the training client, the loop with an eval point of slice a only
@@ -1225,8 +1344,11 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
     trainer = None
     selected = None
     code, interrupted = EXIT_ERROR, False
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     budget = args.cost_cap_usd - args.unmetered_reserve_usd
-    meter = CostMeter(price_for(args.base_model), budget, sink=metrics.write)
+    meter = CostMeter(price_for(args.base_model), budget, sink=metrics.write,
+                      checkpoint_usd=args.checkpoint_usd if is_paid(args.base_model) else 0.0,
+                      max_checkpoints=args.max_checkpoints)
     try:
         log.info("run %s mode=%s model=%s cap=$%.2f (metered budget $%.2f, unmetered reserve $%.2f)", run_dir.name,
                  args.mode, args.base_model, args.cost_cap_usd, budget, args.unmetered_reserve_usd)
@@ -1253,7 +1375,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
             log.error("anti-gaming precheck failed: %s", anti["failures"][:5])
             state["status"] = "refused: anti-gaming precheck failed"
             code = EXIT_REFUSED
-            return code
+            raise _Early()
         train_items = train_items_of(data)
         if args.mode == "train":
             codec.verify_datum(train_items[0])                    # weight 1.0 solely on the answer token
@@ -1263,7 +1385,9 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
             return meter.project(prefill=sum(len(renders.get(i).tokens) for i in items), sample=len(items))
         a_only = {SLICE_A: slices[SLICE_A]}
         final_reserve = (eval_cost(slices) + EVAL_CUSHION_USD) if args.mode == "train" else 0.0   # the selected full eval
-        train_reserve = final_reserve + eval_cost(a_only)                                        # ... and the last a-eval
+        ck = meter.checkpoint_usd
+        train_reserve = (final_reserve + eval_cost(a_only) + ck * SAVES_PER_EVAL_POINT   # ... the last a-eval and its saves
+                         + (ck if args.download else 0.0))                              # ... and the export checkpoint
 
         def eval_point(step: int, scorer, state_path, sampler_path, sl: dict, reserve: float, kind: str) -> dict:
             res = evaluate_slices(sl, scorer, renders, meter, reserve_usd=reserve)
@@ -1284,14 +1408,16 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
         if args.mode == "bench":
             state["status"], state["stop_reason"] = "bench done", "bench"
             code = EXIT_OK
-            return code
+            raise _Early()
 
         trainer = backend.new_trainer(adapter, run_dir.name, args.seed)
         step, train_tokens, last_eval_step, stop, capped, eval_capped = 0, 0, 0, None, False, False
 
         def a_point(at_step: int) -> None:
             name = f"{run_dir.name}-step{at_step:05d}"
+            meter.charge_checkpoint("save_state", reserve_usd=final_reserve)      # charged BEFORE each save
             sp = trainer.save_state(name)
+            meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve)
             sampler = trainer.save_sampler(name + "-sampler")
             points.append(eval_point(at_step, trainer.scorer_from(sampler), sp, sampler, a_only, final_reserve, "eval"))
 
@@ -1348,6 +1474,8 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
             selected = {**selected, **{k: full[k] for k in ("slices", "false_flag")}}
         code = EXIT_COST_CAP if capped else EXIT_OK
         state["status"] = "cost cap reached" if capped else "done"
+    except _Early:
+        pass
     except CostCapReached as exc:
         print("cost cap reached")
         log.warning("cost cap reached: %s", exc)
@@ -1371,16 +1499,34 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                     selected = select_checkpoint(points)
             if selected is not None and trainer is not None and args.download and code in (EXIT_OK, EXIT_COST_CAP):
                 if code == EXIT_COST_CAP:
-                    log.warning("--download after a cost-cap stop: fetching the selected checkpoint (the export and the "
-                                "download are not metered)")
+                    log.warning("--download after a cost-cap stop: fetching the selected checkpoint (the export is "
+                                "charged as one checkpoint; the download itself is not metered)")
                 dest = download_dir or c0().checked_subdir(DOWNLOAD_ROOT, run_dir.name)
                 state["download"] = _download_selected(trainer, selected, state["steps"], dest,
-                                                       args.max_download_mb * 1_000_000)
+                                                       args.max_download_mb * 1_000_000, meter)
             if selected is not None and selected.get("state_path"):
                 (run_dir / "checkpoint_path.txt").write_text(selected["state_path"] + "\n", encoding="utf-8")
             _finish(run_dir, args, state, points, meter, selected, code)
+        except Exception as exc:                       # a failed report is NOT swallowed: non-zero exit, stamped INVALID
+            err = scrub(f"{type(exc).__name__}: {str(exc)[:200]}")
+            log.error("writing the final report failed: %s", err)
+            code = EXIT_ERROR
+            try:
+                write_json(run_dir / "final.json", {"run_id": run_dir.name, "mode": args.mode, "exit_code": EXIT_ERROR,
+                                                    "verdict": "INVALID: report write failed", "error": err,
+                                                    "spent_usd": meter.spent})
+            except Exception as exc2:
+                log.error("the failure stamp could not be written either: %s", scrub(type(exc2).__name__))
+        try:                                           # the spend ledger: every exit path, best effort
+            ledger = getattr(args, "ledger_path", None)
+            if ledger:
+                append_ledger(ledger, {"run_id": run_dir.name, "model": args.base_model, "mode": args.mode,
+                                       "metered_spent_usd": meter.spent, "checkpoints": meter.checkpoints,
+                                       "cap_usd": args.cost_cap_usd, "started_at": started,
+                                       "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                       "exit_code": code})
         except Exception as exc:
-            log.error("writing the final report failed: %s", scrub(f"{type(exc).__name__}: {str(exc)[:200]}"))
+            log.error("the spend ledger line could not be written: %s", scrub(f"{type(exc).__name__}: {str(exc)[:120]}"))
         backend.close(session_status(code, interrupted))
         metrics.close()
         for h in handlers:
@@ -1411,6 +1557,7 @@ def _finish(run_dir: Path, args, state: dict, points: list[dict], meter: CostMet
             final["selection_rule"] = "lowest slice-a (in-distribution Call 1) eval NLL; slice b is reported, never used"
             final.update(compute_gates(prereg, step0, selected, state["anti_gaming"]))
             final["heldout_slice_reported_once"] = (selected or {}).get("slices", {}).get(SLICE_B)
+            final["heldout_split_reported_once"] = {k: (selected or {}).get("slices", {}).get(k) for k in (SLICE_BC, SLICE_BF)}
             if code == EXIT_COST_CAP:
                 final["gates_label"] = "stopped at cost cap"
                 final["verdict"] = f"{final['verdict']} [stopped at cost cap]"
@@ -1441,6 +1588,17 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         checked_adapter(args.base_model)                 # before any client, any run folder
     except ValueError as exc:
         problems.append(str(exc))
+    root = Path(runs_dir) if runs_dir is not None else RUNS_DIR
+    args.ledger_path = Path(args.spend_ledger) if args.spend_ledger else root / "spend_ledger.jsonl"
+    if args.mode in ("bench", "train") and is_paid(args.base_model):       # the owner's total across runs
+        try:
+            prior = prior_paid_spend(args.ledger_path, args.base_model)
+        except (OSError, ValueError) as exc:
+            problems.append(f"the spend ledger cannot be read: {exc}")
+        else:
+            if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:
+                problems.append(f"prior metered spend ${prior:.4f} on {args.base_model} + this cap ${args.cost_cap_usd:.2f} "
+                                f"is over the owner's ${OWNER_C1_CAP_USD:g} for C1")
     if problems:
         for p in problems:
             print(f"refused: {p}", file=sys.stderr)
@@ -1456,7 +1614,12 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     if args.mode == "dry":
         return run_dry(args, backend, data, slices)
     other = sorted(k for k in environ if k.startswith("TINKER_") and k != "TINKER_TELEMETRY")
-    root = Path(runs_dir) if runs_dir is not None else RUNS_DIR
+    if args.mode == "train":
+        need = projected_checkpoints(len(train_items_of(data)), args)
+        if need > args.max_checkpoints:
+            print(f"refused: this run would make up to {need} checkpoints, over --max-checkpoints {args.max_checkpoints}",
+                  file=sys.stderr)
+            return EXIT_REFUSED
     try:
         run_id = args.run_id or make_run_id(root)
         run_dir = c0().checked_subdir(root, run_id)

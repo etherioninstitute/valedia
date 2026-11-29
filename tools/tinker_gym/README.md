@@ -229,13 +229,23 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   `--epochs` 1 or 2, `--lr` (finite, above 0). Each call is projected and charged BEFORE it is made; a training step
   also keeps back the cost of the last slice-a eval and of the full eval of the selected checkpoint (plus 1e-5 USD), so
   both can still run. At the cap it prints `cost cap reached`, evaluates what it trained, writes `final.json` and exits 3
-  (its gates are computed and labelled "stopped at cost cap"). Any error exit is verdict `INVALID: run errored`.
+  (its gates are computed and labelled "stopped at cost cap"). Any error exit is verdict `INVALID: run errored`, and a
+  failure to write the report exits non-zero with `INVALID: report write failed`.
 - **What the meter counts.** The cost meter adds token charges only (real token counts times the price table: eval
   prompts as uncached prefill plus one sampled token, training as the rendered datum length). It is an upper bound for
-  those calls and is NOT the invoice: SDK retries, `save_state`, saving a sampler, creating clients and training clients
-  from a state, and the export and download are not metered. So the metered budget is the cap minus
-  `--unmetered-reserve-usd` (default 0.50, refused if not below the cap). `--download` is still allowed after a cost-cap
-  stop (it is logged).
+  those calls and is NOT the invoice: SDK retries, creating clients and training clients from a state, and the download
+  itself are not metered. So the metered budget is the cap minus `--unmetered-reserve-usd` (default 0.50, refused if
+  not below the cap). `--download` is still allowed after a cost-cap stop (it is logged).
+- **Checkpoints are metered.** The service bills them per checkpoint (the SDK's `CheckpointBillingEvent`; `tinker billing
+  usage` shows the count) but publishes no price and the rate card lists none. `--checkpoint-usd` (default 0.02, a
+  conservative placeholder, 0 on the free id) is charged through the meter BEFORE every `save_state`, sampler save and
+  export. A hard count budget: at parse time the planned checkpoints, ceil(planned steps / `--eval-every`) points x 2
+  saves + 1 final + 1 for `--download`, must not exceed `--max-checkpoints` (default 30, never above 60); the meter
+  enforces the same number at run time. A training step keeps back the last eval point's saves and the export too.
+- **Spend ledger.** Every run appends one line (run id, model, metered spend, checkpoints, start and end time, exit code)
+  to `<runs folder>/spend_ledger.jsonl` (`--spend-ledger` overrides it, for tests), on every exit path. Before a paid
+  run (bench or train) the prior metered spend on paid models in that file plus this run's cap must not pass 25 USD,
+  the owner's total for C1; an unreadable ledger refuses the run. The free id logs 0 and never counts.
 - **Splits:** train items from the train split, eval from eval. Refused before any run folder exists: a twin pair that is
   not whole inside its split (one half in train, the other in eval), an item or question text in both splits, a
   held-out class as an answer or choice of a train item.
@@ -246,7 +256,9 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   scores all four; every `--eval-every` steps only slice (a) (what selection uses); the SELECTED checkpoint is then scored
   on all four once, from its saved sampler weights. Per slice: balanced accuracy, mean NLL of the true label, n, Brier
   (binary slices a and b; the multiclass Brier, sum over choices of (p - one-hot)^2, on c and d); plus the false-flag
-  rate on clean twins. A log-probability that is NaN, infinite, above 0, or a cell the server did not return, is an
+  rate on clean twins. Slice b is also reported as b_class (held-out mechanism class) and b_frame (train-class items in
+  an eval-only frame), per family and pooled: the held-out gate is REQUIRED on both the pooled b and the pooled b_class,
+  so frames alone cannot pass it; neither takes part in selection. A log-probability that is NaN, infinite, above 0, or a cell the server did not return, is an
   error. Decisions are rendered at thinking effort 0 (passed explicitly; the renderer's own default is 0.9). Scoring is the cookbook's
   `sample_decision` (`sample(max_tokens=1, target_prompt_logprobs=...)`, softmax over the label tokens).
 - **Anti-gaming precheck** (free, local, same scoring path as the model): constant, always-positive/negative, first/second

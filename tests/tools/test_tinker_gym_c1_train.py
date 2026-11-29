@@ -32,7 +32,7 @@ PAID = c1.PAID_MODEL
 FREE = c1.FREE_MODEL
 GIT = {"head": "0123456789abcdef0123456789abcdef01234567", "gym_dir_dirty": False}
 SMALL = ["--train-count", "100", "--eval-count", "100", "--eval-n", "20", "--batch-size", "8", "--eval-every", "1000"]
-RES0 = ["--unmetered-reserve-usd", "0"]               # the cap tests use cents: no half-dollar reserve there
+RES0 = ["--unmetered-reserve-usd", "0", "--checkpoint-usd", "0"]   # the cap tests use cents: no half-dollar reserve there
 
 
 # ------------------------------------------------------------------------------------------------ fakes
@@ -63,7 +63,9 @@ class FakeCodec:
 
 def slice_key(item):
     if item["call"] == 1:
-        return "b" if item["slice"] == c1.SLICE_B else "a"
+        if item["slice"] != c1.SLICE_B:
+            return "a"
+        return "bf" if item.get("b_group") == "frame" else "b"
     return "d" if item["id"].endswith("/mix") else "c"
 
 
@@ -83,7 +85,7 @@ class FakeScorer:
         b.scored[slice_key(item)] = b.scored.get(slice_key(item), 0) + 1
         if not b.prereg_seen:
             b.prereg_seen.append((b.run_dir / "prereg.json").exists())
-        return c1._Done(logprobs_for(item, b.quality(self.step, slice_key(item))))
+        return c1._Done(logprobs_for(item, b.q(self.step, slice_key(item))))
 
 
 class FakeTrainer:
@@ -96,11 +98,11 @@ class FakeTrainer:
         return self.b.step_metrics(self.steps)
 
     def save_state(self, name):
-        self.b.events.append(("save_state", name))
+        self.b.events.append(("save_state", name, self.b.ckpt_lines()))
         return f"tinker://fake-run/weights/{name}"
 
     def save_sampler(self, name):
-        self.b.events.append(("save_sampler", name))
+        self.b.events.append(("save_sampler", name, self.b.ckpt_lines()))
         path = f"tinker://fake-run/sampler_weights/{name}"
         self.b.sampler_steps[path] = self.steps
         return path
@@ -110,7 +112,7 @@ class FakeTrainer:
         return FakeScorer(self.b, self.b.sampler_steps[path])
 
     def export_urls(self, state_path, live):
-        self.b.events.append(("export", state_path, live))
+        self.b.events.append(("export", state_path, live, self.b.ckpt_lines()))
         return {"adapter.bin": "fake://u"}, lambda: self.b.events.append(("cleanup",))
 
 
@@ -121,6 +123,18 @@ class FakeBackend:
         self.codec_error, self.closed, self.opened, self.trainers = codec_error, [], 0, []
         self.scored, self.sampler_steps, self._codec = {}, {}, FakeCodec()
         self.step_metrics = lambda step: {"loss:sum": 1.0}
+
+    def q(self, step, key):
+        try:
+            return self.quality(step, key)
+        except KeyError:                       # a quality function that knows only "b" covers the frame items too
+            if key == "bf":
+                return self.quality(step, "b")
+            raise
+
+    def ckpt_lines(self):                      # cost lines for checkpoints written to metrics.jsonl so far
+        path = self.run_dir / "metrics.jsonl"
+        return sum(1 for l in path.read_text().splitlines() if '"checkpoint"' in l) if path.exists() else 0
 
     def codec(self, model):
         if self.codec_error:
@@ -153,6 +167,8 @@ ENV = {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "TINKER_TELEMETRY": "0
 def go(tmp_path, argv, backend=None, run_id="c1-test", env=None, **kw):
     backend = backend or FakeBackend()
     backend.run_dir = tmp_path / "runs" / run_id
+    if "--spend-ledger" not in argv:                                  # never the real ledger
+        argv = [*argv, "--spend-ledger", str(tmp_path / "ledger.jsonl")]
     code = c1.main(["--run-id", run_id, *argv], backend=backend, environ=ENV if env is None else env, cwd=tmp_path,
                    runs_dir=tmp_path / "runs", git=GIT, **kw)
     return code, backend, tmp_path / "runs" / run_id
@@ -472,7 +488,7 @@ def test_bench_mode_evaluates_the_base_model_only(tmp_path):
     code, backend, run_dir = go(tmp_path, ["--mode", "bench", *SMALL])
     assert code == 0 and backend.trainers == [] and not any(e[0] in ("train_step", "new_trainer") for e in backend.events)
     step0 = json.loads((run_dir / "bench_step0.json").read_text())
-    assert set(step0["slices"]) == set(c1.SLICES) and step0["step"] == 0
+    assert set(c1.SLICES) <= set(step0["slices"]) <= set(c1.SLICES) | {c1.SLICE_BC, c1.SLICE_BF} and step0["step"] == 0
     for s in c1.CALL1_SLICES:
         assert {"balanced_accuracy", "brier", "nll", "n"} <= set(step0["slices"][s])
     assert "rate" in step0["false_flag"]["all"]
@@ -607,7 +623,8 @@ def test_a_full_run_selects_by_slice_a_even_when_slice_b_prefers_another_checkpo
     def quality(step, key):                      # a is best at step 2; b is best at step 4 and worst at step 2
         if step == 0:
             return 0.5
-        return {2: {"a": 0.95, "b": 0.51}, 4: {"a": 0.80, "b": 0.99}}.get(step, {"a": 0.6, "b": 0.6}).get(key, 0.7)
+        d = {2: {"a": 0.95, "b": 0.51}, 4: {"a": 0.80, "b": 0.99}}.get(step, {"a": 0.6, "b": 0.6})
+        return d.get(key, d["b"] if key == "bf" else 0.7)
     code, backend, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "4", "--eval-every", "2", "--batch-size", "4",
                                            "--train-count", "100", "--eval-count", "100", "--eval-n", "20"],
                                 backend=FakeBackend(quality=quality))
@@ -616,6 +633,16 @@ def test_a_full_run_selects_by_slice_a_even_when_slice_b_prefers_another_checkpo
     final = json.loads((run_dir / "final.json").read_text())
     assert final["selected"]["step"] == 2 and final["heldout_slice_reported_once"] == final["selected"]["slices"][c1.SLICE_B]
     assert "slice b is reported, never used" in final["selection_rule"]
+    # R3: the final full eval used exactly the SELECTED point's sampler (step 2), not points[-1] (step 4), and the
+    # slice-b numbers in the report come from that sampler (p = 0.51 on every b item) and not from step 4 (p = 0.99)
+    sampler_calls = [e[1] for e in backend.events if e[0] == "scorer_from"]
+    assert sampler_calls[-1] == "tinker://fake-run/sampler_weights/c1-test-step00002-sampler"
+    assert sampler_calls[:-1] == ["tinker://fake-run/sampler_weights/c1-test-step00002-sampler",
+                                  "tinker://fake-run/sampler_weights/c1-test-step00004-sampler"]
+    assert final["selected"]["sampler_path"] == sampler_calls[-1]
+    assert final["selected"]["slices"][c1.SLICE_B]["nll"] == pytest.approx(-math.log(0.51))
+    sel_line = [l for l in lines(run_dir / "metrics.jsonl") if l["kind"] == "eval_selected"]
+    assert len(sel_line) == 1 and sel_line[0]["sampler_path"] == sampler_calls[-1] and sel_line[0]["step"] == 2
 
 
 def test_gates_pass_and_fail_against_the_preregistered_margins(tmp_path):
@@ -636,8 +663,9 @@ def test_gates_pass_and_fail_against_the_preregistered_margins(tmp_path):
 def test_gate_arithmetic_on_the_margin_boundaries():
     prereg = {"pass_margins": {"heldout_call1_ba_min_gain": 0.05, "clean_twin_false_flag_max_increase": 0.02}}
 
-    def sel(b, ff):
-        return {"slices": {c1.SLICE_B: {"balanced_accuracy": b}}, "false_flag": {"all": {"rate": ff}}}
+    def sel(b, ff, bc=None):
+        return {"slices": {c1.SLICE_B: {"balanced_accuracy": b}, c1.SLICE_BC: {"balanced_accuracy": b if bc is None else bc}},
+                "false_flag": {"all": {"rate": ff}}}
     step0 = sel(0.50, 0.10)
     ok = {"pass": True}
     assert c1.compute_gates(prereg, step0, sel(0.55, 0.12), ok)["training_gates_pass"]
@@ -646,6 +674,14 @@ def test_gate_arithmetic_on_the_margin_boundaries():
     assert not c1.compute_gates(prereg, step0, sel(0.60, 0.10), {"pass": False})["training_gates_pass"]
     assert not c1.compute_gates(prereg, step0, None, ok)["training_gates_pass"]
     assert c1.compute_gates(prereg, step0, sel(0.60, 0.10), ok)["verdict"] == "TRAINING-GATES PASS, C1 PENDING PARITY"
+    # the b_class gate is REQUIRED beside the pooled one: pooled b up 0.2 on frames alone, b_class flat, is a FAIL
+    g = c1.compute_gates(prereg, step0, sel(0.70, 0.10, bc=0.50), ok)
+    assert g["gates"]["heldout_call1_ba"]["pass"] and not g["gates"]["heldout_class_call1_ba"]["pass"]
+    assert not g["training_gates_pass"] and g["verdict"] == "TRAINING-GATES FAIL"
+    assert c1.compute_gates(prereg, step0, sel(0.70, 0.10, bc=0.549), ok)["training_gates_pass"] is False
+    assert c1.compute_gates(prereg, step0, sel(0.70, 0.10, bc=0.55), ok)["training_gates_pass"] is True
+    prereg2 = {"pass_margins": {**prereg["pass_margins"], "heldout_class_call1_ba_min_gain": 0.10}}   # its own margin
+    assert not c1.compute_gates(prereg2, step0, sel(0.70, 0.10, bc=0.55), ok)["training_gates_pass"]
 
 
 def test_a_changed_prereg_makes_the_run_invalid(tmp_path):
@@ -826,8 +862,8 @@ def test_intermediate_evals_are_slice_a_only_and_slice_b_is_scored_exactly_twice
     mid = [e for e in ev if e["kind"] == "eval" and e["step"] > 0]
     assert [e["step"] for e in mid] == [2, 4] and all(set(e["slices"]) == {c1.SLICE_A} for e in mid)
     full = [e for e in ev if e["kind"] in ("eval_selected",) or (e["kind"] == "eval" and e["step"] == 0)]
-    assert len(full) == 2 and all(set(e["slices"]) == set(c1.SLICES) for e in full)
-    assert backend.scored["b"] == 2 * n[c1.SLICE_B]                 # step 0 + the selected checkpoint, nothing between
+    assert len(full) == 2 and all(set(c1.SLICES) <= set(e["slices"]) for e in full)
+    assert backend.scored["b"] + backend.scored.get("bf", 0) == 2 * n[c1.SLICE_B]                 # step 0 + the selected checkpoint, nothing between
     assert backend.scored["a"] == (1 + 2 + 1) * n[c1.SLICE_A]       # step 0, two eval points, the selected checkpoint
     assert backend.scored["c"] == 2 * n[c1.SLICE_C] and backend.scored["d"] == 2 * n[c1.SLICE_D]
     # the selected checkpoint is scored from its saved sampler weights
@@ -977,6 +1013,205 @@ def test_rendered_prompts_are_validated():
                 c1.Rendered([1, 2, 3], 2, {"a": 7}, ["a", "b"]), c1.Rendered([1, 2, 3], 2, {"a": 7}, ["a"])):
         with pytest.raises(ValueError):
             c1.validate_rendered(bad)
+
+
+# ------------------------------------------------------------------ repair round 2: checkpoints, b split, ledger
+
+def test_the_checkpoint_projection():
+    a = c1.parse_args(["--mode", "train"])
+    assert c1.projected_checkpoints(15000, a) == 5 * 2 + 1                       # 235 steps, a point per 50 steps, + final
+    assert c1.projected_checkpoints(15000, c1.parse_args(["--mode", "train", "--download"])) == 12      # + the export
+    b = c1.parse_args(["--mode", "train", "--epochs", "2", "--eval-every", "100"])
+    assert c1.projected_checkpoints(15000, b) == 5 * 2 + 1                       # 470 steps, 5 points
+    c = c1.parse_args(["--mode", "train", "--max-steps", "10", "--eval-every", "4"])
+    assert c1.projected_checkpoints(15000, c) == 3 * 2 + 1                       # ceil(10 / 4) points
+
+
+def test_a_run_over_the_checkpoint_budget_is_refused(tmp_path):
+    with pytest.raises(SystemExit):                                              # 47 points x 2 + 1 = 95 > 30
+        c1.parse_args(["--mode", "train", "--eval-every", "5"])
+    with pytest.raises(SystemExit):
+        c1.parse_args(["--mode", "train", "--max-checkpoints", "61"])           # never above 60
+    with pytest.raises(SystemExit):
+        c1.parse_args(["--mode", "train", "--max-checkpoints", "0"])
+    assert c1.parse_args(["--mode", "train", "--max-checkpoints", "60", "--eval-every", "10"]).max_checkpoints == 60
+    c1.parse_args(["--mode", "bench", "--eval-every", "1"])                      # bench and dry save nothing: not checked
+    assert c1.parse_args(["--mode", "train"]).max_checkpoints == 30 and c1.parse_args(["--mode", "train"]).checkpoint_usd == 0.02
+    with pytest.raises(SystemExit):                                              # through main, before any client
+        go(tmp_path, ["--mode", "train", "--eval-every", "1", "--max-checkpoints", "5", "--train-count", "100",
+                      "--eval-count", "100"])
+    # and the meter enforces the same number at run time
+    m = c1.CostMeter(c1.price_for(PAID), 10.0, checkpoint_usd=0.02, max_checkpoints=2)
+    m.charge_checkpoint("a"), m.charge_checkpoint("b")
+    with pytest.raises(c1.CheckpointBudgetExceeded):
+        m.charge_checkpoint("c")
+    assert m.checkpoints == 2 and m.spent == pytest.approx(0.04)
+
+
+def test_the_meter_charges_each_checkpoint_before_the_save_in_call_order(tmp_path, monkeypatch):
+    def fake_download(urls, dest, max_bytes, **kw):
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        (Path(dest) / "adapter.bin").write_bytes(b"w")
+        return {"status": "ok", "files": ["adapter.bin"], "bytes": 1}
+    monkeypatch.setattr(c1.c0(), "download_files", fake_download)
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "4", "--eval-every", "2",
+                                           "--batch-size", "4", "--download", "--train-count", "100", "--eval-count", "100",
+                                           "--eval-n", "20"], download_dir=tmp_path / "dl")
+    assert code == 0
+    saves = [e for e in backend.events if e[0] in ("save_state", "save_sampler", "export")]
+    assert [e[0] for e in saves] == ["save_state", "save_sampler", "save_state", "save_sampler", "export"]
+    # when save number n is made, exactly n checkpoint charges are already in the metrics file: charge first, save second
+    assert [e[-1] for e in saves] == [1, 2, 3, 4, 5]
+    ck = [l for l in lines(run_dir / "metrics.jsonl") if l["kind"] == "cost" and "checkpoint" in l]
+    assert [l["call"] for l in ck] == ["save_state", "save_sampler", "save_state", "save_sampler", "export_checkpoint"]
+    assert all(l["usd"] == 0.02 for l in ck)
+    final = json.loads((run_dir / "final.json").read_text())
+    train_eval = [l for l in lines(run_dir / "metrics.jsonl") if l["kind"] == "cost" and "checkpoint" not in l]
+    assert final["spent_usd"] == pytest.approx(sum(l["usd"] for l in train_eval) + 5 * 0.02)
+    # the free id: counted, never charged
+    _, _, free_dir = go(tmp_path, ["--mode", "train", "--max-steps", "2", "--eval-every", "1", *SMALL[:6]], run_id="c1-fr")
+    assert json.loads((free_dir / "final.json").read_text())["spent_usd"] == 0.0
+
+
+def test_a_checkpoint_charge_over_the_cap_raises_before_anything_is_spent():
+    m = c1.CostMeter(c1.price_for(PAID), 0.05, checkpoint_usd=0.02)
+    m.charge_checkpoint("a"), m.charge_checkpoint("b")
+    saved = []
+    with pytest.raises(c1.CostCapReached):
+        m.charge_checkpoint("c")                    # the pattern in run(): charge, and only then save
+        saved.append("c")
+    assert saved == [] and m.spent == pytest.approx(0.04) and m.checkpoints == 2
+    m2 = c1.CostMeter(c1.price_for(PAID), 0.05, checkpoint_usd=0.02)
+    with pytest.raises(c1.CostCapReached):          # the reserve for the last eval counts against a checkpoint too
+        m2.charge_checkpoint("d", reserve_usd=0.04)
+    m2.charge_checkpoint("d", reserve_usd=0.02)
+    free = c1.CostMeter(c1.price_for(FREE), 0.05)   # checkpoint_usd 0: counted, never charged
+    free.charge_checkpoint("x")
+    assert free.spent == 0.0 and free.checkpoints == 1
+
+
+def test_the_b_slice_is_split_into_class_and_frame_items_per_family():
+    d = c1.build_data(0, 400, 400)
+    sl = c1.build_eval_slices(d, 200, 0)
+    b = sl[c1.SLICE_B]
+    cls = [i for i in b if i["b_group"] == "class"]
+    frm = [i for i in b if i["b_group"] == "frame"]
+    assert cls and frm and len(cls) + len(frm) == len(b)
+    tasks = {t["id"]: t for n in c1.FAMILIES for t in d[n]["eval"]["tasks"]}
+    assert all(tasks[i["parent"]]["holdout"] for i in cls)
+    assert all(not tasks[i["parent"]]["holdout"] and tasks[i["parent"]]["eval_only_frame"] for i in frm)
+    assert {i["family"] for i in frm} == {"kalshi_traps"}                       # pit_audit has no frame flag
+    res = c1.evaluate_slices({c1.SLICE_B: b}, c1.PolicyScorer(lambda it: {c[0]: float(c[0] == it["answer"]) for c in it["choices"]}),
+                             c1.RenderCache(FakeCodec()))["slices"]
+    assert res[c1.SLICE_BC]["n"] == len(cls) and res[c1.SLICE_BF]["n"] == len(frm) and res[c1.SLICE_B]["n"] == len(b)
+    assert set(res[c1.SLICE_BC]["by_family"]) == {"pit_audit", "kalshi_traps"}   # per family, and pooled
+    assert set(res[c1.SLICE_BF]["by_family"]) == {"kalshi_traps"}
+
+
+def test_frames_alone_cannot_pass_the_held_out_gate(tmp_path):
+    def quality(step, key):                    # after training: frame items improve, held-out CLASS items stay flat
+        if step == 0:
+            return 0.5
+        return {"a": 0.9, "b": 0.5, "bf": 0.95, "c": 0.7, "d": 0.7}[key]
+    argv = ["--mode", "train", "--max-steps", "1", "--batch-size", "4", "--train-count", "100", "--eval-count", "400",
+            "--eval-n", "200"]
+    code, _, run_dir = go(tmp_path, argv, backend=FakeBackend(quality=quality), run_id="c1-frames")
+    final = json.loads((run_dir / "final.json").read_text())
+    g = final["gates"]
+    assert code == 0 and g["heldout_call1_ba"]["pass"], g["heldout_call1_ba"]      # pooled b rose, on frames alone
+    assert not g["heldout_class_call1_ba"]["pass"] and g["heldout_class_call1_ba"]["gain"] == 0.0
+    assert final["verdict"] == "TRAINING-GATES FAIL" and not final["training_gates_pass"]
+    prereg = json.loads((run_dir / "prereg.json").read_text())["pass_margins"]
+    assert prereg["heldout_class_call1_ba_min_gain"] == 0.05 and "heldout_class_call1_ba" in " ".join(prereg["required_gates"])
+    # two-way: the class items improving too passes both
+    def both(step, key):
+        return 0.5 if step == 0 else {"a": 0.9, "b": 0.95, "bf": 0.95, "c": 0.7, "d": 0.7}[key]
+    _, _, run2 = go(tmp_path, argv, backend=FakeBackend(quality=both), run_id="c1-both")
+    assert json.loads((run2 / "final.json").read_text())["verdict"] == "TRAINING-GATES PASS, C1 PENDING PARITY"
+
+
+def test_neither_b_slice_can_move_the_selection():
+    def pt(step, a, b, bc, bf):
+        return {"step": step, "state_path": f"s{step}", "slices": {c1.SLICE_A: {"nll": a}, c1.SLICE_B: {"nll": b},
+                                                                    c1.SLICE_BC: {"nll": bc}, c1.SLICE_BF: {"nll": bf}}}
+    pts = [pt(2, 0.5, 9.0, 9.0, 9.0), pt(4, 0.6, 0.0, 0.0, 0.0)]
+    assert c1.select_checkpoint(pts)["step"] == 2
+    assert c1.select_checkpoint([pt(2, 0.5, 0.0, 0.0, 0.0), pt(4, 0.6, 9.0, 9.0, 9.0)])["step"] == 2
+
+
+def test_a_failed_report_write_exits_nonzero_and_is_stamped_invalid(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(c1, "_finish", boom)
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "1", *SMALL])
+    assert code == c1.EXIT_ERROR and backend.closed == ["errored"]
+    final = json.loads((run_dir / "final.json").read_text())
+    assert final["verdict"] == "INVALID: report write failed" and final["exit_code"] == c1.EXIT_ERROR
+    # even when the stamp cannot be written either, the exit is non-zero
+    monkeypatch.setattr(c1, "write_json", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only")))
+    code, _, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-ro")
+    assert code == c1.EXIT_ERROR
+
+
+def _ledger(tmp_path):
+    return tmp_path / "ledger.jsonl"
+
+
+def test_every_run_appends_one_ledger_line_including_error_exits(tmp_path):
+    code, _, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "2", *SMALL])
+    rec = lines(_ledger(tmp_path))[-1]
+    assert code == 0 and rec["run_id"] == "c1-test" and rec["model"] == PAID and rec["exit_code"] == 0
+    assert rec["metered_spent_usd"] == json.loads((run_dir / "final.json").read_text())["spent_usd"] > 0
+    assert rec["checkpoints"] == 2                                                # one eval point: state + sampler
+    assert rec["started_at"] <= rec["ended_at"] and rec["cap_usd"] == 10.0
+    class Boom(FakeBackend):
+        def new_trainer(self, *a, **k):
+            raise RuntimeError("boom")
+    first = _ledger(tmp_path).read_text()
+    go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "2", *SMALL], backend=Boom(), run_id="c1-err")
+    text = _ledger(tmp_path).read_text()
+    assert text.startswith(first) and len(text.splitlines()) == 2                 # append-only
+    err = json.loads(text.splitlines()[-1])
+    assert err["run_id"] == "c1-err" and err["exit_code"] == c1.EXIT_ERROR and err["metered_spent_usd"] > 0
+    go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free")                    # a free run logs 0
+    assert json.loads(_ledger(tmp_path).read_text().splitlines()[-1])["metered_spent_usd"] == 0.0
+
+
+def test_prior_paid_spend_plus_the_cap_may_not_pass_25(tmp_path):
+    ledger = _ledger(tmp_path)
+    ledger.write_text(json.dumps({"run_id": "old", "model": PAID, "metered_spent_usd": 15.0}) + "\n" +
+                      json.dumps({"run_id": "oldfree", "model": FREE, "metered_spent_usd": 0.0}) + "\n")
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10.01", *SMALL], run_id="c1-a")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                         # 15 + 10.01 > 25
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *SMALL], run_id="c1-b")
+    assert code == 0                                                               # 15 + 10 = 25: allowed
+    assert c1.prior_paid_spend(ledger) > 15.0                                      # the bench just logged its own spend
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *SMALL], run_id="c1-c")
+    assert code == 0                                                               # 15.00x + 5 is under 25
+    # free runs never count and are never refused for the ledger
+    ledger.write_text(json.dumps({"run_id": "old", "model": PAID, "metered_spent_usd": 24.9}) + "\n")
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--cost-cap-usd", "10", *SMALL], run_id="c1-d")
+    assert code == 0
+    assert c1.prior_paid_spend(ledger) == 24.9                                     # the free run added 0
+
+
+def test_an_unreadable_ledger_refuses_a_paid_run_and_not_a_free_one(tmp_path):
+    _ledger(tmp_path).write_text("not json\n")
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-x")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    code, _, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-y")
+    assert code == 0
+    with pytest.raises(ValueError):
+        c1.prior_paid_spend(_ledger(tmp_path))
+
+
+def test_the_default_ledger_lives_in_the_runs_folder(tmp_path):
+    backend = FakeBackend()
+    backend.run_dir = tmp_path / "runs" / "c1-dl"
+    code = c1.main(["--mode", "bench", "--run-id", "c1-dl", *SMALL], backend=backend, environ=ENV, cwd=tmp_path,
+                   runs_dir=tmp_path / "runs", git=GIT)
+    assert code == 0 and (tmp_path / "runs" / "spend_ledger.jsonl").exists()
+    assert c1.OWNER_C1_CAP_USD == 25.0
 
 
 # ---------------------------------------------------------- the real cookbook (gym venv, offline)
