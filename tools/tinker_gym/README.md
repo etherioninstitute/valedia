@@ -264,6 +264,17 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   spent money, delete the prereg.json of the run folder that blocks it. A CLOSE line that cannot be written stamps
   final.json `INVALID_LEDGER` and exits non-zero. A paid run may not lower `--checkpoint-usd` below 0.02 or
   `--unmetered-reserve-usd` below 0.25.
+- **The ledger's place is pinned.** The ledger's folder comes from the passwd database, not `$HOME`. The first
+  reservation writes `spend_ledger.pin` beside the runs folder; after that a paid run is refused if the ledger is at
+  another place (a moved or renamed runs folder), or is missing or empty with no `.bak`. Names that differ only in case
+  (APFS folds case) or share an inode count as the same file, so a free run cannot name the default ledger as
+  `Spend_Ledger.jsonl`.
+- **Recovery of a first run that stopped before it reserved:** `c1_train.py --mode clear-orphan --run-id <id>`. Under the
+  ledger lock it refuses unless the run has NO ledger line of any kind (an open reservation or a close is never cleared),
+  its folder shows no spend (no cost, eval or train line, no checkpoint, `final.json` at 0), and every other paid run
+  folder missing from the ledger also shows none. It then logs an `orphan_cleared` line in the ledger (the id is never
+  reused), renames the prereg to `prereg.json.cleared`, and refreshes the backup.
+- **C0 (`train.py`) is free-only** by an exact allowlist of model ids (`FREE_MODEL_IDS`), not a `:free` suffix test.
 - **Eval slices** (`--eval-n` per slice per family): (a) in-distribution Call 1: neither a held-out class nor an
   eval-only phrasing frame; (b) held-out Call 1: a held-out class OR an eval-only frame (kalshi_traps'
   `eval_only_frame`); (c) unmixed Call 2, half train-class and half held-out-class answers; (d) a symmetric mixed

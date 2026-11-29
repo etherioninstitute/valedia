@@ -48,10 +48,15 @@ def inside_git_repo(path: Path) -> bool:
     return any((d / ".git").exists() for d in (p, *p.parents))
 
 
+FREE_MODEL_IDS = (DEFAULT_MODEL,)      # the exact free model ids C0 may run: an allowlist, not a suffix test
+
+
 def model_problem(model: str) -> str | None:
-    """C0 is free-only by design: it has no cost cap and no spend ledger, so only a ':free' model id may run."""
-    if not isinstance(model, str) or not model.endswith(":free"):
-        return f"model {model!r} is not a ':free' id: C0 has no cost cap or ledger and runs on free models only"
+    """C0 is free-only by design: it has no cost cap and no spend ledger, so only an id on the exact free allowlist may
+    run. (A name that merely ends in ':free' is not enough.)"""
+    if not isinstance(model, str) or model not in FREE_MODEL_IDS:
+        return (f"model {model!r} is not on the free allowlist {list(FREE_MODEL_IDS)}: C0 has no cost cap or ledger and "
+                f"runs on free models only")
     return None
 
 

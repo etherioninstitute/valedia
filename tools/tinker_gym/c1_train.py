@@ -54,7 +54,13 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-GYM_HOME = Path.home() / "valedia-data" / "tinker_gym"
+def canonical_home() -> Path:
+    """The account's home from the passwd database, never from $HOME (changing $HOME must not move the ledger)."""
+    import pwd
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+GYM_HOME = canonical_home() / "valedia-data" / "tinker_gym"
 RUNS_DIR = GYM_HOME / "runs"
 DOWNLOAD_ROOT = Path.home() / "valedia-data" / "tinker.noindex"
 
@@ -333,7 +339,8 @@ def _max_ckpt(text: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="C1: attention-only rank-16 LoRA on the decisions form (pit_audit + kalshi_traps)")
-    ap.add_argument("--mode", choices=("dry", "bench", "train"), required=True)
+    ap.add_argument("--mode", choices=("dry", "bench", "train", "clear-orphan"), required=True,
+                    help="clear-orphan --run-id X: recover a first paid run that stopped before it reserved (see README)")
     ap.add_argument("--base-model", type=_model_type, default=FREE_MODEL,
                     help=f"one of {sorted(PRICES)}; default the free id")
     ap.add_argument("--cost-cap-usd", type=_cap_type, default=DEFAULT_CAP_USD,
@@ -1340,7 +1347,9 @@ def _read_ledger(path: Path) -> list[dict]:
                 raise ValueError("model and run id are strings")
             if token is not None and (not isinstance(token, str) or not token):
                 raise ValueError("a token is a non-empty string")
-            if event == "reserve":
+            if event == "orphan_cleared":                    # a logged recovery: counts nothing, burns the run id
+                amount, unmetered, recorded = 0.0, 0.0, None
+            elif event == "reserve":
                 amount, unmetered, recorded = _amount(rec["reserved_usd"]), 0.0, None
             elif event in ("close", None):                   # None: the old one-line format (metered spend only)
                 amount = _amount(rec["metered_spent_usd"])
@@ -1348,7 +1357,7 @@ def _read_ledger(path: Path) -> list[dict]:
                 recorded = _amount(rec.get("recorded_usd"), optional=True)
             else:
                 raise ValueError("unknown event")
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             raise ValueError(f"{Path(path).name} line {n} is not a spend record")
         recs.append({"event": event or "close", "run_id": run_id, "model": model, "amount": amount, "unmetered": unmetered,
                      "recorded": recorded, "token": token})
@@ -1374,7 +1383,7 @@ def prior_paid_spend(ledger: Path, model: str | None = None) -> float:
         return max(c["amount"] + c["unmetered"], c["recorded"] or 0.0)
     for n, rec in enumerate(_read_ledger(path)):
         m = rec["model"]
-        if (m in PRICES and not is_paid(m)) or (model is not None and m != model):
+        if (m in PRICES and not is_paid(m)) or (model is not None and m != model) or rec["event"] == "orphan_cleared":
             continue
         if rec["token"] is not None:
             tokened.setdefault(rec["token"], {"reserve": [], "close": []})[rec["event"]].append(rec)
@@ -1407,25 +1416,147 @@ def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None)
                 m = json.loads((d / "prereg.json").read_text(encoding="utf-8")).get("base_model")
                 if isinstance(m, str) and m in PRICES and is_paid(m):
                     return d.name
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError, RecursionError):
             continue
     return None
 
 
-def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
-    """Why a paid run may not start although the ledger shows nothing: the ledger is missing or empty and either its
-    `.bak` holds records, or a run folder shows a paid run. None when the ledger has content (or no paid run ever was)."""
-    if not _blank(ledger):
+def same_path(a, b) -> bool:
+    """Whether two spellings name one file: equal real paths, equal ignoring case (APFS folds case), or the same inode."""
+    ra, rb = os.path.realpath(a), os.path.realpath(b)
+    if ra == rb or ra.casefold() == rb.casefold():
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+PIN_NAME = "spend_ledger.pin"
+
+
+def pin_path(ledger: Path) -> Path:
+    """Beside the runs folder, not inside it: renaming or replacing runs/ leaves the pin where it was."""
+    return Path(ledger).parent.parent / PIN_NAME
+
+
+def pin_problem(ledger: Path) -> str | None:
+    """Once a paid run has reserved, the ledger's location is pinned: a ledger that is moved, renamed, missing or
+    empty is refused, never started fresh."""
+    pin = pin_path(ledger)
+    if not pin.exists():
         return None
+    try:
+        pinned = json.loads(pin.read_text(encoding="utf-8"))["ledger"]
+        if not isinstance(pinned, str):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return f"{pin.name} cannot be read: restore it (or the ledger) before a paid run"
+    if not same_path(pinned, ledger):
+        return (f"the spend ledger is pinned to {pinned}, not {ledger}: a moved or renamed runs folder does not start a "
+                f"fresh ledger; put it back")
+    if _blank(ledger) and _blank(Path(ledger).with_name(Path(ledger).name + ".bak")):
+        return (f"the pinned spend ledger {Path(ledger).name} is missing or empty: restore it from its backup or from the "
+                f"run folders' final.json")
+    return None
+
+
+def write_pin(ledger: Path) -> None:
+    pin = pin_path(ledger)
+    if pin.exists():
+        return
+    tmp = pin.with_name(pin.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ledger": os.path.realpath(ledger),
+                             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, pin)
+
+
+def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
+    """Why a paid run may not start although the ledger shows nothing: the pin says it moved or went missing; or the
+    ledger is missing or empty and either its `.bak` holds records, or a run folder shows a paid run. None when the
+    ledger has content (or no paid run ever was)."""
+    pinned = pin_path(ledger).exists()
+    problem = pin_problem(ledger)
+    if problem and "pinned to" in problem:
+        return problem
+    if not _blank(ledger):
+        return problem
     bak = Path(ledger).with_name(Path(ledger).name + ".bak")
     if not _blank(bak):
         return f"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak"
     gone = ledger_looks_deleted(runs_root, ledger, skip)
     if gone:
+        if pinned:
+            return (f"the spend ledger is missing or empty although run {gone} used a paid model and a ledger was pinned: "
+                    f"restore it from its backup ({Path(ledger).name}.bak) or from the run folders' final.json")
         return (f"the spend ledger is missing or empty but run {gone} used a paid model: restore the ledger from its backup "
-                f"({Path(ledger).name}.bak) or from the run folders' final.json; if no paid run ever spent money, delete "
-                f"that run folder's prereg.json")
-    return None
+                f"({Path(ledger).name}.bak) or from the run folders' final.json; if that run stopped before it reserved "
+                f"(it never reached the ledger or Tinker), clear it with --mode clear-orphan --run-id {gone}")
+    return problem
+
+
+def _never_spent(folder: Path) -> bool:
+    """A run folder that shows no sign of spend: no cost, eval or train line, no checkpoint, and a final.json (if any)
+    reporting zero. Anything unreadable counts as spend."""
+    try:
+        if (folder / "checkpoint_path.txt").exists():
+            return False
+        mp = folder / "metrics.jsonl"
+        if mp.exists():
+            for line in mp.read_text(encoding="utf-8").splitlines():
+                if line.strip() and json.loads(line).get("kind") in ("cost", "eval", "eval_selected", "train_step"):
+                    return False
+        fp = folder / "final.json"
+        if fp.exists():
+            spent = json.loads(fp.read_text(encoding="utf-8")).get("spent_usd", 0)
+            if isinstance(spent, bool) or not isinstance(spent, (int, float)) or spent != 0:
+                return False
+        return True
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+        return False
+
+
+def _paid_prereg_model(folder: Path) -> str | None:
+    try:
+        m = json.loads((folder / "prereg.json").read_text(encoding="utf-8")).get("base_model")
+        return m if isinstance(m, str) and m in PRICES and is_paid(m) else None
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None
+
+
+def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
+    """Recovery for a first paid run that stopped between its prereg and its reservation. Under the ledger lock: the run
+    must have NO line in the ledger (an open reservation, a close, or an earlier clearing all refuse), its folder must
+    show no spend, and every OTHER paid run folder missing from the ledger must show no spend either (else the ledger
+    looks deleted and nothing is cleared). Then the clearing is LOGGED in the ledger, the prereg is renamed to
+    prereg.json.cleared (kept as evidence), and the ledger is backed up. Returns the model id."""
+    folder = c0().checked_subdir(runs_root, run_id)
+    with ledger_lock(ledger):
+        if pin_problem(ledger):
+            raise LedgerRefused(pin_problem(ledger))
+        recs = _read_ledger(ledger) if Path(ledger).exists() else []
+        ids = {r["run_id"] for r in recs if r["run_id"]}
+        if run_id in ids:
+            raise LedgerRefused(f"run {run_id} has a line in the ledger (an open reservation, a close or a clearing): "
+                                f"never cleared")
+        model = _paid_prereg_model(folder)
+        if model is None:
+            raise LedgerRefused(f"run {run_id} has no paid prereg.json to clear")
+        if not _never_spent(folder):
+            raise LedgerRefused(f"run {run_id} shows spend or a checkpoint: not an orphan")
+        for other in sorted(Path(runs_root).iterdir()):
+            if other.name not in ids and other.name != run_id and other.is_dir() and _paid_prereg_model(other) \
+                    and not _never_spent(other):
+                raise LedgerRefused(f"run {other.name} used a paid model, shows spend and is not in the ledger: the "
+                                    f"ledger looks deleted; nothing is cleared")
+        append_ledger(ledger, {"event": "orphan_cleared", "run_id": run_id, "model": model,
+                               "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        os.replace(folder / "prereg.json", folder / "prereg.json.cleared")
+        backup_ledger(ledger)
+        return model
 
 
 def backup_ledger(ledger: Path) -> None:
@@ -1495,6 +1626,7 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
                                "status": "open", "token": token,
                                "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
         backup_ledger(ledger)
+        write_pin(ledger)
         return token
 
 
@@ -1836,13 +1968,26 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                     problems.append(f"prior spend ${prior:.4f} + this cap ${args.cost_cap_usd:.2f} is over the owner's "
                                     f"${OWNER_C1_CAP_USD:g} for C1")
     elif args.spend_ledger:
-        if os.path.realpath(args.spend_ledger) == os.path.realpath(default_ledger(root)):
+        if same_path(args.spend_ledger, default_ledger(root)):
             problems.append("a free run may not use --spend-ledger on the default ledger (only a paid run writes there)")
         args.ledger_path, args.ledger_explicit = Path(args.spend_ledger), True   # a free run's zero line may go anywhere
+    if args.mode == "clear-orphan":
+        if args.spend_ledger:
+            problems.append("--mode clear-orphan always uses the default ledger: --spend-ledger is refused")
+        if not args.run_id:
+            problems.append("--mode clear-orphan needs --run-id")
     if problems:
         for p in problems:
             print(f"refused: {p}", file=sys.stderr)
         return EXIT_REFUSED
+    if args.mode == "clear-orphan":
+        try:
+            model = clear_orphan_prereg(root, args.ledger_path, args.run_id)
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            print(f"refused: {scrub(exc)}", file=sys.stderr)
+            return EXIT_REFUSED
+        print(f"cleared the orphan prereg of {args.run_id} ({model}); logged in the ledger")
+        return EXIT_OK
     backend = backend or TinkerBackend()
     try:
         data = build_data(args.seed, args.train_count, args.eval_count)
@@ -1863,11 +2008,15 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     try:
         run_id = args.run_id or make_run_id(root, taken=ledger_run_ids(args.ledger_path))
         run_dir = c0().checked_subdir(root, run_id)
-    except ValueError as exc:
+    except (ValueError, RuntimeError) as exc:                 # a bad id, or the 27th automatic id of a day
         print(f"refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     run_dir.parent.mkdir(parents=True, exist_ok=True)
-    run_dir.mkdir(exist_ok=False)
+    try:
+        run_dir.mkdir(exist_ok=False)
+    except FileExistsError:                                    # an id taken meanwhile (or named by --run-id)
+        print(f"refused: run folder {run_id} already exists", file=sys.stderr)
+        return EXIT_REFUSED
     print(f"run {run_id}; other TINKER_ variable names present: {other or 'none'}")
     return run(args, backend, run_dir, data, slices, git if git is not None else git_info(), download_dir)
 

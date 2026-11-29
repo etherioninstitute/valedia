@@ -1495,7 +1495,7 @@ def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path, capsy
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p2")
     err = capsys.readouterr().err
     assert code == c1.EXIT_REFUSED and backend.opened == 0 and "c1-p1" in err
-    assert "create it empty" not in err and "final.json" in err and "delete that run folder's prereg.json" in err
+    assert "create it empty" not in err and "final.json" in err and "pinned" in err        # a ledger was pinned: restore only
     assert c1.ledger_looks_deleted(tmp_path / "runs", _ledger(tmp_path)) == "c1-p1"
     # an EMPTY ledger counts as missing
     _ledger(tmp_path).write_text("")
@@ -1802,7 +1802,8 @@ def test_the_refusal_message_never_tells_the_owner_to_create_an_empty_ledger(tmp
     (tmp_path / "runs" / "c1-old").mkdir(parents=True)
     (tmp_path / "runs" / "c1-old" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
     msg = c1.ledger_missing_reason(tmp_path / "runs", _ledger(tmp_path))
-    assert msg and "create" not in msg.lower() and "final.json" in msg and ".bak" in msg and "delete that run folder's prereg.json" in msg
+    assert msg and "create" not in msg.lower() and "final.json" in msg and ".bak" in msg
+    assert "--mode clear-orphan --run-id c1-old" in msg                                 # the recovery path, never "make it empty"
     assert "create it empty" not in (GYM / "c1_train.py").read_text() and "create it empty" not in (GYM / "README.md").read_text()
 
 
@@ -1855,6 +1856,260 @@ def test_closes_are_written_under_the_same_lock_as_reservations(tmp_path, monkey
     monkeypatch.setattr(c1, "append_ledger", spy)
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL])
     assert code == 0 and held == {"reserve": True, "close": True}
+
+
+# ------------------------------------------------------------------ repair round 6
+
+def _orphan(tmp_path, run_id="c1-orph", model=PAID):
+    """A paid run folder that stopped between its prereg and its reservation: prereg.json and an empty metrics file."""
+    d = tmp_path / "runs" / run_id
+    d.mkdir(parents=True)
+    (d / "prereg.json").write_text(json.dumps({"base_model": model}))
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "prereg", "sha256": "x"}) + "\n")
+    return d
+
+
+def _clear(tmp_path, run_id="c1-orph", extra=()):
+    backend = FakeBackend()
+    return c1.main(["--mode", "clear-orphan", "--run-id", run_id, *extra], backend=backend, environ=ENV, cwd=tmp_path,
+                   runs_dir=tmp_path / "runs", git=GIT), backend
+
+
+def test_a_first_paid_run_that_stopped_before_reserving_can_be_cleared_and_the_clearing_is_logged(tmp_path, monkeypatch, capsys):
+    real = c1.reserve_spend
+    monkeypatch.setattr(c1, "reserve_spend", lambda *a, **k: (_ for _ in ()).throw(OSError("killed before the reservation")))
+    code, _, orph = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-orph")
+    monkeypatch.setattr(c1, "reserve_spend", real)
+    assert code == c1.EXIT_REFUSED and (orph / "prereg.json").exists() and not _ledger(tmp_path).exists()
+    capsys.readouterr()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-next")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "--mode clear-orphan --run-id c1-orph" in err   # blocked by it
+    code, backend = _clear(tmp_path)
+    assert code == 0 and backend.opened == 0
+    assert not (orph / "prereg.json").exists() and (orph / "prereg.json.cleared").exists()       # kept as evidence
+    rec = lines(_ledger(tmp_path))
+    assert len(rec) == 1 and rec[0]["event"] == "orphan_cleared" and rec[0]["run_id"] == "c1-orph" and rec[0]["model"] == PAID
+    assert "at" in rec[0] and _ledger(tmp_path).with_name("spend_ledger.jsonl.bak").read_text() == _ledger(tmp_path).read_text()
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 0.0
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-next")
+    assert code == 0                                                                       # the block is gone
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-orph")
+    assert code == c1.EXIT_REFUSED                                                          # a cleared id is never reused
+    code, _ = _clear(tmp_path)
+    assert code == c1.EXIT_REFUSED                                                          # and never cleared twice
+
+
+def test_clearing_never_touches_a_run_with_a_ledger_line_or_any_sign_of_spend(tmp_path):
+    d = _orphan(tmp_path)
+    for name, recs in {"open reservation": [{**_reserve("c1-orph", 5.0), "token": "t" * 32}],
+                       "closed": [{**_reserve("c1-orph", 5.0), "token": "t" * 32}, {**_close("c1-orph", 0.0), "token": "t" * 32}],
+                       "legacy close": [_close("c1-orph", 0.0)],
+                       "free line": [_close("c1-orph", 0.0, 0.0, FREE)]}.items():
+        _seed(tmp_path, *recs)
+        before = _ledger(tmp_path).read_text()
+        code, _ = _clear(tmp_path)
+        assert code == c1.EXIT_REFUSED, name
+        assert _ledger(tmp_path).read_text() == before and (d / "prereg.json").exists(), name
+    _ledger(tmp_path).unlink()
+    # a folder with any sign of spend is not an orphan
+    for what in ("cost line", "eval line", "train step", "checkpoint", "final spent", "unreadable final", "nested metrics"):
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
+        for f in ("final.json", "checkpoint_path.txt"):
+            (d / f).unlink(missing_ok=True)
+        if what == "cost line":
+            (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.0}) + "\n")
+        elif what == "eval line":
+            (d / "metrics.jsonl").write_text(json.dumps({"kind": "eval", "step": 0}) + "\n")
+        elif what == "train step":
+            (d / "metrics.jsonl").write_text(json.dumps({"kind": "train_step"}) + "\n")
+        elif what == "checkpoint":
+            (d / "checkpoint_path.txt").write_text("tinker://x\n")
+        elif what == "final spent":
+            (d / "final.json").write_text(json.dumps({"spent_usd": 0.01}))
+        elif what == "unreadable final":
+            (d / "final.json").write_text("not json")
+        else:
+            (d / "metrics.jsonl").write_text("[" * 200000 + "\n")
+        code, _ = _clear(tmp_path)
+        assert code == c1.EXIT_REFUSED and (d / "prereg.json").exists() and not _ledger(tmp_path).exists(), what
+    # and a run with zero recorded spend and a final.json that says so IS an orphan
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
+    (d / "final.json").write_text(json.dumps({"spent_usd": 0.0}))
+    assert _clear(tmp_path)[0] == 0
+
+
+def test_clearing_refuses_when_the_ledger_looks_deleted_behind_it(tmp_path):
+    d = _orphan(tmp_path)
+    real = tmp_path / "runs" / "c1-real"                         # a paid run that spent money and is NOT in the ledger
+    real.mkdir()
+    (real / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (real / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.0}) + "\n")
+    code, _ = _clear(tmp_path)
+    assert code == c1.EXIT_REFUSED and (d / "prereg.json").exists() and not _ledger(tmp_path).exists()
+    _seed(tmp_path, {**_reserve("c1-real", 5.0), "token": "r" * 32})                          # once the real run is accounted for
+    assert _clear(tmp_path)[0] == 0
+    # other ORPHANS beside it do not block it (they show no spend)
+    _orphan(tmp_path, "c1-orph2")
+    _orphan(tmp_path, "c1-orph3")
+    assert _clear(tmp_path, "c1-orph2")[0] == 0 and _clear(tmp_path, "c1-orph3")[0] == 0
+    assert [l["run_id"] for l in lines(_ledger(tmp_path)) if l["event"] == "orphan_cleared"] == ["c1-orph", "c1-orph2", "c1-orph3"]
+
+
+def test_clearing_needs_a_paid_prereg_the_run_id_and_the_lock_and_never_the_spend_ledger_flag(tmp_path):
+    assert _clear(tmp_path, "c1-none")[0] == c1.EXIT_REFUSED                                 # no such folder
+    free = tmp_path / "runs" / "c1-free"
+    free.mkdir(parents=True)
+    (free / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    assert _clear(tmp_path, "c1-free")[0] == c1.EXIT_REFUSED                                 # a free prereg is not its business
+    _orphan(tmp_path)
+    assert _clear(tmp_path, extra=["--spend-ledger", str(tmp_path / "x.jsonl")])[0] == c1.EXIT_REFUSED
+    backend = FakeBackend()
+    assert c1.main(["--mode", "clear-orphan", *[]], backend=backend, environ=ENV, cwd=tmp_path, runs_dir=tmp_path / "runs",
+                   git=GIT) == c1.EXIT_REFUSED                                                # no --run-id
+    assert c1.main(["--mode", "clear-orphan", "--run-id", "../evil"], backend=backend, environ=ENV, cwd=tmp_path,
+                   runs_dir=tmp_path / "runs", git=GIT) == c1.EXIT_REFUSED
+    import fcntl
+    lock = tmp_path / "runs" / "spend_ledger.lock"
+    held = []
+    real_append = c1.append_ledger
+
+    def spy(path, rec):
+        with open(lock, "a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(other, fcntl.LOCK_UN)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+        real_append(path, rec)
+    c1.append_ledger = spy
+    try:
+        assert _clear(tmp_path)[0] == 0
+    finally:
+        c1.append_ledger = real_append
+    assert held == [True]                                                                     # the clearing is under the lock
+
+
+def test_the_c0_free_allowlist_is_exact_and_matches_the_price_table():
+    t = c1.c0()
+    assert t.FREE_MODEL_IDS == (t.DEFAULT_MODEL,) and c1.FREE_MODEL in t.FREE_MODEL_IDS
+    assert all(m in t.FREE_MODEL_IDS for m, p in c1.PRICES.items() if not (p.prefill or p.cached or p.sample or p.train))
+    assert not any(m in t.FREE_MODEL_IDS for m, p in c1.PRICES.items() if p.prefill or p.cached or p.sample or p.train)
+    for bad in ("evil/Paid-Model:free", "thinkingmachines/Inkling-2-Mini:free", c1.FREE_MODEL + " ", c1.FREE_MODEL.upper(),
+                "x:peft:65536:free", PAID, ""):
+        assert t.model_problem(bad), bad                    # ends in ':free' is not enough
+    assert t.model_problem(c1.FREE_MODEL) is None
+
+
+def test_a_case_variant_of_the_default_ledger_is_refused_for_a_free_run(tmp_path):
+    go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p1")
+    ledger, bak = _ledger(tmp_path), _ledger(tmp_path).with_name("spend_ledger.jsonl.bak")
+    good_bak = bak.read_text()
+    assert c1.same_path(ledger, ledger.parent / "Spend_Ledger.jsonl") and c1.same_path(ledger, ledger.parent / "SPEND_LEDGER.JSONL")
+    assert not c1.same_path(ledger, ledger.parent / "other.jsonl")
+    hard = tmp_path / "hardalias.jsonl"
+    os.link(ledger, hard)
+    assert c1.same_path(ledger, hard)                                                       # the same inode under another name
+    hard.unlink()
+    ledger.unlink()                                                                         # a deleted ledger: the alias must not recreate it
+    for spelling in ("Spend_Ledger.jsonl", "SPEND_LEDGER.JSONL", "spend_ledger.JSONL"):
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(ledger.parent / spelling), *SMALL], run_id="c1-fa")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, spelling
+    assert not any(p.name.lower() == "spend_ledger.jsonl" for p in ledger.parent.iterdir())
+    assert bak.read_text() == good_bak                                                      # and the backup is untouched
+
+
+def test_a_moved_or_renamed_runs_folder_does_not_start_a_fresh_ledger(tmp_path, capsys):
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p1")
+    pin = tmp_path / "spend_ledger.pin"
+    assert code == 0 and json.loads(pin.read_text())["ledger"] == os.path.realpath(_ledger(tmp_path))     # pinned at the first reservation
+    runs = tmp_path / "runs"
+    runs.rename(tmp_path / "runs.old")                                                      # the folder is renamed away
+    capsys.readouterr()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p2")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "pinned" in capsys.readouterr().err
+    assert not (runs / "spend_ledger.jsonl").exists()
+    # ... or moved elsewhere and used from there: the pin names the original place
+    moved = tmp_path / "elsewhere"
+    (tmp_path / "runs.old").rename(moved)
+    backend = FakeBackend()
+    backend.run_dir = moved / "c1-p3"
+    code = c1.main(["--mode", "bench", "--base-model", PAID, "--run-id", "c1-p3", *SMALL], backend=backend, environ=ENV,
+                   cwd=tmp_path, runs_dir=moved, git=GIT)
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "pinned to" in capsys.readouterr().err
+    # put back: allowed again
+    moved.rename(runs)
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p4")
+    assert code == 0
+    # an unreadable pin refuses too, and an emptied ledger beside a pin with no backup is refused with no run folder in sight
+    pin.write_text("not json")
+    assert go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p5")[0] == c1.EXIT_REFUSED
+    pin.write_text(json.dumps({"ledger": os.path.realpath(_ledger(tmp_path))}))
+    for p in runs.iterdir():
+        if p.is_dir():
+            shutil_rm(p)
+    (runs / "spend_ledger.jsonl").write_text("")
+    (runs / "spend_ledger.jsonl.bak").unlink()
+    assert go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p6")[0] == c1.EXIT_REFUSED
+
+
+def shutil_rm(p):
+    import shutil
+    shutil.rmtree(p)
+
+
+def test_the_ledger_location_comes_from_the_passwd_database_not_home(tmp_path, monkeypatch):
+    import pwd
+    real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert c1.canonical_home() == real_home and c1.GYM_HOME == real_home / "valedia-data" / "tinker_gym"
+    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere"))
+    assert c1.canonical_home() == real_home                                                  # $HOME is not consulted
+    fresh = _load("c1_train")                                                                # a module imported under a new $HOME
+    assert fresh.RUNS_DIR == real_home / "valedia-data" / "tinker_gym" / "runs" and str(tmp_path) not in str(fresh.RUNS_DIR)
+    assert fresh.default_ledger(fresh.RUNS_DIR) == real_home / "valedia-data" / "tinker_gym" / "runs" / "spend_ledger.jsonl"
+
+
+def test_deeply_nested_json_is_a_clean_refusal_everywhere_it_is_read(tmp_path, capsys):
+    deep = "[" * 200000
+    _ledger(tmp_path).parent.mkdir(parents=True)
+    _ledger(tmp_path).write_text(deep + "\n")
+    with pytest.raises(ValueError):
+        c1.prior_paid_spend(_ledger(tmp_path))
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-deep")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err and "refused:" in err
+    (tmp_path / "runs" / "c1-d1").mkdir()                                                   # a deeply nested prereg is ignored
+    (tmp_path / "runs" / "c1-d1" / "prereg.json").write_text(deep)
+    _ledger(tmp_path).write_text("")
+    assert c1.ledger_looks_deleted(tmp_path / "runs", _ledger(tmp_path)) is None
+    (tmp_path / "runs" / "spend_ledger.jsonl.bak").unlink(missing_ok=True)
+    pin = tmp_path / "spend_ledger.pin"
+    pin.write_text(deep)
+    assert "cannot be read" in c1.pin_problem(_ledger(tmp_path))
+    d = tmp_path / "runs" / "c1-d2"                                                         # the orphan checks read JSON too
+    d.mkdir()
+    (d / "metrics.jsonl").write_text(deep + "\n")
+    (d / "prereg.json").write_text(deep)
+    assert c1._never_spent(d) is False and c1._paid_prereg_model(d) is None
+
+
+def test_a_run_id_collision_or_the_27th_automatic_id_is_a_clean_refusal(tmp_path, capsys, monkeypatch):
+    (tmp_path / "runs" / "c1-taken").mkdir(parents=True)
+    monkeypatch.setattr(c1, "make_run_id", lambda *a, **k: "c1-taken")                      # another process took the id
+    backend = FakeBackend()
+    code = c1.main(["--mode", "bench", *SMALL], backend=backend, environ=ENV, cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err and "already exists" in err
+    monkeypatch.undo()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-taken")           # an explicit existing id
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    for letter in "abcdefghijklmnopqrstuvwxyz":                                               # 26 runs today already
+        (tmp_path / "runs" / _today_id(letter)).mkdir(exist_ok=True)
+    backend = FakeBackend()
+    code = c1.main(["--mode", "bench", *SMALL], backend=backend, environ=ENV, cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err and "26 runs" in err
 
 
 # ---------------------------------------------------------- the real cookbook (gym venv, offline)

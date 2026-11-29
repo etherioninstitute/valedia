@@ -778,16 +778,18 @@ def test_run_ids_and_paths_stay_under_the_gym_home():
 
 
 def test_train_c0_runs_on_free_model_ids_only(tmp_path):
-    """C0 has no cost cap and no ledger: any model id that is not a ':free' id is refused (exit 2) before any client."""
+    """C0 has no cost cap and no ledger: any model id not on the exact free allowlist is refused (exit 2) before any client."""
     assert train.model_problem(train.DEFAULT_MODEL) is None
     assert train.model_problem("thinkingmachines/Inkling-2-Mini:peft:65536:free") is None
-    for bad in ("thinkingmachines/Inkling-2-Mini", "thinkingmachines/Inkling-2-Mini:peft:65536", "free", ":free:x", "", None):
+    for bad in ("thinkingmachines/Inkling-2-Mini", "thinkingmachines/Inkling-2-Mini:peft:65536", "free", ":free:x", "", None,
+                "evil/Paid-Model:free", "thinkingmachines/Inkling-2-Mini:free"):     # a ':free' suffix alone is not enough
         assert train.model_problem(bad), bad
+    assert train.FREE_MODEL_IDS == (train.DEFAULT_MODEL,)
     env = {"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin", "TINKER_TELEMETRY": "0"}
     for model in ("thinkingmachines/Inkling-2-Mini", "some/other-model:peft:1"):
         p = subprocess.run([sys.executable, "-I", "-B", str(GYM / "train.py"), "--dry-run", "--model", model],
                            capture_output=True, text=True, env=env, cwd=tmp_path)
-        assert p.returncode == 2 and "':free'" in p.stderr, p.stderr[-300:]
+        assert p.returncode == 2 and "free allowlist" in p.stderr, p.stderr[-300:]
         assert not (tmp_path / "runs").exists()
     src = (GYM / "train.py").read_text()
     assert src.index("model_problem(args.model)") < src.index("import tinker")      # refused before tinker is imported
