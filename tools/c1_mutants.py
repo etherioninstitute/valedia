@@ -46,6 +46,15 @@ _CO_HEAD = ("    with ledger_lock(ledger):\n        problem = pin_problem(ledger
             "        recs = _read_ledger(ledger) if Path(ledger).exists() else []       # (the checks above")
 
 
+_AD_HEAD = _CO_HEAD.replace("# (the checks above", "\n        mine = [").split("recs = _read_ledger")[0] + \
+    "recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine = ["
+
+
+def _ad(old: str, new: str) -> list[tuple[str, str]]:
+    assert old in _AD_HEAD
+    return [(_AD_HEAD, _AD_HEAD.replace(old, new, 1))]
+
+
 def _co(old: str, new: str) -> list[tuple[str, str]]:
     assert old in _CO_HEAD
     return [(_CO_HEAD, _CO_HEAD.replace(old, new, 1))]
@@ -187,12 +196,12 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("c0_folder_not_recognised", C, [('    return ("free" if m.group(3) in c0().FREE_MODEL_IDS else "paid"), m.group(3)', '    return "none", None')], ""),
     ("c0_nonfree_model_is_free", C, [('    return ("free" if m.group(3) in c0().FREE_MODEL_IDS else "paid"), m.group(3)', '    return "free", m.group(3)')], ""),
     ("c0_garbled_log_is_free", C, [('    if m is None:\n        return "unreadable", None\n    return ("free"', '    if m is None:\n        return "free", None\n    return ("free"')], ""),
-    ("adopt_amount_ignored", C, [("        amount = _cost_evidence(folder)\n        if amount is None:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence",
-                                  "        amount = 0.0\n        if amount is None:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence")], ""),
+    ("adopt_amount_ignored", C, [('        amount = ev["recorded"]\n', '        amount = 0.0\n')], ""),
     ("adopt_twice_allowed", C, [("        if mine and not (reserves and len(reserves) == len(mine)", "        if False and mine and not (reserves and len(reserves) == len(mine)")], ""),
     ("adopt_unreadable_allowed", C, [("        if kind == \"unreadable\":\n            raise LedgerRefused(f\"run folder {run_id} cannot be read or understood: repair it first\")",
                                       "        if False:\n            raise LedgerRefused(f\"run folder {run_id} cannot be read or understood: repair it first\")")], ""),
-    ("adopt_evidence_unreadable_allowed", C, [("        if amount is None:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence", "        amount = amount or 0.0\n        if False:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence")], ""),
+    ("adopt_evidence_unreadable_allowed", C, [("        if ev is None:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence", "        if False:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence")],
+     "equiv: with no evidence `ev` is None and the next line raises TypeError, which main reports as the same refusal (exit 2, nothing written)"),
     ("adopt_no_backup", C, [("        append_ledger(ledger, rec)\n        backup_ledger(ledger)\n        if pin_path(ledger).exists():", "        append_ledger(ledger, rec)\n        if pin_path(ledger).exists():")], ""),
     ("adopt_pin_not_updated", C, [("        if pin_path(ledger).exists():\n            update_pin(ledger)\n        return amount", "        return amount")], ""),
     ("adopt_not_under_lock", C, [("    folder = _exact_run_folder(runs_root, run_id)\n    with ledger_lock(ledger):\n        problem = pin_problem(ledger)\n        if problem:\n            raise LedgerRefused(problem)\n        bak = Path(ledger).with_name(Path(ledger).name + \".bak\")\n        if _blank(ledger) and not _blank(bak):\n            raise LedgerRefused(f\"the ledger is missing or empty but {bak.name} holds records: restore from .bak\")\n        if not _blank(ledger) and _lines_missing(bak, ledger):\n            raise LedgerRefused(f\"the ledger lacks lines that {bak.name} holds: restore from .bak\")\n        recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine",
@@ -204,16 +213,40 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
                                             "        recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine")], ""),
     ("remedy_names_the_wrong_command", C, [("--mode adopt-folder --run-id {d.name} (its spend is taken", "--mode clear-orphan --run-id {d.name} (its spend is taken")], ""),
     ("folders_not_recursive", C, [("                    bad = walk(d, rel + \"/\")             # a container", "                    bad = None             # a container")], ""),
-    ("folders_strays_ignored", C, [("            elif d.name not in KNOWN_RUNS_FILES:", "            elif False:")], ""),
+    ("folders_strays_ignored", C, [("            elif not (_ignorable_file(d) or (top and d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))):", "            elif False:")], ""),
     ("folders_lock_not_known", C, [("KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\", LOCK_NAME, \".DS_Store\")", "KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\", \".DS_Store\")")], ""),
     ("folders_live_symlinks_skipped", C, [("            if d.is_dir():\n                if d.name == skip and top and _fresh_own(d):", "            if os.path.islink(d):\n                continue\n            if d.is_dir():\n                if d.name == skip and top and _fresh_own(d):")], ""),
     ("folders_free_money_ignored", C, [("        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))\n        if not shows:", "        shows = kind == \"paid\" or (kind in (\"none\",) and _shows_money(d, free=kind == \"free\"))\n        if not shows:")], ""),
     ("folders_none_checkpoint_ignored", C, [("        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))\n        if not shows:", "        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=True))\n        if not shows:")], ""),
-    ("final_status_fails_open", C, [("    except (OSError, ValueError, AttributeError, RecursionError):\n        return None\n\n\ndef _remedy", "    except (OSError, ValueError, AttributeError, RecursionError):\n        return \"INVALID_LEDGER\"\n\n\ndef _remedy")], ""),
+    ("final_status_fails_open", C, [("    except (OSError, ValueError, AttributeError, RecursionError):\n        return None\n\n\ndef _ignorable_file", "    except (OSError, ValueError, AttributeError, RecursionError):\n        return \"INVALID_LEDGER\"\n\n\ndef _ignorable_file")], ""),
     ("skip_hides_any_folder", C, [("                if d.name == skip and top and _fresh_own(d):", "                if d.name == skip and top:")], ""),
     ("lld_skip_hides_any_folder", C, [("        if d.name == skip and d.is_dir() and _fresh_own(d):", "        if d.name == skip:")], ""),
     ("fresh_own_ignores_final", C, [("    return _never_spent(folder) and not (Path(folder) / \"final.json\").exists()", "    return _never_spent(folder)")], ""),
     ("blank_gate_skips_folders", C, [("    return problem or folders_vs_ledger(runs_root, ledger, skip)", "    return problem")], ""),
+    # ---- repair 12: adopt records what a real close would, messages, ordinary files
+    ("ad_no_pin_check", C, _ad("problem = pin_problem(ledger)", "problem = None"), ""),
+    ("ad_free_folder_booked_free", C, [('"model": model if kind == "paid" else PAID_MODEL', '"model": model if kind in ("paid", "free") else PAID_MODEL')], ""),
+    ("ad_unknown_booked_free", C, [('"model": model if kind == "paid" else PAID_MODEL', '"model": model or FREE_MODEL')], ""),
+    ("ce_no_final_max", C, [("        metered = max(cost, final_spent)", "        metered = cost")], ""),
+    ("ce_nonfinite_ok", C, [("isinstance(v, (int, float)) and math.isfinite(v)) else None", "isinstance(v, (int, float))) else None")],
+     "equiv: a non-finite amount becomes an infinite booking that append_ledger refuses (allow_nan=False), so adopt is refused either way"),
+    ("ce_unmetered_ignored", C, [("        recorded = close_recorded_usd(metered, unmetered)", "        recorded = metered")], ""),
+    ("ce_run_cap_not_used", C, [('        if kind == "paid" and not has_evidence and cap is not None and cap > recorded:', "        if False:")], ""),
+    ("ce_default_reserve_zero", C, [("            unmetered = MIN_PAID_UNMETERED_RESERVE_USD if (kind == \"paid\" or metered > 0) else 0.0", "            unmetered = 0.0")], ""),
+    ("ce_final_reserve_ignored", C, [('            if "unmetered_reserve_usd" in fin:', "            if False:")], ""),
+    ("ce_prereg_reserve_ignored", C, [('            if unmetered is None and "unmetered_reserve_usd" in caps:', "            if False:")], ""),
+    ("close_formula_not_the_shared_one", C, [('"recorded_usd": close_recorded_usd(meter.spent, unmetered), "checkpoints"', '"recorded_usd": meter.spent, "checkpoints"')], ""),
+    ("c0_oserror_none", C, [('    except OSError:\n        return "unreadable", None\n    m = _C0_LOG.search(head)', '    except OSError:\n        return "none", None\n    m = _C0_LOG.search(head)')], ""),
+    ("w_skip_any_depth", C, [("                if d.name == skip and top and _fresh_own(d):", "                if d.name == skip and _fresh_own(d):")], ""),
+    ("ign_symlink_ok", C, [("    if os.path.islink(d) or not d.is_file():\n        return False\n    n = d.name", "    if not d.is_file():\n        return False\n    n = d.name")], ""),
+    ("ign_logs_not_ignored", C, [('or n.startswith("._") or n.endswith(".log")', 'or n.startswith("._")')], ""),
+    ("ign_appledouble_not_ignored", C, [('or n.startswith("._") or n.endswith(".log")', 'or n.endswith(".log")')], ""),
+    ("known_names_follow_symlinks", C, [("(top and d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))", "(top and d.name in KNOWN_RUNS_FILES and d.is_file())")], ""),
+    ("known_names_ok_below_the_top", C, [("(top and d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))", "(d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))")], ""),
+    ("stray_message_says_move_out", C, [("restore it: extract an archive back into runs/ as \"\n                        f\"its run folder (moving it out or deleting it would hide that spend)", "move it out of runs/ \"\n                        f\"(moving it out or deleting it would hide that spend)")], ""),
+    ("remedy_unreadable_names_adopt_only", C, [('    if kind == "unreadable":\n        return (f"repair it first', '    if False:\n        return (f"repair it first')], ""),
+    ("remedy_dangling_names_nothing_useful", C, [("    if os.path.islink(d) and not d.exists():\n        return \"restore its target", "    if False:\n        return \"restore its target")], ""),
+    ("free_ledger_inside_runs_allowed", C, [("        if inside == rootp or inside.startswith(rootp + os.sep):", "        if False:")], ""),
     # ---- the deleted-ledger rule
     ("lld_unreadable_ignored", C, [('        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):',
                                     '        if kind == "paid" or _shows_money(d, free=kind == "free"):')], ""),

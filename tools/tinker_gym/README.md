@@ -297,6 +297,13 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   It can only raise the prior, refuses a folder that already has a close or any other line, and closes a finished run
   whose reservation survived but whose close was cut at no less than that reservation. The asking run's own folder is
   skipped only while it holds nothing but a fresh prereg (no cost line, `final.json` or checkpoint).
+  What `adopt-folder` records is exactly what a real close would have: metered spend (the larger of the cost lines and
+  `final.json`) plus the unmetered reserve (from its `final.json`, else its prereg, else the paid minimum), through one
+  shared formula; a paid run with no evidence at all is booked at its run cap. No refusal message names an action that
+  could drop recorded spend: a stray archive is to be extracted back into `runs/`, an unreadable folder repaired, a dangling link's target
+  restored, never moved out or removed. Ordinary files do not block the gate (`.DS_Store`, `.localized`, `Icon\r`, `._*`,
+  `nohup.out`, `*.log`); archives, data files (`.json`, `.jsonl`, `.txt`, `.bak`, ...), files with no extension and any
+  symlink do. A free run's `--spend-ledger` may not sit inside `runs/` (a stray `.jsonl` there looks like a copied ledger).
 - **Free runs never touch the paid ledger.** A free run writes its zero-spend close line to `free_log.jsonl` in its own
   run folder (or to an explicit `--spend-ledger` that is not one of the protected names). It takes no lock, makes no
   backup and writes no pin, so it cannot create, append to or touch the ledger, `.bak`, pin or lock.

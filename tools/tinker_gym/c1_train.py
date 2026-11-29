@@ -1637,9 +1637,25 @@ def _final_status(folder: Path) -> str | None:
         return None
 
 
+def _ignorable_file(d: Path) -> bool:
+    """A regular file (never a symlink or a directory) that cannot hold a run or spend lines: OS metadata (.DS_Store,
+    .localized, Icon\\r, AppleDouble ._*), nohup.out, and plain log files (*.log, *.console.log). Everything else (an
+    archive, a .json/.jsonl/.txt/.bak/.db copy, a file with no extension, a link) is refused: when unsure the scan fails
+    closed."""
+    if os.path.islink(d) or not d.is_file():
+        return False
+    n = d.name
+    return n in (".DS_Store", ".localized", "Icon\r", "nohup.out") or n.startswith("._") or n.endswith(".log")
+
+
 def _remedy(d: Path) -> str:
     """The command that actually clears a folder the ledger has no line for."""
+    if os.path.islink(d) and not d.exists():
+        return "restore its target (removing the link would hide whatever it led to), then re-run the gate"
     kind, _m = _folder_status(d)
+    if kind == "unreadable":
+        return (f"repair it first (restore its permissions or contents; do not remove it), then record it with "
+                f"--mode adopt-folder --run-id {d.name}")
     if kind == "paid" and _never_spent(d):
         return (f"it stopped before it reserved: clear it with --mode clear-orphan --run-id {d.name}; if it did spend, "
                 f"record it with --mode adopt-folder --run-id {d.name}")
@@ -1668,7 +1684,7 @@ def folders_vs_ledger(runs_root: Path, ledger: Path, skip: str | None = None) ->
     def judge(d: Path, rel: str) -> str | None:
         kind, _model = _folder_status(d)
         if kind == "unreadable":
-            return f"run folder {rel} (or its prereg or log) cannot be read or understood: treated as spend; repair or remove it"
+            return f"run folder {rel} (or its prereg or log) cannot be read or understood: treated as spend; repair it (do not remove it: that would hide its spend)"
         shows = kind == "paid" or (kind in ("none", "free") and _shows_money(d, free=kind == "free"))
         if not shows:
             return None
@@ -1690,7 +1706,7 @@ def folders_vs_ledger(runs_root: Path, ledger: Path, skip: str | None = None) ->
             rel = rel_base + d.name
             if os.path.islink(d) and not d.exists():
                 return (f"run folder {rel} is a symbolic link whose target is gone and cannot be judged: treated as spend; "
-                        f"remove the link or restore its target")
+                        f"restore its target (removing the link would hide whatever it led to)")
             if d.is_dir():
                 if d.name == skip and top and _fresh_own(d):
                     continue
@@ -1704,10 +1720,10 @@ def folders_vs_ledger(runs_root: Path, ledger: Path, skip: str | None = None) ->
                     bad = walk(d, rel + "/")             # a container (an archive folder): its run folders are judged too
                 if bad:
                     return bad
-            elif d.name not in KNOWN_RUNS_FILES:
+            elif not (_ignorable_file(d) or (top and d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))):
                 return (f"{rel} in runs/ is not a run folder or a known ledger file (a zip, an archive, a stray file): it "
-                        f"could hide a run's spend, so it is treated as spend; move it out of runs/ (a run folder moves "
-                        f"as a folder, not as a file)")
+                        f"could hide a run's spend, so it is treated as spend; restore it: extract an archive back into runs/ as "
+                        f"its run folder (moving it out or deleting it would hide that spend)")
         return None
     return walk(root, "")
 
@@ -1735,9 +1751,8 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
             return (f"the spend ledger is missing or empty although run {gone} used a paid model and a ledger was pinned: "
                     f"restore it from its backup ({Path(ledger).name}.bak) or from the run folders' final.json")
         return (f"the spend ledger is missing or empty but run {gone} used a paid model: restore the ledger from its backup "
-                f"({Path(ledger).name}.bak) or from the run folders' final.json; if that run stopped before it reserved "
-                f"(it never reached the ledger or Tinker), clear it with --mode clear-orphan --run-id {gone}; if it did "
-                f"spend, record it with --mode adopt-folder --run-id {gone}")
+                f"({Path(ledger).name}.bak) or from the run folders' final.json; or, for that folder: "
+                + _remedy(Path(runs_root) / gone))
     return problem or folders_vs_ledger(runs_root, ledger, skip)
 
 
@@ -1836,6 +1851,67 @@ def same_run(runs_root: Path, a: str, b: str) -> bool:
         return False
 
 
+def close_recorded_usd(metered: float, unmetered: float) -> float:
+    """What a close line records for a run: its metered spend plus its unmetered reserve (paid runs). The run's own close
+    and `adopt-folder` both use this one formula, so an adoption can never record less than the real close would have."""
+    return metered + unmetered
+
+
+def _num(v) -> float | None:
+    return abs(float(v)) if (not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)) else None
+
+
+def close_evidence(folder: Path, kind: str) -> dict | None:
+    """What a REAL close would have recorded for this run folder, from the folder alone: metered = the larger of its cost
+    lines and its final.json spend; unmetered = the reserve its final.json (or, failing that, its prereg) recorded, else
+    the paid minimum when the run is paid or spent anything; recorded = close_recorded_usd(metered, unmetered). A paid run
+    that shows no evidence of spend at all is booked at its run cap (its prereg's cost cap). None when the evidence cannot
+    be read."""
+    try:
+        f = Path(folder)
+        cost, has_evidence = 0.0, False
+        mp = f / "metrics.jsonl"
+        if mp.exists():
+            for line in mp.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rec = json.loads(line)
+                    if rec.get("kind") == "cost":
+                        usd = _num(rec.get("usd", 0.0))
+                        if usd is None:
+                            return None
+                        cost += usd
+                        has_evidence = has_evidence or usd > 0
+        final_spent, unmetered = 0.0, None
+        fp = f / "final.json"
+        if fp.exists():
+            fin = json.loads(fp.read_text(encoding="utf-8"))
+            final_spent = _num(fin.get("spent_usd", 0))
+            if final_spent is None:
+                return None
+            if "unmetered_reserve_usd" in fin:
+                unmetered = _num(fin["unmetered_reserve_usd"])
+                if unmetered is None:
+                    return None
+            has_evidence = True
+        cap = None
+        pp = f / "prereg.json"
+        if pp.exists():
+            caps = json.loads(pp.read_text(encoding="utf-8")).get("caps", {})
+            caps = caps if isinstance(caps, dict) else {}
+            cap = _num(caps.get("cost_cap_usd")) if "cost_cap_usd" in caps else None
+            if unmetered is None and "unmetered_reserve_usd" in caps:
+                unmetered = _num(caps["unmetered_reserve_usd"])
+        metered = max(cost, final_spent)
+        if unmetered is None:
+            unmetered = MIN_PAID_UNMETERED_RESERVE_USD if (kind == "paid" or metered > 0) else 0.0
+        recorded = close_recorded_usd(metered, unmetered)
+        if kind == "paid" and not has_evidence and cap is not None and cap > recorded:
+            return {"metered": 0.0, "unmetered": cap, "recorded": cap}          # no evidence: the run cap
+        return {"metered": metered, "unmetered": unmetered, "recorded": recorded}
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError):
+        return None
+
+
 def _cost_evidence(folder: Path) -> float | None:
     """The spend a run folder itself shows: the sum of its cost lines (by absolute value) or its final.json spend,
     whichever is larger; 0.0 when it shows none; None when the evidence cannot be read."""
@@ -1889,16 +1965,18 @@ def adopt_folder(runs_root: Path, ledger: Path, run_id: str) -> float:
             raise LedgerRefused(f"run {run_id} already has a line in the ledger (as {mine[0]['run_id']}): never adopted twice")
         if kind == "unreadable":
             raise LedgerRefused(f"run folder {run_id} cannot be read or understood: repair it first")
-        amount = _cost_evidence(folder)
-        if amount is None:
-            raise LedgerRefused(f"run folder {run_id}'s cost evidence cannot be read: repair it first")
+        ev = close_evidence(folder, kind)
+        if ev is None:
+            raise LedgerRefused(f"run folder {run_id}'s cost evidence cannot be read: repair it first (do not remove it)")
         rec = {"event": "close", "run_id": run_id, "model": model if kind == "paid" else PAID_MODEL,
                "adopted": True, "mode": "adopt-folder", "status": "adopted",
                "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        amount = ev["recorded"]
         if reserves:
             amount = max(amount, reserves[-1]["amount"])               # never lower than what was reserved
             rec["token"] = reserves[-1]["token"]
-        rec.update({"metered_spent_usd": amount, "unmetered_reserve_usd": 0.0, "recorded_usd": amount})
+        rec.update({"metered_spent_usd": max(amount - ev["unmetered"], 0.0), "unmetered_reserve_usd": ev["unmetered"],
+                    "recorded_usd": amount})
         append_ledger(ledger, rec)
         backup_ledger(ledger)
         if pin_path(ledger).exists():
@@ -2280,7 +2358,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                     unmetered = args.unmetered_reserve_usd if paid else 0.0
                     rec = {"event": "close", "run_id": run_dir.name, "model": args.base_model, "token": token,
                            "mode": args.mode, "metered_spent_usd": meter.spent, "unmetered_reserve_usd": unmetered,
-                           "recorded_usd": meter.spent + unmetered, "checkpoints": meter.checkpoints,
+                           "recorded_usd": close_recorded_usd(meter.spent, unmetered), "checkpoints": meter.checkpoints,
                            "checkpoint_usd": meter.checkpoints * meter.checkpoint_usd, "cap_usd": args.cost_cap_usd,
                            "started_at": started, "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                            "exit_code": code, "status": "closed"}
@@ -2396,6 +2474,12 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         dl = default_ledger(root)
         protected = [dl, dl.with_name(dl.name + ".bak"), dl.with_name(dl.name + ".bak.tmp"), dl.parent / LOCK_NAME,
                      pin_path(dl), pin_path(dl).with_name(PIN_NAME + ".tmp")]
+        inside = os.path.realpath(Path(args.spend_ledger).parent).casefold()
+        rootp = os.path.realpath(root).casefold()
+        if inside == rootp or inside.startswith(rootp + os.sep):
+            problems.append("a free --spend-ledger may not sit inside the runs folder (a stray .jsonl there is "
+                            "indistinguishable from a copied ledger and blocks every paid gate): use the default (the run's "
+                            "own folder) or a path outside runs/")
         if any(same_path(args.spend_ledger, q) for q in protected):
             problems.append("a free run may not use --spend-ledger on the default ledger or its backup, lock or pin "
                             "(only a paid run writes there)")
