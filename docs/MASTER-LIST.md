@@ -1808,7 +1808,7 @@ run beside MiroFish and Elephant-1):
 | Massive (Polygon) Stocks Starter | $29 for one month | full split history + 5 yrs of minute files | no; only if the Databento credit runs out or split edge cases exceed 2% |
 | Databento OPRA options slices | usage-priced (costed first) | 1-minute options quotes from 2013 for Candidate A | no; only if Candidate A is revived |
 | Not worth buying (Carbon round 9) | | Finviz, EODHD, metered AI credits | no |
-| TradingView (owner bought a plan, 2026-11-28) | paid | charts for the owner; the existing local MCP (`tradingview` server, 5 tools, CDP port 9333) | not in the research or order path: Databento, Coinbase and the Kalshi collector already supply licence-clean data. Never point it at NQ/MNQ/QQQ/SPX 2021+ (sealed for intraday). No unofficial websocket client (e.g. Tradingview-API): terms risk to the paid account, unlicensed data |
+| TradingView (owner bought a plan 2026-11-28, cancelled the same day) | cancelled | nothing Valedia needs: Pine scripts and the screener run on its own data inside its app, are uncounted searches, and show sealed 2021+ index prices | no. Databento, Coinbase and the Kalshi collector already supply licence-clean data; no unofficial websocket client (e.g. Tradingview-API) |
 
 ## 14. Closed log (newest first)
 
