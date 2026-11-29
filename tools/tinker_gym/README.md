@@ -264,18 +264,26 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   spent money, delete the prereg.json of the run folder that blocks it. A CLOSE line that cannot be written stamps
   final.json `INVALID_LEDGER` and exits non-zero. A paid run may not lower `--checkpoint-usd` below 0.02 or
   `--unmetered-reserve-usd` below 0.25.
-- **The ledger's place is pinned.** The ledger's folder comes from the passwd database, not `$HOME`. The first
-  reservation writes `spend_ledger.pin` beside the runs folder, and the paid gate also pins a healthy, non-blank,
-  unpinned ledger before it decides (so an install that already had a ledger is protected from the next paid
-  start, not only from the next reservation). After that a paid run is refused if the ledger is at another place (a
-  moved or renamed runs folder), or is missing or empty with no `.bak`. Names that differ only in case (APFS folds
-  case) or share an inode count as the same file, so a free run cannot name the default ledger, its `.bak`, `.bak.tmp`,
-  lock or pin (in any case) as `--spend-ledger`.
+- **The pin is a high-water mark of the ledger** (`spend_ledger.pin`, beside the runs folder, version 2). It stores the
+  ledger's place, its line count, the sha256 of those lines in order, the recorded spend (open reservations plus closed)
+  and the closed floor. Only a reservation or a close moves it, under the lock, after its ledger write (and
+  `ensure_pin` creates it for a healthy, non-blank, unpinned ledger at the paid gate, before the gate decides). A paid run
+  is refused if the ledger is at another place (a moved or renamed runs folder), is missing or empty, has fewer lines
+  than were pinned, has first lines that no longer hash to the pin, or has closed less than the floor (a close can
+  lower an open reservation, so the floor is the closed part only; the open reservations are guarded by the line count
+  and the hash). Cutting the ledger and its `.bak` to a common prefix is therefore refused. A pin of the old format
+  (no line count or hash) is refused with a message telling the owner to check the ledger by hand and remove it; it is
+  never guessed at. The ledger's folder comes from the passwd database, not `$HOME`. Names that differ only in case
+  (APFS folds case) or share an inode count as the same file, so a free run cannot name the default ledger, its `.bak`,
+  `.bak.tmp`, lock or pin (in any case) as `--spend-ledger`.
+- **Free runs never touch the paid ledger.** A free run writes its zero-spend close line to `free_log.jsonl` in its own
+  run folder (or to an explicit `--spend-ledger` that is not one of the protected names). It takes no lock, makes no
+  backup and writes no pin, so it cannot create, append to or touch the ledger, `.bak`, pin or lock.
 - **Every file the guard writes or trusts** (the ledger, `.bak`, `.bak.tmp`, the lock, the pin and its temp file) must be
   a regular file or absent; a symlink (even a dangling one) or a directory in any of those places is refused before
   anything is written. Temp files are created with `O_CREAT|O_EXCL|O_NOFOLLOW` and swapped in with `os.replace`; a
   leftover temp that is a regular file is unlinked first.
-- **"The ledger looks deleted"** (the ledger is missing or empty): a run folder with a paid prereg, an unreadable folder
+- **"The ledger looks deleted"** (the ledger is missing or empty; symlinked run folders are followed): a run folder with a paid prereg, an unreadable folder
   or prereg (garbage, unknown model, mode 000), or any real spend (a cost line above zero, a checkpoint, a final.json
   above zero, even with no prereg) blocks a paid run. A free run's all-zero cost lines do not.
 - **Recovery of a first run that stopped before it reserved:** `c1_train.py --mode clear-orphan --run-id <id>`. Under the
@@ -309,3 +317,12 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
 - **Outputs**, `~/valedia-data/tinker_gym/runs/<run-id>/`: `prereg.json`, `metrics.jsonl` (an eval line per eval point, a cost
   line per call), `bench_step0.json`, `final.json`, `checkpoint_path.txt`, `anti_gaming.json`, `train.log`.
 - **Tests:** `tests/tools/test_tinker_gym_c1_train.py`, with fake clients injected by parameter: no network, no credentials.
+
+### Mutation check
+
+`python3 tools/c1_mutants.py --check` verifies that every one of its mutations applies exactly once; run through
+`test-slot` (`~/valedia-data/bin/test-slot c1build python3 tools/c1_mutants.py --python <repo python>`) it applies each
+mutation to a copy of the gym folder and runs the tests on the copy. A mutant counts as killed only if a BEHAVIOUR test
+fails: tests named `test_source_*` read the driver's own source text and are deselected, so a mutant cannot be killed by
+the text of the file changing. Equivalent mutants are listed and not counted. `--before-each CMD` runs a command (for
+example a collector-health check) before every mutant.

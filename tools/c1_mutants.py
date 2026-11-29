@@ -1,0 +1,319 @@
+"""Mutation check for the C1 trainer: does each guard in tools/tinker_gym/c1_train.py have a test that fails without it?
+
+    python3 tools/c1_mutants.py --check                       # every mutation applies exactly once (no tests run)
+    python3 tools/c1_mutants.py --list
+    ~/valedia-data/bin/test-slot c1build python3 tools/c1_mutants.py [--only NAME ...] [--python PY]
+
+For each mutant the runner copies the gym folder and the test files to a fresh folder under $TMPDIR (test-slot sets it),
+applies the edit(s), and runs pytest on the copy. A mutant is KILLED when pytest exits 1 and at least one failing test is
+a BEHAVIOUR test. Tests whose name starts with `test_source_` read the driver's own source text; they are DESELECTED in
+every run, so a mutant can never be "killed" only because the text of the file changed. It also deselects the one test
+that needs the real repository checkout (`other_start_refusals_come_from_the_c0_preflight`). The baseline (no edit) must
+pass first, or nothing is reported. A mutant marked `equiv` is semantically equivalent (another guard makes the same
+refusal, or the line is a race-only hardening) and is reported but not counted in the total.
+
+Exit code: 0 when every counted mutant is killed, 1 when one survives or errors, 2 when the baseline fails or an edit
+does not apply. `--before-each CMD` runs a command before every mutant (for example a collector-health check) and stops
+at once if it fails. No network and no Tinker call are involved: the tests use fake clients."""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+GYM = REPO / "tools" / "tinker_gym"
+TESTS = (REPO / "tests" / "tools" / "test_tinker_gym_c1_train.py", REPO / "tests" / "tools" / "test_tinker_gym.py")
+DESELECT_K = "not test_source_ and not other_start_refusals_come_from_the_c0_preflight"
+DEFAULT_PYTHON = "/Volumes/NIMROD_SSD/Qwen-Weight-Space/valedia-trader/.venv/bin/python"
+
+C = "c1_train.py"
+T = "train.py"
+EQ = "equiv"
+
+# (name, file, [(old, new), ...], note)   `note` == "equiv: reason" marks an equivalent mutant.
+MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
+    # ---- spend ledger: reservation, close, lock, total
+    ("no_reservation", C, [("token = reserve_spend(ledger, run_dir.name, args.base_model, args.cost_cap_usd)",
+                            'token = "t" * 32')], ""),
+    ("reservation_not_full_cap", C, [("token = reserve_spend(ledger, run_dir.name, args.base_model, args.cost_cap_usd)",
+                                      "token = reserve_spend(ledger, run_dir.name, args.base_model, 0.01)")], ""),
+    ("reserve_no_lock", C, [("    with ledger_lock(ledger):\n        if not pin_path(ledger).exists() and ledger_healthy(ledger):",
+                             "    if True:\n        if not pin_path(ledger).exists() and ledger_healthy(ledger):")], ""),
+    ("reserve_cap_check_removed", C, [("        if prior + cap_usd > OWNER_C1_CAP_USD:", "        if False:")], ""),
+    ("reserve_read_outside_lock", C, [
+        ("    with ledger_lock(ledger):\n        if not pin_path(ledger).exists() and ledger_healthy(ledger):",
+         "    prior = prior_paid_spend(ledger) if Path(ledger).exists() else 0.0\n    with ledger_lock(ledger):\n"
+         "        if not pin_path(ledger).exists() and ledger_healthy(ledger):"),
+        ("        prior = prior_paid_spend(ledger)\n        if prior + cap_usd", "        if prior + cap_usd")], ""),
+    ("reserve_runid_dup_check_removed", C, [("if Path(ledger).exists() and run_id in ledger_run_ids(ledger):", "if False:")], ""),
+    ("reserve_missing_reason_removed", C, [("        why = ledger_missing_reason(Path(ledger).parent, ledger, skip=run_id)\n        if why:",
+                                            "        why = None\n        if why:")], ""),
+    ("reserve_prepin_gone", C, [("        if not pin_path(ledger).exists() and ledger_healthy(ledger):\n            write_pin(ledger)\n        why",
+                                 "        why")], ""),
+    ("reserve_prepin_unhealthy", C, [("        if not pin_path(ledger).exists() and ledger_healthy(ledger):\n            write_pin(ledger)\n        why",
+                                      "        if not pin_path(ledger).exists():\n            write_pin(ledger)\n        why")], ""),
+    ("reserve_no_backup", C, [("        backup_ledger(ledger)\n        update_pin(ledger)                                   #",
+                               "        update_pin(ledger)                                   #")], ""),
+    ("reserve_pin_not_updated", C, [("        update_pin(ledger)                                   # the pin is a high-water mark",
+                                     "        pass                                   # the pin is a high-water mark")], ""),
+    ("close_not_under_lock", C, [("                        with ledger_lock(ledger):                          # closes are written under the same lock",
+                                  "                        if True:                          # closes are written under the same lock")], ""),
+    ("close_no_backup", C, [("                            append_ledger(ledger, rec)\n                            backup_ledger(ledger)\n",
+                             "                            append_ledger(ledger, rec)\n")], ""),
+    ("close_pin_not_updated", C, [("                            update_pin(ledger)                             # the high-water mark moves after the write",
+                                   "                            pass")], ""),
+    ("close_token_dropped", C, [('"token": token,\n                           "mode": args.mode', '"token": "x" * 32,\n                           "mode": args.mode')], ""),
+    ("close_failure_ignored", C, [('                    state["ledger_failed"], state["status"] = True, "INVALID_LEDGER"\n                    code = EXIT_ERROR',
+                                   "                    pass")], ""),
+    ("token_ignored_in_matching", C, [('        if rec["token"] is not None:\n            tokened', '        if False:\n            tokened')], ""),
+    ("open_reservation_ignored", C, [('            if not closed_only:\n                total += sum(r["amount"] for r in runs["reserve"][len(runs["close"]):])',
+                                      "            if True:\n                pass")], ""),
+    ("unmetered_not_in_close", C, [('max(c["amount"] + c["unmetered"], c["recorded"] or 0.0)', 'c["amount"]')], ""),
+    ("recorded_ignored", C, [('max(c["amount"] + c["unmetered"], c["recorded"] or 0.0)', 'c["amount"] + c["unmetered"]')], ""),
+    ("unknown_model_skipped", C, [("if (m in PRICES and not is_paid(m)) or (model is not None and m != model) or rec[\"event\"] == \"orphan_cleared\":",
+                                   "if (m not in PRICES or not is_paid(m)) or (model is not None and m != model) or rec[\"event\"] == \"orphan_cleared\":")], ""),
+    ("legacy_pairing_by_runid_removed", C, [('key = rec["run_id"] if rec["run_id"] is not None else f"_anon{n}"',
+                                             'key = f"_anon{n}"')], ""),
+    ("amount_bool_allowed", C, [("    if isinstance(v, bool) or not isinstance(v, (int, float)):\n        raise ValueError(\"bad amount\")",
+                                 "    if not isinstance(v, (int, float)):\n        raise ValueError(\"bad amount\")")], ""),
+    ("amount_negative_allowed", C, [("    if not math.isfinite(x) or x < 0:\n        raise ValueError(\"bad amount\")",
+                                     "    if not math.isfinite(x):\n        raise ValueError(\"bad amount\")")], ""),
+    ("amount_overflow_uncaught", C, [("    except OverflowError:\n        raise ValueError(\"bad amount\")", "    except OverflowError:\n        raise")], ""),
+    ("nonstring_model_allowed", C, [("            if not isinstance(model, str) or not model or not (run_id is None or isinstance(run_id, str)):",
+                                     "            if False:")], ""),
+    ("token_type_unchecked", C, [("            if token is not None and (not isinstance(token, str) or not token):", "            if False:")], ""),
+    ("recursion_in_ledger_read", C, [("        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):\n            raise ValueError(f\"{Path(path).name} line",
+                                      "        except (ValueError, KeyError, TypeError, AttributeError):\n            raise ValueError(f\"{Path(path).name} line")], ""),
+    # ---- main-level gate
+    ("paid_spend_ledger_allowed", C, [("        if args.spend_ledger:                                                # one ledger, always",
+                                       "        if False:                                                # one ledger, always")], ""),
+    ("ensure_pin_not_called", C, [("                ensure_pin(args.ledger_path)                       # pin a healthy unpinned ledger BEFORE deciding",
+                                   "                pass")], ""),
+    ("gate_missing_reason_removed", C, [("                why = ledger_missing_reason(root, args.ledger_path)\n                if why:",
+                                         "                why = None\n                if why:")], ""),
+    ("gate_prior_check_removed", C, [("                if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:", "                if False:")], ""),
+    ("unmetered_floor_removed", C, [("and args.unmetered_reserve_usd < MIN_PAID_UNMETERED_RESERVE_USD):", "and False):")], ""),
+    ("checkpoint_floor_removed", C, [("args.checkpoint_usd < MIN_PAID_CHECKPOINT_USD", "False")], ""),
+    ("free_default_ledger_allowed", C, [("        if any(same_path(args.spend_ledger, q) for q in protected):", "        if False:")], ""),
+    ("free_protected_only_default", C, [("        protected = [dl, dl.with_name(dl.name + \".bak\"), dl.with_name(dl.name + \".bak.tmp\"), dl.parent / LOCK_NAME,\n"
+                                         "                     pin_path(dl), pin_path(dl).with_name(PIN_NAME + \".tmp\")]",
+                                         "        protected = [dl]")], ""),
+    ("make_run_id_ignores_taken", C, [(' and f"c1-{day}{letter}" not in (taken or ()):', ":")], ""),
+    ("main_passes_no_taken", C, [("make_run_id(root, taken=ledger_run_ids(args.ledger_path))", "make_run_id(root)")], ""),
+    ("fileexists_not_caught", C, [("    except FileExistsError:", "    except ZeroDivisionError:")], ""),
+    ("runtime_error_not_caught", C, [("    except (ValueError, RuntimeError) as exc:                 # a bad id", "    except ValueError as exc:                 # a bad id")], ""),
+    ("overflow_not_caught_in_main", C, [("except (OSError, ValueError, TypeError, OverflowError) as exc:\n                problems",
+                                         "except (OSError, ValueError, TypeError) as exc:\n                problems")], ""),
+    # ---- free runs write nowhere near the paid ledger
+    ("free_writes_the_paid_ledger", C, [('                        append_free_log(Path(ledger) if getattr(args, "ledger_explicit", False)   # its backup, pin or lock\n'
+                                         '                                        else run_dir / "free_log.jsonl", rec)',
+                                         "                        append_free_log(Path(ledger), rec)")], ""),
+    ("free_run_takes_the_ledger_lock", C, [("                    else:                                                  # a free run never touches the paid ledger,",
+                                            "                    elif ledger_lock(ledger).__enter__() is None:")], ""),
+    # ---- files the guard writes: regular files only, exclusive opens
+    ("files_regular_check_removed", C, [("        _only_regular(q, what)\n    return Path(os.path.realpath(p))", "        pass\n    return Path(os.path.realpath(p))")], ""),
+    ("only_regular_catch_all", C, [("    except FileNotFoundError:\n        return\n    if not stat.S_ISREG(mode):", "    except OSError:\n        return\n    if not stat.S_ISREG(mode):")], ""),
+    ("symlink_ledger_allowed", C, [("    if os.path.islink(p) or os.path.islink(p.parent):\n        raise LedgerRefused(f\"{p.name}: the ledger or its folder is a symbolic link\")",
+                                    "    if False:\n        raise LedgerRefused(f\"{p.name}: the ledger or its folder is a symbolic link\")")], ""),
+    ("hardlink_check_removed", C, [("p.stat().st_nlink > 1", "p.stat().st_nlink > 99")], ""),
+    ("write_new_guard_removed", C, [("        if not stat.S_ISREG(os.lstat(path).st_mode):\n            raise LedgerRefused(f\"{Path(path).name} is not a regular file: refused\")\n        os.unlink(path)",
+                                     "        os.unlink(path)")], ""),
+    ("write_new_no_excl", C, [("os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC")], ""),
+    ("write_new_no_nofollow", C, [("os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW", "os.O_WRONLY | os.O_CREAT | os.O_EXCL")],
+     "equiv: O_CREAT|O_EXCL already fails on any existing path, a symlink included; NOFOLLOW is belt and braces"),
+    ("backup_plain_open", C, [("    _write_new_file(tmp, real.read_bytes())\n    os.replace(tmp, bak)",
+                               "    open(tmp, \"wb\").write(real.read_bytes())\n    os.replace(tmp, bak)")], ""),
+    ("pin_plain_open", C, [("    _write_new_file(tmp, (json.dumps({\"version\": PIN_VERSION,", "    open(tmp, \"wb\").write((json.dumps({\"version\": PIN_VERSION,")], ""),
+    ("backup_shrink_allowed", C, [("    if missing:\n        raise LedgerRefused(f\"{real.name} lacks", "    if False:\n        raise LedgerRefused(f\"{real.name} lacks")], ""),
+    ("backup_not_atomic", C, [("    os.replace(tmp, bak)", "    bak.write_bytes(tmp.read_bytes())")], ""),
+    ("lines_missing_as_set", C, [("return sum((want - have).values())", "return len(set(want) - set(have))")], ""),
+    # ---- pin: place, high-water mark, health
+    ("pin_mismatch_ignored", C, [("    if not same_path(pinned, ledger):", "    if False:")], ""),
+    ("pin_old_format_accepted", C, [("    if rec.get(\"version\") != PIN_VERSION:", "    if False:")], ""),
+    ("pin_line_count_ignored", C, [("    if len(lines) < n:", "    if False:")], ""),
+    ("pin_hash_ignored", C, [("    if _lines_hash(lines[:n]) != sha:", "    if False:")], ""),
+    ("pin_floor_ignored", C, [("    if prior_closed + 1e-9 < floor:", "    if False:")], ""),
+    ("pin_fields_unchecked", C, [("        if (isinstance(n, bool) or not isinstance(n, int) or n < 0 or not isinstance(sha, str)\n"
+                                  "                or isinstance(floor, bool) or not isinstance(floor, (int, float)) or not math.isfinite(floor)):\n"
+                                  "            raise ValueError",
+                                  "        if False:\n            raise ValueError")], ""),
+    ("pin_recursion_uncaught", C, [("    except (OSError, ValueError, KeyError, TypeError, RecursionError):\n        return f\"{pin.name} cannot be read: restore it (or the ledger) before a paid run\"\n    if not same_path",
+                                    "    except (OSError, ValueError, KeyError, TypeError):\n        return f\"{pin.name} cannot be read: restore it (or the ledger) before a paid run\"\n    if not same_path")], ""),
+    ("home_from_env", C, [("return Path(pwd.getpwuid(os.getuid()).pw_dir)", "return Path.home()")], ""),
+    ("ensure_pin_ignores_health", C, [("    with ledger_lock(ledger):\n        if pin_path(ledger).exists() or not ledger_healthy(ledger):\n            return False",
+                                       "    with ledger_lock(ledger):\n        if pin_path(ledger).exists():\n            return False")], ""),
+    ("ensure_pin_creates_folders", C, [("    if pin_path(ledger).exists() or not Path(ledger).exists():      # nothing to pin", "    if pin_path(ledger).exists():      # nothing to pin")], ""),
+    ("ensure_pin_no_inner_recheck", C, [("        if pin_path(ledger).exists() or not ledger_healthy(ledger):\n            return False\n        write_pin(ledger)",
+                                         "        if not ledger_healthy(ledger):\n            return False\n        write_pin(ledger)")], ""),
+    ("healthy_ignores_bak", C, [("        return not _lines_missing(Path(ledger).with_name(Path(ledger).name + \".bak\"), ledger)", "        return True")], ""),
+    ("healthy_ignores_unreadable", C, [("        _read_ledger(Path(ledger))\n        return not", "        return not")], ""),
+    ("healthy_ignores_blank", C, [("        if _blank(ledger):\n            return False\n        _read_ledger", "        _read_ledger")], ""),
+    ("gate_superset_removed", C, [("        if _lines_missing(bak, ledger):                 # a truncated", "        if False:                 # a truncated")], ""),
+    ("gate_bak_blank_ledger_ignored", C, [("    if not _blank(bak):\n        return f\"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak\"",
+                                           "    if False:\n        return f\"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak\"")], ""),
+    # ---- the deleted-ledger rule
+    ("lld_unreadable_ignored", C, [('        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):',
+                                    '        if kind == "paid" or _shows_money(d, free=kind == "free"):')], ""),
+    ("lld_money_ignored", C, [('        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):',
+                               '        if kind in ("paid", "unreadable"):')], ""),
+    ("lld_paid_ignored", C, [('        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):',
+                              '        if kind == "unreadable" or _shows_money(d, free=kind == "free"):')], ""),
+    ("lld_skips_symlinked_folders", C, [("        if d.name == skip or not d.is_dir():        # a symlinked folder is followed",
+                                         "        if d.name == skip or os.path.islink(d) or not d.is_dir():        # a symlinked folder is followed")], ""),
+    ("lld_own_folder_not_skipped", C, [("        if d.name == skip or not d.is_dir():", "        if not d.is_dir():")], ""),
+    ("money_cost_ignored", C, [('if rec.get("kind") == "cost" and rec.get("usd", 0) != 0:', "if False:")], ""),
+    ("money_cost_only_positive", C, [('rec.get("usd", 0) != 0:', 'rec.get("usd", 0) > 0:')], ""),
+    ("money_checkpoint_ignored", C, [('if not free and (Path(folder) / "checkpoint_path.txt").exists():', "if False:")], ""),
+    ("money_final_ignored", C, [("            if isinstance(spent, bool) or not isinstance(spent, (int, float)) or spent != 0:\n                return True\n        return False",
+                                 "            if False:\n                return True\n        return False")], ""),
+    ("money_unreadable_is_zero", C, [("    except (OSError, ValueError, AttributeError, TypeError, RecursionError):\n        return True\n\n\ndef ledger_looks_deleted",
+                                      "    except (OSError, ValueError, AttributeError, TypeError, RecursionError):\n        return False\n\n\ndef ledger_looks_deleted")], ""),
+    ("money_free_checkpoint_counts", C, [('_shows_money(d, free=kind == "free"):', "_shows_money(d):")], ""),
+    ("folder_status_oserror_as_none", C, [("    except OSError:\n        return \"unreadable\", None\n    try:\n        m = json.loads",
+                                           "    except OSError:\n        return \"none\", None\n    try:\n        m = json.loads")], ""),
+    # ---- clear-orphan
+    ("co_open_reservation_ok", C, [("            if same_run(runs_root, i, run_id):", "            if False:")], ""),
+    ("co_ids_exact_only", C, [("            if same_run(runs_root, i, run_id):", "            if i == run_id:")], ""),
+    ("co_not_under_lock", C, [("    with ledger_lock(ledger):\n        problem = pin_problem(ledger)", "    if True:\n        problem = pin_problem(ledger)")], ""),
+    ("co_not_logged", C, [('        append_ledger(ledger, {"event": "orphan_cleared"', '        (lambda *a: None)(ledger, {"event": "orphan_cleared"')], ""),
+    ("co_spend_check_removed", C, [("        if not _never_spent(folder):", "        if False:")], ""),
+    ("co_other_paid_folder_ignored", C, [('            if okind == "paid" and not _never_spent(other):', "            if False:")], ""),
+    ("co_other_money_ignored", C, [('            if okind in ("none", "free") and _shows_money(other, free=okind == "free"):', "            if False:")], ""),
+    ("co_unreadable_other_ignored", C, [('            if okind == "unreadable":', "            if False:")], ""),
+    ("co_prereg_not_renamed", C, [('        os.replace(folder / "prereg.json", folder / "prereg.json.cleared")', "        pass")], ""),
+    ("co_pin_check_removed", C, [("        problem = pin_problem(ledger)\n        if problem:\n            raise LedgerRefused(problem)\n        bak =",
+                                  "        problem = None\n        if problem:\n            raise LedgerRefused(problem)\n        bak =")], ""),
+    ("co_blank_with_bak_ok", C, [("        if _blank(ledger) and not _blank(bak):", "        if False:")], ""),
+    ("co_superset_check_removed", C, [("        if not _blank(ledger) and _lines_missing(bak, ledger):", "        if False:")], ""),
+    ("co_name_clause_removed", C, [("    if folder.name != run_id:\n        raise LedgerRefused", "    if False:\n        raise LedgerRefused")], ""),
+    ("co_listing_clause_removed", C, [("    if run_id not in os.listdir(runs_root):\n        raise LedgerRefused", "    if False:\n        raise LedgerRefused")], ""),
+    ("co_loop_catch_removed", C, [("    except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink", "    except ZeroDivisionError as exc:                    # e.g. a self-looping symlink")], ""),
+    ("co_target_must_be_paid_removed", C, [('        if kind != "paid":', "        if False:")], ""),
+    ("same_run_casefold_removed", C, [("    if a == b or a.casefold() == b.casefold():", "    if a == b:")], ""),
+    ("same_run_inode_removed", C, [("        return pa.exists() and pb.exists() and os.path.samefile(pa, pb)", "        return False")], ""),
+    ("same_path_casefold_removed", C, [("    if ra == rb or ra.casefold() == rb.casefold():", "    if ra == rb:")], ""),
+    ("same_path_samefile_removed", C, [("        return os.path.samefile(a, b)", "        return False")], ""),
+    # ---- results, selection, gates, caps (earlier rounds)
+    ("hard_cap_removed", C, [("    if v > HARD_CAP_USD:", "    if False:")], ""),
+    ("selection_uses_slice_b", C, [('p["slices"][SLICE_A]["nll"], p["step"]', 'p["slices"][SLICE_B]["nll"], p["step"]')], ""),
+    ("meter_cap_check_removed", C, [("        if self.spent + cost + reserve_usd > self.cap:", "        if False:")], ""),
+    ("pooled_b_gate_dropped", C, [('gates["heldout_call1_ba"] = {"pass": round(b1 - b0, 12) >= round(need, 12)', 'gates["heldout_call1_ba"] = {"pass": True')], ""),
+    ("bclass_base_is_pooled", C, [('c0_ = step0["slices"][SLICE_BC]["balanced_accuracy"]', "c0_ = b0")], ""),
+    ("eof_train_check_removed", C, [('if t.get("holdout") or t.get("eval_only_frame"):', 'if t.get("holdout"):')], ""),
+    ("train_reserve_no_ckpt", C, [("ck * SAVES_PER_EVAL_POINT", "0.0")], ""),
+    ("train_reserve_no_export", C, [("(ck if args.download else 0.0)", "0.0")], ""),
+    ("ttl_ignored", C, [("self.tc.save_state(name, ttl_seconds=self.ttl)", "self.tc.save_state(name, ttl_seconds=604800)")], ""),
+    ("anti_gaming_precheck_ignored", C, [("        if not anti[\"pass\"]:", "        if False:")], ""),
+    ("prereg_after_step_zero", C, [("prereg_path, prereg_sha = write_prereg(run_dir, args, adapter, lr, git, counts, render_info)   # BEFORE step 0",
+                                    "prereg_sha = \"x\"")], ""),
+    # ---- C0
+    ("c0_allowlist_is_a_suffix_test", T, [("model not in FREE_MODEL_IDS", 'not model.endswith(":free")')], ""),
+]
+
+
+def _apply(path: Path, edits: list[tuple[str, str]]) -> str | None:
+    text = path.read_text()
+    for old, new in edits:
+        if text.count(old) != 1:
+            return f"edit applies {text.count(old)} times, not once: {old[:70]!r}"
+        text = text.replace(old, new)
+    path.write_text(text)
+    return None
+
+
+def _prepare(work: Path) -> Path:
+    repo = work / "repo"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "tests" / "tools").mkdir(parents=True)
+    shutil.copytree(GYM, repo / "tools" / "tinker_gym", ignore=shutil.ignore_patterns("__pycache__"))
+    for t in TESTS:
+        shutil.copy(t, repo / "tests" / "tools" / t.name)
+    return repo
+
+
+def _pytest(repo: Path, python: str, work: Path) -> tuple[int, list[str], str]:
+    env = {**os.environ, "PYTHONPATH": str(repo)}
+    p = subprocess.run([python, "-m", "pytest", "tests/tools/test_tinker_gym_c1_train.py", "tests/tools/test_tinker_gym.py", "-x", "-q",
+                        "-p", "no:cacheprovider", "-k", DESELECT_K, f"--basetemp={work / 'bt'}"],
+                       cwd=repo, env=env, capture_output=True, text=True, timeout=600)
+    failed = re.findall(r"^FAILED (\S+)", p.stdout, flags=re.M)
+    return p.returncode, failed, p.stdout[-400:]
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--python", default=DEFAULT_PYTHON)
+    ap.add_argument("--only", nargs="*", default=None)
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--check", action="store_true", help="only check that every edit applies exactly once")
+    ap.add_argument("--before-each", default=None, help="a shell command that must succeed before every mutant")
+    args = ap.parse_args(argv)
+    names = [m[0] for m in MUTANTS]
+    if len(set(names)) != len(names):
+        print("duplicate mutant names", file=sys.stderr)
+        return 2
+    chosen = [m for m in MUTANTS if args.only is None or m[0] in args.only]
+    if args.list:
+        for name, f, edits, note in chosen:
+            print(f"{name}\t{f}\t{note}")
+        return 0
+    base = Path(tempfile.mkdtemp(prefix="c1mut-", dir=os.environ.get("TMPDIR")))
+    bad = 0
+    try:
+        for name, f, edits, note in chosen:        # every edit must apply exactly once, or the report would be a lie
+            probe = Path(tempfile.mkdtemp(dir=base))
+            repo = _prepare(probe)
+            err = _apply(repo / "tools" / "tinker_gym" / f, edits)
+            if err:
+                print(f"APPLY-FAILED {name}: {err}")
+                bad += 1
+            shutil.rmtree(probe, ignore_errors=True)
+        if bad:
+            return 2
+        if args.check:
+            print(f"all {len(chosen)} mutations apply exactly once")
+            return 0
+        work = base / "baseline"
+        repo = _prepare(work)
+        code, failed, tail = _pytest(repo, args.python, work)
+        print(f"baseline: exit {code}" + ("" if code == 0 else f"  FAILED {failed}\n{tail}"))
+        if code != 0:
+            return 2
+        killed, survived, errors, equiv = [], [], [], []
+        for name, f, edits, note in chosen:
+            if args.before_each and subprocess.run(args.before_each, shell=True).returncode != 0:
+                print(f"STOP: --before-each failed before {name}")
+                return 1
+            work = base / name
+            repo = _prepare(work)
+            _apply(repo / "tools" / "tinker_gym" / f, edits)
+            code, failed, tail = _pytest(repo, args.python, work)
+            if note.startswith(EQ):
+                equiv.append(name)
+                print(f"EQUIV    {name}: {'passes' if code == 0 else 'fails'}  ({note})")
+            elif code == 1 and failed:
+                killed.append(name)
+                print(f"KILLED   {name}  <- {failed[0].split('::')[-1]}")
+            elif code == 0:
+                survived.append(name)
+                print(f"SURVIVED {name}")
+            else:
+                errors.append(name)
+                print(f"ERROR    {name}: exit {code}\n{tail}")
+            shutil.rmtree(work, ignore_errors=True)
+        total = len(killed) + len(survived) + len(errors)
+        print(f"\nkilled {len(killed)} / {total} counted mutants; survived {survived or 'none'}; errors {errors or 'none'}; "
+              f"equivalent (not counted) {equiv or 'none'}")
+        return 0 if not survived and not errors else 1
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

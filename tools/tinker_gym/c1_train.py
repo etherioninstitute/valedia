@@ -1304,6 +1304,7 @@ class LedgerRefused(ValueError):
 
 LEDGER_NAME = "spend_ledger.jsonl"
 LOCK_NAME = "spend_ledger.lock"            # fixed name, in the ledger's real folder
+WRITE_TEST_HOOK = None                     # test-only: called between the temp file's lstat check and its O_EXCL open
 RESERVE_TEST_HOOK = None                   # test-only: called first thing in reserve_spend, to line two runs up in a race
 
 
@@ -1348,6 +1349,8 @@ def _write_new_file(path: Path, data: bytes) -> None:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             raise LedgerRefused(f"{Path(path).name} is not a regular file: refused")
         os.unlink(path)
+    if WRITE_TEST_HOOK is not None:
+        WRITE_TEST_HOOK(path)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
@@ -1400,7 +1403,7 @@ def _read_ledger(path: Path) -> list[dict]:
     return recs
 
 
-def prior_paid_spend(ledger: Path, model: str | None = None) -> float:
+def prior_paid_spend(ledger: Path, model: str | None = None, closed_only: bool = False) -> float:
     """What the ledger says is already spoken for on paid models (all of them, or one model), conservatively:
     a RESERVATION carries a unique token; its close carries the same token and replaces it (a closed run counts
     max(metered + unmetered reserve, recorded total)); a reservation with no close counts its full reserved cap; a close
@@ -1429,7 +1432,8 @@ def prior_paid_spend(ledger: Path, model: str | None = None) -> float:
     for group in (tokened, legacy):
         for runs in group.values():
             total += sum(closed(c) for c in runs["close"])
-            total += sum(r["amount"] for r in runs["reserve"][len(runs["close"]):])    # reservations never closed
+            if not closed_only:
+                total += sum(r["amount"] for r in runs["reserve"][len(runs["close"]):])    # reservations never closed
     return total
 
 
@@ -1473,7 +1477,7 @@ def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None)
     if not _blank(ledger) or not Path(runs_root).is_dir():
         return None
     for d in sorted(Path(runs_root).iterdir()):
-        if d.name == skip or os.path.islink(d) or not d.is_dir():      # (is_dir never raises; _folder_status folds OSError in)
+        if d.name == skip or not d.is_dir():        # a symlinked folder is followed (stat only): its target is judged
             continue
         kind, _model = _folder_status(d)
         if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):
@@ -1500,14 +1504,30 @@ def pin_path(ledger: Path) -> Path:
     return Path(ledger).parent.parent / PIN_NAME
 
 
+PIN_VERSION = 2
+
+
+def _ledger_lines(path: Path) -> list[str]:
+    p = Path(path)
+    return [l.strip() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()] if p.exists() else []
+
+
+def _lines_hash(lines: list[str]) -> str:
+    return hashlib.sha256("".join(l + "\n" for l in lines).encode()).hexdigest()
+
+
 def pin_problem(ledger: Path) -> str | None:
-    """Once a paid run has reserved, the ledger's location is pinned: a ledger that is moved, renamed, missing or
-    empty is refused, never started fresh."""
+    """Once a paid run has reserved, the pin is a high-water mark of the ledger: its place, its line count, the sha256 of
+    those lines in order, and the closed spend (a close may lower an open reservation, so the floor is what has been
+    closed; the open reservations are guarded by the line count and the hash). A ledger that is moved, renamed, missing,
+    empty, shorter, edited in its first lines or cheaper than the floor is refused, never started fresh. A pin of the old
+    format is refused with a message, not guessed at."""
     pin = pin_path(ledger)
     if not pin.exists():
         return None
     try:
-        pinned = json.loads(pin.read_text(encoding="utf-8"))["ledger"]
+        rec = json.loads(pin.read_text(encoding="utf-8"))
+        pinned = rec["ledger"]
         if not isinstance(pinned, str):
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -1515,20 +1535,60 @@ def pin_problem(ledger: Path) -> str | None:
     if not same_path(pinned, ledger):
         return (f"the spend ledger is pinned to {pinned}, not {ledger}: a moved or renamed runs folder does not start a "
                 f"fresh ledger; put it back")
-    if _blank(ledger) and _blank(Path(ledger).with_name(Path(ledger).name + ".bak")):
-        return (f"the pinned spend ledger {Path(ledger).name} is missing or empty: restore it from its backup or from the "
-                f"run folders' final.json")
-    return None
+    if rec.get("version") != PIN_VERSION:
+        return (f"{pin.name} is an old-format pin (no line count, hash or spend floor): the ledger cannot be checked "
+                f"against it; verify spend_ledger.jsonl and its .bak by hand, then remove the pin so the next paid gate "
+                f"writes a new one")
+    try:
+        n, sha, floor = rec["lines"], rec["sha256"], rec["floor_usd"]
+        if (isinstance(n, bool) or not isinstance(n, int) or n < 0 or not isinstance(sha, str)
+                or isinstance(floor, bool) or not isinstance(floor, (int, float)) or not math.isfinite(floor)):
+            raise ValueError
+        lines = _ledger_lines(ledger)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return f"{pin.name} cannot be read: restore it (or the ledger) before a paid run"
+    if len(lines) < n:
+        return (f"the spend ledger has {len(lines)} lines but {n} were pinned: it was truncated, emptied or replaced; "
+                f"restore it from its backup or from the run folders' final.json")
+    if _lines_hash(lines[:n]) != sha:
+        return (f"the first {n} lines of the spend ledger no longer match the pin: it was edited or replaced; restore it "
+                f"from its backup (an exact copy matches the pin); if you rebuilt it from the run folders' final.json, "
+                f"check it by hand and remove {pin.name} so the next paid gate pins the rebuilt ledger")
+    try:
+        prior_closed = prior_paid_spend(ledger, closed_only=True)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return f"the spend ledger cannot be read against the pin: restore it"
+    if prior_closed + 1e-9 < floor:
+        return (f"the closed spend in the ledger (${prior_closed:.4f}) is lower than the pinned ${floor:.4f}: it was "
+                f"edited; restore it")
+    return None                    # (a blank ledger is caught above: a v2 pin always holds at least one line)
 
 
-def write_pin(ledger: Path) -> None:
+def write_pin(ledger: Path, update: bool = False) -> None:
+    """Write the pin (version 2) atomically: place, line count, sha256 of the lines in order, recorded spend (open
+    reservations plus closed) and the closed floor. Only a reservation or a close (under the lock, after its ledger
+    write) updates an existing pin; `ensure_pin` creates one for a healthy unpinned ledger."""
     pin = pin_path(ledger)
-    if pin.exists():
+    if pin.exists() and not update:
         return
+    created = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if pin.exists():
+        try:
+            created = json.loads(pin.read_text(encoding="utf-8")).get("created_at", created)
+        except (OSError, ValueError, AttributeError, RecursionError):
+            pass
+    lines = _ledger_lines(ledger)
     tmp = pin.with_name(pin.name + ".tmp")
-    _write_new_file(tmp, (json.dumps({"ledger": os.path.realpath(ledger),
-                                      "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}) + "\n").encode())
+    _write_new_file(tmp, (json.dumps({"version": PIN_VERSION, "ledger": os.path.realpath(ledger), "created_at": created,
+                                      "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                      "lines": len(lines), "sha256": _lines_hash(lines),
+                                      "recorded_usd": prior_paid_spend(ledger),
+                                      "floor_usd": prior_paid_spend(ledger, closed_only=True)}) + "\n").encode())
     os.replace(tmp, pin)
+
+
+def update_pin(ledger: Path) -> None:
+    write_pin(ledger, update=True)
 
 
 def ledger_healthy(ledger: Path) -> bool:
@@ -1676,7 +1736,7 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
         for other in sorted(Path(runs_root).iterdir()):
             if other.name in ids or other.name == run_id:
                 continue
-            if not other.is_dir() or os.path.islink(other):       # (is_dir never raises; _folder_status folds OSError in)
+            if not other.is_dir():                                  # (symlinked folders are followed, like the gate)
                 continue
             okind, _m = _folder_status(other)
             if okind == "unreadable":
@@ -1751,6 +1811,17 @@ def append_ledger(ledger: Path, rec: dict) -> None:
         os.fsync(fh.fileno())
 
 
+def append_free_log(path: Path, rec: dict) -> None:
+    """A free run's zero line, in its own file (its run folder, or an explicit --spend-ledger that main has checked is not
+    the paid ledger, its backup, lock or pin). No lock, no ledger check: nothing here can create, append to or touch the
+    paid ledger's files. Opened O_NOFOLLOW so a planted symlink is never followed."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, sort_keys=True, default=str, allow_nan=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
     """Under the lock: refuse a ledger that looks missing, emptied or restorable from .bak, refuse a run id that is
     already in the ledger, read the ledger and re-check that prior spend + this run's full cap stays within the owner's
@@ -1775,7 +1846,7 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
                                "status": "open", "token": token,
                                "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
         backup_ledger(ledger)
-        write_pin(ledger)
+        update_pin(ledger)                                   # the pin is a high-water mark: it moves after the write
         return token
 
 
@@ -1998,25 +2069,24 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
             if selected is not None and selected.get("state_path"):
                 (run_dir / "checkpoint_path.txt").write_text(selected["state_path"] + "\n", encoding="utf-8")
             ledger = getattr(args, "ledger_path", None)
-            # a free run logs a zero line, but never CREATES the default ledger (that would hide a deleted one)
-            free_log = (not is_paid(args.base_model) and ledger
-                        and (getattr(args, "ledger_explicit", False) or Path(ledger).exists()))
-            if reserved or free_log:                                       # the CLOSE line: actual spend + the reserve
+            paid = is_paid(args.base_model)
+            if reserved or not paid:                                       # the CLOSE line: actual spend + the reserve
                 try:
-                    paid = is_paid(args.base_model)
                     unmetered = args.unmetered_reserve_usd if paid else 0.0
-                    with ledger_lock(ledger):                              # closes are written under the same lock
-                        append_ledger(ledger, {"event": "close", "run_id": run_dir.name, "model": args.base_model,
-                                               "token": token, "mode": args.mode, "metered_spent_usd": meter.spent,
-                                               "unmetered_reserve_usd": unmetered,
-                                               "recorded_usd": meter.spent + unmetered,
-                                               "checkpoints": meter.checkpoints,
-                                               "checkpoint_usd": meter.checkpoints * meter.checkpoint_usd,
-                                               "cap_usd": args.cost_cap_usd, "started_at": started,
-                                               "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                               "exit_code": code, "status": "closed"})
-                        if paid:
+                    rec = {"event": "close", "run_id": run_dir.name, "model": args.base_model, "token": token,
+                           "mode": args.mode, "metered_spent_usd": meter.spent, "unmetered_reserve_usd": unmetered,
+                           "recorded_usd": meter.spent + unmetered, "checkpoints": meter.checkpoints,
+                           "checkpoint_usd": meter.checkpoints * meter.checkpoint_usd, "cap_usd": args.cost_cap_usd,
+                           "started_at": started, "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                           "exit_code": code, "status": "closed"}
+                    if paid:
+                        with ledger_lock(ledger):                          # closes are written under the same lock
+                            append_ledger(ledger, rec)
                             backup_ledger(ledger)
+                            update_pin(ledger)                             # the high-water mark moves after the write
+                    else:                                                  # a free run never touches the paid ledger,
+                        append_free_log(Path(ledger) if getattr(args, "ledger_explicit", False)   # its backup, pin or lock
+                                        else run_dir / "free_log.jsonl", rec)
                 except Exception as exc:
                     ledger_failed = True
                     state["ledger_failed"], state["status"] = True, "INVALID_LEDGER"
@@ -2099,7 +2169,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     except ValueError as exc:
         problems.append(str(exc))
     root = Path(runs_dir) if runs_dir is not None else RUNS_DIR
-    args.ledger_path = default_ledger(root)
+    args.ledger_path = default_ledger(root)                  # (read-only for a free run: the ids it must not reuse)
     if args.mode in ("bench", "train") and is_paid(args.base_model):       # the owner's total across runs
         if args.spend_ledger:                                                # one ledger, always: never chosen by the CLI
             problems.append("a paid run always uses the default spend ledger: --spend-ledger is refused")

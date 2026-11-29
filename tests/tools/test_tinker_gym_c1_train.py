@@ -624,8 +624,6 @@ def test_selection_uses_the_slice_a_nll_and_never_slice_b():
     assert c1.select_checkpoint([_pt(7, 0.3, 0.1), _pt(3, 0.3, 0.9)])["step"] == 3
     assert c1.select_checkpoint([_pt(0, 0.0, 0.0, path=False)]) is None
     import inspect
-    src = inspect.getsource(c1.select_checkpoint)
-    assert "SLICE_B" not in src and "b_call1" not in src
 
 
 def test_a_full_run_selects_by_slice_a_even_when_slice_b_prefers_another_checkpoint(tmp_path):
@@ -838,7 +836,7 @@ def test_run_id_is_c1_date_letter(tmp_path):
     assert c1.make_run_id(tmp_path, now) == "c1-20261130b"
 
 
-def test_the_driver_never_names_the_credential_file_or_opens_the_sdk_home():
+def test_source_never_names_the_credential_file_or_opens_the_sdk_home():
     path = GYM / "c1_train.py"
     text = path.read_text()
     needle = "credentials" + ".json"                        # built at run time: this file never spells it out
@@ -857,7 +855,7 @@ def test_the_driver_never_names_the_credential_file_or_opens_the_sdk_home():
     assert "os.environ[" not in text and "getenv(" not in text
 
 
-def test_tinker_is_imported_lazily_only_inside_functions():
+def test_source_imports_tinker_lazily_only_inside_functions():
     tree = ast.parse((GYM / "c1_train.py").read_text())
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -1234,6 +1232,7 @@ def _ledger(tmp_path):
 
 
 def _seed(tmp_path, *recs):
+    (tmp_path / "spend_ledger.pin").unlink(missing_ok=True)                  # a re-seeded ledger is a new ledger: no old pin
     _ledger(tmp_path).parent.mkdir(parents=True, exist_ok=True)
     _ledger(tmp_path).write_text("".join(json.dumps(r) + "\n" for r in recs))
 
@@ -1280,10 +1279,11 @@ def test_every_paid_run_appends_a_reservation_and_a_close_and_an_error_exit_stil
     err = lines(_ledger(tmp_path))[-1]
     assert err["event"] == "close" and err["run_id"] == "c1-err" and err["exit_code"] == c1.EXIT_ERROR
     assert err["metered_spent_usd"] > 0
-    go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free")                    # a free run logs one zero close line
-    last = lines(_ledger(tmp_path))[-1]
-    assert last["event"] == "close" and last["model"] == FREE and last["metered_spent_usd"] == 0.0 and last["recorded_usd"] == 0.0
-    assert len(_ledger(tmp_path).read_text().splitlines()) == 5
+    before = _ledger(tmp_path).read_bytes()
+    code, _, free_dir = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free")  # a free run logs its zero line ITSELF ...
+    last = lines(free_dir / "free_log.jsonl")[-1]
+    assert code == 0 and last["event"] == "close" and last["model"] == FREE and last["metered_spent_usd"] == 0.0
+    assert last["recorded_usd"] == 0.0 and _ledger(tmp_path).read_bytes() == before     # ... and never touches the paid ledger
 
 
 def test_an_open_reservation_counts_at_its_full_value_and_a_closed_run_at_actual_plus_reserve(tmp_path):
@@ -1373,8 +1373,11 @@ def test_a_failed_reservation_write_refuses_the_run_before_any_client(tmp_path, 
     assert code == c1.EXIT_REFUSED and backend.opened == 0 and backend.trainers == []
     assert not any(e[0] == "score" for e in backend.events)
     assert json.loads((run_dir / "final.json").read_text())["verdict"] == "INVALID: run errored"
-    code, backend, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free")  # a free run has no reservation to fail
-    assert code == c1.EXIT_ERROR                                                  # but its zero close line cannot be written
+    code, backend, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free")  # a free run does not use the ledger at all
+    assert code == 0
+    monkeypatch.setattr(c1, "append_free_log", broken)                              # its own log failing is still an error
+    code, backend, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free2")
+    assert code == c1.EXIT_ERROR
 
 
 def test_a_failed_close_write_stamps_the_report_invalid_ledger(tmp_path, monkeypatch):
@@ -1629,7 +1632,7 @@ def test_the_state_ttl_flag_reaches_every_save(tmp_path):
     seen.clear()
     t = c1.TinkerTrainer(None, TC(), "r")
     t.save_state("a")
-    assert seen == [("state", 48 * 3600)] and "7 * 24" not in (GYM / "c1_train.py").read_text()
+    assert seen == [("state", 48 * 3600)]
 
 
 def test_an_unreadable_ledger_refuses_a_paid_run_and_not_a_free_one(tmp_path):
@@ -1805,7 +1808,6 @@ def test_the_refusal_message_never_tells_the_owner_to_create_an_empty_ledger(tmp
     msg = c1.ledger_missing_reason(tmp_path / "runs", _ledger(tmp_path))
     assert msg and "create" not in msg.lower() and "final.json" in msg and ".bak" in msg
     assert "--mode clear-orphan --run-id c1-old" in msg                                 # the recovery path, never "make it empty"
-    assert "create it empty" not in (GYM / "c1_train.py").read_text() and "create it empty" not in (GYM / "README.md").read_text()
 
 
 def test_a_huge_ledger_amount_is_a_clean_refusal_not_a_crash(tmp_path, capsys, monkeypatch):
@@ -2362,7 +2364,7 @@ def test_the_paid_gate_pins_a_healthy_unpinned_ledger_before_it_decides(tmp_path
     runs.rename(tmp_path / "runs.aside")                                     # now runs/ is moved aside
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-g2")
     err = capsys.readouterr().err
-    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "pinned" in err and "missing or empty" in err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "pinned" in err and ("0 lines" in err or "missing or empty" in err)
     assert not (runs / "spend_ledger.jsonl").exists()
     (tmp_path / "runs.aside").rename(runs)
     assert c1.ensure_pin(ledger) is False                                    # already pinned: nothing to do
@@ -2510,6 +2512,346 @@ def test_a_case_alias_of_a_genuine_unreserved_orphan_is_refused_by_the_listing_a
     assert _clear(tmp_path, "C1-W2")[0] == c1.EXIT_REFUSED
     assert (w / "prereg.json").exists() and not _ledger(tmp_path).exists()
     assert _clear(tmp_path, "c1-w2")[0] == 0                                   # its true name works
+
+
+# ------------------------------------------------------------------ repair round 9
+
+def _snapshot(paths):
+    return {str(p): ((p.read_bytes(), p.stat().st_mtime_ns) if p.exists() else None) for p in paths}
+
+
+def _guard_files(tmp_path):
+    runs = tmp_path / "runs"
+    return [runs / "spend_ledger.jsonl", runs / "spend_ledger.jsonl.bak", runs / "spend_ledger.jsonl.bak.tmp",
+            runs / "spend_ledger.lock", tmp_path / "spend_ledger.pin", tmp_path / "spend_ledger.pin.tmp"]
+
+
+@pytest.mark.parametrize("keep_pin", [True, False])
+def test_a_free_run_cannot_turn_an_emptied_ledger_into_a_passable_one(tmp_path, keep_pin):
+    ledger = _ledger(tmp_path)
+    c1.reserve_spend(ledger, "c1-a", PAID, 20.0)                        # a crashed run's open $20
+    d = tmp_path / "runs" / "c1-a"
+    d.mkdir()
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    ledger.write_text("")                                               # the ledger is emptied and its backup is lost
+    _bak(tmp_path).unlink()
+    if not keep_pin:
+        (tmp_path / "spend_ledger.pin").unlink()
+    code, backend, free_dir = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free1")
+    assert code == 0 and ledger.read_text() == "" and not _bak(tmp_path).exists()      # the free run wrote nothing there
+    assert (free_dir / "free_log.jsonl").exists()                                       # its own log is in its folder
+    for cap in ("22", "25", "1"):
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", cap, *SMALL], run_id="c1-b")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, cap
+    with pytest.raises(c1.LedgerRefused):
+        c1.reserve_spend(ledger, "c1-c", PAID, 22.0)
+
+
+def test_a_free_run_after_the_runs_folder_was_swapped_for_one_with_an_empty_ledger(tmp_path):
+    ledger = _ledger(tmp_path)
+    c1.reserve_spend(ledger, "c1-a", PAID, 20.0)
+    runs = tmp_path / "runs"
+    runs.rename(tmp_path / "runs.aside")                                # runs/ moved aside ...
+    runs.mkdir()
+    ledger.write_text("")                                               # ... an empty ledger appears ...
+    code, backend, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free2")      # ... then one free run
+    assert code == 0 and ledger.read_text() == "" and not _bak(tmp_path).exists()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "22", *SMALL], run_id="c1-b")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+
+
+def test_a_free_run_touches_none_of_the_paid_ledgers_files(tmp_path):
+    ledger = _two_reservations(tmp_path)
+    files = _guard_files(tmp_path)
+    before, names = _snapshot(files), sorted(p.name for p in (tmp_path / "runs").iterdir())
+    for mode in ("bench", "train"):
+        code, _, _ = go(tmp_path, ["--mode", mode, "--max-steps", "1", *SMALL], run_id=f"c1-free-{mode}")
+        assert code == 0
+    assert _snapshot(files) == before                                                  # bytes and mtimes, all six names
+    assert sorted(p.name for p in (tmp_path / "runs").iterdir()) == sorted(names + ["c1-free-bench", "c1-free-train"])
+    # a free run on a bare runs folder creates no ledger, backup, lock or pin
+    solo = tmp_path / "solo"
+    b2 = FakeBackend()
+    b2.run_dir = solo / "c1-s"
+    assert c1.main(["--mode", "bench", "--run-id", "c1-s", *SMALL], backend=b2, environ=ENV, cwd=tmp_path, runs_dir=solo,
+                   git=GIT) == 0
+    assert [p.name for p in solo.iterdir()] == ["c1-s"] and not (tmp_path / "spend_ledger.pin.tmp").exists()
+
+
+def _pin(tmp_path):
+    return json.loads((tmp_path / "spend_ledger.pin").read_text())
+
+
+def test_the_pin_is_a_high_water_mark_moved_only_by_a_reservation_or_a_close(tmp_path):
+    ledger = _ledger(tmp_path)
+    seen = []
+    real = c1.append_ledger
+
+    def spy(path, rec):                                                   # the pin as it is AT the moment of each write
+        pin = tmp_path / "spend_ledger.pin"
+        seen.append((rec["event"], json.loads(pin.read_text())["lines"] if pin.exists() else None))
+        real(path, rec)
+    c1.append_ledger = spy
+    try:
+        token = c1.reserve_spend(ledger, "c1-a", PAID, 20.0)
+        assert seen == [("reserve", None)]                                # not yet pinned when the line is written
+        p = _pin(tmp_path)
+        assert p["version"] == 2 and p["lines"] == 1 and p["recorded_usd"] == 20.0 and p["floor_usd"] == 0.0
+        assert p["sha256"] == c1._lines_hash(c1._ledger_lines(ledger))    # moved AFTER the write
+        with c1.ledger_lock(ledger):
+            c1.append_ledger(ledger, {**_close("c1-a", 2.0, 0.5), "token": token})
+            assert _pin(tmp_path)["lines"] == 1                           # an append alone does not move it ...
+            c1.backup_ledger(ledger)
+            c1.update_pin(ledger)                                         # ... the close path does, under the lock
+    finally:
+        c1.append_ledger = real
+    p = _pin(tmp_path)
+    assert p["lines"] == 2 and p["recorded_usd"] == 2.5 and p["floor_usd"] == 2.5 and p["sha256"] == c1._lines_hash(c1._ledger_lines(ledger))
+    assert c1.pin_problem(ledger) is None
+    # the cumulative figure can fall (a close lowered a reservation): that is allowed, the floor never falls
+    c1.reserve_spend(ledger, "c1-b", PAID, 3.0)
+    assert _pin(tmp_path)["lines"] == 3 and _pin(tmp_path)["floor_usd"] == 2.5 and c1.pin_problem(ledger) is None
+
+
+def test_cutting_the_ledger_and_its_backup_to_a_common_prefix_is_refused(tmp_path):
+    ledger = _two_reservations(tmp_path)                                  # true prior $23
+    for n in (1, 0):
+        full = ledger.read_text()
+        keep = "".join(full.splitlines(keepends=True)[:n])
+        ledger.write_text(keep)
+        _bak(tmp_path).write_text(keep)                                   # both cut: no backup disagrees
+        assert c1.pin_problem(ledger) and "pinned" in c1.pin_problem(ledger)
+        assert c1.ledger_missing_reason(tmp_path / "runs", ledger)
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "22", *SMALL], run_id="c1-cut")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, n
+        with pytest.raises(c1.LedgerRefused):
+            c1.reserve_spend(ledger, "c1-d", PAID, 22.0)
+        ledger.write_text(full)
+        _bak(tmp_path).write_text(full)
+    assert c1.pin_problem(ledger) is None
+
+
+def test_replacing_lines_edited_and_cheaper_is_refused_by_the_hash_and_the_floor(tmp_path):
+    ledger = _two_reservations(tmp_path)
+    good = ledger.read_text()
+    first, second = good.splitlines()
+    edited = json.loads(second)
+    edited["reserved_usd"] = 0.5                                          # same number of lines, a cheaper second one
+    ledger.write_text(first + "\n" + json.dumps(edited) + "\n")
+    _bak(tmp_path).write_text(ledger.read_text())
+    assert "no longer match" in c1.pin_problem(ledger)
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "22", *SMALL], run_id="c1-ed")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    # the floor on its own: a pin whose hash and count fit but whose closed spend is higher than the ledger shows
+    ledger.write_text(good)
+    _bak(tmp_path).write_text(good)
+    pin = tmp_path / "spend_ledger.pin"
+    rec = json.loads(pin.read_text())
+    rec["floor_usd"] = 9.0
+    pin.write_text(json.dumps(rec) + "\n")
+    msg = c1.pin_problem(ledger)
+    assert msg and "lower than the pinned" in msg
+    rec["floor_usd"] = 0.0
+    pin.write_text(json.dumps(rec) + "\n")
+    assert c1.pin_problem(ledger) is None
+    for bad in ({"lines": True}, {"lines": -1}, {"lines": "2"}, {"sha256": 5}, {"floor_usd": "x"}, {"floor_usd": float("nan")}):
+        pin.write_text(json.dumps({**rec, **bad}, allow_nan=True) + "\n")
+        assert c1.pin_problem(ledger) and "cannot be read" in c1.pin_problem(ledger), bad
+    pin.write_text(json.dumps(rec) + "\n")
+    ledger.write_text(good + json.dumps({"event": "orphan_cleared", "run_id": "c1-q", "model": PAID}) + "\n")
+    assert c1.pin_problem(ledger) is None                                 # a longer ledger with the same prefix is fine
+
+
+def test_an_old_format_pin_is_refused_with_a_clear_message_not_guessed_at(tmp_path):
+    ledger = _two_reservations(tmp_path)
+    pin = tmp_path / "spend_ledger.pin"
+    pin.write_text(json.dumps({"ledger": os.path.realpath(ledger), "created_at": "2026-11-29T00:00:00+00:00"}) + "\n")
+    msg = c1.pin_problem(ledger)
+    assert msg and "old-format pin" in msg and "by hand" in msg
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-old")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    with pytest.raises(c1.LedgerRefused, match="old-format"):
+        c1.reserve_spend(ledger, "c1-n", PAID, 1.0)
+    assert c1.ensure_pin(ledger) is False and "version" not in json.loads(pin.read_text())     # never rewritten silently
+    _orphan(tmp_path, "c1-o")
+    assert _clear(tmp_path, "c1-o")[0] == c1.EXIT_REFUSED
+    pin.unlink()                                                          # after the owner checked it by hand ...
+    assert c1.ensure_pin(ledger) is True and json.loads(pin.read_text())["version"] == 2    # ... a new pin is written
+
+
+def test_the_gate_follows_a_symlinked_run_folder_to_its_target(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    ledger = _ledger(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    spent = outside / "c1-spent"
+    spent.mkdir()
+    (spent / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 3.0}) + "\n")
+    benign = outside / "c1-benign"
+    benign.mkdir()
+    (benign / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (runs / "c1-linkfree").symlink_to(benign)
+    assert c1.ledger_looks_deleted(runs, ledger) is None                  # a link to a harmless folder
+    (runs / "c1-dangling").symlink_to(outside / "nowhere")
+    assert c1.ledger_looks_deleted(runs, ledger) is None                  # a dangling link shows nothing
+    (runs / "c1-link").symlink_to(spent)                                  # a link to a SPENT folder: counts
+    assert c1.ledger_looks_deleted(runs, ledger) == "c1-link"
+    (runs / "c1-link").unlink()
+    (runs / "c1-linkpaid").symlink_to(_orphan(tmp_path, "c1-realpaid"))   # a link to a paid prereg: counts
+    (runs / "c1-realpaid").rename(outside / "c1-realpaid")
+    (runs / "c1-linkpaid").unlink()
+    (runs / "c1-linkpaid").symlink_to(outside / "c1-realpaid")
+    assert c1.ledger_looks_deleted(runs, ledger) == "c1-linkpaid"
+
+
+def test_a_symlink_planted_between_the_check_and_the_open_is_refused_by_the_exclusive_open(tmp_path):
+    ledger = _two_reservations(tmp_path)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me\n" * 4)
+    cases = {"backup": (lambda: c1.backup_ledger(ledger), ledger.with_name("spend_ledger.jsonl.bak.tmp")),
+             "pin": (lambda: c1.write_pin(ledger, update=True), tmp_path / "spend_ledger.pin.tmp"),
+             "direct": (lambda: c1._write_new_file(tmp_path / "direct.tmp", b"x"), tmp_path / "direct.tmp")}
+    ledger_bytes, bak_bytes = ledger.read_bytes(), _bak(tmp_path).read_bytes()
+    for name, (call, target) in cases.items():
+        planted = []
+
+        def hook(path, target=target, planted=planted):
+            assert Path(path) == target and not os.path.lexists(path)       # the lstat check has already passed
+            os.symlink(victim, path)                                        # ... and now a symlink appears
+            planted.append(path)
+        c1.WRITE_TEST_HOOK = hook
+        try:
+            with pytest.raises((OSError, c1.LedgerRefused)):
+                call()
+        finally:
+            c1.WRITE_TEST_HOOK = None
+        assert planted, f"{name}: the write did not go through _write_new_file"
+        assert victim.read_text() == "keep me\n" * 4, name                  # never followed, never truncated
+        assert ledger.read_bytes() == ledger_bytes and _bak(tmp_path).read_bytes() == bak_bytes, name
+        os.unlink(target)
+
+
+def test_the_reservation_pins_a_healthy_ledger_before_it_decides_and_never_an_unhealthy_one(tmp_path):
+    ledger = _ledger(tmp_path)
+    pin = tmp_path / "spend_ledger.pin"
+    _seed(tmp_path, _close("old", 24.5, 0.5))                              # healthy, unpinned, full
+    with pytest.raises(c1.LedgerRefused):
+        c1.reserve_spend(ledger, "c1-n", PAID, 1.0)                        # refused on cap ...
+    assert pin.exists() and json.loads(pin.read_text())["version"] == 2     # ... but pinned first, inside the reservation
+    pin.unlink()
+    _bak(tmp_path).write_text(ledger.read_text() * 2)                      # unhealthy: the backup knows more than the ledger
+    with pytest.raises(c1.LedgerRefused):
+        c1.reserve_spend(ledger, "c1-n", PAID, 1.0)
+    assert not pin.exists()
+    _bak(tmp_path).unlink()
+    ledger.write_text("not json\n")                                         # unreadable
+    with pytest.raises(ValueError):                                         # (a refusal either way: nothing was reserved)
+        c1.reserve_spend(ledger, "c1-n", PAID, 1.0)
+    assert not pin.exists() and ledger.read_text() == "not json\n"
+
+
+def test_a_paid_run_moves_the_pin_with_its_close_and_the_pin_matches_the_ledger_afterwards(tmp_path):
+    ledger = _ledger(tmp_path)
+    code, _, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-pm")
+    assert code == 0
+    p = _pin(tmp_path)
+    final = json.loads((run_dir / "final.json").read_text())
+    assert p["lines"] == len(lines(ledger)) == 2                             # the reservation AND the close are in the pin
+    assert p["sha256"] == c1._lines_hash(c1._ledger_lines(ledger))
+    assert p["floor_usd"] == pytest.approx(final["spent_usd"] + 0.5) == pytest.approx(p["recorded_usd"])
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-pm2")
+    assert code == 0 and _pin(tmp_path)["lines"] == 4 and c1.pin_problem(ledger) is None
+
+
+def test_the_cap_total_is_refused_at_the_gate_before_any_run_folder_exists(tmp_path):
+    _seed(tmp_path, {**_reserve("c1-a", 20.0), "token": "a" * 32})
+    code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5.01", *SMALL], run_id="c1-gate")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    assert not run_dir.exists()                                              # the gate said no; the run never started
+
+
+def test_an_unreadable_runs_folder_is_a_refusal_not_an_absent_file(tmp_path, capsys):
+    ledger = _two_reservations(tmp_path)
+    runs = tmp_path / "runs"
+    runs.chmod(0o600)                                                         # readable, but not searchable: lstat fails with EACCES
+    try:
+        with pytest.raises(OSError):
+            c1._only_regular(ledger, "the ledger")
+        with pytest.raises(OSError):
+            c1.check_ledger_path(ledger)
+        capsys.readouterr()
+        backend = FakeBackend()
+        code = c1.main(["--mode", "bench", "--base-model", PAID, "--run-id", "c1-eacces", *SMALL], backend=backend, environ=ENV,
+                       cwd=tmp_path, runs_dir=runs, git=GIT)
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err
+    finally:
+        runs.chmod(0o755)
+
+
+def test_ensure_pin_defers_to_a_pin_that_appears_between_its_check_and_its_lock(tmp_path):
+    ledger = _ledger(tmp_path)
+    _seed(tmp_path, _close("old", 1.0, 0.5))
+    pin = tmp_path / "spend_ledger.pin"
+    real_lock = c1.ledger_lock
+    import contextlib
+
+    @contextlib.contextmanager
+    def racing_lock(path):                                                   # another process pins it while we wait for the lock
+        with real_lock(path):
+            pin.write_text(json.dumps({"version": 2, "ledger": os.path.realpath(ledger), "lines": 1, "sha256": "other",
+                                       "floor_usd": 0, "recorded_usd": 0}) + "\n")
+            yield
+    c1.ledger_lock = racing_lock
+    try:
+        assert c1.ensure_pin(ledger) is False                               # it noticed, and did not claim to have pinned
+    finally:
+        c1.ledger_lock = real_lock
+    assert json.loads(pin.read_text())["sha256"] == "other"
+
+
+def test_clear_orphan_refuses_a_truncated_ledger_by_the_backup_check_alone(tmp_path):
+    ledger = _two_reservations(tmp_path)
+    _orphan(tmp_path, "c1-b")
+    (tmp_path / "spend_ledger.pin").unlink()                                 # no pin to say so: only the backup knows
+    full = ledger.read_text()
+    ledger.write_text(full.splitlines()[0] + "\n")
+    bak_before = _bak(tmp_path).read_bytes()
+    code, _ = _clear(tmp_path, "c1-b")
+    assert code == c1.EXIT_REFUSED and _bak(tmp_path).read_bytes() == bak_before
+    assert (tmp_path / "runs" / "c1-b" / "prereg.json").exists()
+
+
+def test_a_negative_cost_line_counts_as_money_and_a_zero_one_does_not(tmp_path):
+    d = tmp_path / "c1-m"
+    d.mkdir()
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": -0.5}) + "\n")
+    assert c1._shows_money(d) is True                                      # a refund-like line is still a charge to explain
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.0}) + "\n")
+    assert c1._shows_money(d) is False
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1e-9}) + "\n")
+    assert c1._shows_money(d) is True
+
+
+# ------------------------------------------------------------------ source-text tests (not counted as kills by the mutant runner)
+
+def test_source_selection_never_names_slice_b():
+    import inspect
+    src = inspect.getsource(c1.select_checkpoint)
+    assert "SLICE_B" not in src and "b_call1" not in src
+
+
+def test_source_has_no_old_pin_ttl_or_create_it_empty_wording():
+    text = (GYM / "c1_train.py").read_text()
+    assert "7 * 24" not in text and "create it empty" not in text
+    assert "create it empty" not in (GYM / "README.md").read_text()
+
+
+def test_source_free_path_cannot_reach_the_paid_helpers():
+    import inspect
+    free_src = inspect.getsource(c1.append_free_log)
+    assert "ledger_lock" not in free_src and "backup_ledger" not in free_src and "update_pin" not in free_src
 
 
 # ---------------------------------------------------------- the real cookbook (gym venv, offline)
