@@ -126,21 +126,27 @@ def family(name: str) -> Family:
 
 # ------------------------------------------------------------------------------------------ training config
 
-_ADAPTER_KEYS = {"rank": int, "train_mlp": bool, "train_attn": bool, "train_unembed": bool}
+# The one C1 adapter: attention-only LoRA, rank 16 (C1_PLAN rev 2, "Adapter"). Anything else is refused, not passed on.
+DEFAULT_ADAPTER = {"rank": 16, "train_mlp": False, "train_attn": True, "train_unembed": False}
 
 
 def load_training_config(path: str | Path = CONFIG_PATH) -> dict:
-    """The default C1 training config (attention-only LoRA, rank 16). Raises ValueError on a missing, extra or
-    mistyped adapter key. Reads one local JSON file; nothing here talks to Tinker."""
+    """The default C1 training config. Raises ValueError, naming the field, unless the adapter is exactly
+    DEFAULT_ADAPTER (rank=16, train_mlp=False, train_attn=True, train_unembed=False): a missing or extra key, a value
+    of another type (1 for True, 16.0 for 16) or another value are all refused. Reads one local JSON file; nothing
+    here talks to Tinker."""
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
     adapter = cfg.get("adapter")
-    if not isinstance(adapter, dict) or set(adapter) != set(_ADAPTER_KEYS):
-        raise ValueError(f"adapter has exactly the keys {sorted(_ADAPTER_KEYS)}")
-    for k, typ in _ADAPTER_KEYS.items():
-        if type(adapter[k]) is not typ:
-            raise ValueError(f"adapter.{k} must be {typ.__name__}")
-    if adapter["rank"] < 1:
-        raise ValueError("adapter.rank must be positive")
+    if not isinstance(adapter, dict):
+        raise ValueError("adapter must be an object")
+    for key in sorted(set(adapter) - set(DEFAULT_ADAPTER)):
+        raise ValueError(f"adapter.{key}: not a C1 adapter field")
+    for key, want in DEFAULT_ADAPTER.items():
+        if key not in adapter:
+            raise ValueError(f"adapter.{key}: missing (must be {want!r})")
+        got = adapter[key]
+        if type(got) is not type(want) or got != want:
+            raise ValueError(f"adapter.{key}: must be {want!r}, got {got!r}")
     return cfg
 
 

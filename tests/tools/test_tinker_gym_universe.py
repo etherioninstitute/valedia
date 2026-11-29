@@ -88,14 +88,47 @@ def test_default_config_is_attention_only_rank_16():
                                                   "train_attn": True, "train_unembed": False}
 
 
-@pytest.mark.parametrize("mutate", [
-    lambda a: a.update(train_mlp="no"), lambda a: a.update(rank=0), lambda a: a.update(rank=16.0),
-    lambda a: a.update(extra=1), lambda a: a.pop("train_unembed"), lambda a: a.update(train_attn=1)])
-def test_a_bad_config_is_refused(tmp_path, mutate):
+DRIFTS = [("rank", 64), ("rank", 32), ("rank", 8), ("rank", 0), ("rank", 16.0), ("rank", True), ("rank", "16"),
+          ("train_mlp", True), ("train_mlp", "no"), ("train_mlp", 0),
+          ("train_attn", False), ("train_attn", 1), ("train_attn", None),
+          ("train_unembed", True), ("train_unembed", 0)]
+
+
+@pytest.mark.parametrize("field,value", DRIFTS)
+def test_each_single_field_drift_is_refused_naming_the_field(tmp_path, field, value):
+    cfg = json.loads(dec.CONFIG_PATH.read_text())
+    assert dec.load_training_config(dec.CONFIG_PATH)["adapter"] == dec.DEFAULT_ADAPTER      # the default passes
+    cfg["adapter"][field] = value
+    p = tmp_path / "c.json"
+    p.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match=f"adapter.{field}"):
+        dec.load_training_config(p)
+    with pytest.raises(ValueError):
+        dec.lora_kwargs("some/base-model", p)
+
+
+def test_the_named_bad_configs_are_refused(tmp_path):
+    """The three the verifier passed through the old reader, and an all-false adapter."""
+    base = json.loads(dec.CONFIG_PATH.read_text())
+    for adapter in ({"rank": 64, "train_mlp": True, "train_attn": True, "train_unembed": False},
+                    {"rank": 32, "train_mlp": False, "train_attn": True, "train_unembed": False},
+                    {"rank": 16, "train_mlp": False, "train_attn": False, "train_unembed": False}):
+        p = tmp_path / "c.json"
+        p.write_text(json.dumps({**base, "adapter": adapter}))
+        with pytest.raises(ValueError):
+            dec.load_training_config(p)
+
+
+@pytest.mark.parametrize("mutate", [lambda a: a.update(extra=1), lambda a: a.pop("train_unembed"),
+                                    lambda a: a.pop("rank")])
+def test_extra_and_missing_adapter_keys_are_refused(tmp_path, mutate):
     cfg = json.loads(dec.CONFIG_PATH.read_text())
     mutate(cfg["adapter"])
     p = tmp_path / "c.json"
     p.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="adapter"):
+        dec.load_training_config(p)
+    p.write_text(json.dumps({**cfg, "adapter": [1]}))
     with pytest.raises(ValueError):
         dec.load_training_config(p)
 
