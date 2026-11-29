@@ -575,6 +575,12 @@ passing idea can trade at once.
     being idle. Ruled: older daily bars serve stress checks on fixed rules only; prepending them to the gate would
     move its fraction-based sealed cut back over already-seen years, so any later use needs a fixed sealed date
     and two gate repairs after order #1. No real or derived statistic may seed the research model's synthetic gym.
+  - 2026-11-28 FUTURES DATA (F0) DONE, outside the repo: all 26 yearly pieces fetched within the cap (a little
+    over 30 dollars gross, inside the free credit), every checksum re-checked, the 2021-on pieces locked unread.
+    The pre-2021 pieces are converted to column files with each bar's real contract named, and screened: no
+    duplicate or broken bars, no zero-volume minutes, about 4 contract rolls a year, short sessions only on
+    holidays and early closes (so the engine needs an exchange calendar), the micro contract within one tick of
+    the full-size one on the same contract (median), and 19 vendor-flagged reduced-quality days to exclude.
 
 ## 4. Finding what makes money (tests and ideas)
 
