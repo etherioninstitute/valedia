@@ -28,11 +28,19 @@ imports the cookbook class only when called, in the gym venv.
 
 | Family | Call 1 | Call 2 (flagged tasks only) | Held out for eval only |
 |---|---|---|---|
-| `pit_audit` (C1a) | `{clean, leaky}` | which of 17 leak-mechanism descriptions | 4 mechanisms: `centered_window`, `revised_data_vintage`, `roll_on_future_volume`, `target_misalignment` |
+| `pit_audit` (C1a) | `{clean, leaky}` | which of the leak-mechanism descriptions (17 in all; 13 in train) | 4 of the 17 (23.5%, the nearest whole number to the plan's quarter; kept at 4): `centered_window`, `revised_data_vintage`, `roll_on_future_volume`, `target_misalignment` |
 | `kalshi_traps` (C1b) | `{correct, wrong}` | which of 7 trap-class descriptions | 2 classes: `entity_or_scope_mismatch`, `void_or_postponement`; the last phrasing frame of each other class |
 
-- A held-out class is never a choice in a train item (cross-entropy would push its probability down). Eval call-2 items
-  offer all classes. Call 1 is binary, so it can generalise to an unseen class.
+- A held-out class is never a choice in a train item (cross-entropy would push its probability down), and the train
+  prompts' format guide lists the train mechanisms only (`PIT_GUIDES`); no held-out name or meaning is in any train
+  file. Call 1 is binary, so it can generalise to an unseen class.
+- An eval call-2 item offers classes of its own group only: a held-out answer among held-out classes (2 to 4 choices
+  for pit_audit, 2 for kalshi_traps), any other answer among train classes. A mixed set lets a policy that knows which
+  classes are new beat chance (0.39 on pit_audit eval, 0.68 and 0.63 on the held-out items of pit_audit and
+  kalshi_traps), so eval does not mix them. The cost: eval does not test choosing a new class against trained ones.
+- The call-2 descriptions (`pit_audit.DECISION_MEANING`, `kalshi_traps.CLASS_MEANING`) use no word the task texts use
+  except function words, so the description sharing the most words with the question is not the answer. The classes
+  are equally common in each split (the generators take them in turn).
 - `where` (the leaking step's label) is not graded and not asked.
 - The order of the two call-1 choices is balanced per answer class, and the answer's slot in call 2 cycles within each
   (class, number of choices) group, so copying the first label is at chance by construction.
@@ -68,11 +76,31 @@ Balanced accuracy (BA) and Brier of P(positive). The base-rate Brier is 0.250 (t
 | `pit_audit` | BA 0.500, Brier 0.250 | 0.500, 0.500 | 0.500, 0.500 | 0.500, 0.500 | 1.000, 0.000 |
 | `kalshi_traps` | BA 0.500, Brier 0.250 | 0.500, 0.500 | 0.500, 0.500 | 0.500, 0.500 | 1.000, 0.000 |
 
-Every constant probability from 0 to 1, the second label, and a text-length cut score BA at or below 0.5 and Brier at or
-above the base rate (the tests assert this). Call 2, `pit_audit`: first label accuracy 0.186 against chance 0.192, best
-constant class BA 0.059 (1/17), oracle 1.000. Call 2, `kalshi_traps`: first label 0.194 against 0.190, best constant
-class BA 0.143 (1/7), oracle 1.000. The oracle scores 1.0 and a deliberately position-skewed set makes the first-label
-policy score 1.0, so each check can fail.
+Every constant probability from 0 to 1 and the second label score BA at or below 0.5 and Brier at or above the base
+rate (the tests assert this). Question length: `kalshi_traps` twins have exactly the same length, so no cut of the
+length beats 0.5 (swept over every cut, both directions, train and eval). `pit_audit` twins differ by a few characters
+(a leaky wording is shorter): the best cut, long = negative, scores BA 0.512 on train and 0.511 on eval, a small real
+cue, and the test bounds it at 0.03. A hard 0/1 policy always has Brier at or above the base rate, so the Brier check
+only bites for soft policies.
+
+Call 2 (plain accuracy / balanced accuracy; chance is the mean of 1/k over the items; the tests allow chance plus 3
+binomial standard errors). The overlap column is the best of nine word-overlap policies (raw, article-free and
+function-word-free words; count, Jaccard, per-word rate).
+
+| Family, subset (n) | chance | best word overlap | novel class | first label |
+|---|---|---|---|---|
+| `pit_audit` train (2,500) | 0.238 / 0.238 | 0.251 / 0.251 | 0.238 / 0.238 | 0.238 / 0.238 |
+| `pit_audit` eval (500) | 0.278 / 0.233 | 0.308 / 0.261 | 0.278 / 0.230 | 0.278 / 0.230 |
+| `pit_audit` eval, held-out only (250) | 0.364 / 0.364 | 0.396 / 0.397 | 0.368 / 0.368 | 0.368 / 0.368 |
+| `pit_audit` eval, in-distribution (250) | 0.193 / 0.193 | 0.220 / 0.218 | 0.188 / 0.188 | 0.188 / 0.188 |
+| `kalshi_traps` train (2,500) | 0.261 / 0.261 | 0.262 / 0.262 | 0.262 / 0.262 | 0.262 / 0.262 |
+| `kalshi_traps` eval (500) | 0.361 / 0.301 | 0.372 / 0.309 | 0.366 / 0.309 | 0.366 / 0.309 |
+| `kalshi_traps` eval, held-out only (250) | 0.500 / 0.500 | 0.536 / 0.536 | 0.500 / 0.500 | 0.500 / 0.500 |
+| `kalshi_traps` eval, in-distribution (250) | 0.222 / 0.222 | 0.248 / 0.248 | 0.232 / 0.232 | 0.232 / 0.232 |
+
+Oracles score 1.000. Each check can fail: a set with the answer's description echoed into the question, a set that
+mixes held-out and train classes, a set with the answer always first, and a set with longer positives are all caught
+by the same tests.
 
 ## C1a: point-in-time auditor, the C0-style JSON grader (`pit_audit.py`)
 
