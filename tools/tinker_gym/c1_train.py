@@ -1563,7 +1563,9 @@ def pin_problem(ledger: Path) -> str | None:
         return f"{pin.name} cannot be read: restore it (or the ledger) before a paid run"
     if len(lines) < n:
         return (f"the spend ledger has {len(lines)} lines but {n} were pinned: it was truncated, emptied or replaced; "
-                f"restore it from its backup or from the run folders' final.json")
+                f"restore spend_ledger.jsonl from its backup so that it matches the pin. If there is no backup: delete "
+                f"spend_ledger.pin (it describes a ledger that is gone), then record each run folder the gate names with "
+                f"--mode adopt-folder --run-id <its id>; the gate stays closed until every folder has its line")
     if _lines_hash(lines[:n]) != sha:
         return (f"the first {n} lines of the spend ledger no longer match the pin: it was edited or replaced; restore it "
                 f"from its backup (an exact copy matches the pin); if you rebuilt it from the run folders' final.json, "
@@ -1637,15 +1639,52 @@ def _final_status(folder: Path) -> str | None:
         return None
 
 
+def _sits_inside(path, folder) -> bool:
+    """Whether `path` is in `folder` or below it, judged by IDENTITY (device and inode of each existing ancestor of the
+    path as spelled), not by text: a /System/Volumes/Data spelling, a `..`, a symlink or a case variant all resolve."""
+    try:
+        want = os.stat(folder)
+    except OSError:
+        return False
+    cur = Path(path).parent
+    while True:
+        try:
+            st = os.stat(cur)
+            if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
+                return True
+        except OSError:
+            pass
+        if cur.parent == cur:
+            return False
+        cur = cur.parent
+
+
+_ARCHIVE_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd",
+                  b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07")
+
+
+def _is_archive_bytes(head: bytes) -> bool:
+    """zip, gzip, bzip2, xz, zstd, 7z, rar magic at the start, or tar's `ustar` at offset 257."""
+    return head.startswith(_ARCHIVE_MAGIC) or head[257:262] == b"ustar"
+
+
 def _ignorable_file(d: Path) -> bool:
     """A regular file (never a symlink or a directory) that cannot hold a run or spend lines: OS metadata (.DS_Store,
-    .localized, Icon\\r, AppleDouble ._*), nohup.out, and plain log files (*.log, *.console.log). Everything else (an
-    archive, a .json/.jsonl/.txt/.bak/.db copy, a file with no extension, a link) is refused: when unsure the scan fails
-    closed."""
+    .localized, Icon\\r, AppleDouble ._*), nohup.out, and plain log files (*.log, *.console.log), AND whose first bytes are
+    not an archive or compression magic (a zip renamed .log is an archive) and that can be read. Everything else (an
+    archive, a .json/.jsonl/.txt/.bak/.db copy, a file with no extension, a hidden `.x.zip`, a link) is refused: when
+    unsure the scan fails closed."""
     if os.path.islink(d) or not d.is_file():
         return False
     n = d.name
-    return n in (".DS_Store", ".localized", "Icon\r", "nohup.out") or n.startswith("._") or n.endswith(".log")
+    if not (n in (".DS_Store", ".localized", "Icon\r", "nohup.out") or n.startswith("._") or n.endswith(".log")):
+        return False
+    try:
+        with open(d, "rb") as fh:
+            head = fh.read(512)
+    except OSError:
+        return False
+    return not _is_archive_bytes(head)
 
 
 def _remedy(d: Path) -> str:
@@ -1721,11 +1760,22 @@ def folders_vs_ledger(runs_root: Path, ledger: Path, skip: str | None = None) ->
                 if bad:
                     return bad
             elif not (_ignorable_file(d) or (top and d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))):
+                folder_back = [c for c in {d.stem, Path(d.stem).stem} if c and (d.parent / c).is_dir()]
+                if folder_back:                          # its run folder is present again: the archive is redundant
+                    return (f"{rel} in runs/ is an archive of run folder {folder_back[0]}, which is present again, so the "
+                            f"archive is redundant: once you have checked that it holds nothing else you need, you may now "
+                            f"remove it ({rel})")
                 return (f"{rel} in runs/ is not a run folder or a known ledger file (a zip, an archive, a stray file): it "
                         f"could hide a run's spend, so it is treated as spend; restore it: extract an archive back into runs/ as "
                         f"its run folder (moving it out or deleting it would hide that spend)")
         return None
     return walk(root, "")
+
+
+_CURE_PINNED = ("Restore spend_ledger.jsonl from its backup so that it matches the pin (adopt-folder is refused while the "
+                "pin says the ledger is longer). If there is no backup: delete spend_ledger.pin (it describes a ledger that "
+                "is gone), then record each run folder the gate names with --mode adopt-folder --run-id {gone}; the gate "
+                "stays closed until every folder has its line.")
 
 
 def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
@@ -1748,8 +1798,8 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
     gone = ledger_looks_deleted(runs_root, ledger, skip)
     if gone:
         if pinned:
-            return (f"the spend ledger is missing or empty although run {gone} used a paid model and a ledger was pinned: "
-                    f"restore it from its backup ({Path(ledger).name}.bak) or from the run folders' final.json")
+            return (f"the spend ledger is missing or empty although run {gone} used a paid model and a ledger was pinned. "
+                    + _CURE_PINNED.format(gone=gone))
         return (f"the spend ledger is missing or empty but run {gone} used a paid model: restore the ledger from its backup "
                 f"({Path(ledger).name}.bak) or from the run folders' final.json; or, for that folder: "
                 + _remedy(Path(runs_root) / gone))
@@ -1786,7 +1836,7 @@ _C0_LOG = re.compile(r"\brun (\S+); dry_run=(True|False); model=([^;\s]+);")
 RUN_MARKERS = ("prereg.json", "prereg.json.cleared", "metrics.jsonl", "final.json", "train.log", "tasks.jsonl",
                "checkpoint_path.txt", "bench_step0.json", "anti_gaming.json", "free_log.jsonl", "samples.jsonl",
                "metrics.json", "download.json")
-KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + ".bak", LEDGER_NAME + ".bak.tmp", LOCK_NAME, ".DS_Store")
+KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + ".bak", LEDGER_NAME + ".bak.tmp", LOCK_NAME)
 
 
 def _c0_status(folder: Path) -> tuple[str, str | None]:
@@ -1861,15 +1911,32 @@ def _num(v) -> float | None:
     return abs(float(v)) if (not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)) else None
 
 
+_C1_LOG = re.compile(r"cap=\$(\d+(?:\.\d+)?) \(metered budget \$\d+(?:\.\d+)?, unmetered reserve \$(\d+(?:\.\d+)?)\)")
+
+
+def _log_caps(folder: Path) -> tuple[float | None, float | None]:
+    """(run cap, unmetered reserve) from the first lines of a C1 train.log ("... cap=$10.00 (metered budget $9.50,
+    unmetered reserve $0.50)"), or (None, None)."""
+    try:
+        with open(Path(folder) / "train.log", encoding="utf-8", errors="replace") as fh:
+            head = "".join(fh.readline() for _ in range(5))
+    except OSError:
+        return None, None
+    m = _C1_LOG.search(head)
+    return (float(m.group(1)), float(m.group(2))) if m else (None, None)
+
+
 def close_evidence(folder: Path, kind: str) -> dict | None:
-    """What a REAL close would have recorded for this run folder, from the folder alone: metered = the larger of its cost
-    lines and its final.json spend; unmetered = the reserve its final.json (or, failing that, its prereg) recorded, else
-    the paid minimum when the run is paid or spent anything; recorded = close_recorded_usd(metered, unmetered). A paid run
-    that shows no evidence of spend at all is booked at its run cap (its prereg's cost cap). None when the evidence cannot
-    be read."""
+    """What a REAL close would have recorded for this run folder, and never less when the folder has lost files.
+    metered = the larger of its cost lines and its final.json spend; unmetered = the reserve its final.json, else its
+    prereg, else its train.log first line recorded, else the paid minimum (for a paid run or one that spent anything);
+    recorded = close_recorded_usd(metered, unmetered). A folder the gate counts as spend (a paid prereg, or real spend
+    shown) whose evidence is INCOMPLETE (no final.json: the run did not finish or its record is gone) is booked at no less
+    than its run cap: the prereg's, else the train.log's, else the largest cap the trainer allows. A NaN or infinite
+    amount anywhere is refused (None), as is anything unreadable."""
     try:
         f = Path(folder)
-        cost, has_evidence = 0.0, False
+        cost = 0.0
         mp = f / "metrics.jsonl"
         if mp.exists():
             for line in mp.read_text(encoding="utf-8").splitlines():
@@ -1880,8 +1947,7 @@ def close_evidence(folder: Path, kind: str) -> dict | None:
                         if usd is None:
                             return None
                         cost += usd
-                        has_evidence = has_evidence or usd > 0
-        final_spent, unmetered = 0.0, None
+        final_spent, unmetered, complete = 0.0, None, False
         fp = f / "final.json"
         if fp.exists():
             fin = json.loads(fp.read_text(encoding="utf-8"))
@@ -1892,21 +1958,37 @@ def close_evidence(folder: Path, kind: str) -> dict | None:
                 unmetered = _num(fin["unmetered_reserve_usd"])
                 if unmetered is None:
                     return None
-            has_evidence = True
+            complete = True
         cap = None
         pp = f / "prereg.json"
         if pp.exists():
             caps = json.loads(pp.read_text(encoding="utf-8")).get("caps", {})
             caps = caps if isinstance(caps, dict) else {}
-            cap = _num(caps.get("cost_cap_usd")) if "cost_cap_usd" in caps else None
-            if unmetered is None and "unmetered_reserve_usd" in caps:
-                unmetered = _num(caps["unmetered_reserve_usd"])
+            if "cost_cap_usd" in caps:
+                cap = _num(caps["cost_cap_usd"])
+                if cap is None:
+                    return None
+            if "unmetered_reserve_usd" in caps:
+                pre_reserve = _num(caps["unmetered_reserve_usd"])
+                if pre_reserve is None:
+                    return None
+                if unmetered is None:
+                    unmetered = pre_reserve
+        log_cap, log_reserve = _log_caps(f)
+        if cap is None:
+            cap = log_cap
+        if unmetered is None:
+            unmetered = log_reserve
         metered = max(cost, final_spent)
         if unmetered is None:
             unmetered = MIN_PAID_UNMETERED_RESERVE_USD if (kind == "paid" or metered > 0) else 0.0
         recorded = close_recorded_usd(metered, unmetered)
-        if kind == "paid" and not has_evidence and cap is not None and cap > recorded:
-            return {"metered": 0.0, "unmetered": cap, "recorded": cap}          # no evidence: the run cap
+        counted = kind == "paid" or (kind in ("none", "free") and _shows_money(f, free=kind == "free"))
+        if counted and not complete:
+            limit = cap if cap is not None else HARD_CAP_USD
+            if limit > recorded:
+                # (limit > recorded >= unmetered, so the whole reserve always fits under the limit)
+                return {"metered": limit - unmetered, "unmetered": unmetered, "recorded": limit}
         return {"metered": metered, "unmetered": unmetered, "recorded": recorded}
     except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError):
         return None
@@ -2474,9 +2556,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         dl = default_ledger(root)
         protected = [dl, dl.with_name(dl.name + ".bak"), dl.with_name(dl.name + ".bak.tmp"), dl.parent / LOCK_NAME,
                      pin_path(dl), pin_path(dl).with_name(PIN_NAME + ".tmp")]
-        inside = os.path.realpath(Path(args.spend_ledger).parent).casefold()
-        rootp = os.path.realpath(root).casefold()
-        if inside == rootp or inside.startswith(rootp + os.sep):
+        if _sits_inside(args.spend_ledger, root):
             problems.append("a free --spend-ledger may not sit inside the runs folder (a stray .jsonl there is "
                             "indistinguishable from a copied ledger and blocks every paid gate): use the default (the run's "
                             "own folder) or a path outside runs/")

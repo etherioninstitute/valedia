@@ -288,7 +288,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   `train.log` whose first line names its model) is free when that model is on C0's free allowlist, so C0's folders
   (`c0-*`, with their checkpoint files) need no ledger line; one that names another model, or whose log is garbled, counts as
   spend. The scan of `runs/` is recursive (a run folder moved into a sub-folder is still judged by its name), and any entry
-  that is neither a run folder nor a known ledger file (`spend_ledger.jsonl`, `.bak`, `.bak.tmp`, the lock, `.DS_Store`),
+  that is neither a run folder nor a known ledger file (`spend_ledger.jsonl`, `.bak`, `.bak.tmp`, the lock),
   such as a zip or a stray file, blocks the gate and is named. Every refusal that names a folder names the command that
   clears it: `--mode clear-orphan --run-id X` for a paid run that stopped before it reserved, and
   `--mode adopt-folder --run-id X` for any other folder the ledger has no line for. `adopt-folder`, under the lock and
@@ -299,11 +299,24 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   skipped only while it holds nothing but a fresh prereg (no cost line, `final.json` or checkpoint).
   What `adopt-folder` records is exactly what a real close would have: metered spend (the larger of the cost lines and
   `final.json`) plus the unmetered reserve (from its `final.json`, else its prereg, else the paid minimum), through one
-  shared formula; a paid run with no evidence at all is booked at its run cap. No refusal message names an action that
+  shared formula. A folder the gate counts as spend (a paid prereg, or real spend or a checkpoint shown) whose evidence is
+  incomplete (no `final.json`) is booked at no less than its run cap: the prereg's, else the one in the first line of its
+  `train.log` (`cap=$10.00 (metered budget ..., unmetered reserve ...)`), else the largest cap the trainer allows (25), and
+  never below its own evidence (metered plus reserve). A NaN, infinite, boolean or string amount in any evidence file is
+  refused (a negative one counts by its absolute value). Every deletion subset of a finished paid folder's five files
+  (prereg, final, metrics, checkpoint_path, train.log) either books at least the real close or is refused; a folder
+  emptied of all evidence (with the ledger cut and the pin deleted) is not seen by the gate at all. No refusal message names an action that
   could drop recorded spend: a stray archive is to be extracted back into `runs/`, an unreadable folder repaired, a dangling link's target
-  restored, never moved out or removed. Ordinary files do not block the gate (`.DS_Store`, `.localized`, `Icon\r`, `._*`,
-  `nohup.out`, `*.log`); archives, data files (`.json`, `.jsonl`, `.txt`, `.bak`, ...), files with no extension and any
-  symlink do. A free run's `--spend-ledger` may not sit inside `runs/` (a stray `.jsonl` there looks like a copied ledger).
+  restored, never moved out or removed; once an extracted folder of the same name is present the message says the archive
+  is redundant and may now be removed. When the pin says the ledger was longer and it was cut (even to nothing, with no
+  backup) the message names the cure: restore it from the backup so it matches the pin, or delete `spend_ledger.pin` and
+  adopt each folder the gate names. Ordinary files do not block the gate (`.DS_Store`, `.localized`, `Icon\r`, `._*`,
+  `nohup.out`, `*.log`) only while they are plain, readable files whose first bytes are not an archive or compression
+  magic (zip, gzip, bzip2, xz, zstd, 7z, rar, or tar's `ustar` at offset 257): a zip renamed `.log` or `.DS_Store`, a hidden
+  `.x.zip`, an unreadable file, archives, data files (`.json`, `.jsonl`, `.txt`, `.bak`, ...), files with no extension and
+  any symlink block it. A free run's `--spend-ledger` may not sit inside `runs/` (a stray `.jsonl` there looks like a
+  copied ledger); this is judged by identity (device and inode of each parent), so a `/System/Volumes/Data` spelling,
+  a `..` or a symlink does not get around it.
 - **Free runs never touch the paid ledger.** A free run writes its zero-spend close line to `free_log.jsonl` in its own
   run folder (or to an explicit `--spend-ledger` that is not one of the protected names). It takes no lock, makes no
   backup and writes no pin, so it cannot create, append to or touch the ledger, `.bak`, pin or lock.

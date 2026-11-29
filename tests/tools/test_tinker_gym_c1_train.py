@@ -8,6 +8,7 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -1496,7 +1497,8 @@ def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path, capsy
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p2")
     err = capsys.readouterr().err
     assert code == c1.EXIT_REFUSED and backend.opened == 0 and "c1-p1" in err
-    assert "create it empty" not in err and "final.json" in err and "pinned" in err        # a ledger was pinned: restore only
+    assert "create it empty" not in err and "pinned" in err        # a ledger was pinned: restore only
+    assert "delete spend_ledger.pin" in err and "--mode adopt-folder --run-id c1-p1" in err      # and the cure is a working command
     assert c1.ledger_looks_deleted(tmp_path / "runs", _ledger(tmp_path)) == "c1-p1"
     # an EMPTY ledger counts as missing
     _ledger(tmp_path).write_text("")
@@ -3077,7 +3079,7 @@ def test_adopt_folder_records_the_folders_own_spend_and_clears_the_refusal(tmp_p
     assert "adopt-folder --run-id c0-old" in c1.folders_vs_ledger(runs, ledger)
     assert c1.main(["--mode", "adopt-folder", "--run-id", "c0-old"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
                    runs_dir=runs, git=GIT) == 0
-    assert c1.prior_paid_spend(ledger) == before and c1.folders_vs_ledger(runs, ledger) is None
+    assert c1.prior_paid_spend(ledger) >= before and c1.folders_vs_ledger(runs, ledger) is None   # a lost cap books the largest one
     # refusals: no id, the spend-ledger flag, a missing folder, an unreadable one, an unhealthy ledger
     for argv in (["--mode", "adopt-folder"], ["--mode", "adopt-folder", "--run-id", "c1-lost2", "--spend-ledger", str(tmp_path / "x")],
                  ["--mode", "adopt-folder", "--run-id", "c1-nothing"], ["--mode", "adopt-folder", "--run-id", "../evil"]):
@@ -3391,6 +3393,252 @@ def test_adopting_the_live_run_after_the_ledger_is_cut_records_exactly_what_its_
     assert c1.folders_vs_ledger(runs, ledger) is None                       # and the gate passes again, at the true prior
 
 
+LIVE_FILES = ("prereg.json", "final.json", "metrics.jsonl", "checkpoint_path.txt", "train.log")
+LOG_FIRST = "run c1-20261129a mode=train model=thinkingmachines/Inkling-2-Mini cap=$10.00 (metered budget $9.50, unmetered reserve $0.50)\n"
+
+
+def _live_paid_folder(runs, keep):
+    """The live paid folder with only the files in `keep`; the train.log holds the trainer's real first line."""
+    d = runs / "c1-20261129a"
+    shutil_rm(d)
+    d.mkdir(parents=True)
+    full = {
+        "prereg.json": json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}),
+        "final.json": json.dumps({"spent_usd": 4.416810749999987, "status": "done", "unmetered_reserve_usd": 0.5,
+                                  "cost_cap_usd": 10.0, "exit_code": 0}),
+        "metrics.jsonl": json.dumps({"kind": "prereg"}) + "\n" + json.dumps({"kind": "cost", "usd": 4.416810749999987}) + "\n",
+        "checkpoint_path.txt": "tinker://x\n",
+        "train.log": LOG_FIRST + "later lines\n",
+    }
+    for name in keep:
+        (d / name).write_text(full[name])
+    return d
+
+
+def test_adopting_the_live_paid_run_after_it_lost_any_files_never_books_below_its_true_spend(tmp_path, capsys):
+    """Every deletion subset of {prereg, final, metrics, checkpoint_path, train.log} on a live-layout copy: the ledger is
+    cut to nothing (no backup, no pin); if the gate still counts the folder, adopting it books at least what its real
+    close recorded (cap-based when the evidence is incomplete), or adopt refuses."""
+    import itertools
+    true_close = 4.91681075
+    table = []
+    for n, keep in enumerate(c for k in range(len(LIVE_FILES) + 1) for c in itertools.combinations(LIVE_FILES, k)):
+        case = tmp_path / f"s{n}"
+        runs, ledger = _live_layout(case)
+        _live_paid_folder(runs, keep)
+        ledger.write_text("")
+        _bak(case).unlink()
+        label = "+".join(f.split(".")[0].replace("checkpoint_path", "ckpt") for f in keep) or "(empty)"
+        counted = "c1-20261129a" in (c1.ledger_missing_reason(runs, ledger) or "")
+        if not counted:
+            assert not keep or keep == ("train.log",), keep              # only a lone log (or nothing) may escape the gate: parked R1b
+            table.append((label, "gate does not count it (parked R1b)"))
+            continue
+        code = _adopt(case, "c1-20261129a")
+        if code == c1.EXIT_REFUSED:
+            table.append((label, "adopt refuses"))
+            continue
+        assert code == 0, (keep, code)
+        booked = c1.prior_paid_spend(ledger)
+        assert booked >= true_close - 1e-9, (keep, booked)
+        table.append((label, f"books {booked:.4f}"))
+        assert c1.folders_vs_ledger(runs, ledger) is None, keep
+    assert len(table) == 32
+    with capsys.disabled():
+        print("\nper-subset adopt table (files kept -> result):")
+        for label, res in table:
+            print(f"  {label:<48} {res}")
+
+
+def test_a_nonfinite_or_malformed_amount_anywhere_refuses_adopt(tmp_path):
+    """NaN or infinity in any amount field is refused (never read as zero or as 'less than the cap'); a string or a
+    negative amount is read as its absolute value or refused; never skipped."""
+    def folder(case, cost=None, final=None, prereg=None, raw_cost=None):
+        runs = case / "runs"
+        d = runs / "c1-x"
+        d.mkdir(parents=True)
+        (d / "prereg.json").write_text(json.dumps(prereg or {"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+        if cost is not None:
+            (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": cost}) + "\n")
+        if raw_cost is not None:
+            (d / "metrics.jsonl").write_text(raw_cost + "\n")
+        if final is not None:
+            (d / "final.json").write_text(final if isinstance(final, str) else json.dumps(final))
+        return d
+    cases = {
+        "cost NaN": dict(raw_cost='{"kind": "cost", "usd": NaN}'),
+        "cost Infinity": dict(raw_cost='{"kind": "cost", "usd": Infinity}'),
+        "cost -Infinity": dict(raw_cost='{"kind": "cost", "usd": -Infinity}'),
+        "cost string": dict(cost="4.4"),
+        "cost bool": dict(cost=True),
+        "final spent NaN": dict(cost=4.4, final='{"spent_usd": NaN, "unmetered_reserve_usd": 0.5}'),
+        "final spent Infinity": dict(cost=4.4, final='{"spent_usd": Infinity}'),
+        "final reserve NaN": dict(cost=4.4, final='{"spent_usd": 4.4, "unmetered_reserve_usd": NaN}'),
+        "final reserve Infinity": dict(cost=4.4, final='{"spent_usd": 4.4, "unmetered_reserve_usd": Infinity}'),
+        "final spent string": dict(cost=4.4, final={"spent_usd": "4.4"}),
+        "final reserve string": dict(cost=4.4, final={"spent_usd": 4.4, "unmetered_reserve_usd": "0.5"}),
+        "prereg cap NaN": dict(cost=4.4, prereg={"base_model": PAID, "caps": {"cost_cap_usd": float("nan")}}),
+        "prereg cap Infinity": dict(cost=4.4, prereg={"base_model": PAID, "caps": {"cost_cap_usd": float("inf")}}),
+        "prereg reserve NaN": dict(cost=4.4, prereg={"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": float("nan")}}),
+        "prereg reserve Infinity": dict(cost=4.4, prereg={"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": float("inf")}}),
+    }
+    for n, (label, kw) in enumerate(cases.items()):
+        case = tmp_path / f"n{n}"
+        folder(case, **kw)
+        ledger = _ledger(case)
+        ledger.write_text("")
+        before = ledger.read_bytes()
+        assert _adopt(case, "c1-x") == c1.EXIT_REFUSED, label
+        assert ledger.read_bytes() == before, label                       # a refusal writes nothing
+    # a negative amount counts by its absolute value: a sign flip never lowers a booking
+    case = tmp_path / "neg"
+    folder(case, cost=-4.4, final={"spent_usd": -4.4, "unmetered_reserve_usd": -0.5})
+    assert _adopt(case, "c1-x") == 0
+    assert c1.prior_paid_spend(_ledger(case)) == pytest.approx(4.9)
+    # a final.json that says spent 0 with no reserve info on a paid run still books the paid floor (0.25)
+    case = tmp_path / "zero"
+    folder(case, final={"spent_usd": 0}, prereg={"base_model": PAID})
+    assert _adopt(case, "c1-x") == 0
+    assert lines(_ledger(case))[-1]["recorded_usd"] == pytest.approx(c1.MIN_PAID_UNMETERED_RESERVE_USD)
+    # a lost cap on an incomplete counted folder reads train.log's first line; a cap smaller than the evidence never wins
+    case = tmp_path / "logcap"
+    d = folder(case, cost=2.0)
+    (d / "prereg.json").unlink()
+    (d / "train.log").write_text(LOG_FIRST)
+    assert _adopt(case, "c1-x") == 0
+    assert lines(_ledger(case))[-1]["recorded_usd"] == pytest.approx(10.0)
+    case = tmp_path / "logreserve"                                              # a final.json without a reserve: the train.log's first line gives it
+    d = folder(case, final={"spent_usd": 2.0}, prereg={"base_model": PAID})
+    (d / "train.log").write_text(LOG_FIRST)
+    assert _adopt(case, "c1-x") == 0
+    assert lines(_ledger(case))[-1]["recorded_usd"] == pytest.approx(2.5)
+    case = tmp_path / "preregreserve"                                           # ... else the prereg's reserve
+    folder(case, final={"spent_usd": 2.0}, prereg={"base_model": PAID, "caps": {"unmetered_reserve_usd": 0.75}})
+    assert _adopt(case, "c1-x") == 0
+    assert lines(_ledger(case))[-1]["recorded_usd"] == pytest.approx(2.75)
+    case = tmp_path / "hardcap"                                                 # no prereg, no log, no final: the largest cap the trainer allows
+    d = folder(case, cost=2.0)
+    (d / "prereg.json").unlink()
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 2.0}) + "\n")
+    assert _adopt(case, "c1-x") == 0
+    assert lines(_ledger(case))[-1]["recorded_usd"] == pytest.approx(c1.HARD_CAP_USD)
+    case = tmp_path / "smallcap"
+    folder(case, cost=6.0, prereg={"base_model": PAID, "caps": {"cost_cap_usd": 3.0, "unmetered_reserve_usd": 0.5}})
+    assert _adopt(case, "c1-x") == 0
+    assert lines(_ledger(case))[-1]["recorded_usd"] == pytest.approx(6.5)        # evidence 6.0 + 0.5 beats the cap 3.0
+
+
+def test_the_free_spend_ledger_inside_runs_is_found_by_identity_not_by_spelling(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    inner = runs / "sub"
+    inner.mkdir()
+    assert c1._sits_inside(inner / "spend_ledger.jsonl", runs) and c1._sits_inside(runs / "spend_ledger.jsonl", runs)
+    assert not c1._sits_inside(tmp_path / "spend_ledger.jsonl", runs)
+    assert c1._sits_inside(runs / "a" / ".." / "x.jsonl", runs)                   # a .. spelling
+    link = tmp_path / "link"
+    link.symlink_to(runs)
+    assert c1._sits_inside(link / "x.jsonl", runs)                                # a symlink spelling
+    other = tmp_path / "other"
+    other.mkdir()
+    assert not c1._sits_inside(other / "x.jsonl", runs)
+    import types
+    real_stat = os.stat
+    want = real_stat(runs)
+
+    def fake_stat(p, *a, **k):                                                # the same inode number on ANOTHER device is another folder
+        st = real_stat(p, *a, **k)
+        if str(p) == str(tmp_path / "otherdev"):
+            return types.SimpleNamespace(st_dev=want.st_dev + 1, st_ino=want.st_ino)
+        return st
+    (tmp_path / "otherdev").mkdir()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(c1.os, "stat", fake_stat)
+        assert not c1._sits_inside(tmp_path / "otherdev" / "x.jsonl", runs)
+    data = Path("/System/Volumes/Data")
+    if not data.exists():
+        pytest.skip("no /System/Volumes/Data spelling on this system")
+    spelled = data / str(runs.resolve()).lstrip("/")
+    if not spelled.exists():
+        pytest.skip("the /System/Volumes/Data spelling of the temp folder does not exist here")
+    assert str(spelled) != str(runs.resolve())
+    assert c1._sits_inside(spelled / "x.jsonl", runs)                             # the same folder under its firmlink spelling
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(spelled / "x.jsonl"), *SMALL],
+                          run_id="c1-f1")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+
+
+def test_a_log_file_that_is_really_an_archive_or_unreadable_blocks_the_gate(tmp_path):
+    import bz2, gzip, io, lzma, tarfile, zipfile
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    ledger = _ledger(tmp_path)
+    c1.reserve_spend(ledger, "c1-known", PAID, 1.0)
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as z:
+        z.writestr("a", "x")
+    tbuf = io.BytesIO()
+    with tarfile.open(fileobj=tbuf, mode="w") as t:
+        info = tarfile.TarInfo("a")
+        t.addfile(info, io.BytesIO(b""))
+    magic = {
+        "zip": zbuf.getvalue(), "zip-empty": b"PK\x05\x06" + b"\x00" * 18, "gzip": gzip.compress(b"x"), "bz2": bz2.compress(b"x"),
+        "xz": lzma.compress(b"x"), "zstd": b"\x28\xb5\x2f\xfd" + b"\x00" * 8, "7z": b"7z\xbc\xaf\x27\x1c" + b"\x00" * 8,
+        "tar": tbuf.getvalue(), "rar": b"Rar!\x1a\x07\x00", "zip-spanned": b"PK\x07\x08" + b"\x00" * 8,
+    }
+    for kind, data in magic.items():
+        for name in ("run.log", "nohup.out", "._x", ".DS_Store", "x.y.log"):
+            (runs / name).write_bytes(data)
+            msg = c1.folders_vs_ledger(runs, ledger)
+            assert msg and name in msg, (kind, name)                           # an archive wearing an ordinary name is counted
+            (runs / name).unlink()
+    for name in (".x.zip", ".x.log.zip", "._x.zip"):                            # a dot prefix or AppleDouble name does not make a zip ignorable
+        (runs / name).write_bytes(magic["zip"])
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and name in msg, name
+        (runs / name).unlink()
+    for name in (".x.zip", ".hidden", ".x.jsonl", ".x.tar", ".nohup.out", "x.log.bak"):    # hidden or odd names that are not the ordinary ones
+        (runs / name).write_text("x")
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and name in msg, name
+        (runs / name).unlink()
+    for name in ("run.log", "nohup.out", "._x", ".DS_Store"):                   # plain data, an empty file, text and AppleDouble bytes pass
+        for data in (b"", b"plain text\n", b"\x00\x05\x16\x07\x00\x02\x00\x00", b"PK"):
+            (runs / name).write_bytes(data)
+            assert c1.folders_vs_ledger(runs, ledger) is None, (name, data)
+            (runs / name).unlink()
+    (runs / "run.log").write_text("x")
+    (runs / "run.log").chmod(0)
+    try:
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "run.log" in msg                                         # an unreadable file is refused, not skipped
+    finally:
+        (runs / "run.log").chmod(0o644)
+    (runs / "run.log").unlink()
+    (runs / "ustar.log").write_bytes(b"\x00" * 257 + b"ustar" + b"\x00" * 20)    # tar magic at offset 257
+    assert c1.folders_vs_ledger(runs, ledger)
+
+
+def test_the_pin_cut_refusal_names_a_working_command_and_an_extracted_zip_says_it_can_go(tmp_path):
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
+    ledger.write_text("")                                                       # pin kept, ledger and .bak cut to 0
+    _bak(tmp_path).unlink()
+    msg = c1.ledger_missing_reason(runs, ledger)
+    assert msg and "delete spend_ledger.pin" in msg and "--mode adopt-folder --run-id c1-20261129a" in msg
+    (tmp_path / "spend_ledger.pin").unlink()                                    # the named cure, then the named command
+    assert _adopt(tmp_path, "c1-20261129a") == 0
+    assert c1.prior_paid_spend(ledger) >= LIVE_PRIOR - 1e-12
+    shutil.make_archive(str(runs / "c1-20261129a"), "zip", runs / "c1-20261129a")    # a zip beside the folder
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "redundant" in msg and "you may now remove it" in msg and "would hide" not in msg
+    (runs / "c1-20261129a.zip").unlink()
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    shutil.make_archive(str(runs / "c1-20261129zz"), "zip", runs / "c1-20261129a")  # a zip without a folder of that name
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "extract an archive back into runs/" in msg and "redundant" not in msg
+
+
 def test_adopting_two_paid_runs_after_a_cut_restores_exactly_their_prior(tmp_path):
     runs = tmp_path / "runs"
     for name in ("c1-a", "c1-b"):
@@ -3420,14 +3668,15 @@ def test_adopting_a_paid_run_with_no_cost_evidence_books_its_run_cap(tmp_path):
     (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 7.0, "unmetered_reserve_usd": 0.5}}))
     assert _adopt(tmp_path, "c1-quiet") == 0
     assert c1.prior_paid_spend(_ledger(tmp_path)) == pytest.approx(7.0)    # no evidence: the cap, never less than a real close
-    f = runs / "c1-checkpoint"                                              # no prereg, no cost: nothing to book
+    f = runs / "c1-checkpoint"                                              # no prereg, no cost, only a checkpoint: counted spend
     f.mkdir()
     (f / "checkpoint_path.txt").write_text("tinker://x\n")
     before = c1.prior_paid_spend(_ledger(tmp_path))
     assert _adopt(tmp_path, "c1-checkpoint") == 0
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == before
     rec = lines(_ledger(tmp_path))[-1]
-    assert rec["model"] == PAID and rec["recorded_usd"] == 0.0              # a folder without a prereg is never booked as free
+    assert rec["model"] == PAID                                              # a folder without a prereg is never booked as free
+    assert rec["recorded_usd"] == c1.HARD_CAP_USD                            # its cap is lost: the largest cap the trainer allows
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == pytest.approx(before + c1.HARD_CAP_USD)
 
 
 def test_adopt_uses_the_larger_of_the_cost_lines_and_the_final_spend_and_books_unknown_folders_as_paid(tmp_path):
@@ -3445,6 +3694,7 @@ def test_adopt_uses_the_larger_of_the_cost_lines_and_the_final_spend_and_books_u
     free.mkdir()
     (free / "prereg.json").write_text(json.dumps({"base_model": FREE}))
     (free / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.4}) + "\n")
+    (free / "final.json").write_text(json.dumps({"spent_usd": 0.4}))
     before = c1.prior_paid_spend(_ledger(tmp_path))
     assert _adopt(tmp_path, "c1-freeish") == 0
     assert lines(_ledger(tmp_path))[-1]["model"] == PAID                    # booked as paid: a free line would count for nothing
@@ -3514,7 +3764,15 @@ def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_c
 
     def plain(runs, ledger):
         pass
-    scenarios = {"zip": zipped, "archive": archived, "unreadable": locked, "dangling": dangling, "plain": plain}
+
+    def zipped_then_extracted(runs, ledger):                                 # the zip is extracted back; the archive is still there
+        shutil.make_archive(str(runs / "c1-20261129a"), "zip", runs / "c1-20261129a")
+
+    def pinned_and_cut(runs, ledger):                                        # the pin is kept; the ledger and its backup are cut to 0
+        pass
+    scenarios = {"zip": zipped, "archive": archived, "unreadable": locked, "dangling": dangling, "plain": plain,
+                 "pin kept, ledger cut": pinned_and_cut, "pin kept, cut to one line": pinned_and_cut,
+                 "zip extracted back": zipped_then_extracted}
     def restore_permissions(base):                                           # a failing step must not leave unreadable folders behind
         for root_, dirs_, files_ in os.walk(base):
             for n_ in dirs_ + files_:
@@ -3527,7 +3785,10 @@ def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_c
         runs, ledger = _live_layout(case)
         request_cleanup = lambda base=case: restore_permissions(base)
         truth = c1.prior_paid_spend(ledger)
-        ledger.write_text("")                                                # the ledger is cut empty; no backup, no pin
+        if name.startswith("pin kept"):
+            assert c1.ensure_pin(ledger) is True and (case / "spend_ledger.pin").exists()
+        one = ledger.read_text().splitlines(keepends=True)[0]
+        ledger.write_text(one if name.endswith("one line") else "")         # the ledger is cut empty (or to its reservation); no backup
         _bak(case).unlink()
         damage(runs, ledger)
         prior = c1.prior_paid_spend(ledger)
@@ -3537,11 +3798,12 @@ def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_c
             msg = c1.ledger_missing_reason(runs, ledger)
             if msg is None:
                 break
-            low = msg.lower().replace("do not remove it", "").replace("moving it out or deleting it would hide", "")
+            low = (msg.lower().replace("do not remove it", "").replace("moving it out or deleting it would hide", "")
+                   .replace("delete spend_ledger.pin", "").replace("you may now remove it", ""))
             assert not any(w in low for w in words), (name, msg)
             m = re.search(r"--mode (clear-orphan|adopt-folder) --run-id (\S+?)[\s;,)]", msg + " ")
             where = {k: msg.find(k) for k in ("extract an archive back into runs/", "Move it back into runs/", "repair it",
-                                               "restore its target")}
+                                               "restore its target", "you may now remove it", "delete spend_ledger.pin")}
             where = {k: v for k, v in where.items() if v >= 0}
             if m:
                 where["--mode"] = m.start()
@@ -3552,9 +3814,13 @@ def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_c
                                runs_dir=runs, git=GIT)
                 assert code == 0, (name, msg)
             elif first.startswith("extract"):
-                for z in list(runs.glob("*.zip")):
+                for z in list(runs.glob("*.zip")):                           # the archive stays until the gate says it may go
                     shutil.unpack_archive(z, runs / z.stem)
+            elif first == "you may now remove it":
+                for z in list(runs.glob("*.zip")):
                     z.unlink()
+            elif first == "delete spend_ledger.pin":
+                (case / "spend_ledger.pin").unlink()
             elif first.startswith("Move it back"):
                 for sub in list(runs.iterdir()):
                     if sub.is_dir() and sub.name == "archive":
@@ -3594,8 +3860,8 @@ def test_ordinary_files_do_not_block_the_gate_but_data_archives_and_links_do(tmp
         (runs / name).unlink()
     target = tmp_path / "target.log"
     target.write_text("x")
-    for name in (".DS_Store", "plain.log", "nohup.out"):
-        (runs / name).symlink_to(target)                                    # a link is never ordinary, whatever it is called
+    for name in (".DS_Store", "plain.log", "nohup.out", "spend_ledger.jsonl.bak.tmp"):
+        (runs / name).symlink_to(target)                                    # a link is never ordinary or a known ledger file
         msg = c1.folders_vs_ledger(runs, ledger)
         assert msg and name in msg, name
         (runs / name).unlink()
@@ -3644,7 +3910,7 @@ def test_same_path_treats_case_variants_as_one_file_even_when_neither_exists(tmp
     assert not c1.same_path(tmp_path / "a.jsonl", tmp_path / "b.jsonl")
     runs = tmp_path / "runs"
     runs.mkdir()
-    (runs / "._x.zip").write_text("x")                                        # AppleDouble metadata is ignorable whatever it names
+    (runs / "._x.zip").write_bytes(b"\x00\x05\x16\x07" + b"\x00" * 8)          # real AppleDouble metadata is ignorable whatever it names
     c1.reserve_spend(_ledger(tmp_path), "c1-known", PAID, 1.0)
     assert c1.folders_vs_ledger(runs, _ledger(tmp_path)) is None
 
