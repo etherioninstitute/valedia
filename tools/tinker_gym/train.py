@@ -97,6 +97,17 @@ def throttled_copy(src, dst, max_bytes_per_s: int = MAX_BYTES_PER_S, chunk: int 
             sleep(ahead)
 
 
+def _safe_target(base: Path, name) -> Path | None:
+    """The file's place under `base`, or None for a name that is empty, ".", "..", absolute, uses a backslash or a
+    NUL, has an empty, "." or ".." component, or resolves to `base` itself or outside it."""
+    if not isinstance(name, str) or not name or name.startswith("/") or "\\" in name or "\0" in name:
+        return None
+    if any(part in ("", ".", "..") for part in name.split("/")):
+        return None
+    target = (base / name).resolve()
+    return target if target != base and target.is_relative_to(base) else None
+
+
 def download_files(urls: dict[str, str], dest_dir: Path, max_total_bytes: int, opener=None,
                    max_file_bytes: int | None = None, clock=time.monotonic, sleep=time.sleep) -> dict:
     """Download each signed URL into dest_dir, throttled. Each file goes to `<name>.partial`, is fsynced and renamed
@@ -109,9 +120,12 @@ def download_files(urls: dict[str, str], dest_dir: Path, max_total_bytes: int, o
     base = Path(dest_dir).resolve()
     base.mkdir(parents=True, exist_ok=True)
     done, total = [], 0
+    for name in sorted(urls):                     # every name is judged before anything is opened
+        if _safe_target(base, name) is None:
+            raise DownloadError(f"unsafe file name in the checkpoint: {name!r}", done, total)
     for name in sorted(urls):
-        target = (base / name).resolve()
-        if not target.is_relative_to(base):
+        target = _safe_target(base, name)
+        if target is None:
             raise DownloadError(f"unsafe file name in the checkpoint: {name!r}", done, total)
         partial = target.with_name(target.name + ".partial")
         try:
@@ -163,26 +177,35 @@ def centered(rewards: list[float]) -> list[float]:
     return [r - m for r in rewards]
 
 
+SELF_TEST_TASK = {"market": "SYN_A", "rule": "momentum", "params": {"lookback": 20}, "direction": "long",
+                  "stop_loss_pct": 0.1}
 SELF_TEST_GOOD = {
-    "idea": {"idea": "A short versus long moving-average cross on a made-up series follows slow trends.",
+    "idea": {"idea": "Twenty-day price momentum on a made-up series continues for a while.",
              "market": "SYN_A", "rationale": "Made-up trends persist for weeks.", "conditions": "Trending series.",
              "falsifier": "A Sharpe below 0.2 over the test windows would show no edge."},
-    "strategy": {"name": "selftest_cross", "version": "1.0.0",
-                 "hypothesis": "A fast average above a slow one marks an up-trend", "market": ["SYN_A"],
-                 "entry": {"rule": "ma_cross", "fast": 20, "slow": 100, "enter": 0.01, "exit": 0.0,
-                            "direction": "long"}},
+    "strategy": {"name": "selftest_momentum", "version": "1.0.0",
+                 "hypothesis": "Recent winners keep winning for a few weeks", "market": ["SYN_A"],
+                 "entry": {"rule": "momentum", "lookback": 20, "enter": 0.05, "exit": 0.0, "direction": "long"},
+                 "risk": {"stop_loss_pct": 0.1}},
     "prediction": {"annual_return": 0.05, "win_rate": 0.45, "sharpe": 0.4, "fail_if_sharpe_below": 0.2,
                    "fail_if_drawdown_above": 0.3},
 }
 
 
 def grader_self_test(snapshot: Path) -> None:
-    """The grader must give 1.0 to a known-good answer and 0.0 to junk, or nothing goes on."""
+    """The grader must give 1.0 to a known-good answer for a fixed task, less than 1.0 to the same answer with one
+    parameter the task did not ask for, and 0.0 to junk, or nothing goes on."""
+    import copy
     import grade
-    good = grade.run_grader(json.dumps(SELF_TEST_GOOD), snapshot=snapshot, python=sys.executable, market="SYN_A")
-    bad = grade.run_grader("no object here", snapshot=snapshot, python=sys.executable, market="SYN_A")
-    if good["reward"] != 1.0 or bad["reward"] != 0.0:
-        raise RuntimeError(f"grader self-test failed: good={good} bad={bad}")
+    kw = dict(snapshot=snapshot, python=sys.executable, task=SELF_TEST_TASK)
+    good = grade.run_grader(json.dumps(SELF_TEST_GOOD), **kw)
+    extra = copy.deepcopy(SELF_TEST_GOOD)
+    extra["strategy"]["entry"]["skip"] = 21
+    padded = grade.run_grader(json.dumps(extra), **kw)
+    bad = grade.run_grader("no object here", **kw)
+    if (good["reward"] != 1.0 or not padded["reward"] < 1.0 or padded["checks"].get("consistent") is not False
+            or bad["reward"] != 0.0):
+        raise RuntimeError(f"grader self-test failed: good={good} padded={padded} bad={bad}")
 
 
 def setup_logging(run_dir: Path) -> None:

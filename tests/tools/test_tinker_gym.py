@@ -228,6 +228,64 @@ def test_consistent_checks_the_whole_task(snap):
     assert run(_task_answer(t, **{"strategy.entry.fast": t["params"]["fast"] + 1}), snap)["reward"] == 1.0
 
 
+MOMENTUM_TASK = {"market": "SYN_A", "rule": "momentum", "params": {"lookback": 20}, "direction": "long",
+                 "stop_loss_pct": 0.1}
+
+
+def test_parameters_the_task_did_not_ask_for_are_refused(snap):
+    t = MOMENTUM_TASK
+    assert run(_task_answer(t), snap, task=t)["reward"] == 1.0
+    r = run(_task_answer(t, **{"strategy.entry.skip": 21}), snap, task=t)       # valid for the rule, not asked for
+    assert r["checks"]["spec"] is True and r["checks"]["consistent"] is False and r["reward"] == 0.85
+    assert "did not ask for" in r["error"] and "skip" in r["error"]
+    # a task with two fixed parameters: neither may be missing nor a third added
+    t2 = {**t, "rule": "ma_cross", "params": {"fast": 20, "slow": 100}}
+    assert run(_task_answer(t2), snap, task=t2)["reward"] == 1.0
+    assert run(_task_answer(t2, **{"strategy.entry.bogus": 1}), snap, task=t2)["reward"] < 1.0
+
+
+def test_direction_and_stop_loss_must_be_written_out(snap):
+    t = MOMENTUM_TASK            # long and 0.1 are also what the validator would default to
+    obj = json.loads(_task_answer(t))
+    del obj["strategy"]["entry"]["direction"]
+    r = run(json.dumps(obj), snap, task=t)
+    assert r["checks"]["spec"] is True and r["checks"]["consistent"] is False and "direction" in r["error"]
+    obj = json.loads(_task_answer(t))
+    del obj["strategy"]["risk"]["stop_loss_pct"]
+    r = run(json.dumps(obj), snap, task=t)
+    assert r["checks"]["spec"] is True and r["checks"]["consistent"] is False and "stop_loss_pct" in r["error"]
+    del obj["strategy"]["risk"]
+    assert run(json.dumps(obj), snap, task=t)["checks"]["consistent"] is False
+    # without a task nothing is demanded beyond the ticker
+    assert run(json.dumps(obj), snap)["reward"] == 1.0
+
+
+@pytest.mark.parametrize("name", [".", "..", "sub/..", "./x", "a/./b", "a//b", "a/", "/abs/x", "", "a\\b", "x\0y", "../x",
+                                  "sub/../.."])
+def test_download_names_that_are_not_plain_relative_files_are_refused(tmp_path, name):
+    opened = []
+    with pytest.raises(train.DownloadError, match="unsafe"):
+        train.download_files({"good.bin": "g", name: "u"}, tmp_path / "out", 10**6,
+                             opener=lambda u: opened.append(u) or _Resp(b"a"), **_fast())
+    assert opened == []                                   # judged before anything is opened
+    assert not [p for p in (tmp_path / "out").rglob("*") if p.is_file()]
+
+
+def test_grader_self_test_exercises_the_task_check(snap, monkeypatch):
+    monkeypatch.syspath_prepend(str(GYM))
+    sys.modules.pop("grade", None)
+    try:
+        train.grader_self_test(snap)                       # passes against the real grader
+        import grade as g
+        monkeypatch.setattr(g, "run_grader", lambda *a, **k: {"reward": 1.0, "checks": {"consistent": True}})
+        with pytest.raises(RuntimeError, match="self-test failed"):    # a grader that ignores the task is caught
+            train.grader_self_test(snap)
+    finally:
+        sys.modules.pop("grade", None)
+    assert train.SELF_TEST_TASK["params"] == {"lookback": 20}
+    assert run(json.dumps(train.SELF_TEST_GOOD), snap, task=train.SELF_TEST_TASK)["reward"] == 1.0
+
+
 def test_task_json_must_be_well_formed(snap, tmp_path):
     cwd = tmp_path / "empty"
     cwd.mkdir()

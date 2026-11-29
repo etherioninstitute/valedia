@@ -258,10 +258,20 @@ def _grade(text: str, mods: dict, market: str | None, task: dict | None = None) 
         if task is not None:
             if m != task["market"]:
                 raise ValueError(f"the answer must stay on the task's ticker {task['market']}")
-            strat = mods["RuleStrategy"].from_spec(json.loads(json.dumps(part("strategy"))))   # validated form
+            raw = part("strategy")
+            raw_entry, raw_risk = raw.get("entry"), raw.get("risk")
+            # the prompt names the direction and the stop loss: they must be written, not left to the validator's defaults
+            if not isinstance(raw_entry, dict) or "direction" not in raw_entry:
+                raise ValueError("strategy.entry.direction must be written out")
+            if not isinstance(raw_risk, dict) or "stop_loss_pct" not in raw_risk:
+                raise ValueError("strategy.risk.stop_loss_pct must be written out")
+            strat = mods["RuleStrategy"].from_spec(json.loads(json.dumps(raw)))   # validated form
             entry = strat.entry_rule
             if entry.get("rule") != task["rule"]:
                 raise ValueError(f"the task fixes the rule {task['rule']!r}")
+            extra = sorted(set(entry) - {"rule", "enter", "exit", "direction"} - set(task["params"]))
+            if extra:                              # "exactly these parameters": no others
+                raise ValueError(f"parameters the task did not ask for: {extra}")
             for k, v in task["params"].items():
                 if not _same_number(entry.get(k), v):
                     raise ValueError(f"the task fixes {k} = {v}")
