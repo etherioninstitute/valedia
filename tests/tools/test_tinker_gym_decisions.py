@@ -122,7 +122,9 @@ def test_train_items_never_show_a_held_out_class_as_a_choice(fam, built):
         assert fam.class_descriptions[c] not in train_text
     ev = built["eval"]["call2"]
     assert {i["answer"] for i in ev} >= held                                     # eval asks about every held-out class
-    assert any({c[0] for c in i["choices"]} & held for i in ev if i["answer"] not in held)   # and offers them
+    for i in ev:                                                                 # each eval item stays inside its group
+        labels = {c[0] for c in i["choices"]}
+        assert labels <= held if i["answer"] in held else labels <= set(fam.train_classes)
     assert 0.4 < sum(i["holdout"] for i in ev) / len(ev) < 0.6
 
 
@@ -167,7 +169,7 @@ def test_every_class_has_a_description_and_the_new_mechanism_is_trained(fam):
     assert all(len(fam.class_descriptions[c]) > 20 for c in fam.all_classes)
     if fam.name == "pit_audit":
         assert "skip_on_fill_print" in fam.train_classes
-        assert "fill" in fam.class_descriptions["skip_on_fill_print"]
+        assert "execution" in fam.class_descriptions["skip_on_fill_print"]
 
 
 # --------------------------------------------------------------------------- the first-label position
@@ -299,3 +301,111 @@ def test_cli_writes_the_same_items(fam, tmp_path):
                      "--out-dir", str(tmp_path)]) == 0
     got = [json.loads(x) for x in (tmp_path / f"{fam.name}-eval-call1.jsonl").read_text().splitlines()]
     assert got == dec.build(fam.name, "eval", 2, 20)["call1"]
+
+
+# --------------------------------------------------------------------------- content-free cues on call 2
+
+import math
+import re
+
+_ARTICLES = set("a an the of or and to in is are as it its that".split())
+_FUNCTION = _ARTICLES | set("""was were be been being with from than not no any one only same which what when whose where
+    while their there then so if into out up has have had do does did can could would should may might will shall such
+    each other itself for on at by this these those over between against already prior back before after during until
+    through across via per yet who whom how why all some""".split())
+
+
+def _words(text, stop):
+    return set(re.findall(r"[a-z0-9]+", text.lower())) - stop
+
+
+def _overlap_policy(stop, how):
+    def score(question, desc):
+        q, d = _words(question, stop), _words(desc, stop)
+        n = len(q & d)
+        return n / (len(q | d) or 1) if how == "jaccard" else n / (len(d) or 1) if how == "per_word" else n
+    def policy(it):
+        best = max(range(len(it["choices"])), key=lambda j: (score(it["question"], it["choices"][j][1]), -j))
+        return it["choices"][best][0]
+    return policy
+
+
+OVERLAP_POLICIES = {f"overlap[{sw}/{how}]": _overlap_policy(stop, how)
+                    for sw, stop in (("raw", set()), ("articles", _ARTICLES), ("function words", _FUNCTION))
+                    for how in ("count", "jaccard", "per_word")}
+
+
+def _novelty_policy(fam):
+    new = set(fam.all_classes) - set(fam.train_classes)
+    return lambda it: next((c[0] for c in it["choices"] if c[0] in new), it["choices"][0][0])
+
+
+def _chances(items):
+    """(chance accuracy, chance balanced accuracy): what a policy that ignores the content gets in expectation."""
+    acc = sum(1 / len(i["choices"]) for i in items) / len(items)
+    by = {}
+    for i in items:
+        by.setdefault(i["answer"], []).append(1 / len(i["choices"]))
+    return acc, sum(sum(v) / len(v) for v in by.values()) / len(by)
+
+
+def _subsets(built):
+    ev = built["eval"]["call2"]
+    return {"train": built["train"]["call2"], "eval": ev, "eval held-out only": [i for i in ev if i["holdout"]],
+            "eval in-distribution": [i for i in ev if not i["holdout"]]}
+
+
+def _check_at_chance(items, policy, label):
+    """Plain and balanced accuracy at or below chance + 3 binomial standard errors (a stated tolerance)."""
+    acc_c, bal_c = _chances(items)
+    pred = [policy(i) for i in items]
+    acc = sum(p == i["answer"] for p, i in zip(pred, items)) / len(items)
+    bal = dec.balanced_accuracy(pred, [i["answer"] for i in items])
+    se = lambda c: math.sqrt(c * (1 - c) / len(items))
+    assert acc <= acc_c + 3 * se(acc_c), (label, "accuracy", acc, acc_c)
+    assert bal <= bal_c + 3 * se(bal_c), (label, "balanced accuracy", bal, bal_c)
+    return acc, bal
+
+
+def test_word_overlap_with_the_question_is_at_chance_on_call_2(fam, built):
+    """Pick the description sharing the most words with the question (raw, article-free and function-word-free
+    tokens; counts, Jaccard and per-word rates). Train, eval, held-out-only and in-distribution eval."""
+    for sub, items in _subsets(built).items():
+        for name, policy in OVERLAP_POLICIES.items():
+            _check_at_chance(items, policy, (fam.name, sub, name))
+
+
+def test_picking_the_class_never_trained_on_is_at_chance_on_call_2(fam, built):
+    policy = _novelty_policy(fam)
+    for sub, items in _subsets(built).items():
+        _check_at_chance(items, policy, (fam.name, sub, "novel class"))
+
+
+def test_the_class_descriptions_use_no_word_the_task_texts_use_except_function_words(fam, built):
+    vocab = set()
+    for split in ("train", "eval"):
+        for it in built[split]["call2"]:
+            vocab |= _words(it["question"].split("\n\n")[0], _FUNCTION)
+    for c in fam.all_classes:
+        assert not _words(fam.class_descriptions[c], _FUNCTION) & vocab, (c, _words(fam.class_descriptions[c], _FUNCTION) & vocab)
+
+
+def test_the_cue_checks_can_fail(fam, built):                                    # the two-way checks
+    items = _subsets(built)["eval"]
+    # (a) descriptions that echo the question: put the answer's description into the question text
+    cued = [{**i, "question": i["question"] + " " + dict(i["choices"])[i["answer"]] * 3} for i in items]
+    pred = [OVERLAP_POLICIES["overlap[function words/count]"](i) for i in cued]
+    assert sum(p == i["answer"] for p, i in zip(pred, cued)) / len(cued) > 0.9
+    with pytest.raises(AssertionError):
+        _check_at_chance(cued, OVERLAP_POLICIES["overlap[function words/count]"], "cued")
+    # (b) eval items that mix held-out and train classes: the held-out answer is the only class never trained on
+    held = set(fam.all_classes) - set(fam.train_classes)
+    mixed = []
+    for i in items:
+        if i["answer"] in held:
+            others = [c for c in fam.train_classes][:3]
+            labels = [i["answer"]] + others
+            mixed.append({**i, "choices": [[c, fam.class_descriptions[c]] for c in labels]})
+    assert mixed
+    with pytest.raises(AssertionError):
+        _check_at_chance(mixed, _novelty_policy(fam), "mixed")

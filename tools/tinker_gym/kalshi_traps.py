@@ -44,17 +44,16 @@ TRAP_CLASSES = ("boundary_inequality", "entity_or_scope_mismatch", "metric_defin
 HOLDOUT_CLASSES = ("entity_or_scope_mismatch", "void_or_postponement")
 TRAIN_CLASSES = tuple(c for c in TRAP_CLASSES if c not in HOLDOUT_CLASSES)
 
+# What call 2 shows the model. Written with words the task texts never use, so that sharing words with the question
+# says nothing about which description fits (tests check this against every task text).
 CLASS_MEANING = {
-    "boundary_inequality": "the reading treats the threshold differently from the rules: strictly above against at "
-                           "or above it",
-    "entity_or_scope_mismatch": "the reading covers a different place, entity or group from the one the rules name",
-    "metric_definition": "the reading uses another version of the measure: headline or core, adjusted or not, annual "
-                         "or monthly change",
-    "preliminary_vs_revised": "the reading uses the first estimate where the rules use the revised figure, or the "
-                              "other way round",
-    "source_mismatch": "the reading takes its figure from a different publisher or source than the rules name",
-    "time_window_or_tz": "the reading uses a different date, cut-off or time zone from the one the rules fix",
-    "void_or_postponement": "the reading handles a delayed, cancelled or postponed release differently from the rules",
+    "boundary_inequality": "the proposal handles the cutoff magnitude differently: exclusive of the boundary where the terms are inclusive, or reversed",
+    "entity_or_scope_mismatch": "the proposal concerns another geography, organisation or population than the one the terms designate",
+    "metric_definition": "the proposal measures another variant of the quantity: raw versus smoothed, or cumulative versus incremental movement",
+    "preliminary_vs_revised": "the proposal relies on an interim datum where the terms rely on the definitive one, or conversely",
+    "source_mismatch": "the proposal draws its statistic from a different outlet or institution than the one the terms designate",
+    "time_window_or_tz": "the proposal observes a different calendar day, deadline or clock offset than the one the terms fix",
+    "void_or_postponement": "the proposal copes with a slipped, scrapped or deferred publication differently than the terms prescribe",
 }
 
 DEFAULT_COUNTS = {"train": 5000, "eval": 1000}

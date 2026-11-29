@@ -232,6 +232,30 @@ _MEANING = {
     "unpurged_label_overlap": "a split where training labels overlap the test period",
 }
 
+# What call 2 of the decisions form shows the model for each mechanism. Written with words the task texts never use, so
+# that sharing words with the question says nothing about which description fits (tests check this against every task
+# text). _MEANING above is the plain-language list in the JSON-form guide.
+DECISION_MEANING = {
+    "back_adjusted_past_entry": "the bygone execution quotations are fetched from the ledger retroactively rewritten, reflecting subsequent corporate events",
+    "backfill_or_forward_shift": "the datapoint is supplied from the successor instead of the predecessor, using reverse imputation, alternatively advancing offsets",
+    "centered_window": "the smoothing span extends toward successors of the datapoint, besides predecessors",
+    "event_date_not_published_at": "intelligence is tagged using the interval concerned, instead of the instant of disclosure",
+    "full_sample_model_fit": "the weights are calibrated using the complete collection of datapoints, the evaluation stretch among them, preceding judgement",
+    "full_sample_normalization": "the scaling is performed using summary statistics gathered across the complete corpus, successors among them",
+    "future_bar_session_filter": "the periods of activity are retained, alternatively discarded, according to what transpires toward conclusion",
+    "pre_release_rows_as_unseen": "the prebuilt predictor is awarded real forecasting ability regarding periods previously encountered",
+    "revised_data_vintage": "the amended statistics replace the announcements of the instant",
+    "roll_on_future_volume": "the switch of maturity is determined using turnover materialising afterwards",
+    "signal_bar_close_entry": "the transaction executes at the very tick finishing the interval generating the stimulus",
+    "skip_on_fill_print": "the proceed-or-abstain choice is derived using the tick produced from the execution",
+    "survivorship_universe": "the roster of securities is chosen knowing the endurers",
+    "target_misalignment": "the projection is judged versus the outcome from the very interval of issuance, not the following interval",
+    "threshold_tuned_on_test": "the cutoff, hyperparameter is selected using inspection of the withheld evaluation stretch",
+    "unclosed_bar_included": "the interval, not yet concluded, is handled like the complete interval",
+    "unpurged_label_overlap": "the learning targets overlap the evaluation stretch, nothing buffering them",
+}
+
+
 def _guide(mechanisms: tuple[str, ...]) -> str:
     return (
         "Check the rule above for look-ahead: a step that uses information that would not have been available at the "
@@ -319,12 +343,18 @@ def _bucket(text: str) -> int:
     return int(hashlib.sha256(text.encode("utf-8")).hexdigest(), 16) % _EVAL_BUCKET
 
 
-def _draw_pair(rng: random.Random, split: str):
-    """One (leaky, clean) twin pair, or None when the pair's clean twin hashes into the other split."""
+def _mechanism_for(split: str, n: int) -> str:
+    """The leak mechanism of the n-th pair: the mechanisms in turn, so each is equally common. Eval alternates a
+    held-out mechanism with a train one, so exactly half its leaks are held out."""
     if split == "train":
-        mech = rng.choice(TRAIN_MECHANISMS)
-    else:
-        mech = rng.choice(HOLDOUT_MECHANISMS if rng.random() < 0.5 else TRAIN_MECHANISMS)
+        return TRAIN_MECHANISMS[n % len(TRAIN_MECHANISMS)]
+    if n % 2 == 0:
+        return HOLDOUT_MECHANISMS[(n // 2) % len(HOLDOUT_MECHANISMS)]
+    return TRAIN_MECHANISMS[(n // 2) % len(TRAIN_MECHANISMS)]
+
+
+def _draw_pair(rng: random.Random, split: str, mech: str):
+    """One (leaky, clean) twin pair of mechanism `mech`, or None when the clean twin hashes into the other split."""
     where = rng.choice(_MECH[mech][0])
     others = [f for f in FIELDS if f != where]
     fields = rng.sample(others, rng.randint(3, 6)) + [where]
@@ -366,7 +396,7 @@ def generate(split: str, seed: int, count: int | None = None) -> list[dict]:
         tries += 1
         if tries > 200 * count:
             raise RuntimeError("could not draw enough distinct tasks")
-        drawn = _draw_pair(rng, split)
+        drawn = _draw_pair(rng, split, _mechanism_for(split, pair))
         if drawn is None:
             continue
         mech, where, fields, leaky, clean, blank = drawn

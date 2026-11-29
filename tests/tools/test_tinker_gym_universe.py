@@ -195,7 +195,8 @@ def _held_out_forms():
         assert held
         out = set()
         for c in held:
-            for form in (c, c.replace("_", " "), f.class_descriptions[c]):
+            plain = getattr(f.module, "_MEANING", {}).get(c)                  # the JSON-form guide's wording too
+            for form in (c, c.replace("_", " "), f.class_descriptions[c], *([plain] if plain else [])):
                 out |= {form, json.dumps(form)[1:-1]}
         forms[fam] = out
     return forms

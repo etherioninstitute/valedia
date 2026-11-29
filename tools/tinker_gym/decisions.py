@@ -21,8 +21,11 @@ Two calls per family:
     call 2  asked only for positive tasks (in use: only when P(positive) >= tau). A choice over the descriptions of
             the leak mechanisms (pit) or trap classes (kalshi): the true class plus 2 to 6 distractors in a shuffled
             order. In TRAIN items every choice comes from the family's train classes: a held-out class is never a
-            choice there, because cross-entropy would push its probability down. In EVAL items the choices may
-            include the held-out classes. The position of the answer cycles, so "copy the first label" is at chance.
+            choice there, because cross-entropy would push its probability down. An EVAL item offers classes of its
+            own group only (held-out answers among held-out classes, the others among train classes), because a mixed
+            set lets "pick the class never seen in training" beat chance. The class descriptions are written with
+            words the task texts never use, so word overlap with the question carries no signal either. The position
+            of the answer cycles, so "copy the first label" is at chance.
             `where` (the step label) is not graded.
 
 A label is a short key (`leaky`, `centered_window`); the descriptions are what the model reads, and none of them
@@ -48,7 +51,8 @@ CONFIG_PATH = HERE / "c1_config.json"       # the default C1 training config: da
 
 MAX_CHOICES = 26                       # PrefixedChoiceRenderer: choice#A ... choice#Z
 CALL2_K_TRAIN = (3, 4, 5, 6)           # choices in a train call-2 item
-CALL2_K_EVAL = (4, 5, 6, 7)
+CALL2_K_EVAL = (4, 5, 6, 7)            # an eval item whose answer is a train class
+CALL2_K_HELD = (2, 3, 4)               # an eval item whose answer is a held-out class (as many as there are)
 
 
 def _load(name: str):
@@ -88,7 +92,7 @@ def _pit() -> Family:
             "clean": "No step of the rule uses information that would be unavailable when its decision or fill happens.",
             "leaky": "One step of the rule uses information that would be unavailable when its decision or fill happens.",
         },
-        class_descriptions=dict(pit._MEANING), train_classes=pit.TRAIN_MECHANISMS, all_classes=pit.MECHANISMS,
+        class_descriptions=dict(pit.DECISION_MEANING), train_classes=pit.TRAIN_MECHANISMS, all_classes=pit.MECHANISMS,
         ask1=("Does any step of the rule above use information that would not have been available at the moment "
               "its decision or fill happens? A rule has at most one such step."),
         ask2=("One step of the rule above uses information that would not have been available at the moment its "
@@ -188,18 +192,34 @@ def call1_items(fam: Family, tasks: list[dict], seed: int = 0) -> list[dict]:
     return items
 
 
+def _call2_pool(fam: Family, split: str, ans: str) -> tuple[tuple, tuple]:
+    """(the classes an item may offer, the allowed numbers of choices). Train items offer train classes only. An eval
+    item offers classes of its own group only: held-out answers among held-out classes, the others among train classes.
+    Offering both together would let a policy that knows which classes are new pick one and beat chance on the
+    held-out items (measured 0.68 on pit_audit and 0.63 on kalshi_traps), so no eval item mixes them."""
+    held = tuple(c for c in fam.all_classes if c not in fam.train_classes)
+    if split == "train":
+        if ans not in fam.train_classes:
+            raise ValueError(f"answer {ans!r} is not a train class")
+        return fam.train_classes, CALL2_K_TRAIN
+    if ans in held:
+        return held, CALL2_K_HELD
+    if ans not in fam.train_classes:
+        raise ValueError(f"answer {ans!r} is not a class of {fam.name}")
+    return fam.train_classes, CALL2_K_EVAL
+
+
 def call2_items(fam: Family, tasks: list[dict], seed: int = 0) -> list[dict]:
-    """One class decision per positive task. Train items draw every choice from the train classes; eval items from
-    all classes. The answer's position cycles within each answer class."""
+    """One class decision per positive task, choices from the item's group (see `_call2_pool`). The answer's position
+    cycles within each (class, number of choices) group, so the first label is at chance."""
     rng = random.Random(f"decisions/{fam.name}/call2/{seed}")
     positives = sorted((t for t in tasks if fam.class_of(t)), key=lambda t: t["id"])
     ks: dict[str, int] = {}
+    pools: dict[str, tuple] = {}
     for t in positives:
-        split = t["split"]
-        pool = fam.train_classes if split == "train" else fam.all_classes
-        if fam.class_of(t) not in pool:
-            raise ValueError(f"{t['id']}: answer {fam.class_of(t)!r} is not a {split} class")
-        ks[t["id"]] = rng.choice([k for k in (CALL2_K_TRAIN if split == "train" else CALL2_K_EVAL) if k <= len(pool)])
+        pool, k_options = _call2_pool(fam, t["split"], fam.class_of(t))
+        pools[t["id"]] = pool
+        ks[t["id"]] = rng.choice([k for k in k_options if k <= len(pool)])
     groups: dict[tuple, list[str]] = {}
     for t in positives:                                  # the answer's slot cycles within (class, number of choices)
         groups.setdefault((fam.class_of(t), ks[t["id"]]), []).append(t["id"])
@@ -210,8 +230,7 @@ def call2_items(fam: Family, tasks: list[dict], seed: int = 0) -> list[dict]:
     items = []
     for t in positives:
         ans, k, split = fam.class_of(t), ks[t["id"]], t["split"]
-        pool = fam.train_classes if split == "train" else fam.all_classes
-        labels = rng.sample([c for c in pool if c != ans], k - 1)
+        labels = rng.sample([c for c in pools[t["id"]] if c != ans], k - 1)
         labels.insert(rank[t["id"]] % k, ans)
         items.append({
             "id": f"{t['id']}/c2", "family": fam.name, "split": split, "call": 2, "pair": t["pair"],
