@@ -11,12 +11,16 @@ Two halves in one file:
   snapshot again, puts the snapshot folder first on sys.path itself, and prints exactly one line:
       {"reward": 0..1, "checks": {...}, "error": null | "..."}      (plus "debug" with --debug)
 
-The answer is ONE JSON object: {"idea": {...}, "strategy": {...}, "prediction": {...}} (gen_tasks.FORMAT_GUIDE).
-Checks (weight): shape (10), spec (30), prediction (25), idea (20), consistent (15); `parsed` is a gate with no
-weight of its own: an answer that is not one strict JSON object scores 0. All five pass: reward 1.0.
-`shape` also fails when anything but whitespace (or one ```json fence) surrounds the object, as the prompt says.
-`consistent` checks the answer's ticker and, when the task is given (`--task-json`), the task's rule, fixed
-parameters, direction and stop loss.
+The answer is ONE JSON object: {"idea": {...}, "strategy": {...}, "prediction": {...}} (gen_tasks.FORMAT_GUIDE),
+and nothing else: only whitespace, or one ```json fence on its own lines, may surround it.
+
+Reward (C1): a format gate times ground truth, 0 or 1, no partial credit for form.
+  gate   = parsed, shape, spec, prediction, idea: the repo's own validators plus the gym's hygiene (no invisible or
+           control characters, capped lengths, no absurd magnitudes, thresholds inside the rule's score domain,
+           a falsifiable prediction)
+  truth  = consistent: the task's ticker, rule, fixed parameters, direction and stop loss (`--task-json`), the values
+           the generator knows. Without a task there is no ground truth and the reward is 0.
+A timeout anywhere is reward 0.
 
 NEVER here: `load_strategy` (strategy.py:424-445 executes .py files with exec_module), any file read besides the
 snapshot's own modules, any network or any repository path.
@@ -28,23 +32,26 @@ import importlib.util
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-MAX_ANSWER_BYTES = 16 * 1024
+MAX_ANSWER_BYTES = 4 * 1024      # a good answer is under 1 KiB
 TIMEOUT_S = 10.0                 # parent's hard limit per call
 INNER_TIMEOUT_S = 8.0            # the child's own alarm, just under it
 SCRUBBED_PATH = "/usr/bin:/bin"
-WEIGHTS = {"shape": 10, "spec": 30, "prediction": 25, "idea": 20, "consistent": 15}   # sums to 100
-CHECK_NAMES = ("parsed",) + tuple(WEIGHTS)
+CHECK_NAMES = ("parsed", "shape", "spec", "prediction", "idea", "consistent")   # all must pass: reward 1
 IDEA_KEYS = ("idea", "market", "rationale", "conditions", "falsifier")
 TOP_KEYS = ("idea", "strategy", "prediction")
 SOURCE_AGENT = "gym"             # the ledger's required source_agent; a fixed label, not an identity
-MAX_FIELD_CHARS = 1000
+MAX_FIELD_CHARS = 500            # any one string in the answer
+MAX_ABS_NUMBER = 1e6             # any one number in the answer (windows are at most 756)
+MAX_DEPTH = 4                    # answer -> strategy -> entry/sizing/risk -> value
 TASK_KEYS = ("market", "rule", "params", "direction", "stop_loss_pct")     # what gen_tasks fixes in a prompt
 
 
@@ -136,22 +143,72 @@ def _no_duplicates(pairs):
     return out
 
 
-def extract_object(text: str) -> tuple[dict, bool]:
-    """The one JSON object of the answer, and whether it stands alone: only whitespace around it, or one ```json
-    (or bare ```) fence. Prose before or after it still parses, but is not "alone" (the `shape` check fails).
-    A second object is refused. NaN, Infinity, -Infinity and numbers that overflow to infinity are refused; so are
-    duplicate keys."""
-    start = text.find("{")
-    if start < 0:
-        raise ValueError("no JSON object in the answer")
+_FENCE = re.compile(r"```(?:json)?[ \t]*\n(.*)\n[ \t]*```", re.DOTALL)
+
+
+def extract_object(text: str) -> dict:
+    """The answer's one JSON object. Only whitespace may surround it, or one ```json (or bare ```) fence whose opening
+    and closing marks sit on their own lines. Anything else, before or after (prose, a second value, a comment, a
+    stray brace), is refused, as are a non-object value, NaN, Infinity, -Infinity, numbers that overflow to infinity
+    and duplicate keys."""
+    s = text.strip()
+    if s.startswith("```"):
+        m = _FENCE.fullmatch(s)
+        if not m:
+            raise ValueError("a fence is ```json, a newline, the object, a newline, ``` and nothing else")
+        s = m.group(1).strip()
+    if not s.startswith("{"):
+        raise ValueError("the answer must be the JSON object alone, with nothing before it")
     dec = json.JSONDecoder(parse_constant=_refuse_constant, parse_float=_finite_float,
                            object_pairs_hook=_no_duplicates)
-    obj, end = dec.raw_decode(text, start)
-    if "{" in text[end:]:
-        raise ValueError("more than one JSON object in the answer")
-    before, after = text[:start].strip(), text[end:].strip()
-    alone = (before == "" and after == "") or (before in ("```json", "```") and after == "```")
-    return obj, alone
+    obj, end = dec.raw_decode(s, 0)
+    if end != len(s):
+        raise ValueError("the answer must be the JSON object alone: something follows it")
+    if not isinstance(obj, dict):
+        raise ValueError("the answer is one JSON object")
+    return obj
+
+
+class GradeTimeout(BaseException):
+    """The child's own alarm. A BaseException, so that no check's `except Exception` can turn a timeout into a
+    failed check and a partial reward (audit finding 7)."""
+
+
+def _on_alarm(signum, frame):
+    raise GradeTimeout("grading took too long")
+
+
+def clean_text(x) -> bool:
+    """A plain string: at most MAX_FIELD_CHARS, and no control, format (zero-width, bidi), surrogate, private-use,
+    unassigned or separator character other than the ordinary space."""
+    return (isinstance(x, str) and len(x) <= MAX_FIELD_CHARS
+            and all(ch == " " or unicodedata.category(ch)[0] not in "CZ" for ch in x))
+
+
+def check_hygiene(obj, depth: int = 0) -> None:
+    """Every key and string in the answer is clean_text; every number is finite and within +-MAX_ABS_NUMBER; the
+    nesting is at most MAX_DEPTH deep."""
+    if depth > MAX_DEPTH:
+        raise ValueError("the answer nests too deep")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if not clean_text(k):
+                raise ValueError("a key holds a control or invisible character")
+            check_hygiene(v, depth + 1)
+    elif isinstance(obj, list):
+        for v in obj:
+            check_hygiene(v, depth + 1)
+    elif isinstance(obj, str):
+        if not clean_text(obj):
+            raise ValueError(f"a text field is longer than {MAX_FIELD_CHARS} characters or holds a control or "
+                             "invisible character")
+    elif isinstance(obj, bool) or obj is None:
+        pass
+    elif isinstance(obj, (int, float)):
+        if not (math.isfinite(float(obj)) and abs(obj) <= MAX_ABS_NUMBER):
+            raise ValueError(f"a number is beyond +-{MAX_ABS_NUMBER:g}")
+    else:
+        raise ValueError("unexpected value in the answer")
 
 
 # -- Prediction: the pure field check of research_loop/gauntlet.py:82-103 (Prediction.__post_init__, with the helpers
@@ -195,30 +252,74 @@ def check_prediction(d) -> None:
         raise ValueError("prediction.notes must be a string")
 
 
+# -- The gym's own bounds on top of the repo's rule (C1 plan, "grounded spec translation"): a prediction must be
+#    falsifiable and plausible. check_prediction above stays the exact mirror of the repo's class.
+PREDICTION_BOUNDS = {"annual_return": (-1.0, 2.0), "sharpe": (0.0, 3.0), "fail_if_sharpe_below": (0.0, 3.0),
+                     "fail_if_drawdown_above": (0.02, 0.35)}
+
+
+def check_prediction_bounds(d) -> None:
+    for name, (lo, hi) in PREDICTION_BOUNDS.items():
+        if not _in(d.get(name), lo, hi):
+            raise ValueError(f"prediction.{name} must be within [{lo}, {hi}]")
+    if not _in(d.get("win_rate"), 0.0, 1.0, lo_open=True, hi_open=True):
+        raise ValueError("prediction.win_rate must be strictly between 0 and 1")
+    if not d["fail_if_sharpe_below"] < d["sharpe"]:
+        raise ValueError("prediction.fail_if_sharpe_below must be below the predicted sharpe")
+
+
+# -- The range each rule's score can reach (strategy.py's rule library at the pinned sha); enter and exit outside it
+#    are thresholds the rule can never cross.
+RULE_SCORE_DOMAIN = {"momentum": (-1.0, 5.0), "breakout": (-1.0, 1.0), "reversion": (-10.0, 10.0),
+                     "ma_cross": (-1.0, 2.0), "drift": (-10.0, 10.0), "trend_blend": (-2.0, 2.0),
+                     "turn_of_month": (0.0, 1.0), "hold": (0.0, 1.0)}
+
+
 def _is_text(x) -> bool:
-    return isinstance(x, str) and bool(x.strip()) and len(x) <= MAX_FIELD_CHARS
+    return clean_text(x) and bool(x.strip()) and any(ch.isalpha() for ch in x)
+
+
+def validated_spec(mods: dict, s):
+    """RuleStrategy.from_spec with the gym's guards, shared by `spec` and `consistent` (audit finding 12): name,
+    version and hypothesis must be strings (from_spec would str()-coerce them), and enter/exit must lie inside the
+    rule's score domain."""
+    if not isinstance(s, dict):
+        raise ValueError("no object under 'strategy'")
+    for k in ("name", "version", "hypothesis"):
+        if not isinstance(s.get(k), str):
+            raise ValueError(f"strategy.{k} must be a string")
+    strat = mods["RuleStrategy"].from_spec(json.loads(json.dumps(s)))
+    entry = s.get("entry")
+    rule = entry.get("rule") if isinstance(entry, dict) else None
+    if rule not in RULE_SCORE_DOMAIN:
+        raise ValueError(f"unknown rule {rule!r}")
+    lo, hi = RULE_SCORE_DOMAIN[rule]
+    for k in ("enter", "exit"):
+        if not _in(entry.get(k), lo, hi):
+            raise ValueError(f"strategy.entry.{k} must be within the {rule} score's range [{lo}, {hi}]")
+    return strat
 
 
 def _grade(text: str, mods: dict, market: str | None, task: dict | None = None) -> tuple[dict, str | None]:
     """Run every check; return (checks, first error). A check that cannot run is False."""
     checks = {n: False for n in CHECK_NAMES}
     errors: list[str] = []
-    obj, alone = extract_object(text)             # an exception here: unparseable, reward 0, error reported by the caller
+    obj = extract_object(text)             # an exception here: unparseable, reward 0, error reported by the caller
     checks["parsed"] = True
 
     def attempt(name: str, fn) -> None:
         try:
             fn()
             checks[name] = True
+        except TimeoutError:               # a timeout ends the grading (reward 0), never one failed check
+            raise
         except Exception as exc:           # a validator's refusal is a failed check, not a crash
             errors.append(f"{name}: {type(exc).__name__}: {str(exc)[:160]}")
 
     def shape():
-        if not alone:
-            raise ValueError("the answer must be the JSON object alone, with nothing but whitespace (or one ```json "
-                             "fence) around it")
-        if not isinstance(obj, dict) or sorted(obj) != sorted(TOP_KEYS) or not all(isinstance(obj[k], dict) for k in TOP_KEYS):
+        if sorted(obj) != sorted(TOP_KEYS) or not all(isinstance(obj[k], dict) for k in TOP_KEYS):
             raise ValueError(f"the answer is an object with exactly the keys {list(TOP_KEYS)}, each an object")
+        check_hygiene(obj)
 
     def part(key):
         v = obj.get(key) if isinstance(obj, dict) else None
@@ -227,14 +328,12 @@ def _grade(text: str, mods: dict, market: str | None, task: dict | None = None) 
         return v
 
     def spec():
-        s = part("strategy")
-        for k in ("name", "version", "hypothesis"):       # gym hygiene: from_spec str()-coerces these
-            if not isinstance(s.get(k), str):
-                raise ValueError(f"strategy.{k} must be a string")
-        mods["RuleStrategy"].from_spec(json.loads(json.dumps(s)))
+        validated_spec(mods, part("strategy"))
 
     def prediction():
-        check_prediction(part("prediction"))
+        d = part("prediction")
+        check_prediction(d)
+        check_prediction_bounds(d)
 
     def idea():
         i = part("idea")
@@ -265,7 +364,7 @@ def _grade(text: str, mods: dict, market: str | None, task: dict | None = None) 
                 raise ValueError("strategy.entry.direction must be written out")
             if not isinstance(raw_risk, dict) or "stop_loss_pct" not in raw_risk:
                 raise ValueError("strategy.risk.stop_loss_pct must be written out")
-            strat = mods["RuleStrategy"].from_spec(json.loads(json.dumps(raw)))   # validated form
+            strat = validated_spec(mods, raw)          # the same guards as `spec`
             entry = strat.entry_rule
             if entry.get("rule") != task["rule"]:
                 raise ValueError(f"the task fixes the rule {task['rule']!r}")
@@ -291,10 +390,10 @@ def _same_number(a, b) -> bool:
             and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12))
 
 
-def reward_of(checks: dict) -> float:
-    if not checks.get("parsed"):
-        return 0.0
-    return sum(w for n, w in WEIGHTS.items() if checks.get(n)) / 100.0
+def reward_of(checks: dict, graded: bool) -> float:
+    """1.0 only when the format gate and the ground truth both pass, else 0.0: no partial credit for form.
+    `graded` is whether a task (the ground truth) was given; without one the reward is 0."""
+    return 1.0 if graded and all(checks.get(n) is True for n in CHECK_NAMES) else 0.0
 
 
 def _emit(reward: float, checks: dict, error: str | None, debug: dict | None) -> None:
@@ -337,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
         if len(raw) > MAX_ANSWER_BYTES:
             raise ValueError(f"answer longer than {MAX_ANSWER_BYTES} bytes")
         text = raw.decode("utf-8")
-        signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(TimeoutError("grading took too long")))
+        signal.signal(signal.SIGALRM, _on_alarm)
         signal.setitimer(signal.ITIMER_REAL, INNER_TIMEOUT_S)
         sys.path.insert(0, root)
         from valedia_trader.research_loop.ledger import HypothesisLedger
@@ -348,8 +447,9 @@ def main(argv: list[str] | None = None) -> int:
         if debug is not None:
             debug["valedia_modules"] = sorted(k for k in sys.modules if k.split(".")[0] == "valedia_trader")
         checks, error = _grade(text, {"RuleStrategy": RuleStrategy, "HypothesisLedger": HypothesisLedger}, args.market, task)
-        _emit(reward_of(checks), checks, error, debug)
-    except BaseException as exc:           # includes the alarm's TimeoutError and a refused snapshot
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        _emit(reward_of(checks, task is not None), checks, error, debug)
+    except BaseException as exc:           # includes the alarm's GradeTimeout and a refused snapshot
         _emit(0.0, {n: False for n in CHECK_NAMES}, f"{type(exc).__name__}: {str(exc)[:200]}", debug)
     return 0
 

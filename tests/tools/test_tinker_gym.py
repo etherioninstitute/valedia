@@ -1,4 +1,4 @@
-"""Offline tests for tools/tinker_gym (the Tinker C0 gym): task generation, the grader, the snapshot, the launcher's
+"""Offline tests for tools/tinker_gym (the Tinker C0 gym, with the C1 grader: reward = format gate x ground truth): task generation, the grader, the snapshot, the launcher's
 refusals. No tinker import, no network. Snapshots are built under tmp_path from the pinned commit with `git archive`;
 the real snapshot under ~/valedia-data is never touched."""
 import ast
@@ -43,6 +43,10 @@ GOOD = {
     "prediction": {"annual_return": 0.06, "win_rate": 0.45, "sharpe": 0.5, "fail_if_sharpe_below": 0.2,
                    "fail_if_drawdown_above": 0.3, "notes": "a guess", "claim": "edge"},
 }
+
+
+GOOD_TASK = {"market": "SYN_A", "rule": "ma_cross", "params": {"fast": 20, "slow": 100}, "direction": "long",
+             "stop_loss_pct": 0.1}            # the task GOOD answers exactly (the ground truth)
 
 
 def answer(**edits):
@@ -132,20 +136,20 @@ def test_every_generated_task_parameter_set_is_a_valid_rule_spec():
 # ------------------------------------------------------------------------------------- grade.py, end to end
 
 def test_valid_answer_scores_one(snap):
-    r = run(answer(), snap, market="SYN_A")
+    r = run(answer(), snap, task=GOOD_TASK)
     assert r["reward"] == 1.0 and r["error"] is None, r
     assert all(r["checks"].values()) and set(r["checks"]) == {"parsed", "shape", "spec", "prediction", "idea",
                                                               "consistent"}
 
 
-def test_fence_is_tolerated_but_prose_is_a_wrong_shape(snap):
-    assert run("```json\n" + answer() + "\n```", snap)["reward"] == 1.0
-    assert run("\n  " + answer() + "  \n\n", snap)["reward"] == 1.0
+def test_fence_is_tolerated_but_prose_scores_zero(snap):
+    assert run("```json\n" + answer() + "\n```", snap, task=GOOD_TASK)["reward"] == 1.0
+    assert run("\n  " + answer() + "  \n\n", snap, task=GOOD_TASK)["reward"] == 1.0
     for text in ("Sure, here it is:\n" + answer(), answer() + "\nHope that helps.",
                  "Sure:\n```json\n" + answer() + "\n```\nDone.", "```json\n" + answer(), answer() + "\n```"):
-        r = run(text, snap)
-        assert r["reward"] == 0.90 and r["checks"]["parsed"] is True and r["checks"]["shape"] is False, (text[:30], r)
-        assert "alone" in r["error"]
+        r = run(text, snap, task=GOOD_TASK)
+        assert r["reward"] == 0.0 and r["checks"]["parsed"] is False, (text[:30], r)
+        assert "alone" in r["error"] or "fence" in r["error"]
 
 
 @pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity", "1e999"])
@@ -170,18 +174,17 @@ def test_oversized_answer_is_zero_even_if_valid_json(snap):
     assert len(big.encode()) > grade.MAX_ANSWER_BYTES
     r = run(big, snap)
     assert r["reward"] == 0.0 and "longer than" in r["error"]
-    just_fits = answer(**{"prediction.notes": "x" * 2000})
-    assert len(just_fits.encode()) < grade.MAX_ANSWER_BYTES and run(just_fits, snap)["reward"] == 1.0
+    just_fits = answer(**{"prediction.notes": "x" * grade.MAX_FIELD_CHARS})
+    assert len(just_fits.encode()) < grade.MAX_ANSWER_BYTES and run(just_fits, snap, task=GOOD_TASK)["reward"] == 1.0
 
 
-def test_partial_credit_follows_the_failed_check(snap):
-    assert run(answer(**{"prediction.win_rate": 1.5}), snap)["reward"] == 0.75           # prediction (25) lost
-    assert run(answer(**{"strategy.entry.rule": "teleport"}), snap)["reward"] == 0.70    # spec (30) lost
-    assert run(answer(**{"idea.falsifier": ""}), snap)["reward"] == 0.80                 # idea (20) lost
-    r = run(answer(**{"idea.market": "SYN_B"}), snap)                                    # consistent (15) lost
-    assert r["reward"] == 0.85 and r["checks"]["consistent"] is False
-    r = run(answer(), snap, market="SYN_Z")                                              # off the task's ticker
-    assert r["reward"] == 0.85 and r["checks"]["consistent"] is False
+def test_a_failed_check_is_reward_zero_and_named(snap):
+    for edit, check in (({"prediction.win_rate": 1.5}, "prediction"), ({"strategy.entry.rule": "teleport"}, "spec"),
+                        ({"idea.falsifier": ""}, "idea"), ({"idea.market": "SYN_B"}, "consistent")):
+        r = run(answer(**edit), snap, task=GOOD_TASK)
+        assert r["reward"] == 0.0 and r["checks"][check] is False, (edit, r)
+    r = run(answer(), snap, task={**GOOD_TASK, "market": "SYN_Z"})                      # off the task's ticker
+    assert r["reward"] == 0.0 and r["checks"]["consistent"] is False
 
 
 def _task_answer(t, **edits):
@@ -224,8 +227,9 @@ def test_consistent_checks_the_whole_task(snap):
     del obj["strategy"]["entry"]["fast"]
     assert run(json.dumps(obj), snap, task=t)["checks"]["consistent"] is False
     assert run(_task_answer(t, **{"strategy.entry.fast": True}), snap, task=t)["checks"]["consistent"] is False
-    # without a task only the ticker is compared (the old behaviour)
-    assert run(_task_answer(t, **{"strategy.entry.fast": t["params"]["fast"] + 1}), snap)["reward"] == 1.0
+    # without a task only the ticker is compared, and there is no ground truth: reward 0
+    r = run(_task_answer(t, **{"strategy.entry.fast": t["params"]["fast"] + 1}), snap)
+    assert r["checks"]["consistent"] is True and r["reward"] == 0.0
 
 
 MOMENTUM_TASK = {"market": "SYN_A", "rule": "momentum", "params": {"lookback": 20}, "direction": "long",
@@ -236,7 +240,7 @@ def test_parameters_the_task_did_not_ask_for_are_refused(snap):
     t = MOMENTUM_TASK
     assert run(_task_answer(t), snap, task=t)["reward"] == 1.0
     r = run(_task_answer(t, **{"strategy.entry.skip": 21}), snap, task=t)       # valid for the rule, not asked for
-    assert r["checks"]["spec"] is True and r["checks"]["consistent"] is False and r["reward"] == 0.85
+    assert r["checks"]["spec"] is True and r["checks"]["consistent"] is False and r["reward"] == 0.0
     assert "did not ask for" in r["error"] and "skip" in r["error"]
     # a task with two fixed parameters: neither may be missing nor a third added
     t2 = {**t, "rule": "ma_cross", "params": {"fast": 20, "slow": 100}}
@@ -256,8 +260,9 @@ def test_direction_and_stop_loss_must_be_written_out(snap):
     assert r["checks"]["spec"] is True and r["checks"]["consistent"] is False and "stop_loss_pct" in r["error"]
     del obj["strategy"]["risk"]
     assert run(json.dumps(obj), snap, task=t)["checks"]["consistent"] is False
-    # without a task nothing is demanded beyond the ticker
-    assert run(json.dumps(obj), snap)["reward"] == 1.0
+    # without a task nothing is demanded beyond the ticker (and nothing scores without one)
+    r = run(json.dumps(obj), snap)
+    assert all(r["checks"].values()) and r["reward"] == 0.0
 
 
 @pytest.mark.parametrize("name", [".", "..", "sub/..", "./x", "a/./b", "a//b", "a/", "/abs/x", "", "a\\b", "x\0y", "../x",
@@ -299,21 +304,22 @@ def test_task_json_must_be_well_formed(snap, tmp_path):
 
 def test_the_prompt_states_what_the_grader_checks():
     t = gen_tasks.generate(2, 1)[0]
-    assert "exactly ONE JSON object and nothing else" in t["prompt"]
-    assert t["rule"] in t["prompt"] and t["direction"] in t["prompt"] and str(t["stop_loss_pct"]) in t["prompt"]
-    for k, v in t["params"].items():
-        assert f'"{k}": {v}' in t["prompt"]
+    assert "exactly ONE JSON object and nothing else" in t["prompt"] and t["market"] in t["prompt"]
+    for rule in gen_tasks._RULES:                      # the guide maps every score to its rule name
+        assert f"{rule}:" in gen_tasks.FORMAT_GUIDE
+    assert "stop loss of 10 percent is 0.1" in gen_tasks.FORMAT_GUIDE
 
 
 def test_structure_errors(snap):
     two = answer() + "\n" + answer()
-    assert run(two, snap)["reward"] == 0.0 and "more than one" in run(two, snap)["error"]
+    r = run(two, snap, task=GOOD_TASK)
+    assert r["reward"] == 0.0 and r["checks"]["parsed"] is False and "follows" in r["error"]
     dup = answer().replace('"win_rate": 0.45', '"win_rate": 0.45, "win_rate": 0.5')
     assert run(dup, snap)["reward"] == 0.0
     extra = json.loads(answer())
     extra["bonus"] = {}
-    r = run(json.dumps(extra), snap)
-    assert r["checks"]["shape"] is False and r["reward"] == 0.90
+    r = run(json.dumps(extra), snap, task=GOOD_TASK)
+    assert r["checks"]["shape"] is False and r["reward"] == 0.0
     assert run("[1, 2, 3]", snap)["reward"] == 0.0
 
 
@@ -333,8 +339,10 @@ def test_prediction_edge_cases(snap):
                  {"prediction.annual_return": None}, {"prediction.sharpe": KeyError}, {"prediction.extra": 1},
                  {"prediction.notes": 5}):
         assert run(answer(**edit), snap)["checks"]["prediction"] is False, edit
-    assert run(answer(**{"prediction.fail_if_sharpe_below": -3, "prediction.fail_if_drawdown_above": 1}),
-               snap)["checks"]["prediction"] is True
+    wide = {"prediction.fail_if_sharpe_below": -3, "prediction.fail_if_drawdown_above": 1}
+    grade.check_prediction(json.loads(answer(**wide))["prediction"])          # the repo's rule accepts it
+    assert run(answer(**wide), snap)["checks"]["prediction"] is False         # the gym's bounds do not
+    assert run(answer(), snap)["checks"]["prediction"] is True
 
 
 def test_grader_times_out_to_zero(snap):
@@ -346,7 +354,7 @@ def test_grader_environment_is_scrubbed(snap, monkeypatch):
     monkeypatch.setenv("TINKER_TELEMETRY", "0")
     monkeypatch.setenv("TINKER_API_KEY", "should-never-reach-the-grader")
     monkeypatch.setenv("TINKER_CREDENTIAL_CMD", "echo no")
-    r = run(answer(), snap, debug=True)
+    r = run(answer(), snap, task=GOOD_TASK, debug=True)
     d = r["debug"]
     assert r["reward"] == 1.0
     assert not [k for k in d["env_keys"] if k.upper().startswith("TINKER")]
@@ -396,7 +404,7 @@ def test_grader_modules_load_from_the_snapshot_not_the_repo(snap, tmp_path):
     import valedia_trader
     assert Path(valedia_trader.__file__).resolve().is_relative_to(REPO), "tests must import the worktree's package"
     assert Path(valedia_trader.__file__).resolve() != (snap / "valedia_trader" / "__init__.py").resolve()
-    r = run(answer(), snap, debug=True)
+    r = run(answer(), snap, task=GOOD_TASK, debug=True)
     assert r["reward"] == 1.0   # the child checks it imported from the snapshot, else it reports an error
 
 
