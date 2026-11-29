@@ -620,6 +620,19 @@ passing idea can trade at once.
     prediction-market stage counts as a ledger attempt (N_global 44 to 45) and waits for about January 2027
     data. Rejected from the brief: a devil's-advocate model, anonymised history, charts, rules taught to the
     model instead of kept in code, P&L-scaled rewards, weekly retraining.
+  - 2026-11-28 CARBON ROUND 80, NEXT MOVES (topic next-moves, 1 of 2): the shortest honest path to a live
+    prediction-market strategy is two lanes from 12-04: score the 14-day order-book test and the pooling
+    test once, and finish CPI Stage 0 and Candidate C while the BTC 15-minute logger fills; earliest strategy
+    pass 12-04 to 12-12, earliest honest real-money event order late December (mid-January if only BTC 15m
+    passes). Candidate C and 1.16 rely on zero maker fees, so a pass there may need direct Kalshi rather than
+    Webull Events at $0.02 a contract. Ranking: the go-live items and locking the pooling-test draft before
+    12-02 4 PM; then the stricter go-live gate and hardening; F2's first pre-2021 run; Seat B only if at least
+    one setup passes F2; park the snapshot copier until late December. The collector at second 25-30 is a
+    health item, not a fault rule; a read-only check at 10:47 PM found the last grid selection committed,
+    26 requests a minute, 0 failures, CPU idle and the gate open.
+  - 2026-11-28 CODE MAP: the lead, Carbon and Neon share one protocol for citing code
+    (`file:start-end @ commit` from the local code index, re-indexed on main, rc/wt and the two feature
+    worktrees); missing code is asked for by symbol, and the rest is marked unverified.
 
 ## 4. Finding what makes money (tests and ideas)
 
