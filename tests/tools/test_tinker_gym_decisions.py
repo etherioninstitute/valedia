@@ -195,8 +195,6 @@ def _policies(fam):
     pols["always negative"] = lambda it: {fam.negative: 1.0, fam.positive: 0.0}
     pols["first label"] = lambda it: {it["choices"][0][0]: 1.0, it["choices"][1][0]: 0.0}
     pols["second label"] = lambda it: {it["choices"][1][0]: 1.0, it["choices"][0][0]: 0.0}
-    pols["question length (long = positive)"] = lambda it: {fam.positive: float(len(it["question"]) > 1100),
-                                                          fam.negative: float(len(it["question"]) <= 1100)}
     return pols
 
 
@@ -208,6 +206,42 @@ def test_call1_baselines_score_at_chance_or_worse_on_eval(fam, built):
         assert r["brier"] >= r["base_rate_brier"] - 1e-12, (name, r)
     r = dec.score_call1(fam, items, lambda it: {fam.positive: 0.5, fam.negative: 0.5})
     assert abs(r["base_rate_brier"] - 0.25) < 1e-12 and abs(r["brier"] - 0.25) < 1e-12
+
+
+def test_a_question_length_cut_is_at_chance_at_every_cut_in_both_directions(fam, built):
+    """Sweep every cut of the question length, long = positive and long = negative, on train and eval. Where the
+    twins have the same length (kalshi_traps) no cut can beat 0.5. Where they do not (pit_audit: a leaky wording is a
+    few characters shorter than the clean one), a cut gets a small edge, bounded here by 0.03 (about two standard
+    errors of one cut on 1,000 items); the measured edge is in the README."""
+    for split in ("train", "eval"):
+        c1 = built[split]["call1"]
+        pos = [len(i["question"]) for i in c1 if i["answer"] == fam.positive]
+        neg = [len(i["question"]) for i in c1 if i["answer"] != fam.positive]
+        same_len = all(len(a["question"]) == len(b["question"]) for a, b in
+                       (v for v in _pairs_of(c1).values()))
+        tol = 1e-12 if same_len else 0.03
+        best = 0.0
+        for cut in sorted(set(pos) | set(neg)):
+            long_pos = (sum(x > cut for x in pos) / len(pos) + sum(x <= cut for x in neg) / len(neg)) / 2
+            long_neg = (sum(x <= cut for x in pos) / len(pos) + sum(x > cut for x in neg) / len(neg)) / 2
+            best = max(best, long_pos, long_neg)
+        assert best <= 0.5 + tol, (fam.name, split, best)
+        assert best >= 0.5                                       # a real sweep: the lowest it can score is 0.5 (no cut)
+    # two-way: a set where the positives are longer IS caught by the same sweep
+    longer = [{**i, "question": i["question"] + (" extra" * 40 if i["answer"] == fam.positive else "")}
+              for i in built["eval"]["call1"]]
+    pos = [len(i["question"]) for i in longer if i["answer"] == fam.positive]
+    neg = [len(i["question"]) for i in longer if i["answer"] != fam.positive]
+    best = max((sum(x > c for x in pos) / len(pos) + sum(x <= c for x in neg) / len(neg)) / 2
+               for c in sorted(set(pos) | set(neg)))
+    assert best > 0.7
+
+
+def _pairs_of(items):
+    by = {}
+    for it in items:
+        by.setdefault(it["pair"], []).append(it)
+    return by
 
 
 def test_call1_oracle_scores_one_and_brier_zero_so_the_checks_can_fail(fam, built):
