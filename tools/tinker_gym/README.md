@@ -226,21 +226,33 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   prefill 0.15, cached 0.015, sample 0.50, train 0.75; `...:peft:65536:free` all 0 (the default). Eval tokens are priced
   as uncached prefill plus one sampled token; training tokens as the whole rendered sequence.
 - **Caps:** `--cost-cap-usd` (default 10; above 25 refused at parse time), `--max-steps`, `--max-train-tokens`,
-  `--epochs` 1 or 2. Each call is projected and charged BEFORE it is made; a training step also keeps back the cost of
-  one eval pass, so the last eval can still run. At the cap it prints `cost cap reached`, evaluates what it trained
-  if the reserve allows, writes `final.json` and exits 3.
+  `--epochs` 1 or 2, `--lr` (finite, above 0). Each call is projected and charged BEFORE it is made; a training step
+  also keeps back the cost of the last slice-a eval and of the full eval of the selected checkpoint (plus 1e-5 USD), so
+  both can still run. At the cap it prints `cost cap reached`, evaluates what it trained, writes `final.json` and exits 3
+  (its gates are computed and labelled "stopped at cost cap"). Any error exit is verdict `INVALID: run errored`.
+- **What the meter counts.** The cost meter adds token charges only (real token counts times the price table: eval
+  prompts as uncached prefill plus one sampled token, training as the rendered datum length). It is an upper bound for
+  those calls and is NOT the invoice: SDK retries, `save_state`, saving a sampler, creating clients and training clients
+  from a state, and the export and download are not metered. So the metered budget is the cap minus
+  `--unmetered-reserve-usd` (default 0.50, refused if not below the cap). `--download` is still allowed after a cost-cap
+  stop (it is logged).
 - **Splits:** train items from the train split, eval from eval. Refused before any run folder exists: a twin pair that is
   not whole inside its split (one half in train, the other in eval), an item or question text in both splits, a
   held-out class as an answer or choice of a train item.
-- **Eval slices** (step 0, every `--eval-every` steps, and at the end; `--eval-n` per slice per family): (a) in-distribution
-  Call 1, (b) held-out-mechanism Call 1, (c) unmixed Call 2, (d) a symmetric mixed Call 2 (2 train + 2 held-out
-  choices; `decisions.py` has no `eval_mixed_balanced`, so `c1_train.py` builds it). Per slice: balanced accuracy, Brier
-  (binary slices), mean NLL of the true label, n; plus the false-flag rate on clean twins. Scoring is the cookbook's
+- **Eval slices** (`--eval-n` per slice per family): (a) in-distribution Call 1: neither a held-out class nor an
+  eval-only phrasing frame; (b) held-out Call 1: a held-out class OR an eval-only frame (kalshi_traps'
+  `eval_only_frame`); (c) unmixed Call 2, half train-class and half held-out-class answers; (d) a symmetric mixed
+  Call 2 (2 train + 2 held-out choices; `decisions.py` has no `eval_mixed_balanced`, so `c1_train.py` builds it). Step 0
+  scores all four; every `--eval-every` steps only slice (a) (what selection uses); the SELECTED checkpoint is then scored
+  on all four once, from its saved sampler weights. Per slice: balanced accuracy, mean NLL of the true label, n, Brier
+  (binary slices a and b; the multiclass Brier, sum over choices of (p - one-hot)^2, on c and d); plus the false-flag
+  rate on clean twins. A log-probability that is NaN, infinite, above 0, or a cell the server did not return, is an
+  error. Decisions are rendered at thinking effort 0 (passed explicitly; the renderer's own default is 0.9). Scoring is the cookbook's
   `sample_decision` (`sample(max_tokens=1, target_prompt_logprobs=...)`, softmax over the label tokens).
 - **Anti-gaming precheck** (free, local, same scoring path as the model): constant, always-positive/negative, first/second
   label and constant-class baselines must be at or below chance and the oracle at 1.0, or the run refuses to start.
 - **prereg.json** is written before step 0 (margins: held-out Call-1 BA at least base + 0.05, clean-twin false-flag rate at
-  most base + 0.02; caps, seed, model, adapter, git HEAD, code hashes) and its sha256 logged; the report is computed
+  most base + 0.02, which the command line can only make stricter; caps, seed, model, adapter, git HEAD, code hashes) and its sha256 logged; the report is computed
   against the file as it is on disk. The verdict is at best `TRAINING-GATES PASS, C1 PENDING PARITY`; the report says
   `mini parity: NOT RUN (pending, owner step)`.
 - **Checkpoints:** a state checkpoint `<run-id>-step<NNNNN>` at each eval point. The final one is chosen by the LOWEST

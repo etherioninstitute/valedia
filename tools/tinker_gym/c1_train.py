@@ -41,9 +41,11 @@ import logging
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import time
+import traceback
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -65,6 +67,11 @@ STATE_TTL_S = 7 * 24 * 3600
 EXPORT_TTL_S = 3600
 RESULT_TIMEOUT_S = 900.0
 NLL_FLOOR = 1e-12                        # a probability below this counts as this in the mean NLL (finite JSON)
+EVAL_CUSHION_USD = 1e-5                  # added to the reserve for the final eval: float drift must not trip the cap
+DEFAULT_UNMETERED_RESERVE_USD = 0.50    # held back for what the meter does not count (see the README)
+LOGPROB_TOL = 1e-4                       # a logprob above this is not a logprob
+REASONING_EFFORT = 0.0                   # decisions are rendered at thinking effort 0 (a direct answer), train and eval
+C1_ADAPTER = {"rank": 16, "train_mlp": False, "train_attn": True, "train_unembed": False}
 PARITY_LINE = "mini parity: NOT RUN (pending, owner step)"
 CHARS_PER_TOKEN_ESTIMATE = 3.5           # the dry-mode fallback when no tokenizer loads offline
 
@@ -160,6 +167,37 @@ class CostMeter:
         return cost
 
 
+_URL = re.compile(r"https?://[^\s'\"<>)]*")
+_QUERY = re.compile(r"\?[^\s'\"<>)]*")
+
+
+def scrub(text) -> str:
+    """Text safe to write down: every URL and every `?query` removed (a signed download URL is a credential)."""
+    return _QUERY.sub("?<scrubbed>", _URL.sub("<url>", str(text)))
+
+
+def session_status(code: int, interrupted: bool = False) -> str:
+    """What `ServiceClient.close(status)` accepts: success, errored or interrupted (never a free-form word)."""
+    if interrupted or code == EXIT_COST_CAP:
+        return "interrupted"
+    return "success" if code == EXIT_OK else "errored"
+
+
+class TrainingDiverged(RuntimeError):
+    """A training step returned a NaN or infinite metric."""
+
+
+def check_step_metrics(out: dict) -> None:
+    """Raises TrainingDiverged on a non-finite number anywhere in a training step's returned metrics."""
+    for k, v in (out or {}).items():
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(x):
+            raise TrainingDiverged(f"training metric {k!r} is {x}")
+
+
 # --------------------------------------------------------------------------------------------- arguments
 
 def _cap_type(text: str) -> float:
@@ -209,6 +247,40 @@ def _frac(text: str) -> float:
     return v
 
 
+def _lr_type(text: str) -> float:
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    if not math.isfinite(v) or v <= 0:
+        raise argparse.ArgumentTypeError("the learning rate must be finite and above 0")
+    return v
+
+
+def _margin_ba(text: str) -> float:
+    v = _frac(text)
+    if v < 0.05:
+        raise argparse.ArgumentTypeError("--margin-heldout-ba may only be made stricter: at least 0.05")
+    return v
+
+
+def _margin_ff(text: str) -> float:
+    v = _frac(text)
+    if v > 0.02:
+        raise argparse.ArgumentTypeError("--margin-false-flag may only be made stricter: at most 0.02")
+    return v
+
+
+def _usd(text: str) -> float:
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError("must be a finite number, 0 or more")
+    return v
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="C1: attention-only rank-16 LoRA on the decisions form (pit_audit + kalshi_traps)")
     ap.add_argument("--mode", choices=("dry", "bench", "train"), required=True)
@@ -220,17 +292,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-train-tokens", type=_pos_int, default=20_000_000)
     ap.add_argument("--epochs", type=int, choices=(1, 2), default=1, help="1 or 2 only")
     ap.add_argument("--batch-size", type=_pos_int, default=64)
-    ap.add_argument("--lr", type=float, default=None, help="default: the cookbook's LoRA starting point for the model")
+    ap.add_argument("--lr", type=_lr_type, default=None, help="default: the cookbook's LoRA starting point for the model")
     ap.add_argument("--eval-every", type=_pos_int, default=50)
     ap.add_argument("--eval-n", type=_pos_int, default=200, help="eval items per slice per family (cost cap)")
     ap.add_argument("--train-count", type=_even_count, default=None, help="tasks per family (default 5000)")
     ap.add_argument("--eval-count", type=_even_count, default=None, help="tasks per family (default 1000)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--run-id", default=None, help="default c1-YYYYMMDDx")
-    ap.add_argument("--margin-heldout-ba", type=_frac, default=0.05,
-                    help="pass: held-out Call-1 BA >= base + this")
-    ap.add_argument("--margin-false-flag", type=_frac, default=0.02,
-                    help="pass: clean-twin false-flag rate <= base + this")
+    ap.add_argument("--margin-heldout-ba", type=_margin_ba, default=0.05,
+                    help="pass: held-out Call-1 BA >= base + this (stricter only: at least 0.05)")
+    ap.add_argument("--margin-false-flag", type=_margin_ff, default=0.02,
+                    help="pass: clean-twin false-flag rate <= base + this (stricter only: at most 0.02)")
+    ap.add_argument("--unmetered-reserve-usd", type=_usd, default=DEFAULT_UNMETERED_RESERVE_USD,
+                    help="kept out of the metered budget for calls the meter does not count (default 0.50)")
     ap.add_argument("--download", action="store_true",
                     help="fetch the selected checkpoint into ~/valedia-data/tinker.noindex/<run-id>/ (<= 3 MB/s)")
     ap.add_argument("--max-download-mb", type=_pos_int, default=2048)
@@ -299,6 +373,9 @@ def check_leakage(data: dict) -> None:
             raise LeakageError(f"{name}: item ids in both splits: {sorted(ids['train'] & ids['eval'])[:3]}")
         if texts["train"] & texts["eval"]:
             raise LeakageError(f"{name}: an identical question text is in both train and eval")
+        for t in parts["train"]["tasks"]:
+            if t.get("holdout") or t.get("eval_only_frame"):
+                raise LeakageError(f"{t['id']}: a held-out class or eval-only phrasing frame in the train tasks")
         for it in parts["train"]["call1"] + parts["train"]["call2"]:
             if it["holdout"]:
                 raise LeakageError(f"{it['id']}: a held-out item is in the train list")
@@ -340,26 +417,59 @@ def eval_mixed_balanced(fam, items: list[dict], seed: int = 0) -> list[dict]:
     return out
 
 
+def is_heldout_task(task: dict) -> bool:
+    """A task belongs to slice (b) when its answer class is held out OR it uses an eval-only phrasing frame (kalshi_traps
+    sets `eval_only_frame`; pit_audit has no such flag, its only held-out marker is `holdout`)."""
+    return bool(task.get("holdout")) or bool(task.get("eval_only_frame"))
+
+
+def _take_pairs(items: list[dict], n_pairs: int | None) -> list[dict]:
+    if not items:
+        return []
+    return dec().take_pairs(items, n_pairs if n_pairs is not None else len({i["pair"] for i in items}))
+
+
 def build_eval_slices(data: dict, eval_n: int | None, seed: int = 0) -> dict[str, list[dict]]:
     """The four eval slices, `eval_n` items per family each (call-1 slices keep twin pairs whole):
-    a in-distribution Call 1; b held-out-mechanism Call 1 (held-out classes and, for kalshi, held-out phrasing frames);
-    c unmixed Call 2; d eval_mixed_balanced Call 2."""
+    a in-distribution Call 1: neither a held-out class nor an eval-only phrasing frame;
+    b held-out Call 1: a held-out class, or an eval-only frame (half of b from each group when both exist);
+    c unmixed Call 2, half train-class answers and half held-out-class answers; d eval_mixed_balanced Call 2 on the
+    same items. Raises ValueError unless every family is present in every slice, a and b hold both labels, b holds a
+    held-out class, and c and d hold both answer groups."""
     d = dec()
     out: dict[str, list[dict]] = {s: [] for s in SLICES}
     for name in sorted(data):
         fam = d.family(name)
-        c1 = data[name]["eval"]["call1"]
-        c2 = data[name]["eval"]["call2"]
-        for slice_name, held in ((SLICE_A, False), (SLICE_B, True)):
-            part = [i for i in c1 if bool(i["holdout"]) is held]
-            out[slice_name] += d.take_pairs(part, (eval_n // 2) if eval_n else len(part)) if part else []
-        part2 = sorted(c2, key=lambda i: (i["pair"], i["id"]))
-        part2 = part2[:eval_n] if eval_n else part2
+        tasks = {t["id"]: t for t in data[name]["eval"]["tasks"]}
+        c1, c2 = data[name]["eval"]["call1"], data[name]["eval"]["call2"]
+        held_classes = set(fam.all_classes) - set(fam.train_classes)
+        k = (eval_n // 2) if eval_n else None                       # twin pairs per family and slice
+        a_items = [i for i in c1 if not is_heldout_task(tasks[i["parent"]])]
+        b_class = [i for i in c1 if tasks[i["parent"]].get("holdout")]
+        b_frame = [i for i in c1 if is_heldout_task(tasks[i["parent"]]) and not tasks[i["parent"]].get("holdout")]
+        out[SLICE_A] += [{**i, "slice": SLICE_A} for i in _take_pairs(a_items, k)]
+        groups = [g for g in (b_class, b_frame) if g]
+        for n, g in enumerate(groups):
+            out[SLICE_B] += [{**i, "slice": SLICE_B} for i in _take_pairs(
+                g, None if k is None else k // len(groups) + (1 if n < k % len(groups) else 0))]
+        held2 = sorted((i for i in c2 if i["answer"] in held_classes), key=lambda i: (i["pair"], i["id"]))
+        train2 = sorted((i for i in c2 if i["answer"] not in held_classes), key=lambda i: (i["pair"], i["id"]))
+        half = None if eval_n is None else eval_n // 2
+        part2 = (held2[:half] if half else held2) + (train2[:half] if half else train2)
+        part2.sort(key=lambda i: (i["pair"], i["id"]))
         out[SLICE_C] += part2
         out[SLICE_D] += eval_mixed_balanced(fam, part2, seed)
-    for s in SLICES:
-        if not out[s]:
-            raise ValueError(f"eval slice {s} is empty")
+        for slice_name in SLICES:                                    # N6: nothing may vanish from a slice
+            mine = [i for i in out[slice_name] if i["family"] == name]
+            if not mine:
+                raise ValueError(f"eval slice {slice_name} has no {name} item")
+            if slice_name in CALL1_SLICES and {i["answer"] for i in mine} != {fam.negative, fam.positive}:
+                raise ValueError(f"eval slice {slice_name}/{name} lacks one of its two labels")
+            if slice_name in CALL2_SLICES:
+                if not any(i["answer"] in held_classes for i in mine) or not any(i["answer"] not in held_classes for i in mine):
+                    raise ValueError(f"eval slice {slice_name}/{name} lacks train-class or held-out-class answers")
+            if slice_name == SLICE_B and not any(tasks[i["parent"]].get("holdout") for i in mine):
+                raise ValueError(f"eval slice b/{name} has no held-out-class item")
     return out
 
 
@@ -382,6 +492,30 @@ class Rendered:
     labels: list = field(default_factory=list)
 
 
+def validate_rendered(r: Rendered) -> Rendered:
+    """The answer position must be inside the prompt and every label must have exactly one answer token."""
+    if not 1 <= r.choice_pos < len(r.tokens):
+        raise ValueError(f"answer position {r.choice_pos} is outside a prompt of {len(r.tokens)} tokens")
+    if len(r.labels) < 2 or len(set(r.labels)) != len(r.labels) or set(r.labels) != set(r.label_tokens):
+        raise ValueError(f"labels {r.labels} do not match label tokens {sorted(r.label_tokens)}")
+    return r
+
+
+def checked_adapter(model: str) -> dict:
+    """The create_lora_training_client keyword arguments, asserted BEFORE any client exists: the model id is the one
+    being priced, and the adapter is exactly rank 16, attention only (no MLP, no unembed)."""
+    kw = dec().lora_kwargs(model)
+    if kw.get("base_model", model) != model:
+        raise ValueError(f"adapter base_model {kw.get('base_model')!r} is not the run's model {model!r}")
+    for key, want in C1_ADAPTER.items():
+        if key not in kw or type(kw[key]) is not type(want) or kw[key] != want:
+            raise ValueError(f"adapter.{key} must be {want!r}, got {kw.get(key)!r}")
+    if set(kw) - set(C1_ADAPTER) - {"base_model"}:
+        raise ValueError(f"unexpected adapter fields: {sorted(set(kw) - set(C1_ADAPTER) - {'base_model'})}")
+    price_for(model)
+    return kw
+
+
 class CookbookCodec:
     """The real renderer: the cookbook's DecisionRenderer on the model's renderer (tml_v0 for Inkling, bundled
     h200k_base_chat tokenizer, no download), `effort` 0, `PrefixedChoiceRenderer` (`choice#A`...). One renderer for
@@ -394,18 +528,46 @@ class CookbookCodec:
         self.model = model
         self.tokenizer_name = model.split(":", 1)[0]
         self.renderer_name = model_info.get_recommended_renderer_name(model)
-        self.decision_renderer = DecisionRenderer(renderers.get_renderer(self.renderer_name, get_tokenizer(model)))
+        self.effort = REASONING_EFFORT            # passed explicitly: tml_v0's own default is 0.9
+        self.decision_renderer = DecisionRenderer(renderers.get_renderer(self.renderer_name, get_tokenizer(model)),
+                                                  effort=self.effort)
 
     def render(self, item: dict) -> Rendered:
         r = self.decision_renderer.render(dec().to_cookbook_decision(item))
-        return Rendered(tokens=list(r.tokens), choice_pos=int(r.choice_pos), label_tokens=dict(r.label_tokens),
-                        labels=list(r.labels))
+        return validate_rendered(Rendered(tokens=list(r.tokens), choice_pos=int(r.choice_pos),
+                                          label_tokens=dict(r.label_tokens), labels=list(r.labels)))
 
     def train_datum(self, item: dict):
         """The cookbook's `decision_choice_datums` datum for one item: the answer label's token at the answer
         position, weight 1 there and 0 elsewhere."""
         from tinker_cookbook.recipes.decisions.train import decision_choice_datums
         return decision_choice_datums(self.decision_renderer, [(dec().to_cookbook_decision(item), item["answer"])])[0]
+
+    def train_example(self, item: dict):
+        """(datum, tokens to charge) from ONE rendering: the same datum `decision_choice_datums` builds (a test compares
+        them tensor for tensor), and max(datum input length, rendered length) as the token count."""
+        import tinker
+        import torch
+        from tinker_cookbook.supervised.common import datum_from_model_input_weights
+        r = self.decision_renderer.render(dec().to_cookbook_decision(item))
+        rendered = validate_rendered(Rendered(tokens=list(r.tokens), choice_pos=int(r.choice_pos),
+                                              label_tokens=dict(r.label_tokens), labels=list(r.labels)))
+        tokens_T = r.with_label(item["answer"])
+        weights_T = torch.zeros(len(tokens_T), dtype=torch.float32)
+        weights_T[r.choice_pos] = 1.0
+        datum = datum_from_model_input_weights(tinker.ModelInput.from_ints(tokens_T), weights_T)
+        return datum, max(int(datum.model_input.length), len(rendered.tokens))
+
+    def verify_datum(self, item: dict) -> None:
+        """Before step 0: the datum's loss weight is 1.0 at the answer-token position and nowhere else, and its target
+        there is the answer label's token. (Weights and targets are the token list shifted by one.)"""
+        datum, _ = self.train_example(item)
+        r = self.render(item)
+        w = datum.loss_fn_inputs["weights"].to_torch()
+        tgt = datum.loss_fn_inputs["target_tokens"].to_torch()
+        at = r.choice_pos - 1
+        if w.nonzero().flatten().tolist() != [at] or float(w[at]) != 1.0 or int(tgt[at]) != r.label_tokens[item["answer"]]:
+            raise ValueError("the training datum does not put weight 1.0 solely on the answer token")
 
 
 class RenderCache:
@@ -416,7 +578,7 @@ class RenderCache:
 
     def get(self, item: dict) -> Rendered:
         if item["id"] not in self._c:
-            self._c[item["id"]] = self.codec.render(item)
+            self._c[item["id"]] = validate_rendered(self.codec.render(item))
         return self._c[item["id"]]
 
 
@@ -432,6 +594,10 @@ def estimate_tokens(item: dict) -> int:
 # ---------------------------------------------------------------------------------------------- scoring
 
 def _softmax(logprobs: dict) -> dict:
+    """Softmax over labels. Raises on a NaN, +inf, or a log-probability above zero (beyond LOGPROB_TOL)."""
+    for k, v in logprobs.items():
+        if math.isnan(v) or v == math.inf or v > LOGPROB_TOL:
+            raise ValueError(f"label {k!r} has an impossible log-probability {v}")
     m = max(logprobs.values())
     if m == -math.inf:
         raise ValueError("every label has log-probability -inf")
@@ -486,8 +652,9 @@ def metrics_call1(items: list[dict], probs: dict, abstained: set | None = None) 
 
 
 def metrics_call2(items: list[dict], probs: dict, abstained: set | None = None) -> dict:
-    """Balanced accuracy (mean recall over answer classes), accuracy, chance (mean 1/k), mean NLL of the true label;
-    plus the same for the held-out and the train-class items. No Brier: these slices are not binary."""
+    """Balanced accuracy (mean recall over answer classes), accuracy, chance (mean 1/k), mean NLL of the true label and
+    the multiclass Brier (and the uniform policy's, `chance_brier`); plus the same for the held-out and the
+    train-class items."""
     d = dec()
     abstained = abstained or set()
 
@@ -505,7 +672,11 @@ def metrics_call2(items: list[dict], probs: dict, abstained: set | None = None) 
         return {"n": len(sub), "balanced_accuracy": d.balanced_accuracy(pred, truth),
                 "accuracy": sum(a == b for a, b in zip(pred, truth)) / len(sub),
                 "chance": sum(1 / len(i["choices"]) for i in sub) / len(sub),
-                "nll": sum(_nll(probs[i["id"]][i["answer"]]) for i in sub) / len(sub)}
+                "nll": sum(_nll(probs[i["id"]][i["answer"]]) for i in sub) / len(sub),
+                # multiclass Brier: sum over the choices of (p_k - one-hot_k)^2, averaged over items
+                "brier": sum(sum((probs[i["id"]][l] - (1.0 if l == i["answer"] else 0.0)) ** 2 for l in probs[i["id"]])
+                             for i in sub) / len(sub),
+                "chance_brier": sum(1 - 1 / len(i["choices"]) for i in sub) / len(sub)}
 
     out = one(items)
     out["by_family"] = {f: one([i for i in items if i["family"] == f]) for f in sorted({i["family"] for i in items})}
@@ -515,8 +686,20 @@ def metrics_call2(items: list[dict], probs: dict, abstained: set | None = None) 
     return out
 
 
+def assert_finite(obj, where: str = "metrics") -> None:
+    """No NaN or infinity may reach a metric, a JSON file or the selection."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            assert_finite(v, f"{where}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for n, v in enumerate(obj):
+            assert_finite(v, f"{where}[{n}]")
+    elif isinstance(obj, float) and not math.isfinite(obj):
+        raise ValueError(f"{where} is {obj}")
+
+
 def evaluate_slices(slices: dict[str, list[dict]], scorer, renders, meter: CostMeter | None = None,
-                    window: int = 32) -> dict:
+                    window: int = 32, reserve_usd: float = 0.0) -> dict:
     """Scores every distinct item once (up to `window` calls in flight), then the metrics of every slice.
 
     `scorer.start(item, rendered)` returns a future whose `.result()` is {label: logprob} (or None). `renders.get(item)`
@@ -542,7 +725,7 @@ def evaluate_slices(slices: dict[str, list[dict]], scorer, renders, meter: CostM
     for it in unique.values():
         r = renders.get(it)
         if meter is not None:
-            meter.charge("eval_sample", prefill=len(r.tokens), sample=1)
+            meter.charge("eval_sample", prefill=len(r.tokens), sample=1, reserve_usd=reserve_usd)
         pending.append((it, scorer.start(it, r)))
         if len(pending) >= window:
             drain()
@@ -556,7 +739,9 @@ def evaluate_slices(slices: dict[str, list[dict]], scorer, renders, meter: CostM
         if sub:
             m = metrics_call1(sub, probs)
             flags[key] = {"rate": m["false_flag_rate"], "n_clean": m["n_clean"]}
-    return {"slices": out, "false_flag": flags}
+    res = {"slices": out, "false_flag": flags}
+    assert_finite(res)
+    return res
 
 
 # ------------------------------------------------------------------------------------- anti-gaming baselines
@@ -656,7 +841,8 @@ def anti_gaming_report(slices: dict[str, list[dict]], renders) -> dict:
 def select_checkpoint(points: list[dict]) -> dict | None:
     """The trained eval point (step > 0, with a saved checkpoint) with the LOWEST in-distribution Call-1 NLL (slice a).
     Nothing else is read: the held-out slice never takes part in selection. Ties go to the earlier step."""
-    cands = [p for p in points if p["step"] > 0 and p.get("state_path")]
+    cands = [p for p in points if p["step"] > 0 and p.get("state_path")
+             and isinstance(p["slices"][SLICE_A]["nll"], float) and math.isfinite(p["slices"][SLICE_A]["nll"])]
     if not cands:
         return None
     return min(cands, key=lambda p: (p["slices"][SLICE_A]["nll"], p["step"]))
@@ -666,9 +852,10 @@ def compute_gates(prereg: dict, step0: dict, selected: dict | None, anti: dict) 
     """PASS/FAIL of each training gate against the pre-registered margins. Parity is not computable here."""
     m = prereg["pass_margins"]
     gates: dict[str, Any] = {"anti_gaming": {"pass": bool(anti["pass"])}}
-    if selected is None:
-        gates["heldout_call1_ba"] = {"pass": False, "why": "no trained checkpoint"}
-        gates["clean_twin_false_flag"] = {"pass": False, "why": "no trained checkpoint"}
+    if selected is None or SLICE_B not in selected.get("slices", {}) or "all" not in selected.get("false_flag", {}):
+        why = "no trained checkpoint" if selected is None else "the selected checkpoint's full eval did not complete"
+        gates["heldout_call1_ba"] = {"pass": False, "why": why}
+        gates["clean_twin_false_flag"] = {"pass": False, "why": why}
     else:
         b0 = step0["slices"][SLICE_B]["balanced_accuracy"]
         b1 = selected["slices"][SLICE_B]["balanced_accuracy"]
@@ -725,17 +912,19 @@ class MetricsWriter:
 
     def write(self, rec: dict) -> None:
         self.fh.write(json.dumps({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), **rec},
-                                 sort_keys=True, default=str) + "\n")
+                                 sort_keys=True, default=str, allow_nan=False) + "\n")
 
     def close(self) -> None:
         self.fh.close()
 
 
 def write_json(path: Path, obj: dict) -> None:
-    path.write_text(json.dumps(obj, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    """allow_nan=False: a NaN or infinity can never be written."""
+    path.write_text(json.dumps(obj, indent=1, sort_keys=True, default=str, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def write_prereg(run_dir: Path, args, adapter: dict, lr: float | None, git: dict, counts: dict) -> tuple[Path, str]:
+def write_prereg(run_dir: Path, args, adapter: dict, lr: float | None, git: dict, counts: dict,
+                 render_info: dict | None = None) -> tuple[Path, str]:
     """prereg.json, written before step 0: the pass margins, every cap, the seed, the model id and adapter config, the
     git HEAD, and the hashes of the code that will run. Returns (path, sha256)."""
     price = price_for(args.base_model)
@@ -752,12 +941,16 @@ def write_prereg(run_dir: Path, args, adapter: dict, lr: float | None, git: dict
                                            "mini parity check (owner step)"]},
         "caps": {"cost_cap_usd": args.cost_cap_usd, "hard_cost_cap_usd": HARD_CAP_USD, "max_steps": args.max_steps,
                  "max_train_tokens": args.max_train_tokens, "epochs": args.epochs, "eval_every": args.eval_every,
-                 "eval_n_per_slice_per_family": args.eval_n},
+                 "eval_n_per_slice_per_family": args.eval_n, "unmetered_reserve_usd": args.unmetered_reserve_usd,
+                 "metered_budget_usd": args.cost_cap_usd - args.unmetered_reserve_usd},
+        "rendering": render_info or {},
         "seed": args.seed,
         "base_model": args.base_model,
         "price_usd_per_million_tokens": asdict(price),
         "adapter": {k: v for k, v in adapter.items() if k != "base_model"},
-        "loss": "cross_entropy on the answer token (decision_choice_datums)", "batch_size": args.batch_size,
+        "loss": "cross_entropy on the answer token (decision_choice_datums)",
+        "eval": "step 0: all slices; each eval point: slice a only; the selected checkpoint: all slices, once",
+        "batch_size": args.batch_size,
         "learning_rate": lr if lr is not None else "cookbook get_lr(model), recorded in the first metrics line",
         "data": counts, "slices": list(SLICES), "parity": PARITY_LINE,
     }
@@ -786,11 +979,25 @@ class _LogprobFuture:
         self.fut, self.r = fut, rendered
 
     def result(self, timeout=RESULT_TIMEOUT_S):
+        """{label: log-probability} from row `choice_pos - 1` of the response (row i scores prompt position i + 1).
+        A sparse response densifies unlisted cells as 0, which would read as probability 1: so it is densified twice,
+        with a different pad each time, and any cell of the row where the two differ is a missing cell and an error."""
         resp = self.fut.result(timeout=timeout)
-        if resp.target_prompt_logprobs is None:
+        td = resp.target_prompt_logprobs
+        if td is None:
             raise RuntimeError("the sampling response did not include target_prompt_logprobs")
-        row = resp.target_prompt_logprobs.to_torch()[self.r.choice_pos - 1]
-        return dict(zip(self.r.labels, [float(x) for x in row.tolist()]))
+        zero, minus_one = td.to_torch(pad_value=0), td.to_torch(pad_value=-1)
+        row, k = self.r.choice_pos - 1, len(self.r.labels)
+        if zero.ndim != 2 or zero.shape[0] != len(self.r.tokens) - 1 or zero.shape[1] != k or not 0 <= row < zero.shape[0]:
+            raise RuntimeError(f"unexpected target_prompt_logprobs shape {tuple(zero.shape)} for {len(self.r.tokens)} "
+                               f"tokens and {k} labels")
+        a, b = zero[row].float(), minus_one[row].float()
+        if bool(((a - b).abs() > 0.5).any()):
+            raise RuntimeError("a requested log-probability cell is missing from the response")
+        vals = [float(x) for x in a.tolist()]
+        if sum(v == 0.0 for v in vals) > 1:
+            raise RuntimeError("more than one label has log-probability exactly 0: the cells were not filled")
+        return dict(zip(self.r.labels, vals))
 
 
 class TinkerScorer:
@@ -805,6 +1012,7 @@ class TinkerScorer:
     def start(self, item: dict, r: Rendered):
         import tinker
         import torch
+        validate_rendered(r)
         ids = torch.full((len(r.tokens) - 1, len(r.labels)), -1, dtype=torch.int64)
         ids[r.choice_pos - 1] = torch.tensor([r.label_tokens[l] for l in r.labels], dtype=torch.int64)
         fut = self.client.sample(prompt=tinker.ModelInput.from_ints(r.tokens), num_samples=1,
@@ -828,17 +1036,27 @@ class TinkerTrainer:
     def save_state(self, name: str) -> str:
         return self.tc.save_state(name, ttl_seconds=STATE_TTL_S).result(timeout=RESULT_TIMEOUT_S).path
 
-    def scorer(self) -> TinkerScorer:
-        return TinkerScorer(self.tc.save_weights_and_get_sampling_client().result(timeout=RESULT_TIMEOUT_S))
+    def save_sampler(self, name: str) -> str:
+        """The current weights as a saved sampler checkpoint (its path can be sampled from again later)."""
+        return self.tc.save_weights_for_sampler(name, ttl_seconds=STATE_TTL_S).result(timeout=RESULT_TIMEOUT_S).path
+
+    def scorer_from(self, sampler_path: str) -> TinkerScorer:
+        return TinkerScorer(self.service.create_sampling_client(model_path=sampler_path).result(timeout=RESULT_TIMEOUT_S))
 
     def export_urls(self, state_path: str, live: bool):
         """(urls, cleanup) for the weights of `state_path`. The live client's weights are the LAST step's; any other
-        checkpoint is loaded into a second training client first."""
+        checkpoint is loaded into a second training client first, whose reference is dropped after the export (the
+        SDK has no per-client close; the session close at the end of the run releases it)."""
+        import gc
+
         import tinker
         tc = self.tc if live else self.service.create_training_client_from_state(state_path).result(
             timeout=RESULT_TIMEOUT_S)
         export_path = tc.save_weights_external(f"{self.run_id}-export", ttl_seconds=EXPORT_TTL_S).result(
             timeout=RESULT_TIMEOUT_S).path
+        if not live:
+            tc = None
+            gc.collect()
         rest = tinker.RestClient()
         urls = rest.get_external_weights_urls(export_path).result(timeout=RESULT_TIMEOUT_S).urls
 
@@ -914,22 +1132,27 @@ def dry_report(args, data: dict, slices: dict, codec) -> dict:
     train_tokens = sum(count(i) for i in train_items)
     eval_items = {i["id"]: i for s in slices.values() for i in s}
     eval_tokens = sum(count(i) for i in eval_items.values())
+    a_items = {i["id"]: i for i in slices[SLICE_A]}
+    a_tokens = sum(count(i) for i in a_items.values())
     rep = {"tokens": "EXACT (bundled tokenizer)" if exact else
            f"ESTIMATE (characters / {CHARS_PER_TOKEN_ESTIMATE}, no tokenizer available offline)",
            "train_datums": len(train_items),
            "train_datums_by_family": {f: len(data[f]["train"]["call1"]) + len(data[f]["train"]["call2"]) for f in data},
            "train_tokens_per_epoch": train_tokens, "eval_items_per_pass": len(eval_items),
-           "eval_tokens_per_pass": eval_tokens, "tokenize_seconds": round(time.time() - t0, 1),
+           "eval_tokens_per_pass": eval_tokens, "slice_a_items_per_point": len(a_items),
+           "slice_a_tokens_per_point": a_tokens, "tokenize_seconds": round(time.time() - t0, 1),
            "batch_size": args.batch_size, "steps_per_epoch": math.ceil(len(train_items) / args.batch_size),
            "models": {}}
     for model, price in PRICES.items():
         m = CostMeter(price, HARD_CAP_USD)
         per_epoch = m.project(train=train_tokens)
         per_eval = m.project(prefill=eval_tokens, sample=len(eval_items))
+        per_a = m.project(prefill=a_tokens, sample=len(a_items))
         rep["models"][model] = {"train_usd_per_epoch": per_epoch, "eval_usd_per_pass": per_eval,
-                                "step0_bench_usd": per_eval,
-                                "one_epoch_plus_6_evals_usd": per_epoch + 7 * per_eval,
-                                "two_epochs_plus_12_evals_usd": 2 * per_epoch + 13 * per_eval}
+                                "eval_usd_slice_a_only": per_a, "step0_bench_usd": per_eval,
+                                # step 0 and the selected checkpoint get the full eval; each eval point is slice a only
+                                "one_epoch_plus_6_evals_usd": per_epoch + 2 * per_eval + 6 * per_a,
+                                "two_epochs_plus_12_evals_usd": 2 * per_epoch + 2 * per_eval + 12 * per_a}
     return rep
 
 
@@ -955,8 +1178,9 @@ def run_dry(args, backend, data: dict, slices: dict) -> int:
     print(f"default learning rate (cookbook get_lr): {lr if lr is not None else 'unavailable offline'}")
     for model, row in rep["models"].items():
         print(f"{model}: train ${row['train_usd_per_epoch']:.4f}/epoch, eval ${row['eval_usd_per_pass']:.4f}/pass, "
-              f"1 epoch + step-0 + 6 evals ${row['one_epoch_plus_6_evals_usd']:.4f}, "
-              f"2 epochs + 12 evals ${row['two_epochs_plus_12_evals_usd']:.4f}")
+              f"slice-a-only ${row['eval_usd_slice_a_only']:.4f}/point, "
+              f"1 epoch + full eval x2 + 6 a-evals ${row['one_epoch_plus_6_evals_usd']:.4f}, "
+              f"2 epochs + 12 a-evals ${row['two_epochs_plus_12_evals_usd']:.4f}")
     print("DRYJSON " + json.dumps(rep, sort_keys=True))
     return EXIT_OK
 
@@ -965,7 +1189,8 @@ def run_dry(args, backend, data: dict, slices: dict) -> int:
 
 def _download_selected(trainer, selected: dict, last_step: int, dest: Path, max_bytes: int) -> dict:
     """Fetch the selected checkpoint's weights into `dest`, throttled to 3 MB/s, and write dest/manifest.json (sha256
-    of every file). A failure is recorded, not raised: the saved state stays on the server."""
+    of every file). A failure is recorded, not raised: the saved state stays on the server. Every error text is
+    scrubbed of URLs and query strings (a signed URL is a credential) before it is kept."""
     t = c0()
     cleanup = None
     try:
@@ -977,39 +1202,48 @@ def _download_selected(trainer, selected: dict, last_step: int, dest: Path, max_
         write_json(dest / "manifest.json", manifest)
         return {"status": "ok", "files": rec["files"], "bytes": rec["bytes"], "dir": str(dest)}
     except Exception as exc:
-        return {"status": "failed", "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+        return {"status": "failed", "error": scrub(f"{type(exc).__name__}: {str(exc)[:200]}")}
     finally:
         if cleanup:
             cleanup()
 
 
+def _unique_items(slices: dict) -> list[dict]:
+    return list({i["id"]: i for s in slices.values() for i in s}.values())
+
+
 def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, download_dir: Path | None = None) -> int:
-    """bench or train. The order of events: prereg.json, the anti-gaming precheck, the step-0 eval on the base model,
-    (train) the training client, the loop with an eval point every `--eval-every` steps and at the end, selection by
-    slice-a NLL, the report."""
+    """bench or train. Order of events: prereg.json, the anti-gaming precheck and the datum assert (local), the step-0
+    eval of ALL slices on the base model, (train) the training client, the loop with an eval point of slice a only
+    every `--eval-every` steps and at the end, selection by slice-a NLL, then ONE full eval of the selected
+    checkpoint (slices b, c, d and the false-flag rates), then the report."""
     handlers = setup_logging(run_dir)
     metrics = MetricsWriter(run_dir / "metrics.jsonl")
     state: dict[str, Any] = {"run_id": run_dir.name, "mode": args.mode, "model": args.base_model,
                              "status": "started", "stop_reason": None, "steps": 0, "train_tokens": 0}
     points: list[dict] = []
     trainer = None
-    status = "errored"
-    code = EXIT_ERROR
-    price = price_for(args.base_model)
-    meter = CostMeter(price, args.cost_cap_usd, sink=metrics.write)
+    selected = None
+    code, interrupted = EXIT_ERROR, False
+    budget = args.cost_cap_usd - args.unmetered_reserve_usd
+    meter = CostMeter(price_for(args.base_model), budget, sink=metrics.write)
     try:
-        log.info("run %s mode=%s model=%s cap=$%.2f", run_dir.name, args.mode, args.base_model, args.cost_cap_usd)
+        log.info("run %s mode=%s model=%s cap=$%.2f (metered budget $%.2f, unmetered reserve $%.2f)", run_dir.name,
+                 args.mode, args.base_model, args.cost_cap_usd, budget, args.unmetered_reserve_usd)
+        adapter = checked_adapter(args.base_model)
         codec = backend.codec(args.base_model)
         renders = RenderCache(codec)
-        adapter = dec().lora_kwargs(args.base_model)
         lr = args.lr if args.lr is not None else (backend.default_lr(args.base_model) if args.mode == "train" else None)
+        if lr is not None and not (math.isfinite(lr) and lr > 0):
+            raise ValueError(f"learning rate {lr} is not finite and above 0")
         counts = {f: {s: {"call1": len(data[f][s]["call1"]), "call2": len(data[f][s]["call2"])}
                       for s in ("train", "eval")} for f in sorted(data)}
         counts["eval_slice_sizes"] = {k: len(v) for k, v in slices.items()}
-        prereg_path, prereg_sha = write_prereg(run_dir, args, adapter, lr, git, counts)   # BEFORE step 0
+        render_info = {"effort": getattr(codec, "effort", None), "renderer": getattr(codec, "renderer_name", None)}
+        prereg_path, prereg_sha = write_prereg(run_dir, args, adapter, lr, git, counts, render_info)   # BEFORE step 0
         log.info("prereg.json written, sha256 %s", prereg_sha)
         metrics.write({"kind": "prereg", "sha256": prereg_sha, "learning_rate": lr, "adapter": {
-            k: v for k, v in adapter.items() if k != "base_model"}})
+            k: v for k, v in adapter.items() if k != "base_model"}, "rendering": render_info})
         state["prereg_sha256"] = prereg_sha
 
         anti = anti_gaming_report(slices, renders)               # free and local; same scoring path as the model
@@ -1018,38 +1252,49 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
         if not anti["pass"]:
             log.error("anti-gaming precheck failed: %s", anti["failures"][:5])
             state["status"] = "refused: anti-gaming precheck failed"
-            status, code = "refused", EXIT_REFUSED
+            code = EXIT_REFUSED
             return code
+        train_items = train_items_of(data)
+        if args.mode == "train":
+            codec.verify_datum(train_items[0])                    # weight 1.0 solely on the answer token
 
-        eval_reserve = meter.project(prefill=sum(len(renders.get(i).tokens) for i in
-                                                 {i["id"]: i for s in slices.values() for i in s}.values()),
-                                     sample=len({i["id"] for s in slices.values() for i in s}))
+        def eval_cost(sl: dict) -> float:
+            items = _unique_items(sl)
+            return meter.project(prefill=sum(len(renders.get(i).tokens) for i in items), sample=len(items))
+        a_only = {SLICE_A: slices[SLICE_A]}
+        final_reserve = (eval_cost(slices) + EVAL_CUSHION_USD) if args.mode == "train" else 0.0   # the selected full eval
+        train_reserve = final_reserve + eval_cost(a_only)                                        # ... and the last a-eval
 
-        def eval_point(step: int, scorer, state_path: str | None) -> dict:
-            res = evaluate_slices(slices, scorer, renders, meter)
-            pt = {"step": step, "state_path": state_path, **res, "spent_usd": meter.spent,
-                  "train_tokens": state["train_tokens"]}
-            points.append(pt)
-            metrics.write({"kind": "eval", **pt})
-            a, b = res["slices"][SLICE_A], res["slices"][SLICE_B]
-            log.info("eval step %d: a BA %.3f NLL %.3f | b BA %.3f | false-flag %s | spent $%.4f", step,
-                     a["balanced_accuracy"], a["nll"], b["balanced_accuracy"], res["false_flag"]["all"]["rate"],
+        def eval_point(step: int, scorer, state_path, sampler_path, sl: dict, reserve: float, kind: str) -> dict:
+            res = evaluate_slices(sl, scorer, renders, meter, reserve_usd=reserve)
+            pt = {"step": step, "state_path": state_path, "sampler_path": sampler_path, **res,
+                  "spent_usd": meter.spent, "train_tokens": state["train_tokens"]}
+            metrics.write({"kind": kind, **pt})
+            a = res["slices"][SLICE_A]
+            log.info("%s step %d: a BA %.3f NLL %.3f | %s | spent $%.4f", kind, step, a["balanced_accuracy"], a["nll"],
+                     f"b BA {res['slices'][SLICE_B]['balanced_accuracy']:.3f}" if SLICE_B in res["slices"] else "a only",
                      meter.spent)
             return pt
 
         backend.open()
-        base_scorer = backend.base_scorer(args.base_model)
-        step0 = eval_point(0, base_scorer, None)                  # before any optimiser step
+        step0 = eval_point(0, backend.base_scorer(args.base_model), None, None, slices, final_reserve, "eval")
+        points.append(step0)
         write_json(run_dir / "bench_step0.json", {"run_id": run_dir.name, "model": args.base_model,
                                                   "prereg_sha256": prereg_sha, **step0})
         if args.mode == "bench":
             state["status"], state["stop_reason"] = "bench done", "bench"
-            status, code = "success", EXIT_OK
+            code = EXIT_OK
             return code
 
         trainer = backend.new_trainer(adapter, run_dir.name, args.seed)
-        train_items = train_items_of(data)
-        step, train_tokens, last_eval_step, stop, capped = 0, 0, 0, None, False
+        step, train_tokens, last_eval_step, stop, capped, eval_capped = 0, 0, 0, None, False, False
+
+        def a_point(at_step: int) -> None:
+            name = f"{run_dir.name}-step{at_step:05d}"
+            sp = trainer.save_state(name)
+            sampler = trainer.save_sampler(name + "-sampler")
+            points.append(eval_point(at_step, trainer.scorer_from(sampler), sp, sampler, a_only, final_reserve, "eval"))
+
         for epoch in range(args.epochs):
             order = dec().epoch_order(train_items, args.seed, epoch)
             for i in range(0, len(order), args.batch_size):
@@ -1057,64 +1302,86 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                     stop = "max_steps"
                     break
                 batch = order[i:i + args.batch_size]
-                toks = sum(len(codec.render(it).tokens) for it in batch)
+                examples = [codec.train_example(it) for it in batch]       # the real datums, rendered once each
+                toks = sum(n for _, n in examples)
                 if train_tokens + toks > args.max_train_tokens:
                     stop = "max_train_tokens"
                     break
                 try:
-                    meter.charge("train_step", train=toks, reserve_usd=eval_reserve)   # keeps the money for the last eval
+                    meter.charge("train_step", train=toks, reserve_usd=train_reserve)   # keeps the money for the evals
                 except CostCapReached as exc:
                     print("cost cap reached")
                     log.warning("cost cap reached: %s", exc)
                     stop, capped = "cost_cap_reached", True
                     break
-                out = trainer.train_step([codec.train_datum(it) for it in batch], lr)
+                out = trainer.train_step([d for d, _ in examples], lr)
+                check_step_metrics(out)                                    # NaN/inf loss aborts the run
                 step += 1
                 train_tokens += toks
                 state["steps"], state["train_tokens"] = step, train_tokens
                 metrics.write({"kind": "train_step", "step": step, "epoch": epoch, "n": len(batch), "tokens": toks,
                                "metrics": out})
                 if step % args.eval_every == 0:
-                    sp = trainer.save_state(f"{run_dir.name}-step{step:05d}")
-                    eval_point(step, trainer.scorer(), sp)
-                    last_eval_step = step
+                    try:
+                        a_point(step)
+                        last_eval_step = step
+                    except CostCapReached as exc:
+                        print("cost cap reached")
+                        log.warning("cost cap reached during an eval point: %s", exc)
+                        stop, capped, eval_capped = "cost_cap_reached", True, True
+                        break
             if stop:
                 break
         state["stop_reason"] = stop or "epochs_done"
-        if step > last_eval_step:
-            sp = trainer.save_state(f"{run_dir.name}-step{step:05d}")
-            eval_point(step, trainer.scorer(), sp)
-            last_eval_step = step
-        status, code = ("cost_cap", EXIT_COST_CAP) if capped else ("success", EXIT_OK)
+        if step > last_eval_step and not eval_capped:
+            try:
+                a_point(step)
+                last_eval_step = step
+            except CostCapReached as exc:
+                print("cost cap reached")
+                log.warning("cost cap reached at the last eval point: %s", exc)
+                capped = True
+        selected = select_checkpoint(points)
+        if selected is not None:                                   # ONE full eval of the selected checkpoint
+            full = eval_point(selected["step"], trainer.scorer_from(selected["sampler_path"]), selected["state_path"],
+                              selected["sampler_path"], slices, 0.0, "eval_selected")
+            selected = {**selected, **{k: full[k] for k in ("slices", "false_flag")}}
+        code = EXIT_COST_CAP if capped else EXIT_OK
         state["status"] = "cost cap reached" if capped else "done"
     except CostCapReached as exc:
         print("cost cap reached")
         log.warning("cost cap reached: %s", exc)
         state["stop_reason"] = "cost_cap_reached"
         state["status"] = "cost cap reached"
-        status, code = "cost_cap", EXIT_COST_CAP
+        code = EXIT_COST_CAP
     except BaseException as exc:
-        state["status"] = f"error: {type(exc).__name__}: {str(exc)[:200]}"
-        log.exception("run failed")
+        last = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
+        state["status"] = scrub(f"error: {type(exc).__name__}: {str(exc)[:200]}")
+        log.error("run failed: %s at %s", scrub(f"{type(exc).__name__}: {str(exc)[:300]}"),
+                  f"{Path(last.filename).name}:{last.lineno}" if last else "?")
+        if isinstance(exc, KeyboardInterrupt):
+            interrupted = True
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
         code = EXIT_ERROR
     finally:
         try:
-            if args.mode == "bench" or code == EXIT_REFUSED:
-                selected = None
-            else:
-                selected = select_checkpoint(points)
+            if args.mode != "bench" and code in (EXIT_OK, EXIT_COST_CAP, EXIT_ERROR):
+                if selected is None:
+                    selected = select_checkpoint(points)
             if selected is not None and trainer is not None and args.download and code in (EXIT_OK, EXIT_COST_CAP):
+                if code == EXIT_COST_CAP:
+                    log.warning("--download after a cost-cap stop: fetching the selected checkpoint (the export and the "
+                                "download are not metered)")
                 dest = download_dir or c0().checked_subdir(DOWNLOAD_ROOT, run_dir.name)
                 state["download"] = _download_selected(trainer, selected, state["steps"], dest,
                                                        args.max_download_mb * 1_000_000)
-            if selected is not None:
+            if selected is not None and selected.get("state_path"):
                 (run_dir / "checkpoint_path.txt").write_text(selected["state_path"] + "\n", encoding="utf-8")
             _finish(run_dir, args, state, points, meter, selected, code)
-        except Exception:
-            log.exception("writing the final report failed")
-        backend.close(status)
+        except Exception as exc:
+            log.error("writing the final report failed: %s", scrub(f"{type(exc).__name__}: {str(exc)[:200]}"))
+        backend.close(session_status(code, interrupted))
         metrics.close()
         for h in handlers:
             log.removeHandler(h)
@@ -1125,11 +1392,16 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
 def _finish(run_dir: Path, args, state: dict, points: list[dict], meter: CostMeter, selected: dict | None,
             code: int) -> None:
     """final.json: the state, the selected checkpoint, and PASS/FAIL against the prereg.json ON DISK (re-read and
-    re-hashed, so a changed prereg is an INVALID run, not a pass)."""
-    final = {**state, "exit_code": code, "spent_usd": meter.spent, "cost_cap_usd": meter.cap, "eval_points": len(points),
-             "steps": state.get("steps", 0)}
+    re-hashed, so a changed prereg is an INVALID run, not a pass). An error exit is INVALID and never a PASS; a
+    cost-cap stop gets its gates computed and labelled."""
+    final = {**state, "exit_code": code, "spent_usd": meter.spent, "cost_cap_usd": args.cost_cap_usd,
+             "metered_budget_usd": meter.cap, "unmetered_reserve_usd": args.unmetered_reserve_usd,
+             "eval_points": len(points), "steps": state.get("steps", 0)}
     prereg_path = run_dir / "prereg.json"
-    if args.mode == "train" and prereg_path.exists() and points:
+    if code not in (EXIT_OK, EXIT_COST_CAP):
+        final["verdict"] = "INVALID: run errored"
+        final["parity"] = PARITY_LINE
+    elif args.mode == "train" and prereg_path.exists() and points:
         prereg = json.loads(prereg_path.read_text(encoding="utf-8"))
         step0 = next((p for p in points if p["step"] == 0), None)
         if sha256_file(prereg_path) != state.get("prereg_sha256"):
@@ -1139,6 +1411,9 @@ def _finish(run_dir: Path, args, state: dict, points: list[dict], meter: CostMet
             final["selection_rule"] = "lowest slice-a (in-distribution Call 1) eval NLL; slice b is reported, never used"
             final.update(compute_gates(prereg, step0, selected, state["anti_gaming"]))
             final["heldout_slice_reported_once"] = (selected or {}).get("slices", {}).get(SLICE_B)
+            if code == EXIT_COST_CAP:
+                final["gates_label"] = "stopped at cost cap"
+                final["verdict"] = f"{final['verdict']} [stopped at cost cap]"
     elif args.mode == "bench":
         final["verdict"] = "BENCH ONLY: no gates"
         final["parity"] = PARITY_LINE
@@ -1159,6 +1434,13 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     args = parse_args(argv)
     environ = os.environ if environ is None else environ
     problems = c0().preflight(environ, Path.cwd() if cwd is None else cwd)
+    if args.unmetered_reserve_usd >= args.cost_cap_usd:
+        problems.append(f"--unmetered-reserve-usd {args.unmetered_reserve_usd} leaves no metered budget under the cap "
+                        f"{args.cost_cap_usd}")
+    try:
+        checked_adapter(args.base_model)                 # before any client, any run folder
+    except ValueError as exc:
+        problems.append(str(exc))
     if problems:
         for p in problems:
             print(f"refused: {p}", file=sys.stderr)

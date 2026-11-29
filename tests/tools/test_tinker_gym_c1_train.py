@@ -32,26 +32,38 @@ PAID = c1.PAID_MODEL
 FREE = c1.FREE_MODEL
 GIT = {"head": "0123456789abcdef0123456789abcdef01234567", "gym_dir_dirty": False}
 SMALL = ["--train-count", "100", "--eval-count", "100", "--eval-n", "20", "--batch-size", "8", "--eval-every", "1000"]
+RES0 = ["--unmetered-reserve-usd", "0"]               # the cap tests use cents: no half-dollar reserve there
 
 
 # ------------------------------------------------------------------------------------------------ fakes
 
 class FakeCodec:
     """Tokens are a made-up function of the text; no tokenizer."""
+    effort = 0.0
+    renderer_name = "fake"
+
+    def __init__(self):
+        self.render_calls, self.example_calls = [], []
 
     def render(self, item):
+        self.render_calls.append(item["id"])
         n = 40 + len(item["question"]) // 8
         labels = [c[0] for c in item["choices"]]
         return c1.Rendered(tokens=list(range(n)), choice_pos=n - 1,
                            label_tokens={l: 1000 + i for i, l in enumerate(labels)}, labels=labels)
 
-    def train_datum(self, item):
-        return ("datum", item["id"])
+    def train_example(self, item):
+        self.example_calls.append(item["id"])
+        n = 40 + len(item["question"]) // 8
+        return ("datum", item["id"]), n
+
+    def verify_datum(self, item):
+        self.verified = item["id"]
 
 
 def slice_key(item):
     if item["call"] == 1:
-        return "b" if item["holdout"] else "a"
+        return "b" if item["slice"] == c1.SLICE_B else "a"
     return "d" if item["id"].endswith("/mix") else "c"
 
 
@@ -68,6 +80,7 @@ class FakeScorer:
     def start(self, item, rendered):
         b = self.backend
         b.events.append(("score", self.step))
+        b.scored[slice_key(item)] = b.scored.get(slice_key(item), 0) + 1
         if not b.prereg_seen:
             b.prereg_seen.append((b.run_dir / "prereg.json").exists())
         return c1._Done(logprobs_for(item, b.quality(self.step, slice_key(item))))
@@ -80,14 +93,21 @@ class FakeTrainer:
     def train_step(self, datums, lr):
         self.b.events.append(("train_step", len(datums)))
         self.steps += 1
-        return {"loss:sum": 1.0}
+        return self.b.step_metrics(self.steps)
 
     def save_state(self, name):
         self.b.events.append(("save_state", name))
         return f"tinker://fake-run/weights/{name}"
 
-    def scorer(self):
-        return FakeScorer(self.b, self.steps)
+    def save_sampler(self, name):
+        self.b.events.append(("save_sampler", name))
+        path = f"tinker://fake-run/sampler_weights/{name}"
+        self.b.sampler_steps[path] = self.steps
+        return path
+
+    def scorer_from(self, path):
+        self.b.events.append(("scorer_from", path))
+        return FakeScorer(self.b, self.b.sampler_steps[path])
 
     def export_urls(self, state_path, live):
         self.b.events.append(("export", state_path, live))
@@ -99,11 +119,13 @@ class FakeBackend:
         self.events, self.prereg_seen, self.run_dir = [], [], run_dir
         self.quality = quality or (lambda step, key: 0.5 if step == 0 else 0.9)
         self.codec_error, self.closed, self.opened, self.trainers = codec_error, [], 0, []
+        self.scored, self.sampler_steps, self._codec = {}, {}, FakeCodec()
+        self.step_metrics = lambda step: {"loss:sum": 1.0}
 
     def codec(self, model):
         if self.codec_error:
             raise self.codec_error
-        return FakeCodec()
+        return self._codec
 
     def default_lr(self, model):
         return 1e-4
@@ -328,7 +350,8 @@ def test_the_four_slices_and_the_mixed_balanced_construction(data):
     slices = c1.build_eval_slices(data, 20, 0)
     assert set(slices) == set(c1.SLICES)
     assert all(not i["holdout"] and i["call"] == 1 for i in slices[c1.SLICE_A])
-    assert all(i["holdout"] and i["call"] == 1 for i in slices[c1.SLICE_B])
+    tasks = {t["id"]: t for n in c1.FAMILIES for t in data[n]["eval"]["tasks"]}
+    assert all(c1.is_heldout_task(tasks[i["parent"]]) and i["call"] == 1 for i in slices[c1.SLICE_B])
     assert all(i["call"] == 2 for i in slices[c1.SLICE_C] + slices[c1.SLICE_D])
     for name in c1.FAMILIES:                                      # twins stay whole in the call-1 slices
         sub = [i for i in slices[c1.SLICE_A] if i["family"] == name]
@@ -417,6 +440,8 @@ def test_prereg_is_written_before_step_0_with_margins_caps_seed_model_and_head(t
     assert prereg["pass_margins"]["clean_twin_false_flag_max_increase"] == 0.02
     assert prereg["seed"] == 3 and prereg["base_model"] == FREE and prereg["git"]["head"] == GIT["head"]
     assert prereg["caps"]["cost_cap_usd"] == 10.0 and prereg["caps"]["max_steps"] == 2 and prereg["caps"]["epochs"] == 1
+    assert prereg["caps"]["unmetered_reserve_usd"] == 0.5 and prereg["caps"]["metered_budget_usd"] == 9.5
+    assert prereg["rendering"]["effort"] == 0.0
     assert prereg["adapter"] == {"rank": 16, "train_mlp": False, "train_attn": True, "train_unembed": False}
     first = lines(run_dir / "metrics.jsonl")[0]
     assert first["kind"] == "prereg" and first["sha256"] == c1.sha256_file(run_dir / "prereg.json")
@@ -474,21 +499,25 @@ def test_max_train_tokens_is_honoured(tmp_path):
     assert backend.trainers[0].steps == final["steps"]
 
 
-def _costs(data, tc_args):
+def _costs(data):
+    """(cost of a full eval pass, cost of a slice-a pass, cost of each train step of batch 8 in epoch 0, items)."""
     codec, slices = FakeCodec(), c1.build_eval_slices(data, 20, 0)
-    uniq = {i["id"]: i for s in slices.values() for i in s}.values()
     meter = c1.CostMeter(c1.price_for(PAID), 1e9)
-    eval_pass = meter.project(prefill=sum(len(codec.render(i).tokens) for i in uniq), sample=len(uniq))
+
+    def cost(sl):
+        uniq = c1._unique_items(sl)
+        return meter.project(prefill=sum(len(codec.render(i).tokens) for i in uniq), sample=len(uniq))
     order = dec.epoch_order(c1.train_items_of(data), 0, 0)
     steps = [meter.project(train=sum(len(codec.render(i).tokens) for i in order[k:k + 8])) for k in range(0, len(order), 8)]
-    return eval_pass, steps, len(uniq)
+    return cost(slices), cost({c1.SLICE_A: slices[c1.SLICE_A]}), steps, len(c1._unique_items(slices))
 
 
 def test_the_cost_cap_stops_before_the_over_cap_call(tmp_path, capsys, data):
-    eval_pass, steps, _ = _costs(data, None)
-    # room for the step-0 eval, two train steps, and the reserve for the last eval - but not a third step
-    cap = eval_pass + steps[0] + steps[1] + eval_pass + 0.5 * steps[2]
-    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *SMALL])
+    E, Ea, steps, _ = _costs(data)
+    R = E + c1.EVAL_CUSHION_USD                                    # kept back for the full eval of the selected checkpoint
+    # room for the step-0 eval, two train steps, the last slice-a eval and the selected full eval - but not a third step
+    cap = E + steps[0] + steps[1] + R + Ea + 0.5 * steps[2]
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0, *SMALL])
     assert code == c1.EXIT_COST_CAP
     assert "cost cap reached" in capsys.readouterr().out
     assert backend.trainers[0].steps == 2                          # the third step was refused BEFORE it was made
@@ -497,25 +526,28 @@ def test_the_cost_cap_stops_before_the_over_cap_call(tmp_path, capsys, data):
     cost_lines = [l for l in lines(run_dir / "metrics.jsonl") if l["kind"] == "cost"]
     assert cost_lines[-1]["spent_usd"] == final["spent_usd"] <= cap
     assert final["spent_usd"] + steps[2] > cap                     # the refused call really would have gone over
-    # the reserve paid for one last eval of the 2 trained steps, so the run still reports on what it trained
-    assert final["spent_usd"] == pytest.approx(2 * eval_pass + steps[0] + steps[1])
+    # what was kept back paid for one slice-a eval of the 2 trained steps and the full eval of the selected checkpoint
+    assert final["spent_usd"] == pytest.approx(E + steps[0] + steps[1] + Ea + E)
     assert [p["step"] for p in lines(run_dir / "metrics.jsonl") if p["kind"] == "eval"] == [0, 2]
-    assert final["selected"]["step"] == 2 and backend.closed == ["cost_cap"]
+    assert [p["step"] for p in lines(run_dir / "metrics.jsonl") if p["kind"] == "eval_selected"] == [2]
+    assert final["selected"]["step"] == 2 and backend.closed == ["interrupted"]
+    assert final["verdict"].endswith("[stopped at cost cap]") and final["gates_label"] == "stopped at cost cap"
+    assert "gates" in final                                        # computed, but labelled
     # two-way: with room for a third step the run goes on
-    cap2 = eval_pass + sum(steps[:3]) + eval_pass + 0.5 * steps[3]
-    _, b2, _ = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap2), *SMALL], run_id="c1-t2")
+    cap2 = E + sum(steps[:3]) + R + Ea + 0.5 * steps[3]
+    _, b2, _ = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap2), *RES0, *SMALL], run_id="c1-t2")
     assert b2.trainers[0].steps == 3
 
 
 def test_a_cap_too_small_for_the_step_0_eval_stops_during_it(tmp_path, capsys, data):
-    eval_pass, _, n_items = _costs(data, None)
-    cap = 0.5 * eval_pass
-    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *SMALL])
+    E, _, _, n_items = _costs(data)
+    cap = 1.5 * E                         # step 0 needs E and keeps E more back for the final eval: it runs out half way
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0, *SMALL])
     assert code == c1.EXIT_COST_CAP and "cost cap reached" in capsys.readouterr().out
     final = json.loads((run_dir / "final.json").read_text())
     assert 0 < final["spent_usd"] <= cap and backend.trainers == []
     assert 0 < sum(e[0] == "score" for e in backend.events) < n_items
-    assert final["verdict"].startswith("NO RESULT")
+    assert final["verdict"].startswith("NO RESULT") and backend.closed == ["interrupted"]
 
 
 def test_the_free_model_run_spends_nothing_and_the_paid_one_does(tmp_path):
@@ -526,14 +558,23 @@ def test_the_free_model_run_spends_nothing_and_the_paid_one_does(tmp_path):
 
 
 def test_every_call_has_a_cost_line_with_its_real_token_count(tmp_path):
-    _, _, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "1", "--batch-size", "4", *SMALL[:4], "--eval-n", "20"])
+    _, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "1", "--batch-size", "4",
+                                        *SMALL[:4], "--eval-n", "20"])
     cost = [l for l in lines(run_dir / "metrics.jsonl") if l["kind"] == "cost"]
     evals = [l for l in cost if l["call"] == "eval_sample"]
-    assert len(evals) == 2 * len({i["id"] for s in c1.build_eval_slices(c1.build_data(0, 100, 100), 20, 0).values() for i in s})
+    sl = c1.build_eval_slices(c1.build_data(0, 100, 100), 20, 0)
+    n_all, n_a = len(c1._unique_items(sl)), len(sl[c1.SLICE_A])
+    assert len(evals) == n_all + n_a + n_all                       # step 0 (all) + the one eval point (a) + selected (all)
     assert all(l["sample_tokens"] == 1 and l["prefill_tokens"] > 0 for l in evals)
     assert evals[0]["usd"] == pytest.approx((evals[0]["prefill_tokens"] * 0.15 + 0.5) / 1e6)
     trains = [l for l in cost if l["call"] == "train_step"]
-    assert len(trains) == 1 and trains[0]["usd"] == pytest.approx(trains[0]["train_tokens"] * 0.75 / 1e6)
+    batch = dec.epoch_order(c1.train_items_of(c1.build_data(0, 100, 100)), 0, 0)[:4]
+    assert len(trains) == 1 and trains[0]["train_tokens"] == sum(len(FakeCodec().render(i).tokens) for i in batch)
+    assert trains[0]["usd"] == pytest.approx(trains[0]["train_tokens"] * 0.75 / 1e6)
+    # the datums are rendered once each, by train_example; the training items are never rendered a second time
+    assert sorted(backend._codec.example_calls) == sorted(i["id"] for i in batch)
+    assert not set(backend._codec.render_calls) & {i["id"] for i in batch}
+    assert backend._codec.verified == c1.train_items_of(c1.build_data(0, 100, 100))[0]["id"]
 
 
 # ------------------------------------------------------------------------------- selection, gates, report
@@ -688,10 +729,12 @@ def test_run_id_is_c1_date_letter(tmp_path):
 def test_the_driver_never_names_the_credential_file_or_opens_the_sdk_home():
     path = GYM / "c1_train.py"
     text = path.read_text()
-    assert "credentials.json" not in text
+    needle = "credentials" + ".json"                        # built at run time: this file never spells it out
+    assert needle not in text
     tree = ast.parse(text)
     strings = [n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
     assert not any("credentials" in s and ".json" in s for s in strings)
+    assert needle not in Path(__file__).read_text()          # nor does this test file
     assert not any(".tinker" in s for s in strings if "tinker.noindex" not in s)
     for node in ast.walk(tree):                                  # no open()/Path() call whose arguments mention the SDK home
         if isinstance(node, ast.Call):
@@ -710,56 +753,336 @@ def test_tinker_is_imported_lazily_only_inside_functions():
             assert not any(n.split(".")[0] in ("tinker", "tinker_cookbook", "torch") for n in names), names
 
 
+# ------------------------------------------------------------------- repair round 1: slices, metrics, guards
+
+def test_slice_b_holds_every_held_out_class_and_eval_only_frame_item_and_slice_a_none():
+    d = c1.build_data(0, 400, 400)
+    sl = c1.build_eval_slices(d, None, 0)                       # no truncation: the whole call-1 eval set
+    for name in c1.FAMILIES:
+        tasks = {t["id"]: t for t in d[name]["eval"]["tasks"]}
+        a = [i for i in sl[c1.SLICE_A] if i["family"] == name]
+        b = [i for i in sl[c1.SLICE_B] if i["family"] == name]
+        everything = d[name]["eval"]["call1"]
+        flagged = [i for i in everything if tasks[i["parent"]].get("eval_only_frame") or tasks[i["parent"]]["holdout"]]
+        assert not {i["id"] for i in a} & {i["id"] for i in b}                       # disjoint
+        assert {i["id"] for i in a} | {i["id"] for i in b} == {i["id"] for i in everything}   # and they cover call 1
+        assert {i["id"] for i in b} == {i["id"] for i in flagged}
+        assert not any(tasks[i["parent"]].get("eval_only_frame") or tasks[i["parent"]]["holdout"] for i in a)
+    kal = {t["id"]: t for t in d["kalshi_traps"]["eval"]["tasks"]}
+    frame_only = [t for t in kal.values() if t["eval_only_frame"] and not t["holdout"]]
+    assert frame_only, "the composition check is vacuous unless a train-class eval-only-frame task exists"
+    b_ids = {i["parent"] for i in sl[c1.SLICE_B] if i["family"] == "kalshi_traps"}
+    assert all(t["id"] in b_ids for t in frame_only)
+    # the old rule (holdout flag only) would have put them in slice a: the check can fail
+    old_a = {i["parent"] for i in d["kalshi_traps"]["eval"]["call1"] if not i["holdout"]}
+    assert any(t["id"] in old_a for t in frame_only)
+
+
+def test_truncated_slices_keep_every_family_and_both_answer_groups(data):
+    sl = c1.build_eval_slices(data, 10, 0)
+    for name in c1.FAMILIES:
+        fam = dec.family(name)
+        held = set(fam.all_classes) - set(fam.train_classes)
+        for s in (c1.SLICE_C, c1.SLICE_D):
+            mine = [i for i in sl[s] if i["family"] == name]
+            assert any(i["answer"] in held for i in mine) and any(i["answer"] not in held for i in mine)
+        for s in c1.CALL1_SLICES:
+            assert {i["answer"] for i in sl[s] if i["family"] == name} == {fam.negative, fam.positive}
+    broken = copy.deepcopy(data)                                # a family with no held-out answers in call 2
+    fam = dec.family("pit_audit")
+    broken["pit_audit"]["eval"]["call2"] = [i for i in broken["pit_audit"]["eval"]["call2"]
+                                            if i["answer"] in fam.train_classes]
+    with pytest.raises(ValueError, match="lacks"):
+        c1.build_eval_slices(broken, 10, 0)
+
+
+def test_call2_slices_report_the_multiclass_brier():
+    items = [{"id": "x1", "family": "pit_audit", "answer": "a", "choices": [["a", ""], ["b", ""], ["c", ""], ["d", ""]]},
+             {"id": "x2", "family": "pit_audit", "answer": "b", "choices": [["a", ""], ["b", ""]]}]
+    probs = {"x1": {"a": 0.7, "b": 0.1, "c": 0.1, "d": 0.1}, "x2": {"a": 0.5, "b": 0.5}}
+    m = c1.metrics_call2(items, probs)
+    assert m["brier"] == pytest.approx(((0.3 ** 2 + 3 * 0.1 ** 2) + (0.5 ** 2 + 0.5 ** 2)) / 2)
+    assert m["chance_brier"] == pytest.approx(((1 - 1 / 4) + (1 - 1 / 2)) / 2)
+    oracle = {"x1": {"a": 1.0, "b": 0.0, "c": 0.0, "d": 0.0}, "x2": {"a": 0.0, "b": 1.0}}
+    assert c1.metrics_call2(items, oracle)["brier"] == 0.0
+    uniform = {"x1": {l: 0.25 for l in "abcd"}, "x2": {"a": 0.5, "b": 0.5}}
+    assert c1.metrics_call2(items, uniform)["brier"] == pytest.approx(m["chance_brier"])      # uniform = the chance Brier
+
+
+def test_a_full_run_reports_the_brier_on_slices_c_and_d(tmp_path):
+    _, _, run_dir = go(tmp_path, ["--mode", "bench", *SMALL])
+    step0 = json.loads((run_dir / "bench_step0.json").read_text())
+    for s in c1.CALL2_SLICES:
+        assert {"brier", "chance_brier", "accuracy", "balanced_accuracy", "nll"} <= set(step0["slices"][s])
+
+
+def test_intermediate_evals_are_slice_a_only_and_slice_b_is_scored_exactly_twice(tmp_path):
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "4", "--eval-every", "2", "--batch-size", "4",
+                                           "--train-count", "100", "--eval-count", "100", "--eval-n", "20"])
+    assert code == 0
+    sl = c1.build_eval_slices(c1.build_data(0, 100, 100), 20, 0)
+    n = {k: len(v) for k, v in sl.items()}
+    ev = lines(run_dir / "metrics.jsonl")
+    mid = [e for e in ev if e["kind"] == "eval" and e["step"] > 0]
+    assert [e["step"] for e in mid] == [2, 4] and all(set(e["slices"]) == {c1.SLICE_A} for e in mid)
+    full = [e for e in ev if e["kind"] in ("eval_selected",) or (e["kind"] == "eval" and e["step"] == 0)]
+    assert len(full) == 2 and all(set(e["slices"]) == set(c1.SLICES) for e in full)
+    assert backend.scored["b"] == 2 * n[c1.SLICE_B]                 # step 0 + the selected checkpoint, nothing between
+    assert backend.scored["a"] == (1 + 2 + 1) * n[c1.SLICE_A]       # step 0, two eval points, the selected checkpoint
+    assert backend.scored["c"] == 2 * n[c1.SLICE_C] and backend.scored["d"] == 2 * n[c1.SLICE_D]
+    # the selected checkpoint is scored from its saved sampler weights
+    assert ("scorer_from", "tinker://fake-run/sampler_weights/c1-test-step00004-sampler") in backend.events or \
+           ("scorer_from", "tinker://fake-run/sampler_weights/c1-test-step00002-sampler") in backend.events
+
+
+def test_the_adapter_is_asserted_before_any_client_exists(tmp_path, monkeypatch):
+    real = c1.dec().lora_kwargs
+    for bad in ({"rank": 32}, {"train_mlp": True}, {"train_unembed": True}, {"train_attn": False}, {"base_model": "x/y"}):
+        monkeypatch.setattr(c1.dec(), "lora_kwargs", lambda m, bad=bad: {**real(m), **bad})
+        code, backend, run_dir = go(tmp_path, ["--mode", "train", *SMALL], run_id="c1-bad")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and not run_dir.exists(), bad
+    monkeypatch.setattr(c1.dec(), "lora_kwargs", real)
+    assert c1.checked_adapter(FREE)["base_model"] == FREE
+
+
+def test_a_nan_or_infinite_training_loss_aborts_the_run_as_invalid(tmp_path):
+    for bad in (float("nan"), float("inf")):
+        backend = FakeBackend()
+        backend.step_metrics = lambda step, bad=bad: {"loss:sum": 1.0 if step == 1 else bad}
+        code, backend, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "5", "--batch-size", "4", "--train-count",
+                                               "100", "--eval-count", "100", "--eval-n", "20"], backend=backend,
+                                    run_id=f"c1-div{int(bad == bad)}")
+        final = json.loads((run_dir / "final.json").read_text())
+        assert code == c1.EXIT_ERROR and backend.trainers[0].steps == 2
+        assert final["verdict"] == "INVALID: run errored" and "gates" not in final
+        assert backend.closed == ["errored"]
+    c1.check_step_metrics({"loss:sum": 1.5, "note": "text"})                     # fine metrics pass
+    with pytest.raises(c1.TrainingDiverged):
+        c1.check_step_metrics({"loss:sum": float("-inf")})
+
+
+def test_the_learning_rate_must_be_finite_and_positive():
+    for bad in ("nan", "inf", "-1e-4", "0", "x"):
+        with pytest.raises(SystemExit):
+            c1.parse_args(["--mode", "train", "--lr", bad])
+    assert c1.parse_args(["--mode", "train", "--lr", "1e-4"]).lr == 1e-4
+
+
+def test_margins_may_only_be_made_stricter():
+    for argv in (["--margin-heldout-ba", "0.04"], ["--margin-heldout-ba", "0"], ["--margin-false-flag", "0.03"],
+                 ["--margin-false-flag", "0.5"], ["--margin-heldout-ba", "1.5"], ["--margin-false-flag", "-0.01"]):
+        with pytest.raises(SystemExit):
+            c1.parse_args(["--mode", "train", *argv])
+    a = c1.parse_args(["--mode", "train", "--margin-heldout-ba", "0.05", "--margin-false-flag", "0.02"])
+    assert (a.margin_heldout_ba, a.margin_false_flag) == (0.05, 0.02)
+    a = c1.parse_args(["--mode", "train", "--margin-heldout-ba", "0.2", "--margin-false-flag", "0"])
+    assert (a.margin_heldout_ba, a.margin_false_flag) == (0.2, 0.0)
+
+
+def test_session_status_is_one_of_the_three_the_sdk_accepts(tmp_path):
+    assert c1.session_status(c1.EXIT_OK) == "success"
+    assert c1.session_status(c1.EXIT_COST_CAP) == "interrupted" and c1.session_status(c1.EXIT_OK, True) == "interrupted"
+    assert c1.session_status(c1.EXIT_ERROR) == "errored" and c1.session_status(c1.EXIT_REFUSED) == "errored"
+    _, b, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-s1")
+    assert b.closed == ["success"]
+    _, b, _ = go(tmp_path, ["--mode", "train", "--max-steps", "1", *SMALL], run_id="c1-s2")
+    assert b.closed == ["success"]
+
+
+def test_an_exception_closes_the_session_as_errored_and_the_verdict_is_invalid(tmp_path):
+    class Boom(FakeBackend):
+        def new_trainer(self, *a, **k):
+            raise RuntimeError("boom https://signed.example/x?X-Amz-Signature=SECRET")
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "2", *SMALL], backend=Boom())
+    final = json.loads((run_dir / "final.json").read_text())
+    assert code == c1.EXIT_ERROR and backend.closed == ["errored"]
+    assert final["verdict"] == "INVALID: run errored" and "gates" not in final and "PASS" not in final["verdict"]
+    assert "SECRET" not in json.dumps(final) and "SECRET" not in (run_dir / "train.log").read_text()
+
+
+def test_a_refused_run_is_errored_and_invalid(tmp_path, monkeypatch):
+    real = c1.build_eval_slices
+
+    def skew(d, n, seed=0):
+        s = real(d, n, seed)
+        s[c1.SLICE_C] = [{**i, "choices": sorted(i["choices"], key=lambda c: c[0] != i["answer"])} for i in s[c1.SLICE_C]]
+        return s
+    monkeypatch.setattr(c1, "build_eval_slices", skew)
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", *SMALL])
+    assert code == c1.EXIT_REFUSED and backend.closed == ["errored"]
+    assert json.loads((run_dir / "final.json").read_text())["verdict"] == "INVALID: run errored"
+
+
+def test_the_unmetered_reserve_comes_off_the_budget(tmp_path, capsys):
+    a = c1.parse_args(["--mode", "train"])
+    assert a.unmetered_reserve_usd == 0.5
+    code, _, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "3", *SMALL])
+    final = json.loads((run_dir / "final.json").read_text())
+    assert code == 0 and final["metered_budget_usd"] == 2.5 and final["unmetered_reserve_usd"] == 0.5
+    assert {l["cap_usd"] for l in lines(run_dir / "metrics.jsonl") if l["kind"] == "cost"} == {2.5}
+    for argv in (["--cost-cap-usd", "0.5"], ["--cost-cap-usd", "1", "--unmetered-reserve-usd", "1"]):
+        code, backend, _ = go(tmp_path, ["--mode", "bench", *argv, *SMALL], run_id="c1-rr")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0
+    with pytest.raises(SystemExit):
+        c1.parse_args(["--mode", "bench", "--unmetered-reserve-usd", "-1"])
+
+
+def test_a_download_after_a_cost_cap_stop_is_allowed_and_logged(tmp_path, monkeypatch, data):
+    def fake_download(urls, dest, max_bytes, **kw):
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        (Path(dest) / "adapter.bin").write_bytes(b"w")
+        return {"status": "ok", "files": ["adapter.bin"], "bytes": 1}
+    monkeypatch.setattr(c1.c0(), "download_files", fake_download)
+    E, Ea, steps, _ = _costs(data)
+    cap = E + steps[0] + steps[1] + E + c1.EVAL_CUSHION_USD + Ea + 0.5 * steps[2]
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0,
+                                           "--download", *SMALL], download_dir=tmp_path / "dl")
+    assert code == c1.EXIT_COST_CAP and any(e[0] == "export" for e in backend.events)
+    assert json.loads((run_dir / "final.json").read_text())["download"]["status"] == "ok"
+    assert "after a cost-cap stop" in (run_dir / "train.log").read_text()
+
+
+def test_signed_urls_never_reach_the_report_or_the_log(tmp_path, monkeypatch):
+    t = c1.scrub("HTTP Error: https://store.example/a/b?X-Amz-Signature=abc123&X-Amz-Expires=3600 refused; also /x?k=v")
+    assert "abc123" not in t and "X-Amz" not in t and "k=v" not in t
+
+    def failing(urls, dest, max_bytes, **kw):
+        raise RuntimeError("could not fetch https://store.example/a?X-Amz-Signature=TOPSECRET")
+    monkeypatch.setattr(c1.c0(), "download_files", failing)
+    _, backend, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "2", "--download", *SMALL],
+                             download_dir=tmp_path / "dl")
+    final = json.loads((run_dir / "final.json").read_text())
+    assert final["download"]["status"] == "failed"
+    assert "TOPSECRET" not in json.dumps(final) and "TOPSECRET" not in (run_dir / "train.log").read_text()
+    assert ("cleanup",) in backend.events
+
+
+def test_the_softmax_rejects_nan_inf_and_positive_logprobs(tmp_path):
+    assert c1._softmax({"a": -0.1, "b": -3.0})["a"] > 0.9
+    for bad in (float("nan"), float("inf"), 0.5):
+        with pytest.raises(ValueError):
+            c1._softmax({"a": bad, "b": -1.0})
+    c1.assert_finite({"a": [1.0, {"b": 2.0}], "c": None})
+    for bad in ({"a": float("nan")}, {"a": [float("inf")]}):
+        with pytest.raises(ValueError):
+            c1.assert_finite(bad)
+    with pytest.raises(ValueError):                                 # a NaN can never be written to a JSON file
+        c1.write_json(tmp_path / "x.json", {"a": float("nan")})
+
+
+def test_rendered_prompts_are_validated():
+    ok = c1.Rendered(tokens=[1, 2, 3], choice_pos=2, label_tokens={"a": 7, "b": 8}, labels=["a", "b"])
+    c1.validate_rendered(ok)
+    for bad in (c1.Rendered([1, 2, 3], 3, {"a": 7, "b": 8}, ["a", "b"]), c1.Rendered([1, 2, 3], 0, {"a": 7, "b": 8}, ["a", "b"]),
+                c1.Rendered([1, 2, 3], 2, {"a": 7}, ["a", "b"]), c1.Rendered([1, 2, 3], 2, {"a": 7}, ["a"])):
+        with pytest.raises(ValueError):
+            c1.validate_rendered(bad)
+
+
 # ---------------------------------------------------------- the real cookbook (gym venv, offline)
 
-def test_real_codec_scorer_and_datum_in_the_gym_venv(tmp_path, data):
-    """Renders items with the cookbook's DecisionRenderer (bundled tokenizer, no network), builds the cross-entropy
-    datum, and runs TinkerScorer against a fake sampling client: checks the tensor it asks for, the row it reads back
-    and that its token count equals the datum's length. Skips without the gym venv."""
-    if not GYM_PYTHON.exists():
-        pytest.skip("gym venv not present")
-    items = [i for s in c1.build_eval_slices(data, 4, 0).values() for i in s[:2]]
-    code = r'''
+VENV_SCRIPT = r"""
 import importlib.util, json, math, sys
 import torch, tinker
 spec = importlib.util.spec_from_file_location("c1t", sys.argv[1]); c1 = importlib.util.module_from_spec(spec)
 sys.modules["c1t"] = c1; spec.loader.exec_module(c1)
 items = json.load(sys.stdin)
-codec = c1.CookbookCodec("thinkingmachines/Inkling-2-Mini:peft:65536:free")
-asked = []
+MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+codec = c1.CookbookCodec(MODEL)
+
+def lp(i, j):                                  # a different known value in EVERY (row, column) cell
+    return -0.2 - 0.03 * (((i * 13 + 5) * (j + 1) + i * i * 3 + j * j * 11) % 97)
+
+def softmax(xs):
+    m = max(xs); e = [math.exp(x - m) for x in xs]; z = sum(e)
+    return [v / z for v in e]
+
 class Fut:
     def __init__(self, resp): self.resp = resp
     def result(self, timeout=None): return self.resp
 class Resp:
-    def __init__(self, t): self.target_prompt_logprobs = tinker.TensorData.from_torch(t)
+    def __init__(self, td): self.target_prompt_logprobs = td
 class Client:
+    mode = "full"
     def sample(self, prompt, num_samples, sampling_params, target_prompt_logprobs):
-        ids = target_prompt_logprobs.to_torch()
-        asked.append(ids)
-        k = ids.shape[1]
-        out = torch.full(ids.shape, -50.0)
-        row = int((ids >= 0).any(dim=1).nonzero()[0])          # the one scored row
-        out[row] = torch.log_softmax(torch.arange(k, dtype=torch.float32), dim=0)   # label j gets weight j
-        return Fut(Resp(out))
-scorer = c1.TinkerScorer(Client())
-res = []
+        ids = target_prompt_logprobs.to_torch(pad_value=-1)
+        rows = (ids >= 0).any(dim=1).nonzero().flatten().tolist()
+        assert len(rows) == 1, rows                                    # exactly one row is asked for
+        self.asked_row, self.asked_ids = rows[0], ids[rows[0]].tolist()
+        n, k = ids.shape
+        full = torch.tensor([[lp(i, j) for j in range(k)] for i in range(n)], dtype=torch.float32)
+        if self.mode == "nan":
+            full[rows[0]] = float("nan")
+        if self.mode == "sparse_wrong_row":                              # only some OTHER row is listed: ours is missing
+            t = torch.full((n, k), -1.0); other = (rows[0] + 1) % n; t[other] = full[other]
+            return Fut(Resp(tinker.TensorData.from_torch_sparse(t, pad_value=-1)))
+        if self.mode == "sparse_right_row":
+            t = torch.full((n, k), -1.0); t[rows[0]] = full[rows[0]]
+            return Fut(Resp(tinker.TensorData.from_torch_sparse(t, pad_value=-1)))
+        return Fut(Resp(tinker.TensorData.from_torch(full)))
+
 for it in items:
     r = codec.render(it)
-    assert r.labels == [c[0] for c in it["choices"]] and len(r.tokens) == r.choice_pos + 1
-    datum = codec.train_datum(it)
-    n_in = datum.model_input.length
-    assert n_in == len(r.tokens) - 1, (n_in, len(r.tokens))          # the datum is the rendering shifted by one
-    ids = scorer.start(it, r).result()
-    labs = r.labels
-    # the scorer read the scored row back, in label order: the last label has the largest log-probability
-    assert list(ids) == labs and ids[labs[-1]] == max(ids.values()), ids
-    res.append(1)
-t = asked[0]
-assert t.dtype == torch.int64 and t.shape[0] == len(codec.render(items[0]).tokens) - 1
-print(len(res), "ok")
-'''
+    row, k = r.choice_pos - 1, len(r.labels)
+    cl = Client(); got = c1.TinkerScorer(cl).start(it, r).result()
+    assert cl.asked_row == row and cl.asked_ids == [r.label_tokens[l] for l in r.labels], (cl.asked_row, row)
+    expect = [lp(row, j) for j in range(k)]
+    assert list(got) == r.labels and all(abs(got[l] - e) < 1e-4 for l, e in zip(r.labels, expect)), (got, expect)
+    p = c1._softmax(got); want = softmax(expect)
+    assert all(abs(p[l] - w) < 1e-4 for l, w in zip(r.labels, want))      # the exact probabilities of the right row
+    n_rows = len(r.tokens) - 1
+    diffs = [max(abs(a - b) for a, b in zip(softmax([lp(o, j) for j in range(k)]), want))
+             for o in (row - 2, row - 1, row + 1) if 0 <= o < n_rows]
+    assert max(diffs) > 1e-3, diffs                                       # a neighbouring row would give other numbers
+    cl = Client(); cl.mode = "nan"
+    try:
+        c1._softmax(c1.TinkerScorer(cl).start(it, r).result()); raise SystemExit("a NaN row was accepted")
+    except ValueError:
+        pass
+    cl = Client(); cl.mode = "sparse_wrong_row"
+    try:
+        c1.TinkerScorer(cl).start(it, r).result(); raise SystemExit("a missing cell was accepted")
+    except RuntimeError as exc:
+        assert "missing" in str(exc)
+    cl = Client(); cl.mode = "sparse_right_row"
+    got2 = c1.TinkerScorer(cl).start(it, r).result()
+    assert all(abs(got2[l] - e) < 1e-4 for l, e in zip(r.labels, expect))
+
+tok = codec.decision_renderer.tokenizer
+calls = []
+orig = codec.decision_renderer.render
+codec.decision_renderer.render = lambda d: (calls.append(1), orig(d))[1]
+for n, it in enumerate(items):
+    r = codec.render(it); calls.clear()
+    datum, ntok = codec.train_example(it)
+    assert len(calls) == 1, calls                                          # one rendering per training item
+    ref = codec.train_datum(it)                                            # the cookbook's decision_choice_datums
+    assert datum.model_input.to_ints() == ref.model_input.to_ints()
+    for key in ("weights", "target_tokens"):
+        assert torch.equal(datum.loss_fn_inputs[key].to_torch(), ref.loss_fn_inputs[key].to_torch()), key
+    w = datum.loss_fn_inputs["weights"].to_torch(); at = r.choice_pos - 1
+    assert w.nonzero().flatten().tolist() == [at] and float(w[at]) == 1.0
+    assert int(datum.loss_fn_inputs["target_tokens"].to_torch()[at]) == r.label_tokens[it["answer"]]
+    assert ntok == max(datum.model_input.length, len(r.tokens)) == len(r.tokens)
+    codec.verify_datum(it)
+    text = tok.decode(datum.model_input.to_ints())
+    assert "Thinking effort level: 0<|end_message|>" in text and "level: 0.9" not in text, text[:300]
+assert codec.effort == 0.0
+print(len(items), "ok")
+"""
+
+
+def test_real_codec_scorer_and_datum_in_the_gym_venv(tmp_path, data):
+    """In the gym venv's own process (bundled tokenizer, no network): the scorer asks for, and reads back, exactly row
+    `choice_pos - 1` of a response whose every row holds different values, and returns the exact probabilities of that
+    row (cookbook `sample_decision`, decision.py:34/:45); a NaN row and a missing cell are errors; the training datum
+    is the cookbook's own, with weight 1.0 solely on the answer-token position, rendered once, at thinking effort 0.
+    Skips without the gym venv."""
+    if not GYM_PYTHON.exists():
+        pytest.skip("gym venv not present")
+    items = [i for s in c1.build_eval_slices(data, 4, 0).values() for i in s[:2]]
     env = {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "TINKER_TELEMETRY": "0", "PYTHONNOUSERSITE": "1"}
-    r = subprocess.run([str(GYM_PYTHON), "-I", "-B", "-c", code, str(GYM / "c1_train.py")], input=json.dumps(items),
+    r = subprocess.run([str(GYM_PYTHON), "-I", "-B", "-c", VENV_SCRIPT, str(GYM / "c1_train.py")], input=json.dumps(items),
                        capture_output=True, text=True, env=env, timeout=240, cwd=str(tmp_path))
     if r.returncode != 0 and "ModuleNotFoundError" in r.stderr:
         pytest.skip("tinker / cookbook not importable in the gym venv: " + r.stderr[-200:])
