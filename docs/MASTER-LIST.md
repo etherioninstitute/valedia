@@ -591,6 +591,24 @@ passing idea can trade at once.
     indicators from regular-session closes only; roll steps measured at the vendor's contract switch; the
     vendor's quality flags applied by rule. The research model's grader runs in its own offline process and
     never loads a spec as code; one free proof step of the research model may run now.
+  - 2026-11-28 CARBON ROUND 78, THE INTRADAY SETUPS AND THE RESEARCH MODEL'S FIRST TASK (topic f2-inkling, 1 of
+    2): the clean-room spec is ready for a second builder; its binding check is a match on pre-2021 data, and
+    the synthetic fixture is only that builder's pre-check. Setups flatten five minutes before the close and
+    never read afternoon volume ahead; the random-entry null for 09:31 entries samples random eligible
+    sessions; the time-machine pool crosses the NQ to MNQ splice; an attempt whose spec differs from an earlier
+    attempt with the same name and version is refused. The QQQ/SPY benchmark stays NQ buy-and-hold, labelled
+    as a stand-in, until the 2021+ seal lifts. The research model's first paid task family (waits for the
+    owner): spotting look-ahead in a proposed rule, rewarded only for the right answer, half clean and half
+    leaky, a quarter of leak types held out.
+  - 2026-11-28 CARBON ROUND 79, AN OUTSIDE VOLATILITY-DESK PLAN (topic vol-desk, 1 of 2): most of it is already
+    built (TimesFM 2.5 on the CPU with 3.0 not wired, GARCH, vol-target and inverse-vol sizing, the halt file,
+    BTC/ETH daily and hourly data). Skip the cloud database, the multi-agent debate tool and the factor-zoo
+    lab. New and worth it, after order #1, folded into the queued Kronos volatility test (one shared scorer):
+    crypto realized variance on a 7-day UTC grid; TimesFM 2.5 on log realized variance with the convexity
+    correction; QLIKE scoring with the HLN-DM test against yesterday, the 7-day mean, EWMA 0.94, GARCH(1,1)
+    and HAR-RV; development on rows to 2024-12-31, and only rows after 2025-09-02 count as unseen. Scoring
+    forecasts is not a trial; any P&L sizing backtest is a ledger attempt, run only if the forecast first
+    beats EWMA and HAR-RV.
 
 ## 4. Finding what makes money (tests and ideas)
 
