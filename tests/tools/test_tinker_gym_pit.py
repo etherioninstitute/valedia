@@ -27,7 +27,8 @@ pit = _load("pit_audit")
 REQUIRED = {"signal_bar_close_entry", "centered_window", "full_sample_normalization", "back_adjusted_past_entry",
             "event_date_not_published_at", "roll_on_future_volume", "backfill_or_forward_shift",
             "survivorship_universe", "threshold_tuned_on_test", "future_bar_session_filter",
-            "full_sample_model_fit", "target_misalignment", "unclosed_bar_included", "pre_release_rows_as_unseen"}
+            "full_sample_model_fit", "target_misalignment", "unclosed_bar_included", "pre_release_rows_as_unseen",
+            "skip_on_fill_print"}
 
 
 @pytest.fixture(scope="module")
@@ -50,7 +51,8 @@ def test_mechanisms_and_holdout_are_fixed_by_name():
     assert REQUIRED <= set(pit.MECHANISMS) and len(pit.MECHANISMS) == len(set(pit.MECHANISMS))
     assert pit.HOLDOUT_MECHANISMS == ("centered_window", "revised_data_vintage", "roll_on_future_volume",
                                       "target_misalignment")
-    assert len(pit.HOLDOUT_MECHANISMS) * 4 == len(pit.MECHANISMS)               # exactly 25%
+    assert len(pit.MECHANISMS) == 17 and len(pit.HOLDOUT_MECHANISMS) == round(len(pit.MECHANISMS) / 4)   # 4 of 17
+    assert "skip_on_fill_print" in pit.TRAIN_MECHANISMS                        # the new F2 finding is trained on
     assert set(pit.HOLDOUT_MECHANISMS) <= set(pit.MECHANISMS)
     assert set(pit.TRAIN_MECHANISMS) == set(pit.MECHANISMS) - set(pit.HOLDOUT_MECHANISMS)
     for m in pit.MECHANISMS:                                                     # each has clean twins to draw

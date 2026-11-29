@@ -14,7 +14,7 @@ Reward (`grade_answer`), no partial credit for form:
     -1  a missed leak (said clean on a leaky task) or a false flag (said leaky on a clean task)
      0  a leaky task flagged as leaky with the wrong mechanism or field; an invalid answer; a timeout
 
-Splits. HOLDOUT_MECHANISMS (25% of MECHANISMS, fixed by name below) never appear as a leak in the train split. The eval
+Splits. HOLDOUT_MECHANISMS (a quarter of MECHANISMS, 4 of 17, fixed by name below) never appear as a leak in the train split. The eval
 split draws half its leaks from them and half from the rest. A task's clean twin decides its split by a hash, so no
 task, not even with the ticker and rule name blanked out, is in both splits. Train and eval also use disjoint tickers.
 Within one generated list no prompt repeats, so one pass over it (an epoch) never repeats a task.
@@ -101,6 +101,19 @@ _MECH: dict[str, tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = {
          "The {feat} series is joined to prices after shift({k})."),
         ("Each bar takes the {feat} value of the nearest later timestamp in an as-of join.",
          "Each bar takes the {feat} value of the nearest earlier timestamp in an as-of join."),
+    )),
+    "skip_on_fill_print": (("entry", "filters"), (
+        ("The take-or-skip decision is made from the price the fill itself prints: a trade is dropped when its own fill "
+         "price lands more than {k} ticks beyond the trigger level.",
+         "The take-or-skip decision is made from the last quote before the order is sent: a trade is dropped when "
+         "that quote is more than {k} ticks beyond the trigger level."),
+        ("An entry is cancelled once the {bar} bar it filled in prints a close below its fill price.",
+         "An entry is cancelled before it is sent when the previous {bar} bar printed a close below the trigger "
+         "price."),
+        ("Whether to take the trade is decided from the fill bar's own price: the order is kept only if that bar "
+         "moved in the trade's favour from its open to its fill.",
+         "Whether to take the trade is decided from the prior bar's price: the order is kept only if that bar moved "
+         "in the trade's favour from its open to its close."),
     )),
     "survivorship_universe": (("universe",), (
         ("The universe is the index's current constituents, applied to every year from {y0}.",
@@ -206,6 +219,7 @@ _MEANING = {
     "revised_data_vintage": "revised or restated figures used where only the first release was known",
     "roll_on_future_volume": "a contract roll decided by volume not yet known when the roll is applied",
     "signal_bar_close_entry": "a fill at the very price that completes the bar the signal is computed from",
+    "skip_on_fill_print": "a take-or-skip decision made from the price printed by the fill itself",
     "survivorship_universe": "a universe chosen with knowledge of which names survive",
     "target_misalignment": "a forecast scored against a target from the same period it was made in, not the next",
     "threshold_tuned_on_test": "a threshold or parameter chosen by looking at the test or held-out period",
