@@ -3,6 +3,7 @@ and the anti-gaming baselines on the eval split. No tinker import, no network, n
 import importlib.util
 import itertools
 import json
+import random
 import re
 import sys
 from pathlib import Path
@@ -56,7 +57,10 @@ def test_mechanisms_and_holdout_are_fixed_by_name():
         fields, pairs = pit._MECH[m]
         assert fields and set(fields) <= set(pit.FIELDS) and len(pairs) >= 3
         for leaky, clean in pairs:
-            assert leaky != clean and set(re.findall(r"{(\w+)}", leaky)) == set(re.findall(r"{(\w+)}", clean))
+            assert leaky != clean
+            # the twins may use different parameters (only the leaky wording says "the whole {y0}-{y1} sample"); what
+            # must hold is that every placeholder either one uses is one the generator draws, so format() cannot fail
+            assert set(re.findall(r"{(\w+)}", leaky + clean)) <= set(pit._params(random.Random(0))), (leaky, clean)
 
 
 # --------------------------------------------------------------------------------------------- generator
@@ -102,7 +106,7 @@ def test_held_out_mechanisms_appear_only_in_eval(train_tasks, eval_tasks):
 
 
 def test_each_leaky_task_has_a_clean_twin_differing_only_in_the_leaky_step(eval_tasks, train_tasks):
-    for tasks in (eval_tasks, train_tasks[:2000]):
+    for tasks in (eval_tasks, pit.take_pairs(train_tasks, 1000)):    # a slice never cuts a pair
         pairs = {}
         for t in tasks:
             pairs.setdefault(t["pair"], []).append(t)
@@ -248,3 +252,19 @@ def test_cli_writes_the_same_tasks(tmp_path):
     out = tmp_path / "t.jsonl"
     assert pit.main(["--split", "eval", "--seed", "2", "--count", "20", "--out", str(out)]) == 0
     assert [json.loads(x) for x in out.read_text().splitlines()] == pit.generate("eval", 2, 20)
+
+
+def test_twins_stay_together_and_take_pairs_never_cuts_one(train_tasks, eval_tasks):
+    for tasks in (train_tasks, eval_tasks):
+        by_pair = {}
+        for t in tasks:
+            by_pair.setdefault((t["split"], t["pair"]), []).append(t)
+        assert all(len(v) == 2 for v in by_pair.values())                        # both twins, in one split's list
+        sliced = pit.take_pairs(tasks, 37)
+        assert len(sliced) == 74 and len({t["pair"] for t in sliced}) == 37
+        counts = {}
+        for t in sliced:
+            counts[t["pair"]] = counts.get(t["pair"], 0) + 1
+        assert set(counts.values()) == {2}
+    assert len(train_tasks[:2000]) == 2000 and any(                              # the plain slice is what cuts pairs
+        sum(1 for u in train_tasks[:2000] if u["pair"] == t["pair"]) == 1 for t in train_tasks[:2000])

@@ -369,6 +369,13 @@ def task_text(task: dict) -> str:
     return task["prompt"][:-len(PIT_GUIDE) - 2]
 
 
+def take_pairs(tasks: list[dict], n_pairs: int) -> list[dict]:
+    """The tasks of the first `n_pairs` twin pairs (by pair number), in list order. Use this instead of `tasks[:n]`:
+    the list is shuffled, so a plain slice cuts twins apart."""
+    keep = set(sorted({t["pair"] for t in tasks})[:n_pairs])
+    return [t for t in tasks if t["pair"] in keep]
+
+
 def epoch_order(tasks: list[dict], seed: int, epoch: int) -> list[dict]:
     """One epoch: every task exactly once, in a seeded order."""
     order = list(tasks)
