@@ -674,6 +674,14 @@ passing idea can trade at once.
     grader runs isolated with a scrubbed env, telemetry forced off. 263 tests pass; notes are doc-level only.
     **The paid C1 training run still waits for the owner's yes** (goal item 6 done; item 7 = run the trained LoRA on
     the mini, converter tested, GGUF pinned: `lmstudio-community/Inkling-2-Mini-GGUF` Q4_K_M).
+  - 2026-11-29 CARBON ROUND 83 (topic gym-design, @ `849d6c1`): ruled the Tinker C0 gym + C1 `decisions` design
+    **SOUND, no blocker** to authorizing the paid C1 run. Cross-entropy on decision items beats RL on generated JSON;
+    fence two shortcuts (gate C1 success on the held-out-class Call-1 slice, not pooled eval BA; never use Call-2
+    max-prob to decide whether an item is leaky). Add an `eval_mixed_balanced` Call-2 diagnostic for familiarity bias.
+    If `pit_audit`'s −1/0/+1 JSON grader is ever reused for RL, score invalid=−1.0. Authorize the paid C1 (owner's
+    yes, $25) after three $0 pre-flights: a mini-vs-Tinker single-token logit-parity check; a step-0 base benchmark
+    gated on the held-out slices with no train/eval twin straddle and 1–2 epochs; quiet windows + throttled downloads.
+    Conditions recorded in `C1_PLAN.md`. This closes goal item 2(b), which Carbon r77 did not cover.
 
 ## 4. Finding what makes money (tests and ideas)
 
