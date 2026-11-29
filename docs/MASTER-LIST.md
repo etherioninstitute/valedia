@@ -1296,6 +1296,13 @@ dominance Stage 0 from 2026-12-04, (8) Candidate C. The live path (stricter go-l
   shrink-only <= 1.0x, 10% hysteresis, judged on drawdown and left tail; (C) HRP later. Carry overlay later
   (DBC roll needs futures data).
 - **IDEA** (round 8) sweep-reversion passive maker on the 10-level book, after 2026-12-03.
+- **IDEA** (owner, 2026-11-28) profit from short crypto swings, both up and down: an hourly BTC/ETH swing family on
+  the Coinbase hourly candles (7-day UTC grid), after order #1 and after F2's first run. Port the intraday setups
+  that fit (the RSI(2) dip-buy above the 200-period average, a gap/overnight fade, a range breakout) and the
+  daily 5-day reversal sleeve run alone (so far it was tested only inside a blend, which failed). Size by downside
+  volatility (semivariance), not total volatility, so a rally's upside volatility does not cut the position.
+  Each setup pre-registered and counted, both nulls, costs at the venue's real spread and fees, development rows
+  to 2024-12-31 only. Separate from the 15-minute BTC Up/Down desk (forward log from 12-04).
 - **IDEA** postmortem spec: fee mismatch flagged at 1 fill, slippage by CUSUM at 25, CLV decay at 60 or more;
   no return-decay alarm on the fund book (watch slippage, turnover, realized/target volatility).
 - **QUEUED** (round 10) the Arbiter as code: five gates (same settlement sources and terms-PDF sha256 or
