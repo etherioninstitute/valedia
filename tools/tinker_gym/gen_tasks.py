@@ -21,27 +21,36 @@ from pathlib import Path
 SYNTHETIC_TICKERS = tuple(f"SYN_{c}" for c in "ABCDEFGHIJKL")
 
 # rule -> (plain description with {placeholders}, parameter draws). The windows stay inside the rule library's ranges
-# (strategy.py _SCORE_PARAMS at the pinned sha).
+# (strategy.py _SCORE_PARAMS at the pinned sha). The description states the task in words only: it never names the
+# rule, a parameter key or the JSON value (audit finding 3); FORMAT_GUIDE maps each score to its rule name.
 _RULES = {
-    "ma_cross": ("a {fast}-day versus {slow}-day moving-average cross (score = fast average / slow average - 1)",
+    "ma_cross": ("a score equal to the ratio of the {fast}-day average price to the {slow}-day average price, minus 1",
                  lambda r: (lambda f: {"fast": f, "slow": f * r.choice((3, 4, 5, 10))})(r.choice((5, 10, 20, 20, 25)))),
-    "momentum": ("{lookback}-day price momentum (score = price / price {lookback} days ago - 1)",
+    "momentum": ("a score equal to the {lookback}-day rate of change (price / price {lookback} days ago - 1)",
                  lambda r: {"lookback": r.choice((20, 40, 60, 90, 126))}),
-    "breakout": ("a {lookback}-day range breakout (score runs from -1 at a new low to +1 at a new high)",
+    "breakout": ("a score giving where the price sits inside its prior {lookback}-day high-low range (-1 at the low, "
+                 "+1 at the high)",
                  lambda r: {"lookback": r.choice((20, 30, 55, 100))}),
-    "reversion": ("a {lookback}-day mean reversion (score is high after a sharp fall)",
+    "reversion": ("a score equal to minus the volatility-scaled {lookback}-day move (high after a sharp fall)",
                   lambda r: {"lookback": r.choice((2, 3, 5, 10))}),
-    "drift": ("trailing drift over a {window}-day window (score = mean log return / its standard deviation)",
+    "drift": ("a score equal to the mean daily log return over the last {window} days divided by its standard "
+              "deviation",
               lambda r: {"window": r.choice((60, 120, 250))}),
 }
 _DIRECTIONS = ("long", "long", "short", "both")
+_DIRECTION_WORDS = {"long": "taking only positions that gain when the price rises",
+                    "short": "taking only positions that gain when the price falls",
+                    "both": "taking positions on either side, as the score says"}
 _STOPS = (0.05, 0.08, 0.10, 0.15)
 
 FORMAT_GUIDE = """\
 Reply with exactly ONE JSON object and nothing else: no text before or after it, no explanation. (A single
-```json fence around it is tolerated; any other surrounding text scores as a wrong shape.)
-Use only standard JSON: no comments, no NaN, no Infinity.
+```json fence, its marks on their own lines, around it is tolerated; any other surrounding text scores 0.)
+Use only standard JSON: no comments, no NaN, no Infinity. Plain text only: no control or invisible characters, no
+line breaks inside a string, each string at most 500 characters, the whole answer at most 4096 bytes.
 Top-level keys, all required, no others: "idea", "strategy", "prediction".
+The reward is 1 only if every check passes AND the strategy matches the task: its ticker, rule, the rule parameters
+the task states (and no others), direction and stop loss. Otherwise it is 0.
 
 "idea": object with exactly these string keys, each a non-empty sentence or two:
   "idea" (the one-sentence research idea), "market" (the task's ticker), "rationale", "conditions" (when the idea
@@ -56,16 +65,26 @@ Top-level keys, all required, no others: "idea", "strategy", "prediction".
             "direction": "long" | "short" | "both"}
      the position opens when the rule's score is at or above "enter" and closes when it is at or below "exit";
      "exit" must not be above "enter"; with direction "short" or "both", "exit" must be at least -"enter".
-     rule names and parameter ranges: ma_cross {fast 2-252, slow 5-756}; momentum {lookback 5-756, skip 0-63};
-     breakout {lookback 5-504}; reversion {lookback 1-63, vol_window 10-504}; drift {window 20-756, horizon 1-63}.
+     direction: "long" takes only positions that gain when the price rises, "short" only ones that gain when it
+     falls, "both" takes either side. Write it out.
+     rules (score; parameters and ranges; the range "enter" and "exit" must lie in):
+       ma_cross: fast-day average price / slow-day average price - 1; fast 2-252, slow 5-756; -1 to 2
+       momentum: price / price lookback days ago - 1; lookback 5-756, skip 0-63; -1 to 5
+       breakout: where the price sits in its prior lookback-day high-low range, -1 at the low to +1 at the high;
+                 lookback 5-504; -1 to 1
+       reversion: minus the volatility-scaled lookback-day move, high after a sharp fall; lookback 1-63,
+                  vol_window 10-504; -10 to 10
+       drift: mean daily log return over the last window days / its standard deviation; window 20-756,
+              horizon 1-63; -10 to 10
   "sizing" (optional): {"rule": "equal"} or {"rule": "inverse_vol", "vol_window": 5-252, "position_vol": 0.001-0.2}.
   "risk" (optional): any of max_position_pct (0-1], max_open_positions (integer >= 1), max_gross (0-2],
      stop_loss_pct (0-1 or null), take_profit_pct (0-1 or null), max_holding_days (integer >= 1 or null).
+     Write risk.stop_loss_pct out as a fraction: a stop loss of 10 percent is 0.1.
 
 "prediction": object with the made-up expectation you would write down before any test. All numbers finite, none a
-  true/false value: "annual_return" (any number), "win_rate" (0 to 1), "sharpe" (any number),
-  "fail_if_sharpe_below" (any number), "fail_if_drawdown_above" (above 0, at most 1); optional "notes" (string) and
-  "claim" ("edge" or "exposure"). The ticker is made up, so these numbers are your own guesses, not data.
+  true/false value: "annual_return" (-1 to 2), "win_rate" (above 0, below 1), "sharpe" (0 to 3),
+  "fail_if_sharpe_below" (0 or more, below "sharpe"), "fail_if_drawdown_above" (0.02 to 0.35); optional "notes"
+  (string) and "claim" ("edge" or "exposure"). The ticker is made up, so these numbers are your own guesses, not data.
 """
 
 
@@ -77,9 +96,8 @@ def make_task(rng: random.Random, index: int) -> dict:
     direction = rng.choice(_DIRECTIONS)
     stop = rng.choice(_STOPS)
     ask = (f"Propose a rule strategy on a made-up ticker {market} using {text.format(**params)}, "
-           f"trading {direction}, with a stop loss of {int(stop * 100)} percent and a falsifiable prediction. "
-           f"The strategy's entry must use rule \"{rule}\" with exactly these parameters {json.dumps(params, sort_keys=True)}, "
-           f"direction \"{direction}\", and its risk must set stop_loss_pct to {stop}.")
+           f"{_DIRECTION_WORDS[direction]}, with a stop loss of {round(stop * 100)} percent and a falsifiable "
+           f"prediction.")
     return {"id": f"task-{index:04d}", "market": market, "rule": rule, "params": params, "direction": direction,
             "stop_loss_pct": stop, "prompt": f"{ask}\n\n{FORMAT_GUIDE}"}
 
