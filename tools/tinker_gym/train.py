@@ -172,6 +172,37 @@ def make_run_id(now: datetime | None = None) -> str:
     return "c0-" + (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
 
 
+def sample_text(renderer, get_text_content, tokens) -> tuple[str | None, str | None]:
+    """The answer text of one sample, or (None, why) when there is nothing to grade: no tokens, a parse that raised,
+    or a response the renderer reports as not cleanly parsed (its success flag false, e.g. cut off at max_tokens).
+    Each of those is reward 0 (audit finding 11)."""
+    if not tokens:
+        return None, "empty sample"
+    try:
+        msg, ok = renderer.parse_response(tokens)
+    except Exception as exc:
+        return None, f"could not parse the sample: {type(exc).__name__}"
+    if not ok:
+        return None, "the renderer did not parse a complete response"
+    try:
+        text = get_text_content(msg)
+    except Exception as exc:
+        return None, f"no text in the sample: {type(exc).__name__}"
+    if not isinstance(text, str):
+        return None, "no text in the sample"
+    return text, None
+
+
+def datum_lists(ob_len: int, tokens: list, logprobs: list, advantage: float):
+    """(target_tokens, logprobs, advantages) for one sample after a prompt whose observation length is `ob_len`, or
+    None when there is nothing to train on: an empty sample (522890d built lists one entry shorter than the model
+    input) or logprobs that do not line up with the tokens."""
+    if not tokens or len(logprobs) != len(tokens):
+        return None
+    return ([0] * ob_len + list(tokens), [0.0] * ob_len + list(logprobs),
+            [0.0] * ob_len + [advantage] * len(tokens))
+
+
 def centered(rewards: list[float]) -> list[float]:
     m = sum(rewards) / len(rewards)
     return [r - m for r in rewards]
@@ -312,18 +343,17 @@ def main(argv: list[str] | None = None) -> int:
             result = fut.result(timeout=RESULT_TIMEOUT_S)
             toks, lps, rewards = [], [], []
             for seq in result.sequences:
-                text = ""
-                try:
-                    msg, _ = renderer.parse_response(seq.tokens)
-                    text = renderers.get_text_content(msg)
-                except Exception as exc:                       # an answer that cannot be parsed is reward 0
-                    log.warning("could not parse a sample of %s: %s", task["id"], type(exc).__name__)
-                verdict = grade.run_grader(text, snapshot=snap_dir, python=sys.executable, task=task)
+                text, why = sample_text(renderer, renderers.get_text_content, list(seq.tokens))
+                if text is None:                               # nothing gradable: reward 0, no grader run
+                    log.warning("sample of %s not graded: %s", task["id"], why)
+                    verdict = grade._zero(why)
+                else:
+                    verdict = grade.run_grader(text, snapshot=snap_dir, python=sys.executable, task=task)
                 toks.append(list(seq.tokens))
                 lps.append(list(seq.logprobs))
                 rewards.append(float(verdict["reward"]))
                 samples_log.append({"task": task["id"], "reward": verdict["reward"], "checks": verdict["checks"],
-                                    "error": verdict["error"], "n_tokens": len(seq.tokens), "answer": text})
+                                    "error": verdict["error"], "n_tokens": len(seq.tokens), "answer": text or ""})
             all_rewards.append(rewards)
             adv = centered(rewards)
             if all(a == 0.0 for a in adv):
@@ -331,12 +361,15 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             for tokens, logprobs, a in zip(toks, lps, adv):
                 ob_len = prompt.length - 1
+                parts = datum_lists(ob_len, tokens, logprobs, a)
+                if parts is None:                              # an empty sample: nothing to train on
+                    continue
+                target, sample_lps, advantages = parts
                 model_input = prompt.append(types.EncodedTextChunk(tokens=tokens[:-1]))
-                n = model_input.length
                 datums.append(types.Datum(model_input=model_input, loss_fn_inputs={
-                    "target_tokens": TensorData.from_torch(torch.tensor([0] * ob_len + tokens)),
-                    "logprobs": TensorData.from_torch(torch.tensor([0.0] * ob_len + logprobs)),
-                    "advantages": TensorData.from_torch(torch.tensor([0.0] * ob_len + [a] * (n - ob_len))),
+                    "target_tokens": TensorData.from_torch(torch.tensor(target)),
+                    "logprobs": TensorData.from_torch(torch.tensor(sample_lps)),
+                    "advantages": TensorData.from_torch(torch.tensor(advantages)),
                 }))
         with open(run_dir / "samples.jsonl", "w", encoding="utf-8") as fh:
             for s in samples_log:
