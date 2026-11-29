@@ -209,3 +209,44 @@ unparseable sample is reward 0 and adds no datum.
 Offline: no network, no tinker import. Snapshots are built under the test's temp folder. One test runs the gym venv's
 own Python (scrubbed environment, `TINKER_TELEMETRY=0`) to build the cookbook's `Decision` from a few items; it skips
 when that venv or the cookbook is missing. The repo's pytest config already passes `-q`; a second `-q` hides the summary.
+
+## C1 trainer (`c1_train.py`)
+
+The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recipes/decisions` cross-entropy form
+(`decision_choice_datums`, weight 1 on the one answer token) on both families, `pit_audit` (C1a) and `kalshi_traps`
+(C1b), call 1 and call 2. No RL, no generated JSON. Run from `~/valedia-data/tinker_gym`, scrubbed environment,
+`TINKER_TELEMETRY=0` (the same refusals as `train.py`):
+
+    env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/bin:/bin" TINKER_TELEMETRY=0 \
+        uv run python <worktree>/tools/tinker_gym/c1_train.py --mode dry          # no client, sockets blocked
+    ... c1_train.py --mode bench --run-id c1-YYYYMMDDa                            # step-0 eval on the base model only
+    ... c1_train.py --mode train --cost-cap-usd 10 --epochs 1 --run-id c1-YYYYMMDDa
+
+- **Models and prices** (USD per 1M tokens, a constant table; any other id is refused): `thinkingmachines/Inkling-2-Mini`
+  prefill 0.15, cached 0.015, sample 0.50, train 0.75; `...:peft:65536:free` all 0 (the default). Eval tokens are priced
+  as uncached prefill plus one sampled token; training tokens as the whole rendered sequence.
+- **Caps:** `--cost-cap-usd` (default 10; above 25 refused at parse time), `--max-steps`, `--max-train-tokens`,
+  `--epochs` 1 or 2. Each call is projected and charged BEFORE it is made; a training step also keeps back the cost of
+  one eval pass, so the last eval can still run. At the cap it prints `cost cap reached`, evaluates what it trained
+  if the reserve allows, writes `final.json` and exits 3.
+- **Splits:** train items from the train split, eval from eval. Refused before any run folder exists: a twin pair that is
+  not whole inside its split (one half in train, the other in eval), an item or question text in both splits, a
+  held-out class as an answer or choice of a train item.
+- **Eval slices** (step 0, every `--eval-every` steps, and at the end; `--eval-n` per slice per family): (a) in-distribution
+  Call 1, (b) held-out-mechanism Call 1, (c) unmixed Call 2, (d) a symmetric mixed Call 2 (2 train + 2 held-out
+  choices; `decisions.py` has no `eval_mixed_balanced`, so `c1_train.py` builds it). Per slice: balanced accuracy, Brier
+  (binary slices), mean NLL of the true label, n; plus the false-flag rate on clean twins. Scoring is the cookbook's
+  `sample_decision` (`sample(max_tokens=1, target_prompt_logprobs=...)`, softmax over the label tokens).
+- **Anti-gaming precheck** (free, local, same scoring path as the model): constant, always-positive/negative, first/second
+  label and constant-class baselines must be at or below chance and the oracle at 1.0, or the run refuses to start.
+- **prereg.json** is written before step 0 (margins: held-out Call-1 BA at least base + 0.05, clean-twin false-flag rate at
+  most base + 0.02; caps, seed, model, adapter, git HEAD, code hashes) and its sha256 logged; the report is computed
+  against the file as it is on disk. The verdict is at best `TRAINING-GATES PASS, C1 PENDING PARITY`; the report says
+  `mini parity: NOT RUN (pending, owner step)`.
+- **Checkpoints:** a state checkpoint `<run-id>-step<NNNNN>` at each eval point. The final one is chosen by the LOWEST
+  slice-a (in-distribution Call 1) NLL only; slice b is reported once, on the chosen checkpoint, and never selects.
+- **`--download`** (off by default): the selected checkpoint into `~/valedia-data/tinker.noindex/<run-id>/` at no more than
+  3 MB/s (`train.py`'s throttled download), with a sha256 `manifest.json`.
+- **Outputs**, `~/valedia-data/tinker_gym/runs/<run-id>/`: `prereg.json`, `metrics.jsonl` (an eval line per eval point, a cost
+  line per call), `bench_step0.json`, `final.json`, `checkpoint_path.txt`, `anti_gaming.json`, `train.log`.
+- **Tests:** `tests/tools/test_tinker_gym_c1_train.py`, with fake clients injected by parameter: no network, no credentials.
