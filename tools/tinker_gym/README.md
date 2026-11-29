@@ -276,6 +276,14 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   never guessed at. The ledger's folder comes from the passwd database, not `$HOME`. Names that differ only in case
   (APFS folds case) or share an inode count as the same file, so a free run cannot name the default ledger, its `.bak`,
   `.bak.tmp`, lock or pin (in any case) as `--spend-ledger`.
+- **The run folders vouch for the ledger on every paid gate and reservation** (`folders_vs_ledger`), whether or not the
+  pin exists and whatever it says. For each run folder that shows a paid prereg or real spend (symlinked folders are
+  followed), the ledger must hold a line for that run id, and a finished paid run (one with a `final.json`) must also
+  have its close line, unless its own `final.json` says the close could not be written. A folder that cannot be read,
+  or a symlink whose target is gone, counts as spend. A refusal names the folder. So deleting the pin, swapping in an
+  older one, or cutting the ledger and `.bak` to a common prefix is refused as long as the run folders are there, and
+  `ensure_pin` never pins a ledger the folders refute. (A paid run that stopped before it reserved is such a folder
+  too: clear it with `--mode clear-orphan`.) The closed-spend floor of the pin only catches a forged or swapped pin.
 - **Free runs never touch the paid ledger.** A free run writes its zero-spend close line to `free_log.jsonl` in its own
   run folder (or to an explicit `--spend-ledger` that is not one of the protected names). It takes no lock, makes no
   backup and writes no pin, so it cannot create, append to or touch the ledger, `.bak`, pin or lock.

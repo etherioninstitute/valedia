@@ -1455,34 +1455,32 @@ def test_a_symlinked_or_hard_linked_ledger_is_refused_and_the_lock_follows_the_r
 
 
 def test_two_paid_runs_racing_past_the_unlocked_check_reserve_exactly_one(tmp_path):
-    """Both runs read the ledger as empty before either has reserved (a barrier at the top of reserve_spend, before the
-    lock): exactly one may reserve, and the total stays within the limit. Fails if the re-check is not under the lock."""
+    """Both runs reach `reserve_spend` together (a barrier at its top, before the lock) with the ledger still empty:
+    exactly one may reserve, and the total stays within the limit. (The reservations are made directly: a full run writes its
+    prereg first, and a sibling's folder with no ledger line is, by design, refused as an orphan.) Fails if the check is
+    not re-read under the lock."""
     import threading
-    _seed(tmp_path, _close("f", 0.0, 0.0, FREE))          # a ledger with content: the first-ever-run folder check is not in play
+    _seed(tmp_path, _close("f", 0.0, 0.0, FREE))                      # a ledger with content
     barrier = threading.Barrier(2, timeout=20)
     results = {}
-
-    def hook():
-        barrier.wait()
-    c1.RESERVE_TEST_HOOK = hook
+    c1.RESERVE_TEST_HOOK = barrier.wait
     try:
         def one(run_id):
-            backend = FakeBackend()
-            backend.run_dir = tmp_path / "runs" / run_id
-            results[run_id] = c1.main(["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "16", "--run-id", run_id,
-                                       *SMALL], backend=backend, environ=ENV, cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+            try:
+                c1.reserve_spend(_ledger(tmp_path), run_id, PAID, 16.0)
+                results[run_id] = "reserved"
+            except c1.LedgerRefused as exc:
+                results[run_id] = "refused"
         threads = [threading.Thread(target=one, args=(r,)) for r in ("c1-ra", "c1-rb")]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(60)
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(60)
     finally:
         c1.RESERVE_TEST_HOOK = None
-    assert sorted(results.values()) == [0, c1.EXIT_REFUSED], results
-    recs = lines(_ledger(tmp_path))
-    assert sum(r["event"] == "reserve" for r in recs) == 1                          # exactly one reservation was written
-    assert c1.prior_paid_spend(_ledger(tmp_path)) <= c1.OWNER_C1_CAP_USD
-    assert c1.prior_paid_spend(_ledger(tmp_path)) < 16.6                            # one run's cap and a little, not two
+    assert sorted(results.values()) == ["refused", "reserved"], results
+    assert sum(r["event"] == "reserve" for r in lines(_ledger(tmp_path))) == 1
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 16.0 <= c1.OWNER_C1_CAP_USD
 
 
 def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path, capsys):
@@ -1695,6 +1693,8 @@ def test_a_reused_run_id_cannot_cancel_a_crashed_runs_reservation(tmp_path, caps
     with pytest.raises(c1.LedgerRefused, match="already in the ledger"):
         c1.reserve_spend(_ledger(tmp_path), "c1-ra", PAID, 1.0)
     # ... and a free run's line with that id blocks it too (any ledger line)
+    import shutil
+    shutil.rmtree(tmp_path / "runs" / "c1-ra", ignore_errors=True)                    # (its folder would be an orphan now)
     _seed(tmp_path, _close("c1-fr", 0.0, 0.0, FREE))
     with pytest.raises(c1.LedgerRefused, match="already in the ledger"):
         c1.reserve_spend(_ledger(tmp_path), "c1-fr", PAID, 1.0)
@@ -2676,6 +2676,8 @@ def test_an_old_format_pin_is_refused_with_a_clear_message_not_guessed_at(tmp_pa
     _orphan(tmp_path, "c1-o")
     assert _clear(tmp_path, "c1-o")[0] == c1.EXIT_REFUSED
     pin.unlink()                                                          # after the owner checked it by hand ...
+    import shutil
+    shutil.rmtree(tmp_path / "runs" / "c1-o")                             # (and the orphan was dealt with)
     assert c1.ensure_pin(ledger) is True and json.loads(pin.read_text())["version"] == 2    # ... a new pin is written
 
 
@@ -2694,7 +2696,8 @@ def test_the_gate_follows_a_symlinked_run_folder_to_its_target(tmp_path):
     (runs / "c1-linkfree").symlink_to(benign)
     assert c1.ledger_looks_deleted(runs, ledger) is None                  # a link to a harmless folder
     (runs / "c1-dangling").symlink_to(outside / "nowhere")
-    assert c1.ledger_looks_deleted(runs, ledger) is None                  # a dangling link shows nothing
+    assert c1.ledger_looks_deleted(runs, ledger) == "c1-dangling"         # a link that cannot be judged counts as spend
+    (runs / "c1-dangling").unlink()
     (runs / "c1-link").symlink_to(spent)                                  # a link to a SPENT folder: counts
     assert c1.ledger_looks_deleted(runs, ledger) == "c1-link"
     (runs / "c1-link").unlink()
@@ -2821,6 +2824,168 @@ def test_clear_orphan_refuses_a_truncated_ledger_by_the_backup_check_alone(tmp_p
     code, _ = _clear(tmp_path, "c1-b")
     assert code == c1.EXIT_REFUSED and _bak(tmp_path).read_bytes() == bak_before
     assert (tmp_path / "runs" / "c1-b" / "prereg.json").exists()
+
+
+def _two_real_runs(tmp_path):
+    """Two real paid runs: the ledger holds reserve+close for each, with a run folder for each, and the pin."""
+    ledger = _ledger(tmp_path)
+    go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-r1")
+    old_pin = (tmp_path / "spend_ledger.pin").read_bytes()
+    go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-r2")
+    assert len(lines(ledger)) == 4 and _bak(tmp_path).read_bytes() == ledger.read_bytes()
+    return ledger, old_pin
+
+
+def _cut(tmp_path, keep, bak=True):
+    ledger = _ledger(tmp_path)
+    kept = "".join(ledger.read_text().splitlines(keepends=True)[:keep])
+    ledger.write_text(kept)
+    if bak:
+        _bak(tmp_path).write_text(kept)
+    else:
+        _bak(tmp_path).unlink()
+
+
+def _must_refuse(tmp_path, ledger, names):
+    msg = c1.ledger_missing_reason(tmp_path / "runs", ledger)
+    assert msg and names in msg, msg
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "22", *SMALL], run_id="c1-cut")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    with pytest.raises(c1.LedgerRefused):
+        c1.reserve_spend(ledger, "c1-new", PAID, 22.0)
+    assert c1.ensure_pin(ledger) is False and not (tmp_path / "spend_ledger.pin").exists()      # a refuted ledger is never pinned
+
+
+def test_deleting_the_pin_and_cutting_the_ledger_and_backup_is_refused_by_the_run_folders(tmp_path):          # N1
+    ledger, _ = _two_real_runs(tmp_path)
+    (tmp_path / "spend_ledger.pin").unlink()
+    _cut(tmp_path, 2)                                                  # r1's reserve and close survive; r2's lines are gone
+    _must_refuse(tmp_path, ledger, "c1-r2")
+
+
+def test_deleting_the_pin_and_the_backup_and_cutting_the_ledger_is_refused(tmp_path):                             # N1b
+    ledger, _ = _two_real_runs(tmp_path)
+    (tmp_path / "spend_ledger.pin").unlink()
+    _cut(tmp_path, 2, bak=False)
+    _must_refuse(tmp_path, ledger, "c1-r2")
+
+
+def test_an_older_valid_pin_swapped_in_beside_a_cut_ledger_is_refused(tmp_path):                                  # N2
+    ledger, old_pin = _two_real_runs(tmp_path)
+    _cut(tmp_path, 2)
+    (tmp_path / "spend_ledger.pin").write_bytes(old_pin)               # a pin that fits the cut prefix exactly
+    assert c1.pin_problem(ledger) is None                              # the pin alone is satisfied ...
+    msg = c1.ledger_missing_reason(tmp_path / "runs", ledger)
+    assert msg and "c1-r2" in msg                                       # ... the folders are not
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "22", *SMALL], run_id="c1-cut")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    with pytest.raises(c1.LedgerRefused):
+        c1.reserve_spend(ledger, "c1-new", PAID, 22.0)
+
+
+def test_an_unpinned_legacy_ledger_cut_with_its_backup_is_refused_before_it_is_ever_pinned(tmp_path):
+    ledger, _ = _two_real_runs(tmp_path)
+    (tmp_path / "spend_ledger.pin").unlink()                           # a legacy install: no pin at all
+    _cut(tmp_path, 1)                                                  # only r1's reservation survives; its close and r2 are gone
+    msg = c1.ledger_missing_reason(tmp_path / "runs", ledger)
+    assert msg and ("c1-r1" in msg or "c1-r2" in msg)
+    _must_refuse(tmp_path, ledger, "c1-r")
+
+
+def test_a_missing_close_line_for_a_finished_paid_run_is_refused_unless_its_close_failed(tmp_path):
+    ledger, _ = _two_real_runs(tmp_path)
+    (tmp_path / "spend_ledger.pin").unlink()
+    _cut(tmp_path, 3)                                                  # r2's reservation is kept, its close is cut
+    msg = c1.ledger_missing_reason(tmp_path / "runs", ledger)
+    assert msg and "c1-r2" in msg and "close line" in msg
+    final = tmp_path / "runs" / "c1-r2" / "final.json"
+    rec = json.loads(final.read_text())
+    final.write_text(json.dumps({**rec, "status": "INVALID_LEDGER"}))   # the run itself said its close could not be written
+    assert c1.folders_vs_ledger(tmp_path / "runs", ledger) is None
+
+
+def test_a_healthy_ledger_with_matching_folders_still_allows_and_a_first_paid_run_works(tmp_path):
+    ledger, _ = _two_real_runs(tmp_path)
+    assert c1.folders_vs_ledger(tmp_path / "runs", ledger) is None and c1.ledger_missing_reason(tmp_path / "runs", ledger) is None
+    (tmp_path / "spend_ledger.pin").unlink()                           # a legacy, unpinned but whole ledger is pinned and allowed
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-r3")
+    assert code == 0 and (tmp_path / "spend_ledger.pin").exists() and len(lines(ledger)) == 6
+    fresh = tmp_path / "other" / "runs"                                # a first-ever paid run on a bare install (own pin place)
+    backend = FakeBackend()
+    backend.run_dir = fresh / "c1-first"
+    assert c1.main(["--mode", "bench", "--base-model", PAID, "--run-id", "c1-first", *SMALL], backend=backend, environ=ENV,
+                   cwd=tmp_path, runs_dir=fresh, git=GIT) == 0
+
+
+def test_folders_vs_ledger_counts_orphans_unreadable_folders_spend_without_prereg_and_dangling_links(tmp_path):
+    runs = tmp_path / "runs"
+    ledger = _ledger(tmp_path)
+    c1.reserve_spend(ledger, "c1-known", PAID, 1.0)
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    cases = {
+        "paid prereg, no ledger line": lambda d: (d / "prereg.json").write_text(json.dumps({"base_model": PAID})),
+        "cost without prereg": lambda d: (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.4}) + "\n"),
+        "unreadable prereg": lambda d: (d / "prereg.json").write_text("not json"),
+        "unknown model": lambda d: (d / "prereg.json").write_text(json.dumps({"base_model": "x/y"})),
+    }
+    import shutil
+    for name, make in cases.items():
+        d = runs / "c1-x"
+        d.mkdir()
+        make(d)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "c1-x" in msg, name
+        assert c1.folders_vs_ledger(runs, ledger, skip="c1-x") is None, name       # the asker's own folder never counts
+        shutil.rmtree(d)
+    d = runs / "c1-x"
+    d.mkdir()
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    d.chmod(0)
+    try:
+        assert "c1-x" in c1.folders_vs_ledger(runs, ledger)
+    finally:
+        d.chmod(0o755)
+    shutil.rmtree(d)
+    # a free run's folder, a plain file, and an id the ledger knows are all fine
+    free = runs / "c1-f"
+    free.mkdir()
+    (free / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (free / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.0}) + "\n")
+    (runs / "notes.txt").write_text("x")
+    known = runs / "c1-known"
+    known.mkdir()
+    (known / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    # a cleared orphan has an id line and no prereg
+    (runs / "c1-cleared").mkdir()
+    (runs / "c1-cleared" / "prereg.json.cleared").write_text("{}")
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    # a symlink whose target is gone cannot be judged: it counts as spend, in the folder check and at the gate
+    (runs / "c1-dangling").symlink_to(tmp_path / "nowhere")
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c1-dangling" in msg and "target is gone" in msg
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-dg")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    (runs / "c1-dangling").unlink()
+    assert c1.folders_vs_ledger(runs, ledger) is None
+
+
+def test_a_symlink_planted_at_the_free_log_after_the_checks_is_never_followed(tmp_path):
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me\n")
+    planted = []
+
+    def hook(path):
+        os.symlink(victim, path)                                       # after main's protected-name check, before the open
+        planted.append(path)
+    c1.FREE_LOG_TEST_HOOK = hook
+    try:
+        code, backend, run_dir = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-fl")
+    finally:
+        c1.FREE_LOG_TEST_HOOK = None
+    assert planted and victim.read_text() == "keep me\n"               # O_NOFOLLOW: the victim was not written
+    assert code == c1.EXIT_ERROR                                        # and the free log failing is an error exit
+    assert json.loads((run_dir / "final.json").read_text())["status"] == "INVALID_LEDGER"
 
 
 def test_a_negative_cost_line_counts_as_money_and_a_zero_one_does_not(tmp_path):

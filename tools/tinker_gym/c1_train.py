@@ -1304,6 +1304,7 @@ class LedgerRefused(ValueError):
 
 LEDGER_NAME = "spend_ledger.jsonl"
 LOCK_NAME = "spend_ledger.lock"            # fixed name, in the ledger's real folder
+FREE_LOG_TEST_HOOK = None                  # test-only: called just before a free run's log is opened
 WRITE_TEST_HOOK = None                     # test-only: called between the temp file's lstat check and its O_EXCL open
 RESERVE_TEST_HOOK = None                   # test-only: called first thing in reserve_spend, to line two runs up in a race
 
@@ -1477,7 +1478,11 @@ def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None)
     if not _blank(ledger) or not Path(runs_root).is_dir():
         return None
     for d in sorted(Path(runs_root).iterdir()):
-        if d.name == skip or not d.is_dir():        # a symlinked folder is followed (stat only): its target is judged
+        if d.name == skip:
+            continue
+        if os.path.islink(d) and not d.exists():    # a symlink whose target is gone cannot be judged: it counts as spend
+            return d.name
+        if not d.is_dir():                          # a symlinked folder is followed (stat only): its target is judged
             continue
         kind, _model = _folder_status(d)
         if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):
@@ -1519,9 +1524,11 @@ def _lines_hash(lines: list[str]) -> str:
 def pin_problem(ledger: Path) -> str | None:
     """Once a paid run has reserved, the pin is a high-water mark of the ledger: its place, its line count, the sha256 of
     those lines in order, and the closed spend (a close may lower an open reservation, so the floor is what has been
-    closed; the open reservations are guarded by the line count and the hash). A ledger that is moved, renamed, missing,
-    empty, shorter, edited in its first lines or cheaper than the floor is refused, never started fresh. A pin of the old
-    format is refused with a message, not guessed at."""
+    closed; the open reservations are guarded by the line count and the hash). The closed-spend floor therefore only
+    catches a forged or swapped pin: damage to the ledger itself is caught by the line count, the hash and the run-folder
+    check (`folders_vs_ledger`), which does not depend on the pin at all, so deleting or swapping the pin changes nothing
+    there. A ledger that is moved, renamed, missing, empty, shorter, edited in its first lines or cheaper than the floor
+    is refused, never started fresh. A pin of the old format is refused with a message, not guessed at."""
     pin = pin_path(ledger)
     if not pin.exists():
         return None
@@ -1608,10 +1615,60 @@ def ensure_pin(ledger: Path) -> bool:
     if pin_path(ledger).exists() or not Path(ledger).exists():      # nothing to pin: never create a folder or a lock here
         return False
     with ledger_lock(ledger):
-        if pin_path(ledger).exists() or not ledger_healthy(ledger):
+        if (pin_path(ledger).exists() or not ledger_healthy(ledger)
+                or folders_vs_ledger(Path(ledger).parent, ledger) is not None):      # never pin a ledger the folders refute
             return False
         write_pin(ledger)
         return True
+
+
+def _final_status(folder: Path) -> str | None:
+    try:
+        st = json.loads((Path(folder) / "final.json").read_text(encoding="utf-8")).get("status")
+        return st if isinstance(st, str) else None
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return None
+
+
+def folders_vs_ledger(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
+    """The run folders are an independent record of what ran. On EVERY paid gate and reservation (not only when the
+    ledger is blank, and whatever the pin says): for each run folder that shows a paid prereg, or real spend, the ledger
+    must hold a line for that run id; a paid folder with a final.json (a finished run) must also have its close line
+    (unless its final.json says the close could not be written). A run folder that cannot be read, or a symlink whose
+    target is gone, counts as spend. A message naming the folder, or None. `skip` is the asking run's own folder."""
+    root = Path(runs_root)
+    if not root.is_dir():
+        return None
+    try:
+        recs = _read_ledger(ledger) if Path(ledger).exists() else []
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None                                      # (an unreadable ledger is refused by the other checks)
+    ids = {r["run_id"] for r in recs if r["run_id"]}
+    closed = {r["run_id"] for r in recs if r["event"] == "close" and r["run_id"]}
+    for d in sorted(root.iterdir()):
+        if d.name == skip:
+            continue
+        if os.path.islink(d) and not d.exists():
+            return (f"run folder {d.name} is a symbolic link whose target is gone and cannot be judged: treated as spend; "
+                    f"remove or repair it")
+        if not d.is_dir():
+            continue
+        kind, _model = _folder_status(d)
+        if kind == "unreadable":
+            return f"run folder {d.name} (or its prereg) cannot be read: treated as spend; repair it"
+        shows = kind == "paid" or (kind in ("none", "free") and _shows_money(d, free=kind == "free"))
+        if not shows:
+            continue
+        if d.name not in ids:
+            return (f"run folder {d.name} shows a paid run or real spend but the spend ledger has no line for it: the "
+                    f"ledger was cut or replaced. Restore it from its backup or from the run folders' final.json; if that "
+                    f"run stopped before it reserved (it never reached the ledger or Tinker), clear it with "
+                    f"--mode clear-orphan --run-id {d.name}")
+        if (kind == "paid" and (d / "final.json").exists() and d.name not in closed
+                and _final_status(d) != "INVALID_LEDGER"):
+            return (f"run folder {d.name} shows a finished paid run but the spend ledger has no close line for it: the "
+                    f"ledger was cut or replaced. Restore it from its backup or from the run folders' final.json")
+    return None
 
 
 def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
@@ -1626,7 +1683,9 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
     if not _blank(ledger):
         if _lines_missing(bak, ledger):                 # a truncated ledger would hide spend that the backup still knows
             return f"the spend ledger lacks lines that {bak.name} holds: restore from .bak"
-        return problem
+        if problem:
+            return problem
+        return folders_vs_ledger(runs_root, ledger, skip)         # the folders vouch for the ledger, pin or no pin
     if not _blank(bak):
         return f"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak"
     gone = ledger_looks_deleted(runs_root, ledger, skip)
@@ -1815,6 +1874,8 @@ def append_free_log(path: Path, rec: dict) -> None:
     """A free run's zero line, in its own file (its run folder, or an explicit --spend-ledger that main has checked is not
     the paid ledger, its backup, lock or pin). No lock, no ledger check: nothing here can create, append to or touch the
     paid ledger's files. Opened O_NOFOLLOW so a planted symlink is never followed."""
+    if FREE_LOG_TEST_HOOK is not None:
+        FREE_LOG_TEST_HOOK(path)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, sort_keys=True, default=str, allow_nan=False) + "\n")
@@ -1831,7 +1892,8 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
     if RESERVE_TEST_HOOK is not None:
         RESERVE_TEST_HOOK()
     with ledger_lock(ledger):
-        if not pin_path(ledger).exists() and ledger_healthy(ledger):
+        if (not pin_path(ledger).exists() and ledger_healthy(ledger)
+                and folders_vs_ledger(Path(ledger).parent, ledger, run_id) is None):
             write_pin(ledger)
         why = ledger_missing_reason(Path(ledger).parent, ledger, skip=run_id)
         if why:
