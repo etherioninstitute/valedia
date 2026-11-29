@@ -657,6 +657,23 @@ passing idea can trade at once.
     tests pass; a fresh blind verifier PASS at 09edb64, no findings. The nowcast point-in-time spot-check PASSED
     earlier (8 Wayback snapshots per series, max abs diff 0.0). **Carbon round 82 exchange 2 is now ready** (the fixes
     it waited on are done); whether MoM is seasonally adjusted stays unverified against the market rules.
+  - 2026-11-29 CANDIDATE C BUILT AND BLIND-VERIFIED (branch `feat/candidate-c`, HEAD `88e7833`, not merged): the
+    quadratic-series fee/weight scorer; its fee table matches the repo's own `kalshi_fee_map.fee` across a full
+    price×count×multiplier grid. A round-2 pass fixed the verifier's notes: maker fee honours the multiplier, carry
+    uses act/360, the largest-cluster tie goes to the smallest key, a subsample's t counts only if it can hold the
+    15% cap (so leave-one-series-out needs ≥8 series), entry bars must sit on the hourly grid, the fee type is read at
+    t0 (eligibility only at a quadratic bar — spec choice 13), loaders are bounded at T-48h, and six rules gained
+    mutation-caught tests. 76 tests pass; a fresh blind verifier PASS at 88e7833, no findings; no order-path file,
+    venue_registry untouched; seals intact.
+  - 2026-11-29 TINKER C0/C1 GYM BUILT AND BLIND-VERIFIED (branch `feat/tinker-gym`, HEAD `849d6c1`, gym commits only;
+    the branch also carries an unmerged order-path/fund-book stack that is separate): a tiny RL gym that teaches
+    Inkling-2-Mini to write research artifacts the repo's OWN validators accept, loaded from a hash-pinned snapshot.
+    Verifier PASS: synthetic tasks only, no real-data/store/seal reads, the paid C1 run is gated behind the owner's
+    yes (`--dry-run` stops before any Tinker object; config is strict rank-16 attention-only; no loop flag), the reward
+    is not gameable (NaN/Inf/dup-keys/second-object/prose all score 0, no partial credit, anti-gaming at chance), the
+    grader runs isolated with a scrubbed env, telemetry forced off. 263 tests pass; notes are doc-level only.
+    **The paid C1 training run still waits for the owner's yes** (goal item 6 done; item 7 = run the trained LoRA on
+    the mini, converter tested, GGUF pinned: `lmstudio-community/Inkling-2-Mini-GGUF` Q4_K_M).
 
 ## 4. Finding what makes money (tests and ideas)
 
