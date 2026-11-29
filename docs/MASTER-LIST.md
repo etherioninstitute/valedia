@@ -682,6 +682,14 @@ passing idea can trade at once.
     yes, $25) after three $0 pre-flights: a mini-vs-Tinker single-token logit-parity check; a step-0 base benchmark
     gated on the held-out slices with no train/eval twin straddle and 1–2 epochs; quiet windows + throttled downloads.
     Conditions recorded in `C1_PLAN.md`. This closes goal item 2(b), which Carbon r77 did not cover.
+  - 2026-11-29 CARBON ROUND 84 (topic cpi0-open 2/2, closed): approved the CPI Stage 0 scorer (`feat/cpi-stage0`
+    @ `09edb64`) for Candidate B's single-shot go/no-go. A $0 offline vintage check settled the open question: the
+    Cleveland Fed chart "Actual" values are first-print-frozen (0 of 48 2018-2021 MoM actuals revised, 2022-10
+    Wayback vs today), so sigma is fit on first-print actuals, unrounded (the k+0.05 continuity threshold already
+    models the market's 1-decimal rounding; no ALFRED pull). Run-time checks when Candidate B is scored (after the
+    post-12-03 candle pull / Kalshi reads reopen 12-04): coverage() then score() once with a locked
+    (store,nowcast_month,nowcast_year,commit) hash manifest and +1 in K_raw (pass False -> Candidate B closes);
+    quote_mid candles strictly in (10:00 ET, 14:00 ET] by end_ts; read KXCPI contract_terms_url once to cite MoM SA.
 
 ## 4. Finding what makes money (tests and ideas)
 
