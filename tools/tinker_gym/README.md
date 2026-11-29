@@ -272,8 +272,15 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   than were pinned, has first lines that no longer hash to the pin, or has closed less than the floor (a close can
   lower an open reservation, so the floor is the closed part only; the open reservations are guarded by the line count
   and the hash). Cutting the ledger and its `.bak` to a common prefix is therefore refused. A pin of the old format
-  (no line count or hash) is refused with a message telling the owner to check the ledger by hand and remove it; it is
-  never guessed at. The ledger's folder comes from the passwd database, not `$HOME`. Names that differ only in case
+  (no line count or hash) is refused with a message to restore the ledger from its backup or ask the owner; it is
+  never guessed at. **No refusal ever advises deleting or removing a record** (the pin, an archive, a run folder, a
+  reservation line): the only advice is a command that can raise the booked total, restoring from the backup, or asking the
+  owner. `--mode restore-from-pin` is the raise-only cure for a ledger the pin proves was cut, emptied or edited: under the
+  lock, only when the pin reads and disagrees with the ledger and `.bak` holds nothing the ledger lacks, it books every
+  top-level run folder the gate counts (exactly as adopt-folder does: its evidence, or its run cap when incomplete), then
+  tops the total up with ONE line to the pin's recorded spend, refreshes the backup and moves the pin. The pin is moved
+  last, so a failure in between leaves it alone and the command can be run again. The final total is at least the pin's spend
+  and at least the lines kept plus each folder's evidence, and no more than the larger of the two. The ledger's folder comes from the passwd database, not `$HOME`. Names that differ only in case
   (APFS folds case) or share an inode count as the same file, so a free run cannot name the default ledger, its `.bak`,
   `.bak.tmp`, lock or pin (in any case) as `--spend-ledger`.
 - **The run folders vouch for the ledger on every paid gate and reservation** (`folders_vs_ledger`), whether or not the
@@ -283,7 +290,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   or a symlink whose target is gone, counts as spend. A refusal names the folder. So deleting the pin, swapping in an
   older one, or cutting the ledger and `.bak` to a common prefix is refused as long as the run folders are there, and
   `ensure_pin` never pins a ledger the folders refute. (A paid run that stopped before it reserved is such a folder
-  too: clear it with `--mode clear-orphan`.) The closed-spend floor of the pin only catches a forged or swapped pin.
+  too: clear it with `--mode clear-orphan` when the ledger is healthy and pinned, else adopt it, which books its cap.) The closed-spend floor of the pin only catches a forged or swapped pin.
 - **C0 folders, strays and `adopt-folder`.** A run folder with no prereg but C0's own marks (a `tasks.jsonl` and a
   `train.log` whose first line names its model) is free when that model is on C0's free allowlist, so C0's folders
   (`c0-*`, with their checkpoint files) need no ledger line; one that names another model, or whose log is garbled, counts as
@@ -307,10 +314,13 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   (prereg, final, metrics, checkpoint_path, train.log) either books at least the real close or is refused; a folder
   emptied of all evidence (with the ledger cut and the pin deleted) is not seen by the gate at all. No refusal message names an action that
   could drop recorded spend: a stray archive is to be extracted back into `runs/`, an unreadable folder repaired, a dangling link's target
-  restored, never moved out or removed; once an extracted folder of the same name is present the message says the archive
-  is redundant and may now be removed. When the pin says the ledger was longer and it was cut (even to nothing, with no
-  backup) the message names the cure: restore it from the backup so it matches the pin, or delete `spend_ledger.pin` and
-  adopt each folder the gate names. Ordinary files do not block the gate (`.DS_Store`, `.localized`, `Icon\r`, `._*`,
+  restored, never moved out or removed. An archive stays treated as spend even after its folder is extracted back (the name of
+  a zip says nothing about what it holds: it may hold two runs, or a paid run under a free run's name), until the owner has
+  checked it; the gate never says it may be removed. A run folder nested inside another run folder (any depth) that holds run
+  files is refused as a stray. When the pin says the ledger was longer and it was cut (even to nothing, with no backup) the
+  message names `--mode restore-from-pin`. A folder booked at its run cap because its evidence is incomplete (only metrics,
+  or only a checkpoint) can fill the owner's total; the over-cap refusal then says the owner must decide (restore from
+  backup, or confirm the run's real spend); no command books lower. Ordinary files do not block the gate (`.DS_Store`, `.localized`, `Icon\r`, `._*`,
   `nohup.out`, `*.log`) only while they are plain, readable files whose first bytes are not an archive or compression
   magic (zip, gzip, bzip2, xz, zstd, 7z, rar, or tar's `ustar` at offset 257): a zip renamed `.log` or `.DS_Store`, a hidden
   `.x.zip`, an unreadable file, archives, data files (`.json`, `.jsonl`, `.txt`, `.bak`, ...), files with no extension and
@@ -327,8 +337,10 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
 - **"The ledger looks deleted"** (the ledger is missing or empty; symlinked run folders are followed): a run folder with a paid prereg, an unreadable folder
   or prereg (garbage, unknown model, mode 000), or any real spend (a cost line above zero, a checkpoint, a final.json
   above zero, even with no prereg) blocks a paid run. A free run's all-zero cost lines do not.
-- **Recovery of a first run that stopped before it reserved:** `c1_train.py --mode clear-orphan --run-id <id>`. Under the
-  ledger lock it refuses unless the run has NO ledger line of any kind (an open reservation or a close is never cleared),
+- **Recovery of a paid run that stopped before it reserved:** `c1_train.py --mode clear-orphan --run-id <id>`. Under the
+  ledger lock it refuses unless the ledger is healthy and pinned (has lines, matches its `.bak` and its pin; otherwise a cut
+  reservation looks like an orphan, and the gate names `adopt-folder`, which books the whole run cap instead, never
+  clear-orphan) and the run has NO ledger line of any kind (an open reservation or a close is never cleared),
   its folder shows no spend (no cost, eval or train line, no checkpoint, `final.json` at 0), and every other paid run
   folder missing from the ledger also shows none. It then logs an `orphan_cleared` line in the ledger (the id is never
   reused), renames the prereg to `prereg.json.cleared`, and refreshes the backup.

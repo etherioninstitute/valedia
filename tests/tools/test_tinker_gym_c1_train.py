@@ -1498,7 +1498,7 @@ def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path, capsy
     err = capsys.readouterr().err
     assert code == c1.EXIT_REFUSED and backend.opened == 0 and "c1-p1" in err
     assert "create it empty" not in err and "pinned" in err        # a ledger was pinned: restore only
-    assert "delete spend_ledger.pin" in err and "--mode adopt-folder --run-id c1-p1" in err      # and the cure is a working command
+    assert "restore-from-pin" in err and "delete" not in err.lower()      # and the cure only adds: never "delete the pin"
     assert c1.ledger_looks_deleted(tmp_path / "runs", _ledger(tmp_path)) == "c1-p1"
     # an EMPTY ledger counts as missing
     _ledger(tmp_path).write_text("")
@@ -1811,7 +1811,7 @@ def test_the_refusal_message_never_tells_the_owner_to_create_an_empty_ledger(tmp
     (tmp_path / "runs" / "c1-old" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
     msg = c1.ledger_missing_reason(tmp_path / "runs", _ledger(tmp_path))
     assert msg and "create" not in msg.lower() and "final.json" in msg and ".bak" in msg
-    assert "--mode clear-orphan --run-id c1-old" in msg                                 # the recovery path, never "make it empty"
+    assert "--mode adopt-folder --run-id c1-old" in msg and "clear-orphan" not in msg   # a damaged ledger: adopt (books the cap), never clear
 
 
 def test_a_huge_ledger_amount_is_a_clean_refusal_not_a_crash(tmp_path, capsys, monkeypatch):
@@ -1876,18 +1876,35 @@ def _orphan(tmp_path, run_id="c1-orph", model=PAID):
     return d
 
 
+def _pin_seeded(tmp_path):
+    """Back up and pin the ledger that `_seed` wrote (a seeded ledger is otherwise unpinned)."""
+    _bak(tmp_path).write_bytes(_ledger(tmp_path).read_bytes())
+    c1.write_pin(_ledger(tmp_path))
+
+
+def _healthy(tmp_path):
+    """A healthy, pinned ledger with one closed paid run: the only state in which clear-orphan is allowed (a cut reservation
+    cannot be told from an orphan in any other)."""
+    _seed(tmp_path, {**_reserve("c1-base", 5.0), "token": "b" * 32}, {**_close("c1-base", 1.0), "token": "b" * 32})
+    _pin_seeded(tmp_path)
+
+
 def _clear(tmp_path, run_id="c1-orph", extra=()):
     backend = FakeBackend()
     return c1.main(["--mode", "clear-orphan", "--run-id", run_id, *extra], backend=backend, environ=ENV, cwd=tmp_path,
                    runs_dir=tmp_path / "runs", git=GIT), backend
 
 
-def test_a_first_paid_run_that_stopped_before_reserving_can_be_cleared_and_the_clearing_is_logged(tmp_path, monkeypatch, capsys):
+def test_a_paid_run_that_stopped_before_reserving_can_be_cleared_on_a_healthy_pinned_ledger_and_the_clearing_is_logged(tmp_path, monkeypatch, capsys):
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p0")      # a real paid run: ledger, .bak, pin
+    assert code == 0 and (tmp_path / "spend_ledger.pin").exists()
+    base = c1.prior_paid_spend(_ledger(tmp_path))
+    n0 = len(lines(_ledger(tmp_path)))
     real = c1.reserve_spend
     monkeypatch.setattr(c1, "reserve_spend", lambda *a, **k: (_ for _ in ()).throw(OSError("killed before the reservation")))
     code, _, orph = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-orph")
     monkeypatch.setattr(c1, "reserve_spend", real)
-    assert code == c1.EXIT_REFUSED and (orph / "prereg.json").exists() and not _ledger(tmp_path).exists()
+    assert code == c1.EXIT_REFUSED and (orph / "prereg.json").exists() and len(lines(_ledger(tmp_path))) == n0
     capsys.readouterr()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-next")
     err = capsys.readouterr().err
@@ -1896,15 +1913,56 @@ def test_a_first_paid_run_that_stopped_before_reserving_can_be_cleared_and_the_c
     assert code == 0 and backend.opened == 0
     assert not (orph / "prereg.json").exists() and (orph / "prereg.json.cleared").exists()       # kept as evidence
     rec = lines(_ledger(tmp_path))
-    assert len(rec) == 1 and rec[0]["event"] == "orphan_cleared" and rec[0]["run_id"] == "c1-orph" and rec[0]["model"] == PAID
-    assert "at" in rec[0] and _ledger(tmp_path).with_name("spend_ledger.jsonl.bak").read_text() == _ledger(tmp_path).read_text()
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 0.0
+    assert len(rec) == n0 + 1 and rec[-1]["event"] == "orphan_cleared" and rec[-1]["run_id"] == "c1-orph" and rec[-1]["model"] == PAID
+    assert "at" in rec[-1] and _ledger(tmp_path).with_name("spend_ledger.jsonl.bak").read_text() == _ledger(tmp_path).read_text()
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == base
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-next")
     assert code == 0                                                                       # the block is gone
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-orph")
     assert code == c1.EXIT_REFUSED                                                          # a cleared id is never reused
     code, _ = _clear(tmp_path)
     assert code == c1.EXIT_REFUSED                                                          # and never cleared twice
+
+
+def test_clear_orphan_is_refused_unless_the_ledger_is_healthy_and_pinned_and_the_gate_names_adopt_instead(tmp_path, monkeypatch, capsys):
+    """A first-ever orphan (no ledger) or any damaged ledger: a cut reservation looks the same as an orphan, so clear-orphan
+    is never named and refuses; adopt-folder books the whole run cap (it can only add)."""
+    real = c1.reserve_spend
+    monkeypatch.setattr(c1, "reserve_spend", lambda *a, **k: (_ for _ in ()).throw(OSError("killed before the reservation")))
+    code, _, orph = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-orph")
+    monkeypatch.setattr(c1, "reserve_spend", real)
+    assert code == c1.EXIT_REFUSED and not _ledger(tmp_path).exists()
+    capsys.readouterr()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-next")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and "clear-orphan" not in err and "--mode adopt-folder --run-id c1-orph" in err
+    assert "books its whole run cap" in err
+    assert _clear(tmp_path)[0] == c1.EXIT_REFUSED and (orph / "prereg.json").exists()          # no ledger: refused
+    _seed(tmp_path, {**_reserve("c1-base", 5.0), "token": "b" * 32}, {**_close("c1-base", 1.0), "token": "b" * 32})
+    _bak(tmp_path).write_bytes(_ledger(tmp_path).read_bytes())                                 # a healthy ledger but NO pin
+    assert _clear(tmp_path)[0] == c1.EXIT_REFUSED and (orph / "prereg.json").exists()
+    c1.write_pin(_ledger(tmp_path))
+    cut = _ledger(tmp_path).read_text().splitlines(keepends=True)[0]
+    _ledger(tmp_path).write_text(cut)                                                          # pinned, then cut by a line, .bak cut too:
+    _bak(tmp_path).write_text(cut)                                                             # healthy by every test but the pin's
+    assert c1.ledger_healthy(_ledger(tmp_path)) and c1.pin_problem(_ledger(tmp_path))
+    assert _clear(tmp_path)[0] == c1.EXIT_REFUSED and (orph / "prereg.json").exists()
+    assert "clear-orphan" not in c1.folders_vs_ledger(tmp_path / "runs", _ledger(tmp_path))     # the gate does not name it either
+    _ledger(tmp_path).write_text("")                                                           # a blank ledger with a hand-made pin of 0 lines
+    _bak(tmp_path).unlink()
+    c1.pin_path(_ledger(tmp_path)).write_text(json.dumps({"version": 2, "ledger": os.path.realpath(_ledger(tmp_path)), "lines": 0,
+                                                          "sha256": c1._lines_hash([]), "recorded_usd": 0.0, "floor_usd": 0.0}) + "\n")
+    assert c1.pin_problem(_ledger(tmp_path)) is None and not c1.ledger_healthy(_ledger(tmp_path))
+    assert _clear(tmp_path)[0] == c1.EXIT_REFUSED and (orph / "prereg.json").exists()
+    assert "clear-orphan" not in c1.folders_vs_ledger(tmp_path / "runs", _ledger(tmp_path))
+    _ledger(tmp_path).write_text(cut)
+    _bak(tmp_path).write_text(cut)
+    _bak(tmp_path).unlink()
+    c1.pin_path(_ledger(tmp_path)).unlink()
+    (orph / "final.json").unlink(missing_ok=True)                                              # a prereg-only folder: its cap is the evidence
+    assert _adopt(tmp_path, "c1-orph") == 0                                                    # adopt books its run cap
+    cap = json.loads((orph / "prereg.json").read_text())["caps"]["cost_cap_usd"]
+    assert lines(_ledger(tmp_path))[-1]["recorded_usd"] == pytest.approx(cap) and cap > 0
 
 
 def test_clearing_never_touches_a_run_with_a_ledger_line_or_any_sign_of_spend(tmp_path):
@@ -1914,11 +1972,13 @@ def test_clearing_never_touches_a_run_with_a_ledger_line_or_any_sign_of_spend(tm
                        "legacy close": [_close("c1-orph", 0.0)],
                        "free line": [_close("c1-orph", 0.0, 0.0, FREE)]}.items():
         _seed(tmp_path, *recs)
+        _pin_seeded(tmp_path)
         before = _ledger(tmp_path).read_text()
         code, _ = _clear(tmp_path)
         assert code == c1.EXIT_REFUSED, name
         assert _ledger(tmp_path).read_text() == before and (d / "prereg.json").exists(), name
-    _ledger(tmp_path).unlink()
+    _healthy(tmp_path)
+    healthy = _ledger(tmp_path).read_bytes()
     # a folder with any sign of spend is not an orphan
     for what in ("cost line", "eval line", "train step", "checkpoint", "final spent", "unreadable final", "nested metrics"):
         (d / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
@@ -1939,7 +1999,7 @@ def test_clearing_never_touches_a_run_with_a_ledger_line_or_any_sign_of_spend(tm
         else:
             (d / "metrics.jsonl").write_text("[" * 200000 + "\n")
         code, _ = _clear(tmp_path)
-        assert code == c1.EXIT_REFUSED and (d / "prereg.json").exists() and not _ledger(tmp_path).exists(), what
+        assert code == c1.EXIT_REFUSED and (d / "prereg.json").exists() and _ledger(tmp_path).read_bytes() == healthy, what
     # and a run with zero recorded spend and a final.json that says so IS an orphan
     (d / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
     (d / "final.json").write_text(json.dumps({"spent_usd": 0.0}))
@@ -1954,7 +2014,11 @@ def test_clearing_refuses_when_the_ledger_looks_deleted_behind_it(tmp_path):
     (real / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.0}) + "\n")
     code, _ = _clear(tmp_path)
     assert code == c1.EXIT_REFUSED and (d / "prereg.json").exists() and not _ledger(tmp_path).exists()
+    _healthy(tmp_path)                                                                          # a healthy pinned ledger that lacks the real run
+    healthy = _ledger(tmp_path).read_bytes()
+    assert _clear(tmp_path)[0] == c1.EXIT_REFUSED and (d / "prereg.json").exists() and _ledger(tmp_path).read_bytes() == healthy
     _seed(tmp_path, {**_reserve("c1-real", 5.0), "token": "r" * 32})                          # once the real run is accounted for
+    _pin_seeded(tmp_path)
     assert _clear(tmp_path)[0] == 0
     # other ORPHANS beside it do not block it (they show no spend)
     _orphan(tmp_path, "c1-orph2")
@@ -1964,6 +2028,7 @@ def test_clearing_refuses_when_the_ledger_looks_deleted_behind_it(tmp_path):
 
 
 def test_clearing_needs_a_paid_prereg_the_run_id_and_the_lock_and_never_the_spend_ledger_flag(tmp_path):
+    _healthy(tmp_path)
     assert _clear(tmp_path, "c1-none")[0] == c1.EXIT_REFUSED                                 # no such folder
     free = tmp_path / "runs" / "c1-free"
     free.mkdir(parents=True)
@@ -2246,6 +2311,8 @@ def test_clear_orphan_matches_run_ids_exactly_and_never_through_an_alias(tmp_pat
 
 
 def test_an_unreadable_folder_or_prereg_counts_as_spend_for_clear_orphan(tmp_path):
+    _healthy(tmp_path)
+    healthy = _ledger(tmp_path).read_bytes()
     _orphan(tmp_path, "c1-b")
     other = _orphan(tmp_path, "c1-other")
     prereg = other / "prereg.json"
@@ -2259,7 +2326,7 @@ def test_an_unreadable_folder_or_prereg_counts_as_spend_for_clear_orphan(tmp_pat
             other.chmod(0o755)
             prereg.chmod(0o644)
         assert code == c1.EXIT_REFUSED, name
-        assert (tmp_path / "runs" / "c1-b" / "prereg.json").exists() and not _ledger(tmp_path).exists(), name
+        assert (tmp_path / "runs" / "c1-b" / "prereg.json").exists() and _ledger(tmp_path).read_bytes() == healthy, name
         prereg.write_text(json.dumps({"base_model": PAID}))
     # the target folder itself unreadable: refused as well
     tgt = tmp_path / "runs" / "c1-b"
@@ -2458,6 +2525,7 @@ def test_the_paid_gate_counts_unreadable_folders_and_spend_without_a_prereg(tmp_
 
 
 def test_clear_orphan_refuses_when_another_folder_without_a_paid_prereg_shows_real_spend(tmp_path):
+    _healthy(tmp_path)
     d = _orphan(tmp_path, "c1-b")
     other = tmp_path / "runs" / "c1-other"
     other.mkdir()
@@ -2512,9 +2580,10 @@ def test_lines_missing_counts_duplicates_not_just_kinds(tmp_path):
 
 
 def test_a_case_alias_of_a_genuine_unreserved_orphan_is_refused_by_the_listing_alone(tmp_path):
+    _healthy(tmp_path)
     w = _orphan(tmp_path, "c1-w2")                                            # nothing in the ledger knows this run
     assert _clear(tmp_path, "C1-W2")[0] == c1.EXIT_REFUSED
-    assert (w / "prereg.json").exists() and not _ledger(tmp_path).exists()
+    assert (w / "prereg.json").exists()
     assert _clear(tmp_path, "c1-w2")[0] == 0                                   # its true name works
 
 
@@ -2671,7 +2740,7 @@ def test_an_old_format_pin_is_refused_with_a_clear_message_not_guessed_at(tmp_pa
     pin = tmp_path / "spend_ledger.pin"
     pin.write_text(json.dumps({"ledger": os.path.realpath(ledger), "created_at": "2026-11-29T00:00:00+00:00"}) + "\n")
     msg = c1.pin_problem(ledger)
-    assert msg and "old-format pin" in msg and "by hand" in msg
+    assert msg and "old-format pin" in msg and "owner" in msg and "remove the pin" not in msg
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-old")
     assert code == c1.EXIT_REFUSED and backend.opened == 0
     with pytest.raises(c1.LedgerRefused, match="old-format"):
@@ -3619,24 +3688,315 @@ def test_a_log_file_that_is_really_an_archive_or_unreadable_blocks_the_gate(tmp_
     assert c1.folders_vs_ledger(runs, ledger)
 
 
-def test_the_pin_cut_refusal_names_a_working_command_and_an_extracted_zip_says_it_can_go(tmp_path):
+def _pinned_live(tmp_path, second=False, open_res=False):
+    """The live layout, pinned; optionally a second real paid run, or an open reservation whose run crashed at once."""
     runs, ledger = _live_layout(tmp_path)
     assert c1.ensure_pin(ledger) is True
-    ledger.write_text("")                                                       # pin kept, ledger and .bak cut to 0
+    if second:
+        code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-20261130a")
+        assert code == 0
+    if open_res:
+        d = runs / "c1-20261130r"
+        d.mkdir()
+        (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+        c1.reserve_spend(ledger, "c1-20261130r", PAID, 10.0)
+    return runs, ledger, json.loads(c1.pin_path(ledger).read_text())["recorded_usd"]
+
+
+def _restore(tmp_path):
+    return c1.main(["--mode", "restore-from-pin"], backend=FakeBackend(), environ=ENV, cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+
+
+def _evidence_total(runs, ledger):
+    """What the folders show that the ledger has no line for: the evidence of every paid or spending top-level folder."""
+    total = 0.0
+    for d in sorted(runs.iterdir()):
+        if d.is_dir():
+            kind, _m = c1._folder_status(d)
+            if kind == "paid" or c1._shows_money(d, free=kind == "free"):
+                ev = c1.close_evidence(d, kind)
+                total = max(total, ev["recorded"] if ev else 0.0)
+    return total
+
+
+def test_restore_from_pin_never_leaves_the_total_below_the_pin_or_the_folders_and_no_message_says_delete(tmp_path, capsys):
+    """Every pin-kept case: the ledger (and .bak) are cut, the pin stays. No refusal advises deleting the pin; the named
+    --mode restore-from-pin only adds, and the final prior is at least the pin's recorded spend AND at least what the
+    folders still present show, and no more than the larger of the two (nothing is double counted)."""
+    table = []
+
+    def cut_to(n):
+        def f(runs, ledger):
+            keep = "".join(ledger.read_text().splitlines(keepends=True)[:n])
+            ledger.write_text(keep)
+            _bak(ledger.parent.parent).write_text(keep) if keep else _bak(ledger.parent.parent).unlink()
+        return f
+
+    def gone(n, folder):
+        def f(runs, ledger):
+            cut_to(n)(runs, ledger)
+            shutil.rmtree(runs / folder)
+        return f
+
+    def hidden(runs, ledger):
+        cut_to(0)(runs, ledger)
+        (runs / "archive").mkdir()
+        (runs / "c1-20261129a").rename(runs / "archive" / "c1-20261129a")
+
+    def nested(runs, ledger):                                                 # a run folder inside a free run folder: never adoptable
+        inner = runs / "c0-20261128a" / "inner"
+        inner.mkdir()
+        (inner / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+        cut_to(0)(runs, ledger)
+
+    def newer(runs, ledger):                                                  # a run that spent after the pin was written
+        d = runs / "c1-20261130x"
+        d.mkdir()
+        (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 3.0}) + "\n")
+        (d / "final.json").write_text(json.dumps({"spent_usd": 3.0, "unmetered_reserve_usd": 0.5}))
+        cut_to(0)(runs, ledger)
+    cases = [
+        ("cut to 0", {}, cut_to(0), 0.0), ("cut to 1", {}, cut_to(1), 0.0),
+        ("middle prefix (3 of 4 lines)", {"second": True}, cut_to(3), 0.0), ("middle prefix (2 of 4 lines)", {"second": True}, cut_to(2), 0.0),
+        ("folder gone, cut to 0", {}, gone(0, "c1-20261129a"), 0.0), ("2nd folder gone, cut to 2", {"second": True}, gone(2, "c1-20261130a"), 0.0),
+        ("folder hidden in archive/", {}, hidden, 0.0), ("open reservation cut (2 of 4)", {"open_res": True}, cut_to(2), 0.0),
+        ("open reservation cut (0)", {"open_res": True}, cut_to(0), 0.0),
+        ("newer folder, cut to 0", {}, newer, 3.5),                        # evidence 4.9168 + 3.5 is above the pin
+        ("nested run folder, cut to 0", {}, nested, 0.0),
+    ]
+    for n, (label, kw, damage, extra) in enumerate(cases):
+        case = tmp_path / f"r{n}"
+        runs, ledger, pin_usd = _pinned_live(case, **kw)
+        damage(runs, ledger)
+        reason = c1.ledger_missing_reason(runs, ledger)
+        assert reason and "delete" not in reason.lower() and "--mode restore-from-pin, which only adds" in reason, (label, reason)
+        assert "ask the owner" in reason, (label, reason)
+        for word in ("remove it", "delete spend_ledger.pin"):
+            assert word not in reason, (label, reason)
+        out = c1.restore_from_pin(runs, ledger)
+        total = c1.prior_paid_spend(ledger)
+        present = _evidence_total(runs, ledger) + extra
+        assert total >= pin_usd - 1e-9, (label, total, pin_usd)
+        assert total >= present - 1e-9, (label, total, present)
+        after = total - out["topped_up"]                                         # what the adoptions alone made it
+        assert total <= max(pin_usd, after) + 1e-9, (label, total, pin_usd, after)       # the top-up is the difference, not the pin
+        assert c1.pin_problem(ledger) is None, label
+        left = c1.ledger_missing_reason(runs, ledger)
+        assert _bak(case).read_bytes() == ledger.read_bytes(), label                                 # the backup follows
+        if label.startswith("folder hidden"):
+            assert out["left"] and "Move it back into runs/" in out["left"] and left                # restored, but the gate stays closed
+        elif label.startswith("nested"):
+            assert out["left"] and "holds a nested folder inner/" in out["left"] and left
+        else:
+            assert out["left"] is None and left is None, (label, out["left"], left)
+        assert _restore(case) == c1.EXIT_REFUSED                                                # nothing left to restore
+        table.append((label, pin_usd, present, total))
+    with capsys.disabled():
+        print("\nrestore-from-pin table (case | pin spend | folder evidence | final prior):")
+        for label, pin_usd, present, total in table:
+            print(f"  {label:<34} {pin_usd:>9.4f} {present:>9.4f} {total:>9.4f}")
+    case = tmp_path / "cli"                                                                      # and the command line itself
+    runs, ledger, pin_usd = _pinned_live(case)
+    ledger.write_text("")
+    _bak(case).unlink()
+    assert _restore(case) == 0 and c1.prior_paid_spend(ledger) >= pin_usd - 1e-9 and c1.ledger_missing_reason(runs, ledger) is None
+
+
+def test_restore_from_pin_runs_under_the_lock_and_says_when_the_folder_gate_stays_closed(tmp_path, monkeypatch, capsys):
+    import fcntl
+    runs, ledger, pin_usd = _pinned_live(tmp_path)
+    ledger.write_text("")
     _bak(tmp_path).unlink()
+    (runs / "archive").mkdir()
+    (runs / "c1-20261129a").rename(runs / "archive" / "c1-20261129a")                          # restored, yet the gate stays closed
+    held = []
+    for name in ("append_ledger", "write_pin", "backup_ledger"):
+        real = getattr(c1, name)
+
+        def spy(*a, _real=real, **k):
+            with open(runs / "spend_ledger.lock", "a") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(other, fcntl.LOCK_UN)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+            return _real(*a, **k)
+        monkeypatch.setattr(c1, name, spy)
+    capsys.readouterr()
+    assert _restore(tmp_path) == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "the folder gate is still closed" in err and "Move it back into runs/" in err
+    assert held and all(held), held
+
+
+def test_a_failure_between_the_adoptions_and_the_top_up_leaves_the_pin_alone_so_restore_can_be_run_again(tmp_path, monkeypatch):
+    runs, ledger, pin_usd = _pinned_live(tmp_path, second=True)
+    ledger.write_text("")                                                                       # cut to 0 ...
+    _bak(tmp_path).unlink()
+    shutil.rmtree(runs / "c1-20261130a")                                                        # ... and the second run's folder is gone
+    pin_before = c1.pin_path(ledger).read_bytes()
+    real = c1.append_ledger
+
+    def fail_on_topup(path, rec):
+        if rec.get("mode") == "restore-from-pin":
+            raise OSError("disk full")
+        real(path, rec)
+    monkeypatch.setattr(c1, "append_ledger", fail_on_topup)
+    assert _restore(tmp_path) == c1.EXIT_REFUSED
+    assert c1.pin_path(ledger).read_bytes() == pin_before                                       # the high-water mark was not moved
+    assert c1.pin_problem(ledger) is not None
+    monkeypatch.setattr(c1, "append_ledger", real)
+    assert _restore(tmp_path) == 0
+    assert c1.prior_paid_spend(ledger) >= pin_usd - 1e-9 and c1.pin_problem(ledger) is None
+
+
+LEDGER_NAME_IN_TESTS = "spend_ledger.jsonl"
+
+
+def test_restore_from_pin_refuses_what_it_cannot_do_and_never_lowers_anything(tmp_path, capsys):
+    runs, ledger, pin_usd = _pinned_live(tmp_path)
+    assert _restore(tmp_path) == c1.EXIT_REFUSED                                              # a ledger that matches its pin
+    shutil.rmtree(runs / "c1-20261129a")                                                      # (no folder to adopt: only the checks decide)
+    before = ledger.read_bytes()
+    _bak(tmp_path).write_bytes(before)                                                          # a backup that holds MORE than the cut ledger
+    ledger.write_text(ledger.read_text().splitlines(keepends=True)[0])
+    pin_before = c1.pin_path(ledger).read_bytes()
+    assert _restore(tmp_path) == c1.EXIT_REFUSED and c1.pin_path(ledger).read_bytes() == pin_before
+    assert ledger.read_text() == before.decode().splitlines(keepends=True)[0]                 # restore from .bak first: nothing written
+    _ledger_text = before.decode()
+    ledger.write_text(_ledger_text)                                                           # whole again; the pin of ANOTHER ledger:
+    _bak(tmp_path).unlink()
+    good_pin = json.loads(c1.pin_path(ledger).read_text())
+    c1.pin_path(ledger).write_text(json.dumps({**good_pin, "ledger": str(tmp_path / "elsewhere" / LEDGER_NAME_IN_TESTS), "lines": 9}) + "\n")
+    pin_other = c1.pin_path(ledger).read_bytes()
+    assert _restore(tmp_path) == c1.EXIT_REFUSED and c1.pin_path(ledger).read_bytes() == pin_other
+    c1.pin_path(ledger).write_text(json.dumps({**good_pin, "lines": 9}) + "\n")
+    ledger.write_text(_ledger_text.splitlines(keepends=True)[0])
+    c1.pin_path(ledger).unlink()
+    assert _restore(tmp_path) == c1.EXIT_REFUSED                                              # no pin: nothing to restore from
+    assert "no pin to restore from" in capsys.readouterr().err
+    c1.pin_path(ledger).write_text(json.dumps({"ledger": os.path.realpath(ledger)}) + "\n")
+    _bak(tmp_path).unlink(missing_ok=True)
+    assert _restore(tmp_path) == c1.EXIT_REFUSED                                              # an old-format pin cannot be used
     msg = c1.ledger_missing_reason(runs, ledger)
-    assert msg and "delete spend_ledger.pin" in msg and "--mode adopt-folder --run-id c1-20261129a" in msg
-    (tmp_path / "spend_ledger.pin").unlink()                                    # the named cure, then the named command
-    assert _adopt(tmp_path, "c1-20261129a") == 0
-    assert c1.prior_paid_spend(ledger) >= LIVE_PRIOR - 1e-12
-    shutil.make_archive(str(runs / "c1-20261129a"), "zip", runs / "c1-20261129a")    # a zip beside the folder
-    msg = c1.folders_vs_ledger(runs, ledger)
-    assert msg and "redundant" in msg and "you may now remove it" in msg and "would hide" not in msg
-    (runs / "c1-20261129a.zip").unlink()
+    assert msg and "owner" in msg and "delete" not in msg.lower()
+    for bad in (float("nan"), float("inf"), -1.0, True, "4.9", None):
+        c1.pin_path(ledger).write_text(json.dumps({"version": 2, "ledger": os.path.realpath(ledger), "lines": 2, "sha256": "x",
+                                                   "recorded_usd": bad, "floor_usd": 0.0}, allow_nan=True) + "\n")
+        assert _restore(tmp_path) == c1.EXIT_REFUSED, bad
+    assert c1.main(["--mode", "restore-from-pin", "--spend-ledger", str(tmp_path / "x.jsonl")], backend=FakeBackend(), environ=ENV,
+                   cwd=tmp_path, runs_dir=runs, git=GIT) == c1.EXIT_REFUSED
+
+
+def test_a_pin_that_no_longer_matches_never_advises_deleting_it_in_any_message(tmp_path):
+    runs, ledger, _ = _pinned_live(tmp_path)
+    pin = c1.pin_path(ledger)
+    good = json.loads(pin.read_text())
+    for patch in ({"sha256": "0" * 64}, {"lines": 9}, {"floor_usd": 99.0}):                  # hash, fewer lines, higher floor
+        pin.write_text(json.dumps({**good, **patch}) + "\n")
+        msg = c1.pin_problem(ledger)
+        assert msg and "restore-from-pin" in msg and "delete" not in msg.lower() and "remove" not in msg.lower(), (patch, msg)
+    pin.write_text("not json")
+    msg = c1.pin_problem(ledger)
+    assert msg and "owner" in msg and "delete" not in msg.lower()
+
+
+def test_an_archive_is_never_advised_to_be_removed_even_when_its_folder_is_back_or_it_holds_other_runs(tmp_path):
+    """F2: the name of a zip says nothing about what is in it. A zip of two runs, or a paid run zipped under a free run's
+    name, must keep the gate closed with no advice to remove it, whether or not a same-named folder is present."""
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
+    paid = runs / "c1-20261129a"
+    free = runs / "c1-20261129free-bench"
+    two = tmp_path / "two"
+    two.mkdir()
+    shutil.copytree(paid, two / "c1-20261129a")
+    shutil.copytree(free, two / "c1-20261129z")
+    shutil.make_archive(str(runs / "c1-20261129a"), "zip", two)                            # holds two runs, one not in runs/
+    shutil.make_archive(str(runs / "c1-20261129free-bench"), "zip", paid)                  # a PAID run under a free run's name
+    for name in ("c1-20261129a.zip", "c1-20261129free-bench.zip", "c1-20261129a.tar.gz", "c1-20261129a.tgz"):
+        if name.endswith(("gz", "tgz")):
+            shutil.make_archive(str(runs / name.split(".")[0]), "gztar", two)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "never advises moving it out or removing it" in msg and "owner" in msg, (name, msg)
+        assert "extract an archive back into runs/ as its run folder" in msg, (name, msg)
+        for bad in ("redundant", "you may now remove", "may now be removed"):
+            assert bad not in msg, (name, msg)
+        (runs / name).unlink(missing_ok=True) if name.endswith("zip") else None
+    assert not any("redundant" in (c1.folders_vs_ledger(runs, ledger) or "") for _ in range(1))
+
+
+def test_a_run_folder_nested_inside_another_run_folder_is_refused_as_a_stray_or_counted(tmp_path):
+    """F4: a free run folder, a C0 folder or a paid one with a nested folder holding run files used to hide it."""
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
     assert c1.folders_vs_ledger(runs, ledger) is None
-    shutil.make_archive(str(runs / "c1-20261129zz"), "zip", runs / "c1-20261129a")  # a zip without a folder of that name
+    for host in ("c1-20261129free-smoke", "c0-20261128a", "c1-20261129a", "c0-dryrun-20261128d"):
+        for marker, body in (("prereg.json", json.dumps({"base_model": PAID})), ("metrics.jsonl", ""), ("checkpoint_path.txt", "tinker://x\n"),
+                             ("final.json", "{}"), ("train.log", "x\n"), ("tasks.jsonl", "")):
+            for depth in (1, 2):
+                inner = runs / host / "inner"
+                if depth == 2:
+                    inner = inner / "deeper"
+                inner.mkdir(parents=True)
+                (inner / marker).write_text(body)
+                msg = c1.folders_vs_ledger(runs, ledger)
+                assert msg and f"run folder {host} holds a nested folder inner/" in msg and "adopt-folder" in msg, (host, marker, depth, msg)
+                shutil_rm(runs / host / "inner")
+    deep = runs / "c1-20261129a" / "d1" / "d2" / "d3" / "d4" / "d5" / "d6" / "d7"
+    deep.mkdir(parents=True)                                                               # nested too deep to judge: refused, not trusted
+    assert c1.folders_vs_ledger(runs, ledger)
+    shutil_rm(runs / "c1-20261129a" / "d1")
+    (runs / "c1-20261129a" / "inner").mkdir()                                              # an EMPTY nested folder is not a run
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    (runs / "c1-20261129a" / "inner" / "notes.txt").write_text("x")                        # nor a folder with only notes
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    # a nested paid run spend counts: moving it to the top level and adopting books it
+    shutil.copytree(runs / "c1-20261129a", runs / "c1-20261129free-smoke" / "c1-20261130x")
     msg = c1.folders_vs_ledger(runs, ledger)
-    assert msg and "extract an archive back into runs/" in msg and "redundant" not in msg
+    assert msg and "c1-20261130x" in msg and "adopt-folder --run-id c1-20261130x" in msg
+
+
+def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):
+    runs = tmp_path / "runs"
+    (runs / "c1-x" / "sub").mkdir(parents=True)
+    for target in (runs, runs / "c1-x", runs / "c1-x" / "sub"):
+        link = tmp_path / f"link-{target.name}"
+        link.symlink_to(target)
+        assert c1._sits_inside(link / "x.jsonl", runs), target
+        assert c1._sits_inside(link / "deeper" / "x.jsonl", runs), target
+    other = tmp_path / "other"
+    other.mkdir()
+    (tmp_path / "link-other").symlink_to(other)
+    assert not c1._sits_inside(tmp_path / "link-other" / "x.jsonl", runs)
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(tmp_path / "link-sub" / "x.jsonl"), *SMALL],
+                          run_id="c1-f2")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+
+
+def test_an_incomplete_free_folder_with_only_a_checkpoint_is_not_counted_as_spend_and_a_cap_lock_says_the_owner_decides(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    free = runs / "c1-freeckpt"
+    free.mkdir(parents=True)
+    (free / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (free / "checkpoint_path.txt").write_text("tinker://x\n")                              # a free run's checkpoint costs nothing
+    assert c1.close_evidence(free, "free") == {"metered": 0.0, "unmetered": 0.0, "recorded": 0.0}
+    assert _adopt(tmp_path, "c1-freeckpt") == 0 and lines(_ledger(tmp_path))[-1]["recorded_usd"] == 0.0
+    # F7: a folder holding only a checkpoint is booked at the hard cap, which locks the install: the message says who decides
+    only = runs / "c1-only-ckpt"
+    only.mkdir()
+    (only / "checkpoint_path.txt").write_text("tinker://x\n")
+    assert _adopt(tmp_path, "c1-only-ckpt") == 0
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == pytest.approx(c1.HARD_CAP_USD)
+    capsys.readouterr()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-after")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's" in err
+    assert "the owner must decide" in err and "restore spend_ledger.jsonl from its backup" in err and "No command books lower" in err
+    with pytest.raises(c1.LedgerRefused, match="the owner must decide"):
+        c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.0)
 
 
 def test_adopting_two_paid_runs_after_a_cut_restores_exactly_their_prior(tmp_path):
@@ -3743,8 +4103,11 @@ def test_an_unreadable_c0_log_counts_as_spend_and_a_nested_folder_is_not_the_ask
 
 
 def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_command_never_lowers_the_prior(tmp_path):
-    import re, shutil
-    words = ("move it out", "remove it", "delete", "or remove", "move out", "rm ")
+    """Follow every action a refusal names. No message advises deleting or removing any record (the pin, an archive, a run
+    folder, a reservation line); each named command only adds; a state with no safe self-service cure stays closed and says
+    to restore from the backup or ask the owner."""
+    import re
+    words = ("move it out", "remove it", "delete", "or remove", "move out", "rm ", "removing it")
     scenarios = {}
 
     def zipped(runs, ledger):                                                # R8: the folder was replaced by a zip
@@ -3765,14 +4128,17 @@ def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_c
     def plain(runs, ledger):
         pass
 
-    def zipped_then_extracted(runs, ledger):                                 # the zip is extracted back; the archive is still there
+    def zipped_beside(runs, ledger):                                         # the folder is back, its archive is still there
         shutil.make_archive(str(runs / "c1-20261129a"), "zip", runs / "c1-20261129a")
 
-    def pinned_and_cut(runs, ledger):                                        # the pin is kept; the ledger and its backup are cut to 0
-        pass
-    scenarios = {"zip": zipped, "archive": archived, "unreadable": locked, "dangling": dangling, "plain": plain,
-                 "pin kept, ledger cut": pinned_and_cut, "pin kept, cut to one line": pinned_and_cut,
-                 "zip extracted back": zipped_then_extracted}
+    def folder_gone(runs, ledger):
+        shutil.rmtree(runs / "c1-20261129a")
+    scenarios = {"zip": (zipped, False), "archive": (archived, False), "unreadable": (locked, False), "dangling": (dangling, False),
+                 "plain": (plain, False), "pin kept, ledger cut": (plain, True), "pin kept, cut to one line": (plain, True),
+                 "pin kept, folder gone": (folder_gone, True), "zip beside the folder": (zipped_beside, False),
+                 "pin kept, archived": (archived, True)}
+    owner_closed = {"zip", "zip beside the folder"}                         # an archive: the owner decides, the gate stays closed
+
     def restore_permissions(base):                                           # a failing step must not leave unreadable folders behind
         for root_, dirs_, files_ in os.walk(base):
             for n_ in dirs_ + files_:
@@ -3780,13 +4146,15 @@ def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_c
                     os.chmod(os.path.join(root_, n_), 0o755 if n_ in dirs_ else 0o644)
                 except OSError:
                     pass
-    for n, (name, damage) in enumerate(scenarios.items()):
+    for n, (name, (damage, pinned)) in enumerate(scenarios.items()):
         case = tmp_path / f"case{n}"
         runs, ledger = _live_layout(case)
         request_cleanup = lambda base=case: restore_permissions(base)
         truth = c1.prior_paid_spend(ledger)
-        if name.startswith("pin kept"):
+        pin_usd = None
+        if pinned:
             assert c1.ensure_pin(ledger) is True and (case / "spend_ledger.pin").exists()
+            pin_usd = json.loads((case / "spend_ledger.pin").read_text())["recorded_usd"]
         one = ledger.read_text().splitlines(keepends=True)[0]
         ledger.write_text(one if name.endswith("one line") else "")         # the ledger is cut empty (or to its reservation); no backup
         _bak(case).unlink()
@@ -3794,33 +4162,34 @@ def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_c
         prior = c1.prior_paid_spend(ledger)
         import atexit
         atexit.register(request_cleanup)
+        last = None
         for step in range(8):
             msg = c1.ledger_missing_reason(runs, ledger)
-            if msg is None:
+            if msg is None or msg == last:
                 break
-            low = (msg.lower().replace("do not remove it", "").replace("moving it out or deleting it would hide", "")
-                   .replace("delete spend_ledger.pin", "").replace("you may now remove it", ""))
+            last = msg
+            low = msg.lower().replace("never advises moving it out or removing it", "").replace("do not remove it", "")
             assert not any(w in low for w in words), (name, msg)
             m = re.search(r"--mode (clear-orphan|adopt-folder) --run-id (\S+?)[\s;,)]", msg + " ")
             where = {k: msg.find(k) for k in ("extract an archive back into runs/", "Move it back into runs/", "repair it",
-                                               "restore its target", "you may now remove it", "delete spend_ledger.pin")}
+                                               "restore its target", "--mode restore-from-pin")}
             where = {k: v for k, v in where.items() if v >= 0}
             if m:
                 where["--mode"] = m.start()
-            assert where, (name, "no usable command in", msg)
+            if not where:
+                break
             first = min(where, key=where.get)                               # the first action the message names is the one to take
-            if first == "--mode":
+            if first == "--mode restore-from-pin":
+                code = c1.main(["--mode", "restore-from-pin"], backend=FakeBackend(), environ=ENV, cwd=case, runs_dir=runs, git=GIT)
+                assert code in (0, c1.EXIT_REFUSED), (name, msg)
+            elif first == "--mode":
                 code = c1.main(["--mode", m.group(1), "--run-id", m.group(2)], backend=FakeBackend(), environ=ENV, cwd=case,
                                runs_dir=runs, git=GIT)
                 assert code == 0, (name, msg)
             elif first.startswith("extract"):
-                for z in list(runs.glob("*.zip")):                           # the archive stays until the gate says it may go
-                    shutil.unpack_archive(z, runs / z.stem)
-            elif first == "you may now remove it":
-                for z in list(runs.glob("*.zip")):
-                    z.unlink()
-            elif first == "delete spend_ledger.pin":
-                (case / "spend_ledger.pin").unlink()
+                for z in list(runs.glob("*.zip")):                           # the archive stays: only the owner removes it
+                    if not (runs / z.stem).exists():
+                        shutil.unpack_archive(z, runs / z.stem)
             elif first.startswith("Move it back"):
                 for sub in list(runs.iterdir()):
                     if sub.is_dir() and sub.name == "archive":
@@ -3837,10 +4206,15 @@ def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_c
             now = c1.prior_paid_spend(ledger)
             assert now >= prior - 1e-12, (name, msg)                          # following the named command never lowers it
             prior = now
+        final = c1.ledger_missing_reason(runs, ledger)
+        if name in owner_closed:
+            assert final and "owner" in final and not any(w in final.lower().replace("never advises moving it out or removing it", "")
+                                                          .replace("do not remove it", "") for w in words), (name, final)
         else:
-            raise AssertionError((name, "did not converge"))
-        assert c1.ledger_missing_reason(runs, ledger) is None
-        assert c1.prior_paid_spend(ledger) >= truth - 1e-12, name              # and the gate only opens at the true prior or more
+            assert final is None, (name, final)
+            assert c1.prior_paid_spend(ledger) >= truth - 1e-12, name              # and the gate only opens at the true prior or more
+            if pin_usd is not None:
+                assert c1.prior_paid_spend(ledger) >= pin_usd - 1e-9, name
 
 
 def test_ordinary_files_do_not_block_the_gate_but_data_archives_and_links_do(tmp_path):
