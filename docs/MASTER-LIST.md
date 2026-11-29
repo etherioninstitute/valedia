@@ -633,6 +633,12 @@ passing idea can trade at once.
   - 2026-11-28 CODE MAP: the lead, Carbon and Neon share one protocol for citing code
     (`file:start-end @ commit` from the local code index, re-indexed on main, rc/wt and the two feature
     worktrees); missing code is asked for by symbol, and the rest is marked unverified.
+  - 2026-11-28 CARBON ROUND 82 (CPI Stage 0, exchange 1 of 2): keep one uncentered error scale per family, fitted
+    on one pre-release pair per reference month; d_g = Kalshi Brier minus nowcast Brier, pass = min Holm p < 0.025;
+    refuse G above 36 and count no MoM pass below G = 25; drop zero differences; strike from the ticker (both
+    negative forms), the "Above k%" title and floor_strike, all agreeing; strictly "more than" only. The nowcast
+    source must be spot-checked as point-in-time first, else the score holds and Candidate B goes forward-only.
+    Whether MoM is seasonally adjusted is not in the market rules (unverified). Exchange 2 waits on the fixes.
 
 ## 4. Finding what makes money (tests and ideas)
 
