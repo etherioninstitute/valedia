@@ -1482,9 +1482,11 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
     problem = pin_problem(ledger)
     if problem and "pinned to" in problem:
         return problem
-    if not _blank(ledger):
-        return problem
     bak = Path(ledger).with_name(Path(ledger).name + ".bak")
+    if not _blank(ledger):
+        if _lines_missing(bak, ledger):                 # a truncated ledger would hide spend that the backup still knows
+            return f"the spend ledger lacks lines that {bak.name} holds: restore from .bak"
+        return problem
     if not _blank(bak):
         return f"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak"
     gone = ledger_looks_deleted(runs_root, ledger, skip)
@@ -1520,36 +1522,74 @@ def _never_spent(folder: Path) -> bool:
 
 
 def _paid_prereg_model(folder: Path) -> str | None:
+    kind, model = _folder_status(folder)
+    return model if kind == "paid" else None
+
+
+def _folder_status(folder: Path) -> tuple[str, str | None]:
+    """("none", None) no prereg.json; ("free", model); ("paid", model); or ("unreadable", None) when the folder or its
+    prereg cannot be read or parsed: that is treated as spend by the orphan checks, never skipped."""
     try:
-        m = json.loads((folder / "prereg.json").read_text(encoding="utf-8")).get("base_model")
-        return m if isinstance(m, str) and m in PRICES and is_paid(m) else None
-    except (OSError, ValueError, AttributeError, RecursionError):
-        return None
+        text = (Path(folder) / "prereg.json").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return "none", None
+    except OSError:
+        return "unreadable", None
+    try:
+        m = json.loads(text).get("base_model")
+    except (ValueError, AttributeError, RecursionError):
+        return "unreadable", None
+    if isinstance(m, str) and m in PRICES:
+        return ("paid" if is_paid(m) else "free"), m
+    return "unreadable", None
 
 
 def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
-    """Recovery for a first paid run that stopped between its prereg and its reservation. Under the ledger lock: the run
-    must have NO line in the ledger (an open reservation, a close, or an earlier clearing all refuse), its folder must
-    show no spend, and every OTHER paid run folder missing from the ledger must show no spend either (else the ledger
-    looks deleted and nothing is cleared). Then the clearing is LOGGED in the ledger, the prereg is renamed to
-    prereg.json.cleared (kept as evidence), and the ledger is backed up. Returns the model id."""
-    folder = c0().checked_subdir(runs_root, run_id)
+    """Recovery for a first paid run that stopped between its prereg and its reservation. Under the ledger lock the
+    ledger must be fully healthy: no pin problem; never blank or missing while `.bak` holds records; and every line of
+    `.bak` still in the ledger (a truncated ledger is not healthy). The run must have NO line in the ledger
+    (by exact id, by id ignoring case, or by the same folder), its folder must be exactly named `run_id` (not a symlink
+    or a case alias), and show no spend; every OTHER paid run folder missing from the ledger must show none either, and
+    an unreadable folder or prereg counts as spend. Then the clearing is LOGGED in the ledger, the prereg is renamed to
+    prereg.json.cleared, and the backup is refreshed (it can only grow). Returns the model id."""
+    folder = c0().checked_subdir(runs_root, run_id)          # (this is the RESOLVED path: a symlink shows as its target)
+    if os.path.islink(Path(runs_root) / run_id) or folder.name != run_id or run_id not in os.listdir(runs_root):
+        raise LedgerRefused(f"run folder {run_id!r} is not exactly named so, or is a symbolic link or an alias")
     with ledger_lock(ledger):
-        if pin_problem(ledger):
-            raise LedgerRefused(pin_problem(ledger))
-        recs = _read_ledger(ledger) if Path(ledger).exists() else []
+        problem = pin_problem(ledger)
+        if problem:
+            raise LedgerRefused(problem)
+        bak = Path(ledger).with_name(Path(ledger).name + ".bak")
+        if _blank(ledger) and not _blank(bak):
+            raise LedgerRefused(f"the ledger is missing or empty but {bak.name} holds records: restore from .bak")
+        if not _blank(ledger) and _lines_missing(bak, ledger):
+            raise LedgerRefused(f"the ledger lacks lines that {bak.name} holds: restore from .bak")
+        recs = _read_ledger(ledger) if Path(ledger).exists() else []       # (the checks above make it a superset of .bak)
         ids = {r["run_id"] for r in recs if r["run_id"]}
-        if run_id in ids:
-            raise LedgerRefused(f"run {run_id} has a line in the ledger (an open reservation, a close or a clearing): "
-                                f"never cleared")
-        model = _paid_prereg_model(folder)
-        if model is None:
-            raise LedgerRefused(f"run {run_id} has no paid prereg.json to clear")
+        if run_id in ids or any(i.casefold() == run_id.casefold() for i in ids):
+            raise LedgerRefused(f"run {run_id} has a line in the ledger or its backup (an open reservation, a close or a "
+                                f"clearing): never cleared")
+        for i in ids:
+            other = Path(runs_root) / i
+            if other.exists() and same_path(other, folder):
+                raise LedgerRefused(f"run folder {run_id} is the same folder as ledger run {i}: never cleared")
+        kind, model = _folder_status(folder)
+        if kind != "paid":
+            raise LedgerRefused(f"run {run_id} has no readable paid prereg.json to clear")
         if not _never_spent(folder):
             raise LedgerRefused(f"run {run_id} shows spend or a checkpoint: not an orphan")
         for other in sorted(Path(runs_root).iterdir()):
-            if other.name not in ids and other.name != run_id and other.is_dir() and _paid_prereg_model(other) \
-                    and not _never_spent(other):
+            if other.name in ids or other.name == run_id:
+                continue
+            try:
+                if not other.is_dir() or os.path.islink(other):
+                    continue
+                okind, _m = _folder_status(other)
+            except OSError:
+                raise LedgerRefused(f"run folder {other.name} cannot be read: treated as spend; nothing is cleared")
+            if okind == "unreadable":
+                raise LedgerRefused(f"run folder {other.name} has an unreadable prereg: treated as spend; nothing is cleared")
+            if okind == "paid" and not _never_spent(other):
                 raise LedgerRefused(f"run {other.name} used a paid model, shows spend and is not in the ledger: the "
                                     f"ledger looks deleted; nothing is cleared")
         append_ledger(ledger, {"event": "orphan_cleared", "run_id": run_id, "model": model,
@@ -1559,10 +1599,26 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
         return model
 
 
+def _lines_missing(old: Path, new: Path) -> int:
+    """How many non-blank lines of `old` are not in `new` (multiset, whitespace-trimmed): 0 means `new` holds all of
+    `old`. A missing or empty `old` holds nothing."""
+    from collections import Counter
+    if _blank(old):
+        return 0
+    have = Counter(l.strip() for l in Path(new).read_text(encoding="utf-8").splitlines() if l.strip()) \
+        if Path(new).exists() else Counter()
+    want = Counter(l.strip() for l in Path(old).read_text(encoding="utf-8").splitlines() if l.strip())
+    return sum((want - have).values())
+
+
 def backup_ledger(ledger: Path) -> None:
     """Copy the ledger to `<ledger>.bak` in the same folder, atomically (a temp file, fsync, rename)."""
     real = check_ledger_path(ledger)
     bak, tmp = real.with_name(real.name + ".bak"), real.with_name(real.name + ".bak.tmp")
+    missing = _lines_missing(bak, real)
+    if missing:
+        raise LedgerRefused(f"{real.name} lacks {missing} line(s) that {bak.name} holds: the backup is never shrunk or "
+                            f"replaced by a smaller ledger")
     with open(tmp, "wb") as fh:
         fh.write(real.read_bytes())
         fh.flush()
@@ -1968,8 +2024,12 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                     problems.append(f"prior spend ${prior:.4f} + this cap ${args.cost_cap_usd:.2f} is over the owner's "
                                     f"${OWNER_C1_CAP_USD:g} for C1")
     elif args.spend_ledger:
-        if same_path(args.spend_ledger, default_ledger(root)):
-            problems.append("a free run may not use --spend-ledger on the default ledger (only a paid run writes there)")
+        dl = default_ledger(root)
+        protected = [dl, dl.with_name(dl.name + ".bak"), dl.with_name(dl.name + ".bak.tmp"), dl.parent / LOCK_NAME,
+                     pin_path(dl), pin_path(dl).with_name(PIN_NAME + ".tmp")]
+        if any(same_path(args.spend_ledger, q) for q in protected):
+            problems.append("a free run may not use --spend-ledger on the default ledger or its backup, lock or pin "
+                            "(only a paid run writes there)")
         args.ledger_path, args.ledger_explicit = Path(args.spend_ledger), True   # a free run's zero line may go anywhere
     if args.mode == "clear-orphan":
         if args.spend_ledger:

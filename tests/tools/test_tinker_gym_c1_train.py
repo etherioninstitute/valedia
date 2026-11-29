@@ -2112,6 +2112,174 @@ def test_a_run_id_collision_or_the_27th_automatic_id_is_a_clean_refusal(tmp_path
     assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err and "26 runs" in err
 
 
+# ------------------------------------------------------------------ repair round 7: clear-orphan is not a laundry
+
+def _bak(tmp_path):
+    return _ledger(tmp_path).with_name("spend_ledger.jsonl.bak")
+
+
+def _two_reservations(tmp_path):
+    """A real ledger with run A's open reservation of $20 and run X's of $3, its backup and its pin."""
+    ledger = _ledger(tmp_path)
+    c1.reserve_spend(ledger, "c1-a", PAID, 20.0)
+    c1.reserve_spend(ledger, "c1-x", PAID, 3.0)
+    assert len(lines(ledger)) == 2 and _bak(tmp_path).read_bytes() == ledger.read_bytes()
+    assert (tmp_path / "spend_ledger.pin").exists()
+    return ledger
+
+
+def _paid_reserve_is_refused(tmp_path, run_id):
+    """The $45 test: with the ledger gone, a fresh paid run reserving a full $25 must not be allowed."""
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "25", *SMALL], run_id=run_id)
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    with pytest.raises(c1.LedgerRefused):
+        c1.reserve_spend(_ledger(tmp_path), run_id + "-direct", PAID, 25.0)
+
+
+def test_clear_orphan_cannot_launder_a_deleted_ledger_into_a_second_25_dollars(tmp_path):
+    ledger = _two_reservations(tmp_path)                       # $23 reserved and open
+    _orphan(tmp_path, "c1-b")
+    bak_before = _bak(tmp_path).read_bytes()
+    ledger.unlink()                                            # the ledger is deleted; the pin and the backup remain
+    for variant in ("pin present", "pin absent"):
+        if variant == "pin absent":
+            (tmp_path / "spend_ledger.pin").unlink()
+        code, _ = _clear(tmp_path, "c1-b")
+        assert code == c1.EXIT_REFUSED, variant
+        assert _bak(tmp_path).read_bytes() == bak_before and not ledger.exists(), variant     # the backup is byte-identical
+        assert (tmp_path / "runs" / "c1-b" / "prereg.json").exists()
+        _paid_reserve_is_refused(tmp_path, "c1-n" + variant[4])      # so $23 + $25 never happens (nor a fresh $45)
+        assert _bak(tmp_path).read_bytes() == bak_before
+    # the cleared id is run A itself (its own folder looks like an orphan): refused as well
+    d = _orphan(tmp_path, "c1-a")
+    assert _clear(tmp_path, "c1-a")[0] == c1.EXIT_REFUSED and (d / "prereg.json").exists()
+    assert _bak(tmp_path).read_bytes() == bak_before
+
+
+def test_clear_orphan_refuses_a_truncated_ledger_and_the_paid_gate_does_too(tmp_path):
+    ledger = _two_reservations(tmp_path)
+    _orphan(tmp_path, "c1-b")
+    full = ledger.read_text()
+    bak_before = _bak(tmp_path).read_bytes()
+    ledger.write_text(full.splitlines()[0] + "\n")             # the second line is cut off: it is only in the backup
+    code, _ = _clear(tmp_path, "c1-b")
+    assert code == c1.EXIT_REFUSED and _bak(tmp_path).read_bytes() == bak_before
+    assert ledger.read_text() == full.splitlines()[0] + "\n" and (tmp_path / "runs" / "c1-b" / "prereg.json").exists()
+    assert c1.ledger_missing_reason(tmp_path / "runs", ledger) and "restore from .bak" in c1.ledger_missing_reason(tmp_path / "runs", ledger)
+    _paid_reserve_is_refused(tmp_path, "c1-t")                  # the cut ledger no longer hides the $3 from a new $25 either
+    ledger.write_text("")                                      # emptied instead of cut
+    assert _clear(tmp_path, "c1-b")[0] == c1.EXIT_REFUSED and _bak(tmp_path).read_bytes() == bak_before
+    ledger.write_text(full)                                    # healthy again: now the clearing works and the backup only grows
+    assert _clear(tmp_path, "c1-b")[0] == 0
+    new_bak = _bak(tmp_path).read_text().splitlines()
+    assert all(l in new_bak for l in bak_before.decode().splitlines()) and len(new_bak) == len(bak_before.decode().splitlines()) + 1
+    assert _bak(tmp_path).read_bytes() == ledger.read_bytes()
+    assert c1.prior_paid_spend(ledger) == 23.0                  # the open reservations still count after the clearing
+
+
+def test_a_pinned_ledger_that_is_deleted_together_with_its_backup_is_never_cleared_around(tmp_path):
+    _two_reservations(tmp_path)
+    _orphan(tmp_path, "c1-b")
+    _ledger(tmp_path).unlink()
+    _bak(tmp_path).unlink()                                    # the pin is all that is left of the $23
+    assert (tmp_path / "spend_ledger.pin").exists()
+    code, _ = _clear(tmp_path, "c1-b")
+    assert code == c1.EXIT_REFUSED
+    assert not _ledger(tmp_path).exists() and not _bak(tmp_path).exists()           # nothing was created
+    assert (tmp_path / "runs" / "c1-b" / "prereg.json").exists()
+    _paid_reserve_is_refused(tmp_path, "c1-p")
+
+
+def test_the_backup_is_never_shrunk_or_replaced_by_a_smaller_ledger(tmp_path):
+    ledger = _two_reservations(tmp_path)
+    before = _bak(tmp_path).read_bytes()
+    ledger.write_text(ledger.read_text().splitlines()[0] + "\n")
+    with pytest.raises(c1.LedgerRefused, match="never shrunk"):
+        c1.backup_ledger(ledger)
+    assert _bak(tmp_path).read_bytes() == before
+    ledger.write_bytes(before + b'{"event": "orphan_cleared", "run_id": "c1-q", "model": "' + PAID.encode() + b'"}\n')
+    c1.backup_ledger(ledger)                                    # a superset is fine
+    assert _bak(tmp_path).read_bytes() == ledger.read_bytes()
+    assert c1._lines_missing(_bak(tmp_path), ledger) == 0 and c1._lines_missing(tmp_path / "none", ledger) == 0
+
+
+def test_clear_orphan_matches_run_ids_exactly_and_never_through_an_alias(tmp_path):
+    ledger = _two_reservations(tmp_path)                       # c1-a is reserved
+    runs = tmp_path / "runs"
+    a = _orphan(tmp_path, "c1-a")                              # its folder, which still shows a paid prereg and no spend
+    bak_before = _bak(tmp_path).read_bytes()
+    assert _clear(tmp_path, "C1-A")[0] == c1.EXIT_REFUSED      # a case alias of the reserved folder
+    (runs / "c1-z").symlink_to(a)                              # a symlink named like a fresh run
+    assert _clear(tmp_path, "c1-z")[0] == c1.EXIT_REFUSED
+    assert (a / "prereg.json").exists() and not (a / "prereg.json.cleared").exists()
+    # a symlink to a genuine orphan that the ledger knows nothing about: clearing "through" it is refused too
+    w = _orphan(tmp_path, "c1-w")
+    (runs / "c1-wl").symlink_to(w)
+    assert _clear(tmp_path, "c1-wl")[0] == c1.EXIT_REFUSED
+    assert (w / "prereg.json").exists() and not (w / "prereg.json.cleared").exists() and len(lines(ledger)) == 2
+    (runs / "c1-wl").unlink()
+    shutil_rm(w)
+    # a folder that differs from a ledger id only in case
+    q = _orphan(tmp_path, "C1-X")                              # the ledger holds c1-x
+    assert _clear(tmp_path, "C1-X")[0] == c1.EXIT_REFUSED and (q / "prereg.json").exists()
+    # a real folder that is the same directory as a ledger id's (that id is a symlink to it)
+    real = _orphan(tmp_path, "c1-real")
+    (runs / "c1-a").rename(runs / "c1-a.moved")
+    (runs / "c1-a").symlink_to(real)
+    assert _clear(tmp_path, "c1-real")[0] == c1.EXIT_REFUSED and (real / "prereg.json").exists()
+    assert _bak(tmp_path).read_bytes() == bak_before and len(lines(ledger)) == 2
+    # the plain case still works
+    (runs / "c1-a").unlink()
+    (runs / "c1-a.moved").rename(runs / "c1-a")
+    (runs / "c1-z").unlink()
+    (runs / "c1-a" / "prereg.json").unlink()
+    _orphan(tmp_path, "c1-ok")
+    assert _clear(tmp_path, "c1-ok")[0] == 0 and (runs / "c1-ok" / "prereg.json.cleared").exists()
+    assert _bak(tmp_path).read_bytes().startswith(bak_before) and len(lines(ledger)) == 3
+
+
+def test_an_unreadable_folder_or_prereg_counts_as_spend_for_clear_orphan(tmp_path):
+    _orphan(tmp_path, "c1-b")
+    other = _orphan(tmp_path, "c1-other")
+    prereg = other / "prereg.json"
+    cases = {"prereg unreadable": lambda: prereg.chmod(0), "folder unreadable": lambda: other.chmod(0),
+             "prereg garbage": lambda: prereg.write_text("not json"), "prereg unknown model": lambda: prereg.write_text(json.dumps({"base_model": "x/y"}))}
+    for name, make in cases.items():
+        make()
+        try:
+            code, _ = _clear(tmp_path, "c1-b")
+        finally:
+            other.chmod(0o755)
+            prereg.chmod(0o644)
+        assert code == c1.EXIT_REFUSED, name
+        assert (tmp_path / "runs" / "c1-b" / "prereg.json").exists() and not _ledger(tmp_path).exists(), name
+        prereg.write_text(json.dumps({"base_model": PAID}))
+    # the target folder itself unreadable: refused as well
+    tgt = tmp_path / "runs" / "c1-b"
+    (tgt / "prereg.json").chmod(0)
+    try:
+        assert _clear(tmp_path, "c1-b")[0] == c1.EXIT_REFUSED
+    finally:
+        (tgt / "prereg.json").chmod(0o644)
+    assert c1._folder_status(tgt) == ("paid", PAID) and c1._folder_status(tmp_path / "none-here") == ("none", None)
+    (tgt / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    assert c1._folder_status(tgt) == ("free", FREE)
+    other.chmod(0o755)
+
+
+def test_a_free_run_may_not_name_the_ledgers_backup_lock_or_pin(tmp_path):
+    _two_reservations(tmp_path)
+    runs = tmp_path / "runs"
+    for target in (runs / "spend_ledger.jsonl.bak", runs / "spend_ledger.lock", tmp_path / "spend_ledger.pin",
+                   runs / "spend_ledger.jsonl.bak.tmp", runs / "Spend_Ledger.JSONL.BAK", runs / "SPEND_LEDGER.LOCK"):
+        before = target.read_bytes() if target.exists() else None
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(target), *SMALL], run_id="c1-fz")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, target.name
+        assert (target.read_bytes() if target.exists() else None) == before
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(tmp_path / "ok.jsonl"), *SMALL], run_id="c1-fy")
+    assert code == 0
+
+
 # ---------------------------------------------------------- the real cookbook (gym venv, offline)
 
 VENV_SCRIPT = r"""
