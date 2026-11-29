@@ -581,6 +581,16 @@ passing idea can trade at once.
     duplicate or broken bars, no zero-volume minutes, about 4 contract rolls a year, short sessions only on
     holidays and early closes (so the engine needs an exchange calendar), the micro contract within one tick of
     the full-size one on the same contract (median), and 19 vendor-flagged reduced-quality days to exclude.
+  - 2026-11-28 CARBON ROUND 77, BUILDING THE FUTURES ENGINE NOW (topic futures-build, 1 of 2): the owner asked
+    for all steps to run one after another. Ruled: build on an unmerged local branch off the release candidate,
+    no pinned file touched, no dependency change; nothing runs in the quiet windows or on order #1's morning;
+    no real-data setup run until the look-ahead canary, the synthetic tests and the release blackouts exist
+    (every real run counts as an attempt from the first). Blackouts: a cited, point-in-time list of scheduled
+    CPI, jobs-report and Fed statement times plus emergency actions, kept in the intraday package. 1-minute bars
+    on a full session grid, no fill on a no-trade minute, stop first when both levels sit in one bar; daily
+    indicators from regular-session closes only; roll steps measured at the vendor's contract switch; the
+    vendor's quality flags applied by rule. The research model's grader runs in its own offline process and
+    never loads a spec as code; one free proof step of the research model may run now.
 
 ## 4. Finding what makes money (tests and ideas)
 
