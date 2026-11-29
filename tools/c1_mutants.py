@@ -36,6 +36,21 @@ C = "c1_train.py"
 T = "train.py"
 EQ = "equiv"
 
+# The first lines of clear_orphan_prereg and adopt_folder are alike; this block (ending in clear-orphan's own comment) is unique.
+_CO_HEAD = ("    with ledger_lock(ledger):\n        problem = pin_problem(ledger)\n        if problem:\n            raise LedgerRefused(problem)\n"
+            "        bak = Path(ledger).with_name(Path(ledger).name + \".bak\")\n"
+            "        if _blank(ledger) and not _blank(bak):\n"
+            "            raise LedgerRefused(f\"the ledger is missing or empty but {bak.name} holds records: restore from .bak\")\n"
+            "        if not _blank(ledger) and _lines_missing(bak, ledger):\n"
+            "            raise LedgerRefused(f\"the ledger lacks lines that {bak.name} holds: restore from .bak\")\n"
+            "        recs = _read_ledger(ledger) if Path(ledger).exists() else []       # (the checks above")
+
+
+def _co(old: str, new: str) -> list[tuple[str, str]]:
+    assert old in _CO_HEAD
+    return [(_CO_HEAD, _CO_HEAD.replace(old, new, 1))]
+
+
 # (name, file, [(old, new), ...], note)   `note` == "equiv: reason" marks an equivalent mutant.
 MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     # ---- spend ledger: reservation, close, lock, total
@@ -156,18 +171,49 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("gate_bak_blank_ledger_ignored", C, [("    if not _blank(bak):\n        return f\"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak\"",
                                            "    if False:\n        return f\"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak\"")], ""),
     # ---- the run folders vouch for the ledger on every paid gate (repair 10)
-    ("folders_not_in_ids_ignored", C, [("        if d.name not in ids:\n            return (f\"run folder {d.name} shows a paid run", "        if False:\n            return (f\"run folder {d.name} shows a paid run")], ""),
+    ("folders_not_in_ids_ignored", C, [("        if d.name not in ids:\n            return (f\"run folder {rel} shows a paid run", "        if False:\n            return (f\"run folder {rel} shows a paid run")], ""),
     ("folders_close_check_removed", C, [("        if (kind == \"paid\" and (d / \"final.json\").exists() and d.name not in closed\n                and _final_status(d) != \"INVALID_LEDGER\"):", "        if False:")], ""),
     ("folders_invalid_ledger_exemption_removed", C, [("and _final_status(d) != \"INVALID_LEDGER\"):", "and True):")], ""),
-    ("folders_unreadable_ignored", C, [("        if kind == \"unreadable\":\n            return f\"run folder {d.name} (or its prereg)", "        if False:\n            return f\"run folder {d.name} (or its prereg)")], ""),
+    ("folders_unreadable_ignored", C, [("        if kind == \"unreadable\":\n            return f\"run folder {rel} (or its prereg or log)", "        if False:\n            return f\"run folder {rel} (or its prereg or log)")], ""),
     ("folders_money_ignored", C, [("        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))", "        shows = kind == \"paid\"")], ""),
-    ("folders_dangling_ignored", C, [("        if os.path.islink(d) and not d.exists():\n            return (f\"run folder {d.name} is a symbolic link whose target is gone", "        if False:\n            return (f\"run folder {d.name} is a symbolic link whose target is gone")], ""),
-    ("folders_skip_ignored", C, [("    for d in sorted(root.iterdir()):\n        if d.name == skip:\n            continue\n        if os.path.islink(d) and not d.exists():\n            return (f\"run folder", "    for d in sorted(root.iterdir()):\n        if os.path.islink(d) and not d.exists():\n            return (f\"run folder")], ""),
+    ("folders_dangling_ignored", C, [("            if os.path.islink(d) and not d.exists():\n                return (f\"run folder {rel} is a symbolic link whose target is gone", "            if False:\n                return (f\"run folder {rel} is a symbolic link whose target is gone")], ""),
+    ("folders_skip_ignored", C, [("                if d.name == skip and top and _fresh_own(d):\n                    continue", "                if False:\n                    continue")], ""),
     ("gate_folder_check_removed", C, [("        return folders_vs_ledger(runs_root, ledger, skip)         # the folders vouch", "        return None         # the folders vouch")], ""),
     ("ensure_pin_ignores_folders", C, [("                or folders_vs_ledger(Path(ledger).parent, ledger) is not None):", "                or False):")], ""),
     ("reserve_prepin_ignores_folders", C, [("                and folders_vs_ledger(Path(ledger).parent, ledger, run_id) is None):", "                and True):")], ""),
     ("lld_dangling_ignored", C, [("        if os.path.islink(d) and not d.exists():    # a symlink whose target is gone cannot be judged: it counts as spend\n            return d.name", "        if False:\n            return d.name")], ""),
     ("free_log_follows_symlink", C, [("os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW", "os.O_WRONLY | os.O_APPEND | os.O_CREAT")], ""),
+    # ---- C0 folders, adopt-folder, recursion, fresh own folder (repair 11)
+    ("c0_folder_not_recognised", C, [('    return ("free" if m.group(3) in c0().FREE_MODEL_IDS else "paid"), m.group(3)', '    return "none", None')], ""),
+    ("c0_nonfree_model_is_free", C, [('    return ("free" if m.group(3) in c0().FREE_MODEL_IDS else "paid"), m.group(3)', '    return "free", m.group(3)')], ""),
+    ("c0_garbled_log_is_free", C, [('    if m is None:\n        return "unreadable", None\n    return ("free"', '    if m is None:\n        return "free", None\n    return ("free"')], ""),
+    ("adopt_amount_ignored", C, [("        amount = _cost_evidence(folder)\n        if amount is None:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence",
+                                  "        amount = 0.0\n        if amount is None:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence")], ""),
+    ("adopt_twice_allowed", C, [("        if mine and not (reserves and len(reserves) == len(mine)", "        if False and mine and not (reserves and len(reserves) == len(mine)")], ""),
+    ("adopt_unreadable_allowed", C, [("        if kind == \"unreadable\":\n            raise LedgerRefused(f\"run folder {run_id} cannot be read or understood: repair it first\")",
+                                      "        if False:\n            raise LedgerRefused(f\"run folder {run_id} cannot be read or understood: repair it first\")")], ""),
+    ("adopt_evidence_unreadable_allowed", C, [("        if amount is None:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence", "        amount = amount or 0.0\n        if False:\n            raise LedgerRefused(f\"run folder {run_id}'s cost evidence")], ""),
+    ("adopt_no_backup", C, [("        append_ledger(ledger, rec)\n        backup_ledger(ledger)\n        if pin_path(ledger).exists():", "        append_ledger(ledger, rec)\n        if pin_path(ledger).exists():")], ""),
+    ("adopt_pin_not_updated", C, [("        if pin_path(ledger).exists():\n            update_pin(ledger)\n        return amount", "        return amount")], ""),
+    ("adopt_not_under_lock", C, [("    folder = _exact_run_folder(runs_root, run_id)\n    with ledger_lock(ledger):\n        problem = pin_problem(ledger)\n        if problem:\n            raise LedgerRefused(problem)\n        bak = Path(ledger).with_name(Path(ledger).name + \".bak\")\n        if _blank(ledger) and not _blank(bak):\n            raise LedgerRefused(f\"the ledger is missing or empty but {bak.name} holds records: restore from .bak\")\n        if not _blank(ledger) and _lines_missing(bak, ledger):\n            raise LedgerRefused(f\"the ledger lacks lines that {bak.name} holds: restore from .bak\")\n        recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine",
+                                 "    folder = _exact_run_folder(runs_root, run_id)\n    if True:\n        problem = pin_problem(ledger)\n        if problem:\n            raise LedgerRefused(problem)\n        bak = Path(ledger).with_name(Path(ledger).name + \".bak\")\n        if _blank(ledger) and not _blank(bak):\n            raise LedgerRefused(f\"the ledger is missing or empty but {bak.name} holds records: restore from .bak\")\n        if not _blank(ledger) and _lines_missing(bak, ledger):\n            raise LedgerRefused(f\"the ledger lacks lines that {bak.name} holds: restore from .bak\")\n        recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine")], ""),
+    ("adopt_token_dropped", C, [("            rec[\"token\"] = reserves[-1][\"token\"]", "            pass")], ""),
+    ("adopt_lowers_a_reservation", C, [("            amount = max(amount, reserves[-1][\"amount\"])               # never lower than what was reserved", "            pass")], ""),
+    ("adopt_unfinished_reservation_allowed", C, [("and kind == \"paid\" and (folder / \"final.json\").exists()):", "and kind == \"paid\"):")], ""),
+    ("adopt_blank_ledger_with_bak_ok", C, [("        if _blank(ledger) and not _blank(bak):\n            raise LedgerRefused(f\"the ledger is missing or empty but {bak.name} holds records: restore from .bak\")\n        if not _blank(ledger) and _lines_missing(bak, ledger):\n            raise LedgerRefused(f\"the ledger lacks lines that {bak.name} holds: restore from .bak\")\n        recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine",
+                                            "        recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine")], ""),
+    ("remedy_names_the_wrong_command", C, [("--mode adopt-folder --run-id {d.name} (its spend is taken", "--mode clear-orphan --run-id {d.name} (its spend is taken")], ""),
+    ("folders_not_recursive", C, [("                    bad = walk(d, rel + \"/\")             # a container", "                    bad = None             # a container")], ""),
+    ("folders_strays_ignored", C, [("            elif d.name not in KNOWN_RUNS_FILES:", "            elif False:")], ""),
+    ("folders_lock_not_known", C, [("KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\", LOCK_NAME, \".DS_Store\")", "KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\", \".DS_Store\")")], ""),
+    ("folders_live_symlinks_skipped", C, [("            if d.is_dir():\n                if d.name == skip and top and _fresh_own(d):", "            if os.path.islink(d):\n                continue\n            if d.is_dir():\n                if d.name == skip and top and _fresh_own(d):")], ""),
+    ("folders_free_money_ignored", C, [("        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))\n        if not shows:", "        shows = kind == \"paid\" or (kind in (\"none\",) and _shows_money(d, free=kind == \"free\"))\n        if not shows:")], ""),
+    ("folders_none_checkpoint_ignored", C, [("        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))\n        if not shows:", "        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=True))\n        if not shows:")], ""),
+    ("final_status_fails_open", C, [("    except (OSError, ValueError, AttributeError, RecursionError):\n        return None\n\n\ndef _remedy", "    except (OSError, ValueError, AttributeError, RecursionError):\n        return \"INVALID_LEDGER\"\n\n\ndef _remedy")], ""),
+    ("skip_hides_any_folder", C, [("                if d.name == skip and top and _fresh_own(d):", "                if d.name == skip and top:")], ""),
+    ("lld_skip_hides_any_folder", C, [("        if d.name == skip and d.is_dir() and _fresh_own(d):", "        if d.name == skip:")], ""),
+    ("fresh_own_ignores_final", C, [("    return _never_spent(folder) and not (Path(folder) / \"final.json\").exists()", "    return _never_spent(folder)")], ""),
+    ("blank_gate_skips_folders", C, [("    return problem or folders_vs_ledger(runs_root, ledger, skip)", "    return problem")], ""),
     # ---- the deleted-ledger rule
     ("lld_unreadable_ignored", C, [('        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):',
                                     '        if kind == "paid" or _shows_money(d, free=kind == "free"):')], ""),
@@ -177,31 +223,29 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
                               '        if kind == "unreadable" or _shows_money(d, free=kind == "free"):')], ""),
     ("lld_skips_symlinked_folders", C, [("        if not d.is_dir():                          # a symlinked folder is followed",
                                          "        if os.path.islink(d) or not d.is_dir():                          # a symlinked folder is followed")], ""),
-    ("lld_own_folder_not_skipped", C, [("    for d in sorted(Path(runs_root).iterdir()):\n        if d.name == skip:\n            continue\n        if os.path.islink(d) and not d.exists():    # a symlink", "    for d in sorted(Path(runs_root).iterdir()):\n        if os.path.islink(d) and not d.exists():    # a symlink")], ""),
+    ("lld_own_folder_not_skipped", C, [("        if d.name == skip and d.is_dir() and _fresh_own(d):\n            continue\n        if os.path.islink(d) and not d.exists():    # a symlink", "        if os.path.islink(d) and not d.exists():    # a symlink")], ""),
     ("money_cost_ignored", C, [('if rec.get("kind") == "cost" and rec.get("usd", 0) != 0:', "if False:")], ""),
     ("money_cost_only_positive", C, [('rec.get("usd", 0) != 0:', 'rec.get("usd", 0) > 0:')], ""),
     ("money_checkpoint_ignored", C, [('if not free and (Path(folder) / "checkpoint_path.txt").exists():', "if False:")], ""),
     ("money_final_ignored", C, [("            if isinstance(spent, bool) or not isinstance(spent, (int, float)) or spent != 0:\n                return True\n        return False",
                                  "            if False:\n                return True\n        return False")], ""),
-    ("money_unreadable_is_zero", C, [("    except (OSError, ValueError, AttributeError, TypeError, RecursionError):\n        return True\n\n\ndef ledger_looks_deleted",
-                                      "    except (OSError, ValueError, AttributeError, TypeError, RecursionError):\n        return False\n\n\ndef ledger_looks_deleted")], ""),
+    ("money_unreadable_is_zero", C, [("    except (OSError, ValueError, AttributeError, TypeError, RecursionError):\n        return True\n\n\ndef _fresh_own", "    except (OSError, ValueError, AttributeError, TypeError, RecursionError):\n        return False\n\n\ndef _fresh_own")], ""),
     ("money_free_checkpoint_counts", C, [('_shows_money(d, free=kind == "free"):', "_shows_money(d):")], ""),
     ("folder_status_oserror_as_none", C, [("    except OSError:\n        return \"unreadable\", None\n    try:\n        m = json.loads",
                                            "    except OSError:\n        return \"none\", None\n    try:\n        m = json.loads")], ""),
     # ---- clear-orphan
     ("co_open_reservation_ok", C, [("            if same_run(runs_root, i, run_id):", "            if False:")], ""),
     ("co_ids_exact_only", C, [("            if same_run(runs_root, i, run_id):", "            if i == run_id:")], ""),
-    ("co_not_under_lock", C, [("    with ledger_lock(ledger):\n        problem = pin_problem(ledger)", "    if True:\n        problem = pin_problem(ledger)")], ""),
+    ("co_not_under_lock", C, _co("    with ledger_lock(ledger):\n        problem", "    if True:\n        problem"), ""),
     ("co_not_logged", C, [('        append_ledger(ledger, {"event": "orphan_cleared"', '        (lambda *a: None)(ledger, {"event": "orphan_cleared"')], ""),
     ("co_spend_check_removed", C, [("        if not _never_spent(folder):", "        if False:")], ""),
     ("co_other_paid_folder_ignored", C, [('            if okind == "paid" and not _never_spent(other):', "            if False:")], ""),
     ("co_other_money_ignored", C, [('            if okind in ("none", "free") and _shows_money(other, free=okind == "free"):', "            if False:")], ""),
     ("co_unreadable_other_ignored", C, [('            if okind == "unreadable":', "            if False:")], ""),
     ("co_prereg_not_renamed", C, [('        os.replace(folder / "prereg.json", folder / "prereg.json.cleared")', "        pass")], ""),
-    ("co_pin_check_removed", C, [("        problem = pin_problem(ledger)\n        if problem:\n            raise LedgerRefused(problem)\n        bak =",
-                                  "        problem = None\n        if problem:\n            raise LedgerRefused(problem)\n        bak =")], ""),
-    ("co_blank_with_bak_ok", C, [("        if _blank(ledger) and not _blank(bak):", "        if False:")], ""),
-    ("co_superset_check_removed", C, [("        if not _blank(ledger) and _lines_missing(bak, ledger):", "        if False:")], ""),
+    ("co_pin_check_removed", C, _co("problem = pin_problem(ledger)", "problem = None"), ""),
+    ("co_blank_with_bak_ok", C, _co("if _blank(ledger) and not _blank(bak):", "if False:"), ""),
+    ("co_superset_check_removed", C, _co("if not _blank(ledger) and _lines_missing(bak, ledger):", "if False:"), ""),
     ("co_name_clause_removed", C, [("    if folder.name != run_id:\n        raise LedgerRefused", "    if False:\n        raise LedgerRefused")], ""),
     ("co_listing_clause_removed", C, [("    if run_id not in os.listdir(runs_root):\n        raise LedgerRefused", "    if False:\n        raise LedgerRefused")], ""),
     ("co_loop_catch_removed", C, [("    except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink", "    except ZeroDivisionError as exc:                    # e.g. a self-looping symlink")], ""),

@@ -343,8 +343,9 @@ def _max_ckpt(text: str) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="C1: attention-only rank-16 LoRA on the decisions form (pit_audit + kalshi_traps)")
-    ap.add_argument("--mode", choices=("dry", "bench", "train", "clear-orphan"), required=True,
-                    help="clear-orphan --run-id X: recover a first paid run that stopped before it reserved (see README)")
+    ap.add_argument("--mode", choices=("dry", "bench", "train", "clear-orphan", "adopt-folder"), required=True,
+                    help="clear-orphan --run-id X: recover a first paid run that stopped before it reserved; "
+                         "adopt-folder --run-id X: record a run folder the ledger has no line for (see README)")
     ap.add_argument("--base-model", type=_model_type, default=FREE_MODEL,
                     help=f"one of {sorted(PRICES)}; default the free id")
     ap.add_argument("--cost-cap-usd", type=_cap_type, default=DEFAULT_CAP_USD,
@@ -1470,6 +1471,12 @@ def _shows_money(folder: Path, free: bool = False) -> bool:
         return True
 
 
+def _fresh_own(folder: Path) -> bool:
+    """The asking run's own folder, as a reservation sees it: a fresh prereg and nothing else (no cost, eval or train
+    line, no final.json, no checkpoint). Only such a folder is skipped; any other is judged like every other folder."""
+    return _never_spent(folder) and not (Path(folder) / "final.json").exists()
+
+
 def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
     """The name of a run folder that proves a paid run happened (or cannot be shown not to have), when the ledger is
     missing OR EMPTY (else None). The same rule as clear-orphan: a paid prereg, an unreadable folder or prereg, or any
@@ -1478,7 +1485,7 @@ def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None)
     if not _blank(ledger) or not Path(runs_root).is_dir():
         return None
     for d in sorted(Path(runs_root).iterdir()):
-        if d.name == skip:
+        if d.name == skip and d.is_dir() and _fresh_own(d):
             continue
         if os.path.islink(d) and not d.exists():    # a symlink whose target is gone cannot be judged: it counts as spend
             return d.name
@@ -1630,12 +1637,24 @@ def _final_status(folder: Path) -> str | None:
         return None
 
 
+def _remedy(d: Path) -> str:
+    """The command that actually clears a folder the ledger has no line for."""
+    kind, _m = _folder_status(d)
+    if kind == "paid" and _never_spent(d):
+        return (f"it stopped before it reserved: clear it with --mode clear-orphan --run-id {d.name}; if it did spend, "
+                f"record it with --mode adopt-folder --run-id {d.name}")
+    return f"record it with --mode adopt-folder --run-id {d.name} (its spend is taken from its own cost evidence, 0 if none)"
+
+
 def folders_vs_ledger(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
     """The run folders are an independent record of what ran. On EVERY paid gate and reservation (not only when the
-    ledger is blank, and whatever the pin says): for each run folder that shows a paid prereg, or real spend, the ledger
-    must hold a line for that run id; a paid folder with a final.json (a finished run) must also have its close line
-    (unless its final.json says the close could not be written). A run folder that cannot be read, or a symlink whose
-    target is gone, counts as spend. A message naming the folder, or None. `skip` is the asking run's own folder."""
+    ledger is blank, and whatever the pin says), scanning runs/ recursively (a run folder moved into a sub-folder is
+    still found): for each run folder that shows a paid prereg, or real spend, the ledger must hold a line for that run
+    id; a paid folder with a final.json (a finished run) must also have its close line (unless its final.json says the
+    close could not be written; a garbled final.json never exempts it). A folder that cannot be read, or a symlink whose
+    target is gone, counts as spend, and so does any entry in runs/ that is neither a run folder nor one of the known
+    ledger files (a zip, an archive, a stray file). C0 folders (no prereg, a train.log naming a free model) are free. A
+    message naming the entry and a command that clears it, or None. `skip` is the asking run's own FRESH folder only."""
     root = Path(runs_root)
     if not root.is_dir():
         return None
@@ -1645,30 +1664,52 @@ def folders_vs_ledger(runs_root: Path, ledger: Path, skip: str | None = None) ->
         return None                                      # (an unreadable ledger is refused by the other checks)
     ids = {r["run_id"] for r in recs if r["run_id"]}
     closed = {r["run_id"] for r in recs if r["event"] == "close" and r["run_id"]}
-    for d in sorted(root.iterdir()):
-        if d.name == skip:
-            continue
-        if os.path.islink(d) and not d.exists():
-            return (f"run folder {d.name} is a symbolic link whose target is gone and cannot be judged: treated as spend; "
-                    f"remove or repair it")
-        if not d.is_dir():
-            continue
+
+    def judge(d: Path, rel: str) -> str | None:
         kind, _model = _folder_status(d)
         if kind == "unreadable":
-            return f"run folder {d.name} (or its prereg) cannot be read: treated as spend; repair it"
+            return f"run folder {rel} (or its prereg or log) cannot be read or understood: treated as spend; repair or remove it"
         shows = kind == "paid" or (kind in ("none", "free") and _shows_money(d, free=kind == "free"))
         if not shows:
-            continue
+            return None
+        nested = "/" in rel
         if d.name not in ids:
-            return (f"run folder {d.name} shows a paid run or real spend but the spend ledger has no line for it: the "
-                    f"ledger was cut or replaced. Restore it from its backup or from the run folders' final.json; if that "
-                    f"run stopped before it reserved (it never reached the ledger or Tinker), clear it with "
-                    f"--mode clear-orphan --run-id {d.name}")
+            return (f"run folder {rel} shows a paid run or real spend but the spend ledger has no line for it: the ledger "
+                    f"was cut or replaced, or the folder was never ledgered. "
+                    + (f"Move it back into runs/ first, then " if nested else "") + _remedy(d))
         if (kind == "paid" and (d / "final.json").exists() and d.name not in closed
                 and _final_status(d) != "INVALID_LEDGER"):
-            return (f"run folder {d.name} shows a finished paid run but the spend ledger has no close line for it: the "
-                    f"ledger was cut or replaced. Restore it from its backup or from the run folders' final.json")
-    return None
+            return (f"run folder {rel} shows a finished paid run but the spend ledger has no close line for it: the ledger "
+                    f"was cut or replaced. Restore it from its backup or from the run folders' final.json, or record the "
+                    f"folder's spend with --mode adopt-folder --run-id {d.name}")
+        return None
+
+    def walk(base: Path, rel_base: str) -> str | None:
+        top = not rel_base
+        for d in sorted(base.iterdir()):
+            rel = rel_base + d.name
+            if os.path.islink(d) and not d.exists():
+                return (f"run folder {rel} is a symbolic link whose target is gone and cannot be judged: treated as spend; "
+                        f"remove the link or restore its target")
+            if d.is_dir():
+                if d.name == skip and top and _fresh_own(d):
+                    continue
+                try:
+                    is_run = any(m in os.listdir(d) for m in RUN_MARKERS)
+                except OSError:
+                    is_run = True                        # unreadable: judged (and refused) as a run folder
+                if is_run:
+                    bad = judge(d, rel)
+                else:
+                    bad = walk(d, rel + "/")             # a container (an archive folder): its run folders are judged too
+                if bad:
+                    return bad
+            elif d.name not in KNOWN_RUNS_FILES:
+                return (f"{rel} in runs/ is not a run folder or a known ledger file (a zip, an archive, a stray file): it "
+                        f"could hide a run's spend, so it is treated as spend; move it out of runs/ (a run folder moves "
+                        f"as a folder, not as a file)")
+        return None
+    return walk(root, "")
 
 
 def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
@@ -1695,8 +1736,9 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
                     f"restore it from its backup ({Path(ledger).name}.bak) or from the run folders' final.json")
         return (f"the spend ledger is missing or empty but run {gone} used a paid model: restore the ledger from its backup "
                 f"({Path(ledger).name}.bak) or from the run folders' final.json; if that run stopped before it reserved "
-                f"(it never reached the ledger or Tinker), clear it with --mode clear-orphan --run-id {gone}")
-    return problem
+                f"(it never reached the ledger or Tinker), clear it with --mode clear-orphan --run-id {gone}; if it did "
+                f"spend, record it with --mode adopt-folder --run-id {gone}")
+    return problem or folders_vs_ledger(runs_root, ledger, skip)
 
 
 def _never_spent(folder: Path) -> bool:
@@ -1725,13 +1767,38 @@ def _paid_prereg_model(folder: Path) -> str | None:
     return model if kind == "paid" else None
 
 
+_C0_LOG = re.compile(r"\brun (\S+); dry_run=(True|False); model=([^;\s]+);")
+RUN_MARKERS = ("prereg.json", "prereg.json.cleared", "metrics.jsonl", "final.json", "train.log", "tasks.jsonl",
+               "checkpoint_path.txt", "bench_step0.json", "anti_gaming.json", "free_log.jsonl", "samples.jsonl",
+               "metrics.json", "download.json")
+KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + ".bak", LEDGER_NAME + ".bak.tmp", LOCK_NAME, ".DS_Store")
+
+
+def _c0_status(folder: Path) -> tuple[str, str | None]:
+    """A folder with no prereg.json: C0's own (train.py writes tasks.jsonl and a train.log whose first line names its
+    model id; there is no prereg) is "free" when that model is on C0's free allowlist, "paid" (needs a ledger line) when it
+    names another model, and "unreadable" when the log cannot be read or names nothing. Anything else is ("none", None)."""
+    f = Path(folder)
+    try:
+        if not ((f / "train.log").exists() and (f / "tasks.jsonl").exists()):
+            return "none", None
+        with open(f / "train.log", encoding="utf-8", errors="replace") as fh:
+            head = "".join(fh.readline() for _ in range(5))
+    except OSError:
+        return "unreadable", None
+    m = _C0_LOG.search(head)
+    if m is None:
+        return "unreadable", None
+    return ("free" if m.group(3) in c0().FREE_MODEL_IDS else "paid"), m.group(3)
+
+
 def _folder_status(folder: Path) -> tuple[str, str | None]:
     """("none", None) no prereg.json; ("free", model); ("paid", model); or ("unreadable", None) when the folder or its
     prereg cannot be read or parsed: that is treated as spend by the orphan checks, never skipped."""
     try:
         text = (Path(folder) / "prereg.json").read_text(encoding="utf-8")
     except FileNotFoundError:
-        return "none", None
+        return _c0_status(folder)
     except OSError:
         return "unreadable", None
     try:
@@ -1741,6 +1808,21 @@ def _folder_status(folder: Path) -> tuple[str, str | None]:
     if isinstance(m, str) and m in PRICES:
         return ("paid" if is_paid(m) else "free"), m
     return "unreadable", None
+
+
+def _exact_run_folder(runs_root: Path, run_id: str) -> Path:
+    """The run folder named exactly `run_id` directly under runs_root (a symlink, a case alias or a loop is refused)."""
+    try:
+        folder = c0().checked_subdir(runs_root, run_id)      # the RESOLVED path: a symlink shows as its target
+    except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink ("Symlink loop")
+        raise LedgerRefused(f"run id {run_id!r} cannot be resolved: {type(exc).__name__}")
+    # (a symlink always resolves to a folder with another name, so the name test also refuses every symlink;
+    #  the listing test refuses a case alias that the file system resolves to the same folder)
+    if folder.name != run_id:
+        raise LedgerRefused(f"run folder {run_id!r} is a symbolic link or an alias of {folder.name!r}")
+    if run_id not in os.listdir(runs_root):
+        raise LedgerRefused(f"run folder {run_id!r} is not listed under exactly that name (a case alias)")
+    return folder
 
 
 def same_run(runs_root: Path, a: str, b: str) -> bool:
@@ -1754,6 +1836,76 @@ def same_run(runs_root: Path, a: str, b: str) -> bool:
         return False
 
 
+def _cost_evidence(folder: Path) -> float | None:
+    """The spend a run folder itself shows: the sum of its cost lines (by absolute value) or its final.json spend,
+    whichever is larger; 0.0 when it shows none; None when the evidence cannot be read."""
+    try:
+        total = 0.0
+        mp = Path(folder) / "metrics.jsonl"
+        if mp.exists():
+            for line in mp.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rec = json.loads(line)
+                    if rec.get("kind") == "cost":
+                        usd = rec.get("usd", 0.0)
+                        if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd):
+                            return None
+                        total += abs(float(usd))
+        fp = Path(folder) / "final.json"
+        if fp.exists():
+            spent = json.loads(fp.read_text(encoding="utf-8")).get("spent_usd", 0)
+            if isinstance(spent, bool) or not isinstance(spent, (int, float)) or not math.isfinite(spent):
+                return None
+            total = max(total, abs(float(spent)))
+        return total
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError, OverflowError):
+        return None
+
+
+def adopt_folder(runs_root: Path, ledger: Path, run_id: str) -> float:
+    """Record a run folder that the ledger has no line for (a C0-era checkpoint folder, a folder whose lines were lost).
+    Under the lock, with the ledger healthy (the clear-orphan health rule), a close-style line is appended for it: its
+    spend is what the folder's own cost evidence shows (0 if none), under its own model (an unknown folder is booked as
+    the paid model). It can only RAISE the prior (a closed amount is never negative), the backup is refreshed, and an
+    existing pin is moved. Refused for a folder that already has a line, or whose evidence cannot be read. Returns the
+    amount."""
+    folder = _exact_run_folder(runs_root, run_id)
+    with ledger_lock(ledger):
+        problem = pin_problem(ledger)
+        if problem:
+            raise LedgerRefused(problem)
+        bak = Path(ledger).with_name(Path(ledger).name + ".bak")
+        if _blank(ledger) and not _blank(bak):
+            raise LedgerRefused(f"the ledger is missing or empty but {bak.name} holds records: restore from .bak")
+        if not _blank(ledger) and _lines_missing(bak, ledger):
+            raise LedgerRefused(f"the ledger lacks lines that {bak.name} holds: restore from .bak")
+        recs = _read_ledger(ledger) if Path(ledger).exists() else []
+        mine = [r for r in recs if r["run_id"] and same_run(runs_root, r["run_id"], run_id)]
+        kind, model = _folder_status(folder)
+        reserves = [r for r in mine if r["event"] == "reserve"]
+        # the one folder with lines that may be adopted: a FINISHED paid run whose reservation is in the ledger but whose
+        # close is not (the close was cut); it is closed at no less than its reservation, with the reservation's token
+        if mine and not (reserves and len(reserves) == len(mine) and kind == "paid" and (folder / "final.json").exists()):
+            raise LedgerRefused(f"run {run_id} already has a line in the ledger (as {mine[0]['run_id']}): never adopted twice")
+        if kind == "unreadable":
+            raise LedgerRefused(f"run folder {run_id} cannot be read or understood: repair it first")
+        amount = _cost_evidence(folder)
+        if amount is None:
+            raise LedgerRefused(f"run folder {run_id}'s cost evidence cannot be read: repair it first")
+        rec = {"event": "close", "run_id": run_id, "model": model if kind == "paid" else PAID_MODEL,
+               "adopted": True, "mode": "adopt-folder", "status": "adopted",
+               "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        if reserves:
+            amount = max(amount, reserves[-1]["amount"])               # never lower than what was reserved
+            rec["token"] = reserves[-1]["token"]
+        rec.update({"metered_spent_usd": amount, "unmetered_reserve_usd": 0.0, "recorded_usd": amount})
+        append_ledger(ledger, rec)
+        backup_ledger(ledger)
+        if pin_path(ledger).exists():
+            update_pin(ledger)
+        return amount
+
+
 def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
     """Recovery for a first paid run that stopped between its prereg and its reservation. Under the ledger lock the
     ledger must be fully healthy: no pin problem; never blank or missing while `.bak` holds records; and every line of
@@ -1762,16 +1914,7 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
     or a case alias), and show no spend; every OTHER paid run folder missing from the ledger must show none either, and
     an unreadable folder or prereg counts as spend. Then the clearing is LOGGED in the ledger, the prereg is renamed to
     prereg.json.cleared, and the backup is refreshed (it can only grow). Returns the model id."""
-    try:
-        folder = c0().checked_subdir(runs_root, run_id)      # the RESOLVED path: a symlink shows as its target
-    except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink ("Symlink loop")
-        raise LedgerRefused(f"run id {run_id!r} cannot be resolved: {type(exc).__name__}")
-    # (a symlink always resolves to a folder with another name, so the name test also refuses every symlink;
-    #  the listing test refuses a case alias that the file system resolves to the same folder)
-    if folder.name != run_id:
-        raise LedgerRefused(f"run folder {run_id!r} is a symbolic link or an alias of {folder.name!r}")
-    if run_id not in os.listdir(runs_root):
-        raise LedgerRefused(f"run folder {run_id!r} is not listed under exactly that name (a case alias)")
+    folder = _exact_run_folder(runs_root, run_id)
     with ledger_lock(ledger):
         problem = pin_problem(ledger)
         if problem:
@@ -2257,11 +2400,11 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             problems.append("a free run may not use --spend-ledger on the default ledger or its backup, lock or pin "
                             "(only a paid run writes there)")
         args.ledger_path, args.ledger_explicit = Path(args.spend_ledger), True   # a free run's zero line may go anywhere
-    if args.mode == "clear-orphan":
+    if args.mode in ("clear-orphan", "adopt-folder"):
         if args.spend_ledger:
-            problems.append("--mode clear-orphan always uses the default ledger: --spend-ledger is refused")
+            problems.append(f"--mode {args.mode} always uses the default ledger: --spend-ledger is refused")
         if not args.run_id:
-            problems.append("--mode clear-orphan needs --run-id")
+            problems.append(f"--mode {args.mode} needs --run-id")
     if problems:
         for p in problems:
             print(f"refused: {p}", file=sys.stderr)
@@ -2273,6 +2416,14 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             print(f"refused: {scrub(exc)}", file=sys.stderr)
             return EXIT_REFUSED
         print(f"cleared the orphan prereg of {args.run_id} ({model}); logged in the ledger")
+        return EXIT_OK
+    if args.mode == "adopt-folder":
+        try:
+            amount = adopt_folder(root, args.ledger_path, args.run_id)
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            print(f"refused: {scrub(exc)}", file=sys.stderr)
+            return EXIT_REFUSED
+        print(f"adopted {args.run_id}: ${amount:.6f} recorded in the ledger")
         return EXIT_OK
     backend = backend or TinkerBackend()
     try:

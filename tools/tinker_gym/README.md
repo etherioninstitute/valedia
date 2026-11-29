@@ -284,6 +284,19 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   older one, or cutting the ledger and `.bak` to a common prefix is refused as long as the run folders are there, and
   `ensure_pin` never pins a ledger the folders refute. (A paid run that stopped before it reserved is such a folder
   too: clear it with `--mode clear-orphan`.) The closed-spend floor of the pin only catches a forged or swapped pin.
+- **C0 folders, strays and `adopt-folder`.** A run folder with no prereg but C0's own marks (a `tasks.jsonl` and a
+  `train.log` whose first line names its model) is free when that model is on C0's free allowlist, so C0's folders
+  (`c0-*`, with their checkpoint files) need no ledger line; one that names another model, or whose log is garbled, counts as
+  spend. The scan of `runs/` is recursive (a run folder moved into a sub-folder is still judged by its name), and any entry
+  that is neither a run folder nor a known ledger file (`spend_ledger.jsonl`, `.bak`, `.bak.tmp`, the lock, `.DS_Store`),
+  such as a zip or a stray file, blocks the gate and is named. Every refusal that names a folder names the command that
+  clears it: `--mode clear-orphan --run-id X` for a paid run that stopped before it reserved, and
+  `--mode adopt-folder --run-id X` for any other folder the ledger has no line for. `adopt-folder`, under the lock and
+  only on a healthy ledger, appends a close-style line for it (its spend is the larger of its cost lines and its
+  final.json, 0 if none; an unknown folder is booked under the paid model), refreshes the backup and moves an existing pin.
+  It can only raise the prior, refuses a folder that already has a close or any other line, and closes a finished run
+  whose reservation survived but whose close was cut at no less than that reservation. The asking run's own folder is
+  skipped only while it holds nothing but a fresh prereg (no cost line, `final.json` or checkpoint).
 - **Free runs never touch the paid ledger.** A free run writes its zero-spend close line to `free_log.jsonl` in its own
   run folder (or to an explicit `--spend-ledger` that is not one of the protected names). It takes no lock, makes no
   backup and writes no pin, so it cannot create, append to or touch the ledger, `.bak`, pin or lock.

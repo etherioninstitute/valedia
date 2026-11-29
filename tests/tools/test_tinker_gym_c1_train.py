@@ -1690,6 +1690,8 @@ def test_a_reused_run_id_cannot_cancel_a_crashed_runs_reservation(tmp_path, caps
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *SMALL], run_id="c1-ra")
     assert code == c1.EXIT_REFUSED and backend.opened == 0
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 20.0                            # prior stays 20
+    import shutil
+    shutil.rmtree(tmp_path / "runs" / "c1-ra", ignore_errors=True)                    # (the refused run's own folder)
     with pytest.raises(c1.LedgerRefused, match="already in the ledger"):
         c1.reserve_spend(_ledger(tmp_path), "c1-ra", PAID, 1.0)
     # ... and a free run's line with that id blocks it too (any ledger line)
@@ -2935,7 +2937,10 @@ def test_folders_vs_ledger_counts_orphans_unreadable_folders_spend_without_prere
         make(d)
         msg = c1.folders_vs_ledger(runs, ledger)
         assert msg and "c1-x" in msg, name
-        assert c1.folders_vs_ledger(runs, ledger, skip="c1-x") is None, name       # the asker's own folder never counts
+        if name == "cost without prereg":                                          # a folder that shows spend is judged, whoever asks
+            assert c1.folders_vs_ledger(runs, ledger, skip="c1-x"), name
+        else:                                                                      # a FRESH own folder (a prereg alone) is skipped
+            assert c1.folders_vs_ledger(runs, ledger, skip="c1-x") is None, name
         shutil.rmtree(d)
     d = runs / "c1-x"
     d.mkdir()
@@ -2951,7 +2956,7 @@ def test_folders_vs_ledger_counts_orphans_unreadable_folders_spend_without_prere
     free.mkdir()
     (free / "prereg.json").write_text(json.dumps({"base_model": FREE}))
     (free / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.0}) + "\n")
-    (runs / "notes.txt").write_text("x")
+    (runs / ".DS_Store").write_text("x")                                      # the one stray file the Finder makes
     known = runs / "c1-known"
     known.mkdir()
     (known / "prereg.json").write_text(json.dumps({"base_model": PAID}))
@@ -2986,6 +2991,370 @@ def test_a_symlink_planted_at_the_free_log_after_the_checks_is_never_followed(tm
     assert planted and victim.read_text() == "keep me\n"               # O_NOFOLLOW: the victim was not written
     assert code == c1.EXIT_ERROR                                        # and the free log failing is an error exit
     assert json.loads((run_dir / "final.json").read_text())["status"] == "INVALID_LEDGER"
+
+
+# ------------------------------------------------------------------ repair round 11
+
+def _c0_folder(runs, name, model=None, dry=False, checkpoint=True, log_ok=True):
+    """A C0 (train.py) run folder: tasks.jsonl, a train.log whose first line names the model, no prereg.json."""
+    d = runs / name
+    d.mkdir(parents=True)
+    (d / "tasks.jsonl").write_text("{}\n")
+    line = (f"2026-11-28 18:36:56,658 INFO run {name}; dry_run={dry}; model={model or FREE}; other TINKER_ variable names "
+            f"present: none\n") if log_ok else "garbage\n"
+    (d / "train.log").write_text(line + "2026-11-28 18:36:59,588 INFO snapshot verified\n")
+    if not dry:
+        (d / "metrics.json").write_text("{}")
+        (d / "samples.jsonl").write_text("")
+        (d / "download.json").write_text("{}")
+    if checkpoint and not dry:
+        (d / "checkpoint_path.txt").write_text("tinker://x\n")
+    return d
+
+
+def test_a_c0_folder_on_a_free_model_is_free_and_any_other_c0_folder_is_spend(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    ledger = _ledger(tmp_path)
+    c1.reserve_spend(ledger, "c1-known", PAID, 1.0)
+    d = _c0_folder(runs, "c0-20261128a")                                   # free model, a checkpoint, no prereg
+    dry = _c0_folder(runs, "c0-dryrun-20261128d", dry=True)
+    assert c1._folder_status(d) == ("free", FREE) and c1._folder_status(dry) == ("free", FREE)
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-after-c0")
+    assert code == 0                                                        # the paid gate allows it
+    import shutil
+    for name, kw in {"paid model": dict(model=PAID), "unknown model": dict(model="x/y"), "garbled log": dict(log_ok=False)}.items():
+        bad = _c0_folder(runs, "c0-bad", **kw)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "c0-bad" in msg, name                                 # it counts as spend ...
+        assert ("repair or remove" in msg) if name == "garbled log" else ("adopt-folder" in msg), name       # ... and says how to clear it
+        shutil.rmtree(bad)
+    lone = runs / "c0-lone"                                                 # a checkpoint and nothing that says whose
+    lone.mkdir()
+    (lone / "checkpoint_path.txt").write_text("tinker://x\n")
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c0-lone" in msg
+    shutil.rmtree(lone)
+    spent = _c0_folder(runs, "c0-spent")                                    # a "free" C0 folder that nevertheless shows spend
+    (spent / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.5}) + "\n")
+    assert "c0-spent" in c1.folders_vs_ledger(runs, ledger)
+    shutil.rmtree(spent)
+    assert c1.folders_vs_ledger(runs, ledger) is None
+
+
+def test_adopt_folder_records_the_folders_own_spend_and_clears_the_refusal(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    ledger = _ledger(tmp_path)
+    c1.reserve_spend(ledger, "c1-known", PAID, 1.0)
+    before = c1.prior_paid_spend(ledger)
+    d = runs / "c1-lost"                                                    # a paid run whose lines were lost
+    d.mkdir()
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.25}) + "\n" + json.dumps({"kind": "cost", "usd": 0.75}) + "\n")
+    (d / "final.json").write_text(json.dumps({"spent_usd": 1.0}))
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c1-lost" in msg and "--mode adopt-folder --run-id c1-lost" in msg
+    pin_before = json.loads((tmp_path / "spend_ledger.pin").read_text())["lines"]
+    code, backend = (lambda r: (r, None))(c1.main(["--mode", "adopt-folder", "--run-id", "c1-lost"], backend=FakeBackend(), environ=ENV,
+                                                   cwd=tmp_path, runs_dir=runs, git=GIT))
+    assert code == 0 and "adopted c1-lost: $2.000000" in capsys.readouterr().out
+    rec = lines(ledger)[-1]
+    assert rec["event"] == "close" and rec["run_id"] == "c1-lost" and rec["adopted"] is True and rec["model"] == PAID
+    assert rec["metered_spent_usd"] == 2.0 and rec["recorded_usd"] == 2.0           # the larger of the cost lines and final.json
+    assert c1.prior_paid_spend(ledger) == pytest.approx(before + 2.0)              # raised, never lowered
+    assert _pin(tmp_path)["lines"] == pin_before + 1 and _bak(tmp_path).read_bytes() == ledger.read_bytes()
+    assert c1.folders_vs_ledger(runs, ledger) is None and c1.pin_problem(ledger) is None
+    code = c1.main(["--mode", "adopt-folder", "--run-id", "c1-lost"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
+                   runs_dir=runs, git=GIT)
+    assert code == c1.EXIT_REFUSED and len(lines(ledger)) == 2                    # a folder with a close is never adopted twice
+    # a folder that shows no spend is adopted at $0: the prior does not move
+    z = runs / "c0-old"
+    z.mkdir()
+    (z / "checkpoint_path.txt").write_text("tinker://x\n")
+    before = c1.prior_paid_spend(ledger)
+    assert "adopt-folder --run-id c0-old" in c1.folders_vs_ledger(runs, ledger)
+    assert c1.main(["--mode", "adopt-folder", "--run-id", "c0-old"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
+                   runs_dir=runs, git=GIT) == 0
+    assert c1.prior_paid_spend(ledger) == before and c1.folders_vs_ledger(runs, ledger) is None
+    # refusals: no id, the spend-ledger flag, a missing folder, an unreadable one, an unhealthy ledger
+    for argv in (["--mode", "adopt-folder"], ["--mode", "adopt-folder", "--run-id", "c1-lost2", "--spend-ledger", str(tmp_path / "x")],
+                 ["--mode", "adopt-folder", "--run-id", "c1-nothing"], ["--mode", "adopt-folder", "--run-id", "../evil"]):
+        assert c1.main(argv, backend=FakeBackend(), environ=ENV, cwd=tmp_path, runs_dir=runs, git=GIT) == c1.EXIT_REFUSED, argv
+    u = runs / "c1-unreadable"
+    u.mkdir()
+    (u / "prereg.json").write_text("not json")
+    assert c1.main(["--mode", "adopt-folder", "--run-id", "c1-unreadable"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
+                   runs_dir=runs, git=GIT) == c1.EXIT_REFUSED
+    (u / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (u / "final.json").write_text("not json")
+    assert c1.main(["--mode", "adopt-folder", "--run-id", "c1-unreadable"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
+                   runs_dir=runs, git=GIT) == c1.EXIT_REFUSED                        # cost evidence unreadable
+    (u / "final.json").write_text(json.dumps({"spent_usd": 0.5}))
+    full = ledger.read_text()
+    ledger.write_text(full.splitlines()[0] + "\n")                                   # the ledger was cut: nothing is adopted into it
+    assert c1.main(["--mode", "adopt-folder", "--run-id", "c1-unreadable"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
+                   runs_dir=runs, git=GIT) == c1.EXIT_REFUSED and len(lines(ledger)) == 1
+    ledger.write_text(full)
+
+
+def test_every_refusal_that_names_a_folder_names_a_command_that_clears_it(tmp_path):
+    import re
+    setups = {
+        "paid orphan": lambda d: (d / "prereg.json").write_text(json.dumps({"base_model": PAID})),
+        "paid with spend": lambda d: ((d / "prereg.json").write_text(json.dumps({"base_model": PAID})),
+                                      (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.4}) + "\n")),
+        "checkpoint only": lambda d: (d / "checkpoint_path.txt").write_text("tinker://x\n"),
+        "cost without prereg": lambda d: (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.4}) + "\n"),
+        "finished, no close": lambda d: ((d / "prereg.json").write_text(json.dumps({"base_model": PAID})),
+                                         (d / "final.json").write_text(json.dumps({"spent_usd": 0.2})),
+                                         (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.2}) + "\n")),
+    }
+    for n, (name, make) in enumerate(setups.items()):
+        case = tmp_path / f"case{n}"
+        runs, ledger = case / "runs", _ledger(case)
+        c1.reserve_spend(ledger, "c1-known", PAID, 1.0)
+        d = runs / "c1-fx"
+        d.mkdir()
+        make(d)
+        if name == "finished, no close":                                     # its reservation is there, its close is not
+            c1.append_ledger(ledger, {**_reserve("c1-fx", 1.0), "token": "f" * 32})
+            c1.update_pin(ledger)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "c1-fx" in msg, name
+        mode, rid = re.search(r"--mode (clear-orphan|adopt-folder) --run-id (\S+?)[\s;,)]", msg + " ").groups()
+        assert rid == "c1-fx"
+        backend = FakeBackend()
+        code = c1.main(["--mode", mode, "--run-id", rid], backend=backend, environ=ENV, cwd=case, runs_dir=runs, git=GIT)
+        assert code == 0 and c1.folders_vs_ledger(runs, ledger) is None, (name, mode, msg)
+        assert c1.pin_problem(ledger) is None and backend.opened == 0
+
+
+def test_adopting_a_finished_run_whose_close_was_cut_never_lowers_the_prior(tmp_path):
+    ledger, _ = _two_real_runs(tmp_path)
+    (tmp_path / "spend_ledger.pin").unlink()
+    _cut(tmp_path, 3)                                                       # r2's reservation is there; its close is not
+    before = c1.prior_paid_spend(ledger)                                    # r1 closed + r2 still reserved at its full cap
+    assert "adopt-folder --run-id c1-r2" in c1.folders_vs_ledger(tmp_path / "runs", ledger)
+    assert c1.main(["--mode", "adopt-folder", "--run-id", "c1-r2"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
+                   runs_dir=tmp_path / "runs", git=GIT) == 0
+    rec = lines(ledger)[-1]
+    assert rec["adopted"] is True and rec["token"] == lines(ledger)[2]["token"]        # it pairs with the reservation
+    assert c1.prior_paid_spend(ledger) >= before - 1e-9                      # the close is never below the reservation
+    assert c1.folders_vs_ledger(tmp_path / "runs", ledger) is None
+    # an unclosed reservation of a run that did NOT finish (no final.json) is not adoptable: it is simply open
+    d = tmp_path / "runs" / "c1-open"
+    d.mkdir()
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    c1.append_ledger(ledger, {**_reserve("c1-open", 1.0), "token": "o" * 32})
+    assert c1.main(["--mode", "adopt-folder", "--run-id", "c1-open"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
+                   runs_dir=tmp_path / "runs", git=GIT) == c1.EXIT_REFUSED
+
+
+def test_adopt_folder_takes_the_lock_and_refuses_an_emptied_or_cut_ledger_without_a_pin(tmp_path):
+    import fcntl
+    ledger, _ = _two_real_runs(tmp_path)
+    runs = tmp_path / "runs"
+    lost = runs / "c1-lost"
+    lost.mkdir()
+    (lost / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.5}) + "\n")
+    held = []
+    real = c1.append_ledger
+
+    def spy(path, rec):
+        with open(runs / "spend_ledger.lock", "a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(other, fcntl.LOCK_UN)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+        real(path, rec)
+    c1.append_ledger = spy
+    try:
+        assert c1.main(["--mode", "adopt-folder", "--run-id", "c1-lost"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
+                       runs_dir=runs, git=GIT) == 0
+    finally:
+        c1.append_ledger = real
+    assert held == [True]                                                    # the adoption is written under the lock
+    # no pin: the backup is the only witness. An EMPTIED ledger and a CUT ledger are not adopted into
+    (tmp_path / "spend_ledger.pin").unlink()
+    full, bak_before = ledger.read_text(), _bak(tmp_path).read_bytes()
+    other = runs / "c1-lost2"
+    other.mkdir()
+    (other / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.5}) + "\n")
+    for keep in ("", "".join(full.splitlines(keepends=True)[:2])):
+        ledger.write_text(keep)
+        code = c1.main(["--mode", "adopt-folder", "--run-id", "c1-lost2"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
+                       runs_dir=runs, git=GIT)
+        assert code == c1.EXIT_REFUSED and ledger.read_text() == keep and _bak(tmp_path).read_bytes() == bak_before
+
+
+def test_the_deleted_ledger_scan_judges_a_spent_own_folder_and_skips_only_a_fresh_one(tmp_path):
+    runs = tmp_path / "runs"
+    ledger = _ledger(tmp_path)
+    d = runs / "c1-x"
+    d.mkdir(parents=True)
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
+    assert c1.ledger_looks_deleted(runs, ledger, skip="c1-x") is None        # a fresh own prereg: the asker, skipped
+    assert c1.ledger_looks_deleted(runs, ledger) == "c1-x"
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.3}) + "\n")
+    assert c1.ledger_looks_deleted(runs, ledger, skip="c1-x") == "c1-x"      # a folder that spent is judged, whoever asks
+
+
+def test_the_live_runs_layout_passes_the_next_paid_gate(tmp_path):
+    """The shapes of the real runs/ folder (no real data): two C0 folders, one finished paid C1 run with its reserve and
+    close, and three free C1 folders. The next paid gate must ALLOW, with the prior at what the ledger says."""
+    runs = tmp_path / "runs"
+    _c0_folder(runs, "c0-20261128a")
+    _c0_folder(runs, "c0-dryrun-20261128d", dry=True)
+    paid = runs / "c1-20261129a"
+    paid.mkdir()
+    (paid / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (paid / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n" + json.dumps({"kind": "cost", "usd": 4.416810749999987}) + "\n")
+    (paid / "final.json").write_text(json.dumps({"spent_usd": 4.416810749999987, "status": "done"}))
+    for f in ("anti_gaming.json", "bench_step0.json", "train.log"):
+        (paid / f).write_text("{}\n")
+    (paid / "checkpoint_path.txt").write_text("tinker://x\n")
+    for name in ("c1-20261129free-bench", "c1-20261129free-smoke", "c1-20261129free-smoke2"):
+        f = runs / name
+        f.mkdir()
+        (f / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+        (f / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n" + json.dumps({"kind": "cost", "usd": 0.0}) + "\n")
+        (f / "final.json").write_text(json.dumps({"spent_usd": 0.0, "status": "done"}))
+        (f / "train.log").write_text("log\n")
+        if name != "c1-20261129free-bench":
+            (f / "checkpoint_path.txt").write_text("tinker://x\n")
+    tok = "a355230f706b4433b0ec008014631ac0"
+    ledger = _ledger(tmp_path)
+    ledger.write_text(json.dumps({"event": "reserve", "model": PAID, "reserved_usd": 10.0, "run_id": "c1-20261129a", "token": tok}) + "\n"
+                      + json.dumps({"event": "close", "metered_spent_usd": 4.416810749999987, "model": PAID,
+                                    "recorded_usd": 4.916810749999987, "run_id": "c1-20261129a", "token": tok,
+                                    "unmetered_reserve_usd": 0.5}) + "\n")
+    _bak(tmp_path).write_bytes(ledger.read_bytes())                          # the live folder has a backup and no pin
+    assert not (tmp_path / "spend_ledger.pin").exists()
+    assert c1.prior_paid_spend(ledger) == pytest.approx(4.916810749999987)
+    assert c1.folders_vs_ledger(runs, ledger) is None and c1.ledger_missing_reason(runs, ledger) is None
+    code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL],
+                                run_id="c1-20261130a")
+    assert code == 0 and backend.opened == 1                                 # the next paid gate ALLOWS and the run goes ahead
+    assert (tmp_path / "spend_ledger.pin").exists() and c1.pin_problem(ledger) is None
+    assert c1.prior_paid_spend(ledger) > 4.9168
+
+
+def test_a_run_folder_moved_into_a_subfolder_or_zipped_does_not_hide_its_spend(tmp_path):
+    ledger, _ = _two_real_runs(tmp_path)
+    runs = tmp_path / "runs"
+    (tmp_path / "spend_ledger.pin").unlink()
+    _cut(tmp_path, 2)                                                        # r2's lines gone, as in R7b / R8
+    archive = runs / "archive"
+    archive.mkdir()
+    (runs / "c1-r2").rename(archive / "c1-r2")                               # R7b: moved one level down
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "archive/c1-r2" in msg and "Move it back" in msg
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "22", *SMALL], run_id="c1-cut")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    (archive / "c1-r2").rename(runs / "c1-r2")
+    import shutil
+    shutil.make_archive(str(runs / "c1-r2"), "zip", runs / "c1-r2")           # R8: replaced by a zip
+    shutil.rmtree(runs / "c1-r2")
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c1-r2.zip" in msg and "not a run folder" in msg
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "22", *SMALL], run_id="c1-cut")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    (runs / "c1-r2.zip").unlink()
+    archive.rmdir()
+    # a legitimate archive: an INTACT ledger and a folder moved down is fine; so are the known files, .DS_Store and empty folders
+    ledger2, _ = _two_real_runs(tmp_path / "again")
+    r2 = tmp_path / "again" / "runs"
+    (r2 / "old").mkdir()
+    (r2 / "c1-r1").rename(r2 / "old" / "c1-r1")
+    (r2 / ".DS_Store").write_text("x")
+    (r2 / "empty").mkdir()
+    assert c1.folders_vs_ledger(r2, ledger2) is None
+    (r2 / "old" / "notes.txt").write_text("x")                               # a stray file inside the container
+    assert "old/notes.txt" in c1.folders_vs_ledger(r2, ledger2)
+    (r2 / "old" / "notes.txt").unlink()
+    (r2 / "stray.txt").write_text("x")
+    assert "stray.txt" in c1.folders_vs_ledger(r2, ledger2)
+    (r2 / "stray.txt").unlink()
+    assert {"spend_ledger.jsonl", "spend_ledger.jsonl.bak", "spend_ledger.lock"} <= set(c1.KNOWN_RUNS_FILES)
+    assert c1.folders_vs_ledger(r2, ledger2) is None                          # (the ledger, .bak and lock sit in r2 all along)
+
+
+def test_free_spend_checkpoints_live_symlinks_and_garbled_finals_are_judged_not_skipped(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    ledger = _ledger(tmp_path)
+    c1.reserve_spend(ledger, "c1-known", PAID, 1.0)
+    import shutil
+    # a FREE prereg that shows real spend counts
+    f = runs / "c1-fx"
+    f.mkdir()
+    (f / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (f / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.3}) + "\n")
+    assert "c1-fx" in c1.folders_vs_ledger(runs, ledger)
+    shutil.rmtree(f)
+    # a folder with no prereg and a checkpoint counts
+    n = runs / "c1-nx"
+    n.mkdir()
+    (n / "checkpoint_path.txt").write_text("tinker://x\n")
+    assert "c1-nx" in c1.folders_vs_ledger(runs, ledger)
+    shutil.rmtree(n)
+    # a live symlink to a spent folder counts
+    outside = tmp_path / "outside" / "spent"
+    outside.mkdir(parents=True)
+    (outside / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 2.0}) + "\n")
+    (runs / "c1-link").symlink_to(outside)
+    assert "c1-link" in c1.folders_vs_ledger(runs, ledger)
+    (runs / "c1-link").unlink()
+    # a garbled final.json never exempts a missing close
+    p = runs / "c1-gx"
+    p.mkdir()
+    (p / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (p / "final.json").write_text("not json at all")
+    c1.append_ledger(ledger, {**_reserve("c1-gx", 1.0), "token": "g" * 32})
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c1-gx" in msg and "no close line" in msg
+    assert c1._final_status(p) is None
+    (p / "final.json").write_text(json.dumps({"status": "INVALID_LEDGER"}))
+    assert c1.folders_vs_ledger(runs, ledger) is None                         # only a final.json that SAYS so exempts it
+
+
+def test_a_direct_reservation_cannot_skip_a_folder_that_is_not_its_own_fresh_one(tmp_path):
+    ledger, _ = _two_real_runs(tmp_path)
+    (tmp_path / "spend_ledger.pin").unlink()
+    _cut(tmp_path, 2)                                                        # r2's lines are gone, its folder (spent, finished) is not
+    with pytest.raises(c1.LedgerRefused, match="c1-r2"):
+        c1.reserve_spend(ledger, "c1-r2", PAID, 1.0)                         # asking AS r2 must not hide r2
+    assert c1.reserve_spend.__doc__ and len(lines(ledger)) == 2
+    fresh = tmp_path / "runs" / "c1-new"                                      # but a genuinely fresh own folder is skipped
+    import shutil
+    shutil.rmtree(tmp_path / "runs" / "c1-r2")
+    fresh.mkdir()
+    (fresh / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (fresh / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
+    assert c1._fresh_own(fresh) is True
+    c1.reserve_spend(ledger, "c1-new", PAID, 1.0)
+    assert len(lines(ledger)) == 3
+    (fresh / "checkpoint_path.txt").write_text("x")                           # any sign of more than a fresh prereg: not fresh
+    assert c1._fresh_own(fresh) is False
+    (fresh / "checkpoint_path.txt").unlink()
+    (fresh / "final.json").write_text("{}")
+    assert c1._fresh_own(fresh) is False
+
+
+def test_a_stray_file_or_archive_blocks_the_gate_even_when_the_ledger_is_missing(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    ledger = _ledger(tmp_path)
+    assert c1.ledger_missing_reason(runs, ledger) is None                    # a bare runs folder: first-ever run
+    (runs / "c1-gone.zip").write_text("x")
+    msg = c1.ledger_missing_reason(runs, ledger)
+    assert msg and "c1-gone.zip" in msg
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-z")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
 
 
 def test_a_negative_cost_line_counts_as_money_and_a_zero_one_does_not(tmp_path):
