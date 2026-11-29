@@ -38,7 +38,9 @@ _DIRECTIONS = ("long", "long", "short", "both")
 _STOPS = (0.05, 0.08, 0.10, 0.15)
 
 FORMAT_GUIDE = """\
-Answer with exactly ONE JSON object and nothing else. Use only standard JSON: no comments, no NaN, no Infinity.
+Reply with exactly ONE JSON object and nothing else: no text before or after it, no explanation. (A single
+```json fence around it is tolerated; any other surrounding text scores as a wrong shape.)
+Use only standard JSON: no comments, no NaN, no Infinity.
 Top-level keys, all required, no others: "idea", "strategy", "prediction".
 
 "idea": object with exactly these string keys, each a non-empty sentence or two:
@@ -76,7 +78,8 @@ def make_task(rng: random.Random, index: int) -> dict:
     stop = rng.choice(_STOPS)
     ask = (f"Propose a rule strategy on a made-up ticker {market} using {text.format(**params)}, "
            f"trading {direction}, with a stop loss of {int(stop * 100)} percent and a falsifiable prediction. "
-           f"The rule name in the strategy is \"{rule}\" with parameters {json.dumps(params, sort_keys=True)}.")
+           f"The strategy's entry must use rule \"{rule}\" with exactly these parameters {json.dumps(params, sort_keys=True)}, "
+           f"direction \"{direction}\", and its risk must set stop_loss_pct to {stop}.")
     return {"id": f"task-{index:04d}", "market": market, "rule": rule, "params": params, "direction": direction,
             "stop_loss_pct": stop, "prompt": f"{ask}\n\n{FORMAT_GUIDE}"}
 

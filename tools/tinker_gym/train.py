@@ -19,13 +19,13 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))      # gen_tasks, grade, snapshot sit beside this file
+HERE = Path(__file__).resolve().parent     # gen_tasks, grade, snapshot sit beside this file; main() puts it on sys.path
 
 DEFAULT_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 GYM_HOME = Path.home() / "valedia-data" / "tinker_gym"
@@ -56,6 +56,10 @@ def preflight(environ, cwd: Path) -> list[str]:
         problems.append('TINKER_TELEMETRY must be exactly "0" (telemetry is on unless it is)')
     if "TINKER_CREDENTIAL_CMD" in environ:
         problems.append("TINKER_CREDENTIAL_CMD is set (it would run a shell command to fetch a key)")
+    for name, why in (("TINKER_BASE_URL", "it would send everything to another host"),
+                      ("TINKER_API_KEY", "the SDK's own stored credential is the only allowed source")):
+        if name in environ:
+            problems.append(f"{name} is set ({why})")
     if inside_git_repo(cwd):
         problems.append(f"working folder {cwd} is inside a git repository (run from {GYM_HOME})")
     if not environ.get("HOME"):
@@ -65,14 +69,27 @@ def preflight(environ, cwd: Path) -> list[str]:
 
 # --------------------------------------------------------------------------------------- download throttle
 
+class DownloadError(RuntimeError):
+    def __init__(self, message: str, files: list[str], nbytes: int):
+        super().__init__(message)
+        self.files, self.nbytes = list(files), nbytes
+
+
+class CapExceeded(RuntimeError):
+    pass
+
+
 def throttled_copy(src, dst, max_bytes_per_s: int = MAX_BYTES_PER_S, chunk: int = 64 * 1024,
-                   clock=time.monotonic, sleep=time.sleep) -> int:
-    """Copy `src` to `dst` (binary file objects) so that the running average never exceeds `max_bytes_per_s`."""
+                   clock=time.monotonic, sleep=time.sleep, limit: int | None = None) -> int:
+    """Copy `src` to `dst` (binary file objects) so that the running average never exceeds `max_bytes_per_s`.
+    With `limit`, raise CapExceeded as soon as more than `limit` bytes have been READ (nothing past it is written)."""
     start, total = clock(), 0
     while True:
         data = src.read(chunk)
         if not data:
             return total
+        if limit is not None and total + len(data) > limit:
+            raise CapExceeded(f"more than {limit} bytes read")
         dst.write(data)
         total += len(data)
         ahead = total / max_bytes_per_s - (clock() - start)
@@ -80,31 +97,62 @@ def throttled_copy(src, dst, max_bytes_per_s: int = MAX_BYTES_PER_S, chunk: int 
             sleep(ahead)
 
 
-def download_files(urls: dict[str, str], dest_dir: Path, max_total_bytes: int, opener=None) -> dict:
-    """Download each signed URL into dest_dir, throttled. Refuses a name that would leave dest_dir, and stops (before
-    reading the body) when the announced sizes would pass `max_total_bytes`. URLs are never logged."""
+def download_files(urls: dict[str, str], dest_dir: Path, max_total_bytes: int, opener=None,
+                   max_file_bytes: int | None = None, clock=time.monotonic, sleep=time.sleep) -> dict:
+    """Download each signed URL into dest_dir, throttled. Each file goes to `<name>.partial`, is fsynced and renamed
+    only when complete. The cap counts the bytes actually read (per file and in total), whatever the server's
+    Content-Length says or omits. Any failure deletes the partial file and raises DownloadError (files finished so far
+    and their bytes attached). Refuses a name that would leave dest_dir. URLs are never logged."""
     import urllib.request
     opener = opener or (lambda u: urllib.request.urlopen(u, timeout=60))
+    file_cap = max_total_bytes if max_file_bytes is None else min(max_file_bytes, max_total_bytes)
     base = Path(dest_dir).resolve()
     base.mkdir(parents=True, exist_ok=True)
-    done, total, stopped = [], 0, None
+    done, total = [], 0
     for name in sorted(urls):
         target = (base / name).resolve()
         if not target.is_relative_to(base):
-            raise RuntimeError(f"unsafe file name in the checkpoint: {name!r}")
-        with opener(urls[name]) as resp:
-            announced = int(resp.headers.get("Content-Length", 0) or 0)
-            if total + announced > max_total_bytes:
-                stopped = f"{name}: {announced} bytes would pass the {max_total_bytes}-byte cap"
-                break
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with open(target, "wb") as out:
-                total += throttled_copy(resp, out)
+            raise DownloadError(f"unsafe file name in the checkpoint: {name!r}", done, total)
+        partial = target.with_name(target.name + ".partial")
+        try:
+            with opener(urls[name]) as resp:
+                announced = int(resp.headers.get("Content-Length", 0) or 0)
+                if announced > file_cap or total + announced > max_total_bytes:
+                    raise CapExceeded(f"announced size {announced} passes the cap")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(partial, "wb") as out:
+                    n = throttled_copy(resp, out, clock=clock, sleep=sleep,
+                                       limit=min(file_cap, max_total_bytes - total))
+                    out.flush()
+                    os.fsync(out.fileno())
+            os.replace(partial, target)
+        except BaseException as exc:
+            try:
+                partial.unlink()
+            except FileNotFoundError:
+                pass
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            raise DownloadError(f"{name}: {type(exc).__name__}: {str(exc)[:150]}", done, total) from exc
+        total += n
         done.append(name)
-    return {"files": done, "bytes": total, "stopped": stopped}
+    return {"status": "ok", "files": done, "bytes": total}
 
 
 # ------------------------------------------------------------------------------------------------- helpers
+
+_RUN_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}")
+
+
+def checked_subdir(root: Path, run_id: str) -> Path:
+    """root/run_id, for a run id of [A-Za-z0-9._-]{1,64} with no leading dot; the resolved path must stay in root."""
+    if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
+        raise ValueError("--run-id must be 1 to 64 characters of A-Z a-z 0-9 . _ - and not start with a dot")
+    path = (Path(root).resolve() / run_id).resolve()
+    if path.parent != Path(root).resolve():
+        raise ValueError("run id leaves its folder")
+    return path
+
 
 def make_run_id(now: datetime | None = None) -> str:
     return "c0-" + (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
@@ -171,13 +219,21 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     other = sorted(k for k in os.environ if k.startswith("TINKER_") and k != "TINKER_TELEMETRY")
 
+    if str(HERE) not in sys.path:               # not at import time: importing this module must not shadow anything
+        sys.path.insert(0, str(HERE))
     import gen_tasks
     import grade
     import snapshot as snap
 
     run_id = args.run_id or make_run_id()
-    run_dir = RUNS_DIR / run_id
-    run_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        run_dir = checked_subdir(RUNS_DIR, run_id)
+        download_dir = checked_subdir(DOWNLOAD_ROOT, run_id)
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(exist_ok=False)
     setup_logging(run_dir)
     log.info("run %s; dry_run=%s; model=%s; other TINKER_ variable names present: %s",
              run_id, args.dry_run, args.model, other or "none")
@@ -239,7 +295,7 @@ def main(argv: list[str] | None = None) -> int:
                     text = renderers.get_text_content(msg)
                 except Exception as exc:                       # an answer that cannot be parsed is reward 0
                     log.warning("could not parse a sample of %s: %s", task["id"], type(exc).__name__)
-                verdict = grade.run_grader(text, snapshot=snap_dir, python=sys.executable, market=task["market"])
+                verdict = grade.run_grader(text, snapshot=snap_dir, python=sys.executable, task=task)
                 toks.append(list(seq.tokens))
                 lps.append(list(seq.logprobs))
                 rewards.append(float(verdict["reward"]))
@@ -281,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
         state_path = training_client.save_state("c0-step1", ttl_seconds=STATE_TTL_S).result(timeout=RESULT_TIMEOUT_S).path
         (run_dir / "checkpoint_path.txt").write_text(state_path + "\n", encoding="utf-8")
         log.info("saved state checkpoint %s (kept %d days)", state_path, STATE_TTL_S // 86400)
-        try_download(training_client, run_id, args.max_download_mb * 1_000_000, run_dir)
+        try_download(training_client, download_dir, args.max_download_mb * 1_000_000, run_dir)
         status = "success"
     finally:
         try:
@@ -291,24 +347,29 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def try_download(training_client, run_id: str, max_bytes: int, run_dir: Path) -> None:
-    """Export the weights as external files, download them throttled to DOWNLOAD_ROOT/<run_id>/, delete the export.
-    Any failure is logged and swallowed: the saved state checkpoint stays on the server either way."""
+def try_download(training_client, dest: Path, max_bytes: int, run_dir: Path) -> None:
+    """Export the weights as external files, download them throttled into `dest`, delete the export. Any failure is
+    logged, recorded in run_dir/download.json with status "failed" and swallowed: the saved state checkpoint stays on
+    the server either way."""
     import tinker
     export_path = None
     rest = None
+    record: dict = {"status": "failed", "files": [], "bytes": 0}
     try:
         export_path = training_client.save_weights_external("c0-export", ttl_seconds=EXPORT_TTL_S).result(
             timeout=RESULT_TIMEOUT_S).path
         rest = tinker.RestClient()
         urls = rest.get_external_weights_urls(export_path).result(timeout=RESULT_TIMEOUT_S).urls
-        out = download_files(urls, DOWNLOAD_ROOT / run_id, max_bytes)
-        log.info("download: %d files, %d bytes into %s%s", len(out["files"]), out["bytes"],
-                 DOWNLOAD_ROOT / run_id, f"; stopped: {out['stopped']}" if out["stopped"] else "")
-        (run_dir / "download.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+        record = download_files(urls, dest, max_bytes)
+        log.info("download: %d files, %d bytes into %s", len(record["files"]), record["bytes"], dest)
+    except DownloadError as exc:
+        record = {"status": "failed", "error": str(exc), "files": exc.files, "bytes": exc.nbytes}
+        log.warning("download failed (partial file deleted): %s", exc)
     except Exception as exc:
-        log.warning("download attempt failed: %s: %s", type(exc).__name__, str(exc)[:200])
+        record = {"status": "failed", "error": f"{type(exc).__name__}: {str(exc)[:200]}", "files": [], "bytes": 0}
+        log.warning("download attempt failed: %s", record["error"])
     finally:
+        (run_dir / "download.json").write_text(json.dumps(record, indent=1), encoding="utf-8")
         if export_path and rest is not None:
             try:
                 rest.delete_checkpoint_from_tinker_path(export_path).result(timeout=120)

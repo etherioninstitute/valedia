@@ -14,6 +14,9 @@ Two halves in one file:
 The answer is ONE JSON object: {"idea": {...}, "strategy": {...}, "prediction": {...}} (gen_tasks.FORMAT_GUIDE).
 Checks (weight): shape (10), spec (30), prediction (25), idea (20), consistent (15); `parsed` is a gate with no
 weight of its own: an answer that is not one strict JSON object scores 0. All five pass: reward 1.0.
+`shape` also fails when anything but whitespace (or one ```json fence) surrounds the object, as the prompt says.
+`consistent` checks the answer's ticker and, when the task is given (`--task-json`), the task's rule, fixed
+parameters, direction and stop loss.
 
 NEVER here: `load_strategy` (strategy.py:424-445 executes .py files with exec_module), any file read besides the
 snapshot's own modules, any network or any repository path.
@@ -42,6 +45,7 @@ IDEA_KEYS = ("idea", "market", "rationale", "conditions", "falsifier")
 TOP_KEYS = ("idea", "strategy", "prediction")
 SOURCE_AGENT = "gym"             # the ledger's required source_agent; a fixed label, not an identity
 MAX_FIELD_CHARS = 1000
+TASK_KEYS = ("market", "rule", "params", "direction", "stop_loss_pct")     # what gen_tasks fixes in a prompt
 
 
 # ------------------------------------------------------------------------------------------ parent side
@@ -77,7 +81,7 @@ def _check_reply(line: str) -> dict:
 
 
 def run_grader(answer: str, *, snapshot: str | Path, python: str | None = None, market: str | None = None,
-               timeout: float = TIMEOUT_S, debug: bool = False) -> dict:
+               task: dict | None = None, timeout: float = TIMEOUT_S, debug: bool = False) -> dict:
     """Grade one answer in a separate scrubbed process. Never raises for a bad answer or a grader failure; it does
     raise `SnapshotError` if the snapshot folder differs from its manifest (the run must not go on)."""
     snap = _load_snapshot_module()
@@ -85,6 +89,8 @@ def run_grader(answer: str, *, snapshot: str | Path, python: str | None = None, 
     argv = [python or sys.executable, "-I", "-B", str(HERE / "grade.py"), "--snapshot", str(Path(snapshot).resolve())]
     if market:
         argv += ["--market", market]
+    if task is not None:
+        argv += ["--task-json", json.dumps({k: task[k] for k in TASK_KEYS}, sort_keys=True)]
     if debug:
         argv.append("--debug")
     data = str(answer).encode("utf-8", errors="replace")[:MAX_ANSWER_BYTES + 1]
@@ -130,9 +136,11 @@ def _no_duplicates(pairs):
     return out
 
 
-def extract_object(text: str) -> dict:
-    """The one JSON object of the answer. Prose before it and after it is allowed; a second object is not.
-    NaN, Infinity, -Infinity and numbers that overflow to infinity are refused; so are duplicate keys."""
+def extract_object(text: str) -> tuple[dict, bool]:
+    """The one JSON object of the answer, and whether it stands alone: only whitespace around it, or one ```json
+    (or bare ```) fence. Prose before or after it still parses, but is not "alone" (the `shape` check fails).
+    A second object is refused. NaN, Infinity, -Infinity and numbers that overflow to infinity are refused; so are
+    duplicate keys."""
     start = text.find("{")
     if start < 0:
         raise ValueError("no JSON object in the answer")
@@ -141,7 +149,9 @@ def extract_object(text: str) -> dict:
     obj, end = dec.raw_decode(text, start)
     if "{" in text[end:]:
         raise ValueError("more than one JSON object in the answer")
-    return obj
+    before, after = text[:start].strip(), text[end:].strip()
+    alone = (before == "" and after == "") or (before in ("```json", "```") and after == "```")
+    return obj, alone
 
 
 # -- Prediction: the pure field check of research_loop/gauntlet.py:82-103 (Prediction.__post_init__, with the helpers
@@ -189,11 +199,11 @@ def _is_text(x) -> bool:
     return isinstance(x, str) and bool(x.strip()) and len(x) <= MAX_FIELD_CHARS
 
 
-def _grade(text: str, mods: dict, market: str | None) -> tuple[dict, str | None]:
+def _grade(text: str, mods: dict, market: str | None, task: dict | None = None) -> tuple[dict, str | None]:
     """Run every check; return (checks, first error). A check that cannot run is False."""
     checks = {n: False for n in CHECK_NAMES}
     errors: list[str] = []
-    obj = extract_object(text)             # an exception here: unparseable, reward 0, error reported by the caller
+    obj, alone = extract_object(text)             # an exception here: unparseable, reward 0, error reported by the caller
     checks["parsed"] = True
 
     def attempt(name: str, fn) -> None:
@@ -204,6 +214,9 @@ def _grade(text: str, mods: dict, market: str | None) -> tuple[dict, str | None]
             errors.append(f"{name}: {type(exc).__name__}: {str(exc)[:160]}")
 
     def shape():
+        if not alone:
+            raise ValueError("the answer must be the JSON object alone, with nothing but whitespace (or one ```json "
+                             "fence) around it")
         if not isinstance(obj, dict) or sorted(obj) != sorted(TOP_KEYS) or not all(isinstance(obj[k], dict) for k in TOP_KEYS):
             raise ValueError(f"the answer is an object with exactly the keys {list(TOP_KEYS)}, each an object")
 
@@ -242,11 +255,30 @@ def _grade(text: str, mods: dict, market: str | None) -> tuple[dict, str | None]
             raise ValueError("idea.market must be the strategy's only market")
         if market is not None and m != market:
             raise ValueError(f"the answer must stay on the task's ticker {market}")
+        if task is not None:
+            if m != task["market"]:
+                raise ValueError(f"the answer must stay on the task's ticker {task['market']}")
+            strat = mods["RuleStrategy"].from_spec(json.loads(json.dumps(part("strategy"))))   # validated form
+            entry = strat.entry_rule
+            if entry.get("rule") != task["rule"]:
+                raise ValueError(f"the task fixes the rule {task['rule']!r}")
+            for k, v in task["params"].items():
+                if not _same_number(entry.get(k), v):
+                    raise ValueError(f"the task fixes {k} = {v}")
+            if entry.get("direction", "long") != task["direction"]:
+                raise ValueError(f"the task fixes the direction {task['direction']!r}")
+            if not _same_number(strat.risk.stop_loss_pct, task["stop_loss_pct"]):
+                raise ValueError(f"the task fixes stop_loss_pct = {task['stop_loss_pct']}")
 
     for name, fn in (("shape", shape), ("spec", spec), ("prediction", prediction), ("idea", idea),
                      ("consistent", consistent)):
         attempt(name, fn)
     return checks, (errors[0] if errors else None)
+
+
+def _same_number(a, b) -> bool:
+    return (not isinstance(a, bool) and isinstance(a, (int, float)) and not isinstance(b, bool)
+            and math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12))
 
 
 def reward_of(checks: dict) -> float:
@@ -267,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="grade one answer from stdin; prints one JSON line")
     ap.add_argument("--snapshot", required=True)
     ap.add_argument("--market")
+    ap.add_argument("--task-json", help="the task's fixed fields: " + ", ".join(TASK_KEYS))
     ap.add_argument("--debug", action="store_true")
     args = ap.parse_args(argv)
     checks = {n: False for n in CHECK_NAMES}
@@ -281,6 +314,12 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"environment not scrubbed: {bad}")     # names only, never values
         if os.listdir("."):
             raise RuntimeError("working folder is not empty")
+        task = None
+        if args.task_json is not None:
+            task = json.loads(args.task_json)
+            if (not isinstance(task, dict) or sorted(task) != sorted(TASK_KEYS) or not isinstance(task["params"], dict)
+                    or not isinstance(task["market"], str)):
+                raise ValueError(f"--task-json needs exactly the keys {list(TASK_KEYS)}")
         snap = _load_snapshot_module()
         snap.verify(args.snapshot)
         root = str(Path(args.snapshot).resolve())
@@ -298,7 +337,7 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError("valedia_trader did not load from the snapshot")
         if debug is not None:
             debug["valedia_modules"] = sorted(k for k in sys.modules if k.split(".")[0] == "valedia_trader")
-        checks, error = _grade(text, {"RuleStrategy": RuleStrategy, "HypothesisLedger": HypothesisLedger}, args.market)
+        checks, error = _grade(text, {"RuleStrategy": RuleStrategy, "HypothesisLedger": HypothesisLedger}, args.market, task)
         _emit(reward_of(checks), checks, error, debug)
     except BaseException as exc:           # includes the alarm's TimeoutError and a refused snapshot
         _emit(0.0, {n: False for n in CHECK_NAMES}, f"{type(exc).__name__}: {str(exc)[:200]}", debug)

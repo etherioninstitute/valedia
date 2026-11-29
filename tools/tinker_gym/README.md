@@ -16,6 +16,11 @@ The answer is one JSON object `{"idea", "strategy", "prediction"}` (the exact fo
 Weights: `shape` 10, `spec` 30, `prediction` 25, `idea` 20, `consistent` 15. Not one strict JSON object: reward 0.
 All five pass: reward 1.0.
 
+- `shape` also needs the object alone: only whitespace (or one ```json fence) around it, as the prompt asks. Prose
+  around it still parses but loses these 10 points.
+- `consistent`: one ticker across idea and strategy, and (train.py passes `--task-json`) the task's own ticker, rule,
+  fixed parameters (window lengths), direction and stop loss.
+
 - `spec`: `RuleStrategy.from_spec` (`research_loop/strategy.py`). `load_strategy` is never called: it executes `.py` files.
 - `prediction`: the pure field check of `Prediction` (`research_loop/gauntlet.py:82-103`), re-implemented in
   `grade.py` and compared with the real class by a test. Importing `gauntlet` would pull 17 repo modules and
@@ -52,7 +57,8 @@ Then the real step (the same command without `--dry-run`; the SDK finds its own 
         .venv/bin/python <worktree>/tools/tinker_gym/train.py
 
 It refuses to start unless `TINKER_TELEMETRY` is exactly `0`, the working folder is outside any git repository, and
-`TINKER_CREDENTIAL_CMD` is unset. It never reads or prints a key.
+`TINKER_CREDENTIAL_CMD`, `TINKER_BASE_URL` and `TINKER_API_KEY` are unset (the SDK's own stored credential is the
+only source). It never reads or prints a key. `--run-id` must be `[A-Za-z0-9._-]{1,64}` with no leading dot.
 
 Model: `thinkingmachines/Inkling-2-Mini:peft:65536:free` (`--model` overrides). The cookbook strips the `:peft:...`
 suffix for its own lookups (renderer `tml_v0`, tokenizer `h200k_base_chat`, bundled, no download); whether the
@@ -61,8 +67,10 @@ service accepts the suffixed id is only known when the real run starts.
 Outputs: `~/valedia-data/tinker_gym/runs/<run-id>/` (`train.log`, `tasks.jsonl`, `samples.jsonl` with each answer,
 reward and checks, `metrics.json`, `checkpoint_path.txt`, `download.json`). After the step: a resumable state
 checkpoint (kept 7 days), then an external-weights export, downloaded into `~/valedia-data/tinker.noindex/<run-id>/`
-at no more than 3 MB/s (stops before any file that would push the total past `--max-download-mb`, default 2048) and
-the temporary export is deleted. A failed download is logged, not fatal. If no group has reward variance there is
+at no more than 3 MB/s. Each file is written as `<name>.partial`, fsynced and renamed only when complete; the
+`--max-download-mb` cap (default 2048) counts the bytes actually read, per file and in total, with or without a
+Content-Length header; a failure or a passed cap deletes the partial file and `download.json` says `"status":
+"failed"`. The temporary export is deleted afterwards. A failed download is logged, not fatal. If no group has reward variance there is
 nothing to learn from: the step is skipped and the checkpoint still saved.
 
 ## What leaves the machine

@@ -138,9 +138,14 @@ def test_valid_answer_scores_one(snap):
                                                               "consistent"}
 
 
-def test_valid_answer_in_prose_and_fences_scores_one(snap):
-    text = "Sure, here it is:\n```json\n" + answer() + "\n```\nHope that helps."
-    assert run(text, snap)["reward"] == 1.0
+def test_fence_is_tolerated_but_prose_is_a_wrong_shape(snap):
+    assert run("```json\n" + answer() + "\n```", snap)["reward"] == 1.0
+    assert run("\n  " + answer() + "  \n\n", snap)["reward"] == 1.0
+    for text in ("Sure, here it is:\n" + answer(), answer() + "\nHope that helps.",
+                 "Sure:\n```json\n" + answer() + "\n```\nDone.", "```json\n" + answer(), answer() + "\n```"):
+        r = run(text, snap)
+        assert r["reward"] == 0.90 and r["checks"]["parsed"] is True and r["checks"]["shape"] is False, (text[:30], r)
+        assert "alone" in r["error"]
 
 
 @pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity", "1e999"])
@@ -177,6 +182,69 @@ def test_partial_credit_follows_the_failed_check(snap):
     assert r["reward"] == 0.85 and r["checks"]["consistent"] is False
     r = run(answer(), snap, market="SYN_Z")                                              # off the task's ticker
     assert r["reward"] == 0.85 and r["checks"]["consistent"] is False
+
+
+def _task_answer(t, **edits):
+    """An answer that matches generated task `t` in every fixed field."""
+    obj = copy.deepcopy(GOOD)
+    obj["idea"]["market"] = t["market"]
+    obj["strategy"]["market"] = [t["market"]]
+    obj["strategy"]["entry"] = {"rule": t["rule"], **t["params"], "enter": 0.5, "exit": 0.0, "direction": t["direction"]}
+    obj["strategy"]["risk"] = {"stop_loss_pct": t["stop_loss_pct"]}
+    for path, val in edits.items():
+        *parents, last = path.split(".")
+        node = obj
+        for p in parents:
+            node = node[p]
+        node[last] = val
+    return json.dumps(obj)
+
+
+def test_consistent_checks_the_whole_task(snap):
+    tasks = gen_tasks.generate(5, 40)
+    for t in tasks[:8]:
+        r = run(_task_answer(t), snap, task=t)
+        assert r["reward"] == 1.0, (t["id"], r)
+    t = next(t for t in tasks if t["rule"] == "ma_cross")
+    other_rule = "momentum" if t["rule"] != "momentum" else "breakout"
+    other_dir = "both" if t["direction"] != "both" else "long"
+    wrong = {
+        "idea.market": "SYN_Z", "strategy.market": ["SYN_Z"],
+        "strategy.entry.rule": other_rule,
+        "strategy.entry.direction": other_dir,
+        "strategy.risk": {"stop_loss_pct": 0.5},
+        "strategy.entry.fast": t["params"]["fast"] + 1,
+        "strategy.entry.slow": t["params"]["slow"] + 1,
+    }
+    for path, val in wrong.items():
+        r = run(_task_answer(t, **{path: val}), snap, task=t)
+        assert r["checks"]["consistent"] is False and r["reward"] < 1.0, (path, r)
+    # a parameter the task fixes may not be dropped, and a bool is not a number
+    obj = json.loads(_task_answer(t))
+    del obj["strategy"]["entry"]["fast"]
+    assert run(json.dumps(obj), snap, task=t)["checks"]["consistent"] is False
+    assert run(_task_answer(t, **{"strategy.entry.fast": True}), snap, task=t)["checks"]["consistent"] is False
+    # without a task only the ticker is compared (the old behaviour)
+    assert run(_task_answer(t, **{"strategy.entry.fast": t["params"]["fast"] + 1}), snap)["reward"] == 1.0
+
+
+def test_task_json_must_be_well_formed(snap, tmp_path):
+    cwd = tmp_path / "empty"
+    cwd.mkdir()
+    for bad in ('{"market": "SYN_A"}', "not json", "[]"):
+        p = subprocess.run([sys.executable, "-I", "-B", str(GYM / "grade.py"), "--snapshot", str(snap),
+                            "--task-json", bad], input=answer().encode(), capture_output=True,
+                           env=grade.scrubbed_env(), cwd=cwd)
+        out = json.loads(p.stdout.decode().strip().splitlines()[-1])
+        assert out["reward"] == 0.0 and out["error"], bad
+
+
+def test_the_prompt_states_what_the_grader_checks():
+    t = gen_tasks.generate(2, 1)[0]
+    assert "exactly ONE JSON object and nothing else" in t["prompt"]
+    assert t["rule"] in t["prompt"] and t["direction"] in t["prompt"] and str(t["stop_loss_pct"]) in t["prompt"]
+    for k, v in t["params"].items():
+        assert f'"{k}": {v}' in t["prompt"]
 
 
 def test_structure_errors(snap):
@@ -466,30 +534,173 @@ def test_throttled_copy_never_exceeds_the_rate():
     assert clock.t >= 10_000_000 / 3_000_000 - 1e-9
 
 
-def test_download_files_refuses_traversal_and_honours_the_cap(tmp_path):
-    class Resp:
-        def __init__(self, data):
-            self.data, self.headers = io.BytesIO(data), {"Content-Length": str(len(data))}
+class _Resp:
+    def __init__(self, data, length="auto", fail_after=None):
+        self.data = io.BytesIO(data)
+        self.headers = {} if length is None else {"Content-Length": str(len(data) if length == "auto" else length)}
+        self.fail_after, self.sent = fail_after, 0
 
+    def read(self, n=-1):
+        if self.fail_after is not None and self.sent >= self.fail_after:
+            raise OSError("connection reset")
+        chunk = self.data.read(n if self.fail_after is None else min(n, self.fail_after - self.sent))
+        self.sent += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _fast(**kw):
+    return dict(clock=lambda: 0.0, sleep=lambda s: None, **kw)
+
+
+def test_download_writes_partial_then_renames(tmp_path):
+    during = []
+
+    class Peek(_Resp):
         def read(self, n=-1):
-            return self.data.read(n)
+            during.append(sorted(p.name for p in (tmp_path / "out").rglob("*") if p.is_file()))
+            return super().read(n)
 
-        def __enter__(self):
-            return self
+    r = train.download_files({"a.bin": "a.bin", "sub/b.bin": "sub/b.bin"}, tmp_path / "out", 10**6,
+                             opener=lambda u: Peek(b"x" * 100), **_fast())
+    assert during[0] == ["a.bin.partial"] and "a.bin" in during[-2]        # written as .partial, renamed when done
+    assert r == {"status": "ok", "files": ["a.bin", "sub/b.bin"], "bytes": 200}
+    assert sorted(p.name for p in (tmp_path / "out").rglob("*") if p.is_file()) == ["a.bin", "b.bin"]
+    assert not list((tmp_path / "out").rglob("*.partial"))
 
-        def __exit__(self, *a):
-            return False
 
-    files = {"adapter_config.json": b"{}", "adapter/model.bin": b"x" * 100, "z_big.bin": b"y" * 1000}
-    opener = lambda url: Resp(files[url])          # the "url" is the file name here
-    dest = tmp_path / "out"
-    r = train.download_files({k: k for k in files}, dest, max_total_bytes=500, opener=opener)
-    assert r["files"] == ["adapter/model.bin", "adapter_config.json"] and r["bytes"] == 102
-    assert r["stopped"] and "z_big.bin" in r["stopped"] and not (dest / "z_big.bin").exists()
-    assert (dest / "adapter" / "model.bin").read_bytes() == b"x" * 100
-    with pytest.raises(RuntimeError, match="unsafe"):
-        train.download_files({"../escape": "../escape"}, dest, 10**6, opener=lambda u: Resp(b"a"))
+def test_download_failure_deletes_the_partial_file(tmp_path):
+    files = {"a.bin": _Resp(b"x" * 100), "b.bin": _Resp(b"y" * 5000, fail_after=1000)}
+    with pytest.raises(train.DownloadError, match="b.bin") as ei:
+        train.download_files({k: k for k in files}, tmp_path / "out", 10**6, opener=lambda u: files[u], **_fast())
+    assert ei.value.files == ["a.bin"] and ei.value.nbytes == 100
+    out = tmp_path / "out"
+    assert (out / "a.bin").exists() and not (out / "b.bin").exists() and not (out / "b.bin.partial").exists()
+
+
+def test_download_cap_counts_bytes_actually_read(tmp_path):
+    # no Content-Length at all, and a header that lies low: both stopped by the bytes read
+    for length in (None, 10):
+        out = tmp_path / f"out{length}"
+        with pytest.raises(train.DownloadError, match="CapExceeded"):
+            train.download_files({"big.bin": "u"}, out, 500, opener=lambda u: _Resp(b"z" * 5000, length=length), **_fast())
+        assert not [p for p in out.rglob("*") if p.is_file()]
+    # per-file cap and total cap
+    out = tmp_path / "per_file"
+    with pytest.raises(train.DownloadError):
+        train.download_files({"a": "a"}, out, 10_000, max_file_bytes=100, opener=lambda u: _Resp(b"q" * 200, length=None),
+                             **_fast())
+    assert not [p for p in out.rglob("*") if p.is_file()]
+    out = tmp_path / "total"
+    resp = {"a": b"1" * 300, "b": b"2" * 300}
+    with pytest.raises(train.DownloadError, match="b:") as ei:
+        train.download_files({k: k for k in resp}, out, 500, opener=lambda u: _Resp(resp[u], length=None), **_fast())
+    assert ei.value.files == ["a"] and ei.value.nbytes == 300
+    assert [p.name for p in out.rglob("*") if p.is_file()] == ["a"]
+    # exactly at the cap is allowed
+    train.download_files({"a": "a"}, tmp_path / "exact", 300, opener=lambda u: _Resp(b"1" * 300, length=None), **_fast())
+
+
+def test_throttled_copy_limit_stops_before_writing_past_it():
+    dst = io.BytesIO()
+    with pytest.raises(train.CapExceeded):
+        train.throttled_copy(io.BytesIO(b"a" * 1000), dst, chunk=100, limit=250, clock=lambda: 0.0, sleep=lambda s: None)
+    assert len(dst.getvalue()) == 200
+
+
+def test_download_refuses_traversal(tmp_path):
+    with pytest.raises(train.DownloadError, match="unsafe"):
+        train.download_files({"../escape": "../escape"}, tmp_path / "out", 10**6, opener=lambda u: _Resp(b"a"), **_fast())
     assert not (tmp_path / "escape").exists()
+
+
+def test_try_download_records_a_failure_in_download_json(tmp_path):
+    """try_download imports tinker lazily; stub the module so no SDK or network is involved."""
+    class Fut:
+        def __init__(self, v):
+            self.v = v
+
+        def result(self, timeout=None):
+            return self.v
+
+    class Rest:
+        def get_external_weights_urls(self, p):
+            return Fut(type("R", (), {"urls": {"w.bin": "u"}})())
+
+        def delete_checkpoint_from_tinker_path(self, p):
+            return Fut(None)
+
+    class TC:
+        def save_weights_external(self, name, ttl_seconds=None):
+            return Fut(type("P", (), {"path": "tinker://x"})())
+
+    fake = type(sys)("tinker")
+    fake.RestClient = Rest
+    old = sys.modules.get("tinker")
+    sys.modules["tinker"] = fake
+    orig = train.download_files
+    train.download_files = lambda *a, **k: (_ for _ in ()).throw(train.DownloadError("w.bin: OSError: reset", [], 0))
+    try:
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        train.try_download(TC(), tmp_path / "dl", 10**6, run_dir)
+    finally:
+        train.download_files = orig
+        if old is None:
+            del sys.modules["tinker"]
+        else:
+            sys.modules["tinker"] = old
+    rec = json.loads((run_dir / "download.json").read_text())
+    assert rec["status"] == "failed" and "reset" in rec["error"]
+
+
+@pytest.mark.parametrize("bad", ["", ".hidden", "..", "../x", "a/b", "a b", "x" * 65, "a\nb", "é"])
+def test_run_id_is_restricted(bad):
+    with pytest.raises(ValueError):
+        train.checked_subdir(Path("/tmp/somewhere"), bad)
+
+
+@pytest.mark.parametrize("good", ["c0-20261128T181500Z", "a", "A.b_c-d", "x" * 64, "run.1"])
+def test_good_run_ids_stay_inside_their_folder(good, tmp_path):
+    p = train.checked_subdir(tmp_path, good)
+    assert p.parent == tmp_path.resolve() and p.name == good
+
+
+def test_run_id_cannot_escape_through_a_symlinked_name(tmp_path):
+    (tmp_path / "root").mkdir()
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "root" / "link").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(ValueError, match="leaves"):
+        train.checked_subdir(tmp_path / "root", "link")
+
+
+def test_train_cli_refuses_a_bad_run_id(tmp_path):
+    env = {"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin", "TINKER_TELEMETRY": "0"}
+    p = subprocess.run([sys.executable, "-I", "-B", str(GYM / "train.py"), "--dry-run", "--run-id", "../../evil"],
+                       capture_output=True, text=True, env=env, cwd=tmp_path)
+    assert p.returncode == 2 and "run-id" in p.stderr
+
+
+@pytest.mark.parametrize("name", ["TINKER_BASE_URL", "TINKER_API_KEY"])
+def test_train_refuses_base_url_and_api_key(name, tmp_path):
+    problems = train.preflight({**OK_ENV, name: "whatever-value"}, tmp_path)
+    assert any(name in p for p in problems)
+    assert not any("whatever-value" in p for p in problems)           # the value is never echoed
+
+
+def test_importing_train_does_not_touch_sys_path():
+    before = list(sys.path)
+    spec = importlib.util.spec_from_file_location("_gym_train_again", GYM / "train.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert sys.path == before
+    src = (GYM / "train.py").read_text()
+    assert src.index("sys.path.insert") > src.index("def main(")
 
 
 def test_run_ids_and_paths_stay_under_the_gym_home():
