@@ -135,3 +135,16 @@ def test_the_import_check_can_fail(tmp_path):
     names = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     names |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     assert names & FORBIDDEN == {"socket", "tinker"}
+
+
+# --------------------------------------------------------------------------------- the cutoff-probe format stub
+
+def test_cutoff_probe_stub_states_the_plan_counts_and_holds_no_question():
+    import re
+    text = (GYM / "CUTOFF_PROBE.md").read_text()
+    rows = re.findall(r"^\| (A|B|C)[^|]*\|[^|]*\|[^|]*\|\s*(\d+)\s*\|$", text, flags=re.M)
+    counts = {k: int(v) for k, v in rows}
+    assert counts == {"A": 68, "B": 208, "C": 16} and sum(counts.values()) == 292
+    assert "four-way" in text and "<one sentence, no answer in it>" in text
+    assert "N_global" in text and "2026-11-20" in text
+    assert not re.search(r"\bWill\b[^\n]*\?", text)                                 # no real-looking question
