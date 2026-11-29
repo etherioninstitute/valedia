@@ -242,13 +242,18 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   export. A hard count budget: at parse time the planned checkpoints, ceil(planned steps / `--eval-every`) points x 2
   saves + 1 final + 1 for `--download`, must not exceed `--max-checkpoints` (default 30, never above 60); the meter
   enforces the same number at run time. A training step keeps back the last eval point's saves and the export too.
-- **Spend ledger.** Every run appends one line (run id, model, metered spend, checkpoints, start and end time, exit code)
-  to `<runs folder>/spend_ledger.jsonl` (`--spend-ledger` overrides it, for tests), on every exit path. Before a paid
-  run (bench or train) the prior metered spend on paid models in that file plus this run's cap must not pass 25 USD,
-  the owner's total for C1; an unreadable ledger refuses the run. The free id logs 0 and never counts.
-- **Splits:** train items from the train split, eval from eval. Refused before any run folder exists: a twin pair that is
-  not whole inside its split (one half in train, the other in eval), an item or question text in both splits, a
-  held-out class as an answer or choice of a train item.
+- **Storage is billed separately.** Saved states and samplers are billed in gigabyte-hours (the SDK's
+  `StorageBillingEvent`), after the run, at a rate the meter does not know and does not count. `--state-ttl-hours`
+  (default 48, at least 1) sets how long each saved state and sampler is kept; nothing is deleted remotely by this driver.
+- **Spend ledger.** `<runs folder>/spend_ledger.jsonl`, append-only, with a lock file beside it. Before a paid run
+  opens any client it takes an exclusive `flock`, re-checks the total, and appends a RESERVATION of the full cost cap
+  (unmetered reserve included, status "open"); at the end it appends a CLOSE line with the metered spend, the unmetered
+  reserve and the checkpoint figures. The total is conservative: an open reservation with no close counts its full cap
+  (a crash or a kill keeps it counted), a closed run counts max(metered, 0) plus its unmetered reserve. Prior total +
+  this run's cap must not pass 25 USD, the owner's total for C1; an unreadable ledger, or a reservation that cannot be
+  written, refuses the run before any client exists; a CLOSE line that cannot be written stamps final.json
+  `INVALID_LEDGER` and exits non-zero. A paid run accepts `--spend-ledger` only for the default path or an existing
+  non-empty file, and `--checkpoint-usd` below 0.02. The free id logs a zero close line and never counts.
 - **Eval slices** (`--eval-n` per slice per family): (a) in-distribution Call 1: neither a held-out class nor an
   eval-only phrasing frame; (b) held-out Call 1: a held-out class OR an eval-only frame (kalshi_traps'
   `eval_only_frame`); (c) unmixed Call 2, half train-class and half held-out-class answers; (d) a symmetric mixed

@@ -63,7 +63,8 @@ PAID_MODEL = "thinkingmachines/Inkling-2-Mini"
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP = 0, 1, 2, 3
 HARD_CAP_USD = 25.0                      # a --cost-cap-usd above this is refused at parse time
 DEFAULT_CAP_USD = 10.0
-STATE_TTL_S = 7 * 24 * 3600
+DEFAULT_STATE_TTL_HOURS = 48           # saved states and samplers expire after this (storage is billed per GB-hour)
+MIN_PAID_CHECKPOINT_USD = 0.02          # a paid run may not lower the placeholder checkpoint price
 EXPORT_TTL_S = 3600
 RESULT_TIMEOUT_S = 900.0
 NLL_FLOOR = 1e-12                        # a probability below this counts as this in the mean NLL (finite JSON)
@@ -314,6 +315,13 @@ def _usd(text: str) -> float:
     return v
 
 
+def _ttl_hours(text: str) -> float:
+    v = _usd(text)
+    if v < 1:
+        raise argparse.ArgumentTypeError("the TTL is at least 1 hour (the service's minimum)")
+    return v
+
+
 def _max_ckpt(text: str) -> int:
     v = _pos_int(text)
     if v > HARD_MAX_CHECKPOINTS:
@@ -351,7 +359,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-checkpoints", type=_max_ckpt, default=DEFAULT_MAX_CHECKPOINTS,
                     help=f"hard budget of checkpoints (default {DEFAULT_MAX_CHECKPOINTS}, never above {HARD_MAX_CHECKPOINTS})")
     ap.add_argument("--spend-ledger", default=None,
-                    help="the append-only spend ledger (default <runs dir>/spend_ledger.jsonl; for tests)")
+                    help="the append-only spend ledger (default <runs dir>/spend_ledger.jsonl). A paid run accepts another "
+                         "path only if that file already exists and is not empty")
+    ap.add_argument("--state-ttl-hours", type=_ttl_hours, default=DEFAULT_STATE_TTL_HOURS,
+                    help="saved states and samplers expire after this many hours (default 48, at least 1); nothing "
+                         "is deleted remotely")
     ap.add_argument("--download", action="store_true",
                     help="fetch the selected checkpoint into ~/valedia-data/tinker.noindex/<run-id>/ (<= 3 MB/s)")
     ap.add_argument("--max-download-mb", type=_pos_int, default=2048)
@@ -362,6 +374,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Bad arguments exit with code 2 (argparse): a cap above 25, epochs other than 1 or 2, an unknown model id."""
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.mode in ("bench", "train") and is_paid(args.base_model) and args.checkpoint_usd < MIN_PAID_CHECKPOINT_USD:
+        ap.error(f"--checkpoint-usd {args.checkpoint_usd} is below {MIN_PAID_CHECKPOINT_USD} on a paid model")
     if args.mode == "train":                     # a hard checkpoint budget, from the planned run, before anything else
         n_items = 3 * (args.train_count or 5000)          # per family: call 1 = tasks, call 2 = the positive half
         need = projected_checkpoints(n_items, args)
@@ -1015,6 +1029,7 @@ def write_prereg(run_dir: Path, args, adapter: dict, lr: float | None, git: dict
                  "eval_n_per_slice_per_family": args.eval_n, "unmetered_reserve_usd": args.unmetered_reserve_usd,
                  "metered_budget_usd": args.cost_cap_usd - args.unmetered_reserve_usd,
                  "checkpoint_usd": args.checkpoint_usd, "max_checkpoints": args.max_checkpoints,
+                 "state_ttl_hours": args.state_ttl_hours,
                  "owner_c1_cap_usd": OWNER_C1_CAP_USD},
         "rendering": render_info or {},
         "seed": args.seed,
@@ -1095,8 +1110,8 @@ class TinkerScorer:
 
 
 class TinkerTrainer:
-    def __init__(self, service_client, training_client, run_id: str):
-        self.service, self.tc, self.run_id = service_client, training_client, run_id
+    def __init__(self, service_client, training_client, run_id: str, ttl_seconds: int = DEFAULT_STATE_TTL_HOURS * 3600):
+        self.service, self.tc, self.run_id, self.ttl = service_client, training_client, run_id, int(ttl_seconds)
 
     def train_step(self, datums: list, lr: float) -> dict:
         import tinker
@@ -1107,11 +1122,11 @@ class TinkerTrainer:
         return dict(getattr(out, "metrics", None) or {})
 
     def save_state(self, name: str) -> str:
-        return self.tc.save_state(name, ttl_seconds=STATE_TTL_S).result(timeout=RESULT_TIMEOUT_S).path
+        return self.tc.save_state(name, ttl_seconds=self.ttl).result(timeout=RESULT_TIMEOUT_S).path
 
     def save_sampler(self, name: str) -> str:
         """The current weights as a saved sampler checkpoint (its path can be sampled from again later)."""
-        return self.tc.save_weights_for_sampler(name, ttl_seconds=STATE_TTL_S).result(timeout=RESULT_TIMEOUT_S).path
+        return self.tc.save_weights_for_sampler(name, ttl_seconds=self.ttl).result(timeout=RESULT_TIMEOUT_S).path
 
     def scorer_from(self, sampler_path: str) -> TinkerScorer:
         return TinkerScorer(self.service.create_sampling_client(model_path=sampler_path).result(timeout=RESULT_TIMEOUT_S))
@@ -1163,9 +1178,9 @@ class TinkerBackend:
     def base_scorer(self, model: str) -> TinkerScorer:
         return TinkerScorer(self._service.create_sampling_client(base_model=model).result(timeout=RESULT_TIMEOUT_S))
 
-    def new_trainer(self, adapter_kwargs: dict, run_id: str, seed: int) -> TinkerTrainer:
+    def new_trainer(self, adapter_kwargs: dict, run_id: str, seed: int, ttl_seconds: int = DEFAULT_STATE_TTL_HOURS * 3600):
         tc = self._service.create_lora_training_client(**adapter_kwargs, seed=seed).result(timeout=RESULT_TIMEOUT_S)
-        return TinkerTrainer(self._service, tc, run_id)
+        return TinkerTrainer(self._service, tc, run_id, ttl_seconds)
 
     def close(self, status: str) -> None:
         if self._service is not None:
@@ -1267,27 +1282,67 @@ def is_paid(model: str) -> bool:
     return any((p.prefill, p.cached, p.sample, p.train))
 
 
-def prior_paid_spend(ledger: Path, model: str | None = None) -> float:
-    """Sum of the metered spend recorded for paid models in the ledger (all of them, or one model). A line that cannot
-    be read refuses the run (fail closed): the owner's total is not guessed."""
-    path = Path(ledger)
-    if not path.exists():
-        return 0.0
-    total = 0.0
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+class LedgerRefused(ValueError):
+    """The owner's total for C1 would be passed (or the ledger cannot be trusted): the run does not start."""
+
+
+def _read_ledger(path: Path) -> list[dict]:
+    recs = []
+    for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if not line.strip():
             continue
         try:
             rec = json.loads(line)
-            spent = float(rec["metered_spent_usd"])
-            m = rec["model"]
-        except (ValueError, KeyError, TypeError):
-            raise ValueError(f"{path.name} line {n} is not a spend record")
-        if not math.isfinite(spent) or spent < 0:
-            raise ValueError(f"{path.name} line {n} has a bad amount")
-        if m in PRICES and is_paid(m) and (model is None or m == model):
-            total += spent
+            event = rec.get("event")
+            model = rec["model"]
+            if event == "reserve":
+                amount, unmetered = float(rec["reserved_usd"]), 0.0
+            elif event in ("close", None):                   # None: the old one-line format (metered spend only)
+                amount, unmetered = float(rec["metered_spent_usd"]), float(rec.get("unmetered_reserve_usd", 0.0))
+            else:
+                raise KeyError(event)
+            run_id = rec.get("run_id")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise ValueError(f"{Path(path).name} line {n} is not a spend record")
+        if not all(math.isfinite(x) for x in (amount, unmetered)) or unmetered < 0 or (event == "reserve" and amount < 0):
+            raise ValueError(f"{Path(path).name} line {n} has a bad amount")
+        recs.append({"event": event or "close", "run_id": run_id, "model": model, "amount": amount, "unmetered": unmetered})
+    return recs
+
+
+def prior_paid_spend(ledger: Path, model: str | None = None) -> float:
+    """What the ledger says is already spoken for on paid models (all of them, or one model), conservatively:
+    a run with a RESERVATION and no close counts its full reserved cap; a closed run counts max(metered spend, 0) plus
+    its unmetered reserve; a close with no reservation (the old line format) counts the same. A line that cannot be
+    read refuses the run (fail closed): the owner's total is not guessed."""
+    path = Path(ledger)
+    if not path.exists():
+        return 0.0
+    by_run: dict = {}
+    total = 0.0
+    for n, rec in enumerate(_read_ledger(path)):
+        if rec["model"] not in PRICES or not is_paid(rec["model"]) or (model is not None and rec["model"] != model):
+            continue
+        key = rec["run_id"] if rec["run_id"] is not None else f"_anon{n}"
+        by_run.setdefault(key, {"reserve": [], "close": []})[rec["event"]].append(rec)
+    for runs in by_run.values():
+        total += sum(max(c["amount"], 0.0) + c["unmetered"] for c in runs["close"])
+        total += sum(r["amount"] for r in runs["reserve"][len(runs["close"]):])       # reservations never closed
     return total
+
+
+@contextlib.contextmanager
+def ledger_lock(ledger: Path):
+    """An exclusive flock on a lock file beside the ledger: the check and the reservation are one step."""
+    import fcntl
+    path = Path(ledger)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
 
 
 def append_ledger(ledger: Path, rec: dict) -> None:
@@ -1298,6 +1353,17 @@ def append_ledger(ledger: Path, rec: dict) -> None:
         fh.write(json.dumps(rec, sort_keys=True, default=str, allow_nan=False) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
+
+
+def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> None:
+    """Under the lock: re-check that prior spend + this run's full cap stays within the owner's total, then append a
+    RESERVATION of the whole cap (unmetered reserve included). Raises LedgerRefused or OSError; nothing is spent."""
+    with ledger_lock(ledger):
+        prior = prior_paid_spend(ledger)
+        if prior + cap_usd > OWNER_C1_CAP_USD:
+            raise LedgerRefused(f"prior ${prior:.4f} + cap ${cap_usd:.2f} is over the owner's ${OWNER_C1_CAP_USD:g} for C1")
+        append_ledger(ledger, {"event": "reserve", "run_id": run_id, "model": model, "reserved_usd": cap_usd,
+                               "status": "open", "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
 
 
 def _download_selected(trainer, selected: dict, last_step: int, dest: Path, max_bytes: int, meter=None) -> dict:
@@ -1343,7 +1409,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
     points: list[dict] = []
     trainer = None
     selected = None
-    code, interrupted = EXIT_ERROR, False
+    code, interrupted, reserved, ledger_failed = EXIT_ERROR, False, False, False
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     budget = args.cost_cap_usd - args.unmetered_reserve_usd
     meter = CostMeter(price_for(args.base_model), budget, sink=metrics.write,
@@ -1400,6 +1466,18 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                      meter.spent)
             return pt
 
+        if is_paid(args.base_model):                      # the reservation: before any client exists
+            ledger = getattr(args, "ledger_path", None)
+            try:
+                if not ledger:
+                    raise LedgerRefused("no spend ledger path")
+                reserve_spend(ledger, run_dir.name, args.base_model, args.cost_cap_usd)
+                reserved = True
+            except (LedgerRefused, OSError, ValueError) as exc:
+                state["status"] = scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}")
+                log.error("%s", state["status"])
+                code = EXIT_REFUSED
+                raise _Early()
         backend.open()
         step0 = eval_point(0, backend.base_scorer(args.base_model), None, None, slices, final_reserve, "eval")
         points.append(step0)
@@ -1410,7 +1488,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
             code = EXIT_OK
             raise _Early()
 
-        trainer = backend.new_trainer(adapter, run_dir.name, args.seed)
+        trainer = backend.new_trainer(adapter, run_dir.name, args.seed, int(args.state_ttl_hours * 3600))
         step, train_tokens, last_eval_step, stop, capped, eval_capped = 0, 0, 0, None, False, False
 
         def a_point(at_step: int) -> None:
@@ -1506,6 +1584,25 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                                                        args.max_download_mb * 1_000_000, meter)
             if selected is not None and selected.get("state_path"):
                 (run_dir / "checkpoint_path.txt").write_text(selected["state_path"] + "\n", encoding="utf-8")
+            ledger = getattr(args, "ledger_path", None)
+            if reserved or (not is_paid(args.base_model) and ledger):      # the CLOSE line: actual spend + the reserve
+                try:
+                    paid = is_paid(args.base_model)
+                    unmetered = args.unmetered_reserve_usd if paid else 0.0
+                    append_ledger(ledger, {"event": "close", "run_id": run_dir.name, "model": args.base_model,
+                                           "mode": args.mode, "metered_spent_usd": meter.spent,
+                                           "unmetered_reserve_usd": unmetered, "recorded_usd": meter.spent + unmetered,
+                                           "checkpoints": meter.checkpoints,
+                                           "checkpoint_usd": meter.checkpoints * meter.checkpoint_usd,
+                                           "cap_usd": args.cost_cap_usd, "started_at": started,
+                                           "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                           "exit_code": code, "status": "closed"})
+                except Exception as exc:
+                    ledger_failed = True
+                    state["ledger_failed"], state["status"] = True, "INVALID_LEDGER"
+                    code = EXIT_ERROR
+                    log.error("the spend ledger CLOSE line could not be written: %s",
+                              scrub(f"{type(exc).__name__}: {str(exc)[:120]}"))
             _finish(run_dir, args, state, points, meter, selected, code)
         except Exception as exc:                       # a failed report is NOT swallowed: non-zero exit, stamped INVALID
             err = scrub(f"{type(exc).__name__}: {str(exc)[:200]}")
@@ -1517,16 +1614,6 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                                                     "spent_usd": meter.spent})
             except Exception as exc2:
                 log.error("the failure stamp could not be written either: %s", scrub(type(exc2).__name__))
-        try:                                           # the spend ledger: every exit path, best effort
-            ledger = getattr(args, "ledger_path", None)
-            if ledger:
-                append_ledger(ledger, {"run_id": run_dir.name, "model": args.base_model, "mode": args.mode,
-                                       "metered_spent_usd": meter.spent, "checkpoints": meter.checkpoints,
-                                       "cap_usd": args.cost_cap_usd, "started_at": started,
-                                       "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                       "exit_code": code})
-        except Exception as exc:
-            log.error("the spend ledger line could not be written: %s", scrub(f"{type(exc).__name__}: {str(exc)[:120]}"))
         backend.close(session_status(code, interrupted))
         metrics.close()
         for h in handlers:
@@ -1544,7 +1631,10 @@ def _finish(run_dir: Path, args, state: dict, points: list[dict], meter: CostMet
              "metered_budget_usd": meter.cap, "unmetered_reserve_usd": args.unmetered_reserve_usd,
              "eval_points": len(points), "steps": state.get("steps", 0)}
     prereg_path = run_dir / "prereg.json"
-    if code not in (EXIT_OK, EXIT_COST_CAP):
+    if state.get("ledger_failed"):
+        final["verdict"] = "INVALID: ledger write failed"
+        final["parity"] = PARITY_LINE
+    elif code not in (EXIT_OK, EXIT_COST_CAP):
         final["verdict"] = "INVALID: run errored"
         final["parity"] = PARITY_LINE
     elif args.mode == "train" and prereg_path.exists() and points:
@@ -1591,8 +1681,13 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     root = Path(runs_dir) if runs_dir is not None else RUNS_DIR
     args.ledger_path = Path(args.spend_ledger) if args.spend_ledger else root / "spend_ledger.jsonl"
     if args.mode in ("bench", "train") and is_paid(args.base_model):       # the owner's total across runs
+        default_ledger = root / "spend_ledger.jsonl"
+        lp = args.ledger_path
+        if lp.resolve() != default_ledger.resolve() and not (lp.is_file() and lp.stat().st_size > 0):
+            problems.append(f"--spend-ledger {lp} is not the default ledger and is not an existing non-empty file: a paid "
+                            f"run may not start a fresh ledger")
         try:
-            prior = prior_paid_spend(args.ledger_path, args.base_model)
+            prior = prior_paid_spend(args.ledger_path)
         except (OSError, ValueError) as exc:
             problems.append(f"the spend ledger cannot be read: {exc}")
         else:

@@ -32,7 +32,8 @@ PAID = c1.PAID_MODEL
 FREE = c1.FREE_MODEL
 GIT = {"head": "0123456789abcdef0123456789abcdef01234567", "gym_dir_dirty": False}
 SMALL = ["--train-count", "100", "--eval-count", "100", "--eval-n", "20", "--batch-size", "8", "--eval-every", "1000"]
-RES0 = ["--unmetered-reserve-usd", "0", "--checkpoint-usd", "0"]   # the cap tests use cents: no half-dollar reserve there
+RES0 = ["--unmetered-reserve-usd", "0"]               # the cap tests use cents: no half-dollar reserve there
+CK = c1.DEFAULT_CHECKPOINT_USD                        # a paid run may not charge less per checkpoint than this
 
 
 # ------------------------------------------------------------------------------------------------ fakes
@@ -123,6 +124,7 @@ class FakeBackend:
         self.codec_error, self.closed, self.opened, self.trainers = codec_error, [], 0, []
         self.scored, self.sampler_steps, self._codec = {}, {}, FakeCodec()
         self.step_metrics = lambda step: {"loss:sum": 1.0}
+        self.open_hook, self.ttl = None, None
 
     def q(self, step, key):
         try:
@@ -145,13 +147,16 @@ class FakeBackend:
         return 1e-4
 
     def open(self):
+        if self.open_hook:
+            self.open_hook()
         self.opened += 1
         self.events.append(("open",))
 
     def base_scorer(self, model):
         return FakeScorer(self, 0)
 
-    def new_trainer(self, adapter, run_id, seed):
+    def new_trainer(self, adapter, run_id, seed, ttl_seconds=None):
+        self.ttl = ttl_seconds
         self.events.append(("new_trainer", dict(adapter)))
         t = FakeTrainer(self)
         self.trainers.append(t)
@@ -167,8 +172,6 @@ ENV = {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin", "TINKER_TELEMETRY": "0
 def go(tmp_path, argv, backend=None, run_id="c1-test", env=None, **kw):
     backend = backend or FakeBackend()
     backend.run_dir = tmp_path / "runs" / run_id
-    if "--spend-ledger" not in argv:                                  # never the real ledger
-        argv = [*argv, "--spend-ledger", str(tmp_path / "ledger.jsonl")]
     code = c1.main(["--run-id", run_id, *argv], backend=backend, environ=ENV if env is None else env, cwd=tmp_path,
                    runs_dir=tmp_path / "runs", git=GIT, **kw)
     return code, backend, tmp_path / "runs" / run_id
@@ -532,7 +535,7 @@ def test_the_cost_cap_stops_before_the_over_cap_call(tmp_path, capsys, data):
     E, Ea, steps, _ = _costs(data)
     R = E + c1.EVAL_CUSHION_USD                                    # kept back for the full eval of the selected checkpoint
     # room for the step-0 eval, two train steps, the last slice-a eval and the selected full eval - but not a third step
-    cap = E + steps[0] + steps[1] + R + Ea + 0.5 * steps[2]
+    cap = E + steps[0] + steps[1] + R + Ea + 2 * CK + 0.5 * steps[2]
     code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0, *SMALL])
     assert code == c1.EXIT_COST_CAP
     assert "cost cap reached" in capsys.readouterr().out
@@ -543,14 +546,14 @@ def test_the_cost_cap_stops_before_the_over_cap_call(tmp_path, capsys, data):
     assert cost_lines[-1]["spent_usd"] == final["spent_usd"] <= cap
     assert final["spent_usd"] + steps[2] > cap                     # the refused call really would have gone over
     # what was kept back paid for one slice-a eval of the 2 trained steps and the full eval of the selected checkpoint
-    assert final["spent_usd"] == pytest.approx(E + steps[0] + steps[1] + Ea + E)
+    assert final["spent_usd"] == pytest.approx(E + steps[0] + steps[1] + 2 * CK + Ea + E)
     assert [p["step"] for p in lines(run_dir / "metrics.jsonl") if p["kind"] == "eval"] == [0, 2]
     assert [p["step"] for p in lines(run_dir / "metrics.jsonl") if p["kind"] == "eval_selected"] == [2]
     assert final["selected"]["step"] == 2 and backend.closed == ["interrupted"]
     assert final["verdict"].endswith("[stopped at cost cap]") and final["gates_label"] == "stopped at cost cap"
     assert "gates" in final                                        # computed, but labelled
     # two-way: with room for a third step the run goes on
-    cap2 = E + sum(steps[:3]) + R + Ea + 0.5 * steps[3]
+    cap2 = E + sum(steps[:3]) + R + Ea + 2 * CK + 0.5 * steps[3]
     _, b2, _ = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap2), *RES0, *SMALL], run_id="c1-t2")
     assert b2.trainers[0].steps == 3
 
@@ -682,6 +685,73 @@ def test_gate_arithmetic_on_the_margin_boundaries():
     assert c1.compute_gates(prereg, step0, sel(0.70, 0.10, bc=0.55), ok)["training_gates_pass"] is True
     prereg2 = {"pass_margins": {**prereg["pass_margins"], "heldout_class_call1_ba_min_gain": 0.10}}   # its own margin
     assert not c1.compute_gates(prereg2, step0, sel(0.70, 0.10, bc=0.55), ok)["training_gates_pass"]
+
+
+def test_the_pooled_b_gate_is_enforced_beside_the_class_gate():
+    prereg = {"pass_margins": {"heldout_call1_ba_min_gain": 0.05, "heldout_class_call1_ba_min_gain": 0.05,
+                               "clean_twin_false_flag_max_increase": 0.02}}
+
+    def sel(b, bc):
+        return {"slices": {c1.SLICE_B: {"balanced_accuracy": b}, c1.SLICE_BC: {"balanced_accuracy": bc}},
+                "false_flag": {"all": {"rate": 0.1}}}
+    step0 = sel(0.5, 0.5)
+    g = c1.compute_gates(prereg, step0, sel(0.51, 0.90), {"pass": True})        # the class items soar, pooled barely moves
+    assert g["gates"]["heldout_class_call1_ba"]["pass"] and not g["gates"]["heldout_call1_ba"]["pass"]
+    assert not g["training_gates_pass"] and g["verdict"] == "TRAINING-GATES FAIL"
+    assert c1.compute_gates(prereg, step0, sel(0.60, 0.90), {"pass": True})["training_gates_pass"]
+
+
+def test_the_b_class_gate_compares_against_its_own_step_0_base():
+    prereg = {"pass_margins": {"heldout_call1_ba_min_gain": 0.05, "heldout_class_call1_ba_min_gain": 0.05,
+                               "clean_twin_false_flag_max_increase": 0.02}}
+
+    def sel(b, bc):
+        return {"slices": {c1.SLICE_B: {"balanced_accuracy": b}, c1.SLICE_BC: {"balanced_accuracy": bc}},
+                "false_flag": {"all": {"rate": 0.1}}}
+    # own base 0.80, pooled base 0.50: b_class +0.03 is a FAIL (against the pooled base it would read +0.33)
+    g = c1.compute_gates(prereg, sel(0.50, 0.80), sel(0.70, 0.83), {"pass": True})["gates"]["heldout_class_call1_ba"]
+    assert not g["pass"] and g["base"] == 0.80 and g["gain"] == pytest.approx(0.03)
+    # own base 0.30, pooled base 0.50: b_class +0.06 is a PASS (against the pooled base it would read -0.14)
+    g = c1.compute_gates(prereg, sel(0.50, 0.30), sel(0.70, 0.36), {"pass": True})["gates"]["heldout_class_call1_ba"]
+    assert g["pass"] and g["base"] == 0.30 and g["gain"] == pytest.approx(0.06)
+
+
+def test_an_eval_only_frame_task_in_the_train_split_is_refused():
+    d = _fresh()
+    d["kalshi_traps"]["train"]["tasks"][0]["eval_only_frame"] = True              # the task, not the item: items carry no flag
+    with pytest.raises(c1.LeakageError, match="eval-only"):
+        c1.check_leakage(d)
+    d = _fresh()
+    d["pit_audit"]["train"]["tasks"][0]["holdout"] = True
+    with pytest.raises(c1.LeakageError):
+        c1.check_leakage(d)
+    c1.check_leakage(_fresh())
+
+
+def _reserve_run(tmp_path, cap, extra, run_id):
+    return go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0, *SMALL, *extra],
+              run_id=run_id, download_dir=tmp_path / "dl")
+
+
+def test_each_part_of_the_train_step_reserve_is_in_the_total(tmp_path, data, monkeypatch):
+    monkeypatch.setattr(c1.c0(), "download_files", lambda urls, dest, mb, **k: {"status": "ok", "files": [], "bytes": 0})
+    E, Ea, steps, _ = _costs(data)
+    R = E + c1.EVAL_CUSHION_USD
+    base = E + steps[0] + R + Ea                       # step 0 eval, one train step, the final eval and the last a-eval
+    # all parts present: two saves (+ the export under --download) -> exactly this much is needed for a first step
+    _, b, _ = _reserve_run(tmp_path, base + 2 * CK + 0.01 * CK, [], "c1-r1")
+    assert b.trainers and b.trainers[0].steps >= 1                                  # the two eval-point saves fit
+    # one part short: the saves of the last eval point (2 x CK) are not all there -> the step is refused, none is made
+    code, b, _ = _reserve_run(tmp_path, base + 1.5 * CK, [], "c1-r2")
+    assert code == c1.EXIT_COST_CAP and b.trainers[0].steps == 0
+    # with --download the export checkpoint is one more part of the same reserve
+    code, b, _ = _reserve_run(tmp_path, base + 2.5 * CK, ["--download"], "c1-r3")
+    assert code == c1.EXIT_COST_CAP and b.trainers[0].steps == 0
+    code, b, _ = _reserve_run(tmp_path, base + 3 * CK + 0.01 * CK, ["--download"], "c1-r4")
+    assert b.trainers[0].steps >= 1
+    # the eval parts: without the last slice-a eval or the final eval reserve the step would go ahead
+    code, b, _ = _reserve_run(tmp_path, base - 0.5 * Ea + 2 * CK, [], "c1-r5")
+    assert code == c1.EXIT_COST_CAP and b.trainers[0].steps == 0
 
 
 def test_a_changed_prereg_makes_the_run_invalid(tmp_path):
@@ -970,7 +1040,7 @@ def test_a_download_after_a_cost_cap_stop_is_allowed_and_logged(tmp_path, monkey
         return {"status": "ok", "files": ["adapter.bin"], "bytes": 1}
     monkeypatch.setattr(c1.c0(), "download_files", fake_download)
     E, Ea, steps, _ = _costs(data)
-    cap = E + steps[0] + steps[1] + E + c1.EVAL_CUSHION_USD + Ea + 0.5 * steps[2]
+    cap = E + steps[0] + steps[1] + E + c1.EVAL_CUSHION_USD + Ea + 3 * CK + 0.5 * steps[2]   # 2 saves + the export
     code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0,
                                            "--download", *SMALL], download_dir=tmp_path / "dl")
     assert code == c1.EXIT_COST_CAP and any(e[0] == "export" for e in backend.events)
@@ -1154,48 +1224,235 @@ def test_a_failed_report_write_exits_nonzero_and_is_stamped_invalid(tmp_path, mo
 
 
 def _ledger(tmp_path):
-    return tmp_path / "ledger.jsonl"
+    return tmp_path / "runs" / "spend_ledger.jsonl"
 
 
-def test_every_run_appends_one_ledger_line_including_error_exits(tmp_path):
-    code, _, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "2", *SMALL])
-    rec = lines(_ledger(tmp_path))[-1]
-    assert code == 0 and rec["run_id"] == "c1-test" and rec["model"] == PAID and rec["exit_code"] == 0
-    assert rec["metered_spent_usd"] == json.loads((run_dir / "final.json").read_text())["spent_usd"] > 0
-    assert rec["checkpoints"] == 2                                                # one eval point: state + sampler
-    assert rec["started_at"] <= rec["ended_at"] and rec["cap_usd"] == 10.0
+def _seed(tmp_path, *recs):
+    _ledger(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    _ledger(tmp_path).write_text("".join(json.dumps(r) + "\n" for r in recs))
+
+
+def _reserve(run_id, usd, model=PAID):
+    return {"event": "reserve", "run_id": run_id, "model": model, "reserved_usd": usd, "status": "open"}
+
+
+def _close(run_id, metered, unmetered=0.5, model=PAID):
+    return {"event": "close", "run_id": run_id, "model": model, "metered_spent_usd": metered, "unmetered_reserve_usd": unmetered}
+
+
+def test_a_paid_run_reserves_its_full_cap_before_the_client_opens_and_closes_with_actual_spend(tmp_path):
+    seen = []
+    backend = FakeBackend()
+    backend.open_hook = lambda: seen.append(lines(_ledger(tmp_path)) if _ledger(tmp_path).exists() else [])
+    code, _, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "2", *SMALL], backend=backend)
+    assert code == 0
+    assert len(seen) == 1 and len(seen[0]) == 1                              # at open(): exactly the reservation, no close yet
+    r = seen[0][0]
+    assert r["event"] == "reserve" and r["run_id"] == "c1-test" and r["model"] == PAID and r["status"] == "open"
+    assert r["reserved_usd"] == 10.0                                          # the FULL cap, unmetered reserve included
+    led = lines(_ledger(tmp_path))
+    assert [l["event"] for l in led] == ["reserve", "close"]
+    close = led[1]
+    spent = json.loads((run_dir / "final.json").read_text())["spent_usd"]
+    assert close["run_id"] == "c1-test" and close["exit_code"] == 0 and close["checkpoints"] == 2
+    assert close["metered_spent_usd"] == spent > 0 and close["unmetered_reserve_usd"] == 0.5
+    assert close["recorded_usd"] == pytest.approx(spent + 0.5)
+    assert close["checkpoint_usd"] == pytest.approx(2 * CK)
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == pytest.approx(spent + 0.5)    # a closed run: actual + its reserve
+
+
+def test_every_paid_run_appends_a_reservation_and_a_close_and_an_error_exit_still_closes(tmp_path):
+    go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "2", *SMALL])
+    first = _ledger(tmp_path).read_text()
+
     class Boom(FakeBackend):
         def new_trainer(self, *a, **k):
             raise RuntimeError("boom")
-    first = _ledger(tmp_path).read_text()
     go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "2", *SMALL], backend=Boom(), run_id="c1-err")
     text = _ledger(tmp_path).read_text()
-    assert text.startswith(first) and len(text.splitlines()) == 2                 # append-only
-    err = json.loads(text.splitlines()[-1])
-    assert err["run_id"] == "c1-err" and err["exit_code"] == c1.EXIT_ERROR and err["metered_spent_usd"] > 0
-    go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free")                    # a free run logs 0
-    assert json.loads(_ledger(tmp_path).read_text().splitlines()[-1])["metered_spent_usd"] == 0.0
+    assert text.startswith(first) and len(text.splitlines()) == 4                   # append-only
+    err = lines(_ledger(tmp_path))[-1]
+    assert err["event"] == "close" and err["run_id"] == "c1-err" and err["exit_code"] == c1.EXIT_ERROR
+    assert err["metered_spent_usd"] > 0
+    go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free")                    # a free run logs one zero close line
+    last = lines(_ledger(tmp_path))[-1]
+    assert last["event"] == "close" and last["model"] == FREE and last["metered_spent_usd"] == 0.0 and last["recorded_usd"] == 0.0
+    assert len(_ledger(tmp_path).read_text().splitlines()) == 5
 
 
-def test_prior_paid_spend_plus_the_cap_may_not_pass_25(tmp_path):
+def test_an_open_reservation_counts_at_its_full_value_and_a_closed_run_at_actual_plus_reserve(tmp_path):
+    _seed(tmp_path, _reserve("crashed", 20.0))                                  # a crash or a kill: never closed
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 20.0
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5.01", *SMALL], run_id="c1-a")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 20 + 5.01 > 25
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *SMALL], run_id="c1-b")
+    assert code == 0                                                             # 20 + 5 = 25
+    _seed(tmp_path, _reserve("r1", 10.0), _close("r1", 3.0, 0.5))                 # closed: 3 + 0.5, not the 10
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5
+    _seed(tmp_path, _reserve("r1", 10.0), _close("r1", -1.0, 0.5))                # a negative spend never lowers the sum
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 0.5
+    _seed(tmp_path, _reserve("r1", 10.0), _close("r1", 3.0), _reserve("r2", 7.0))    # one closed, one open
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5 + 7.0
+    _seed(tmp_path, _reserve("dup", 4.0), _reserve("dup", 6.0), _close("dup", 1.0, 0.5))    # unmatched reservation counts in full
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 1.5 + 6.0
+    _seed(tmp_path, {"run_id": "legacy", "model": PAID, "metered_spent_usd": 2.0})     # the old one-line format still counts
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 2.0
+    _seed(tmp_path, _reserve("f", 99.0, FREE), _close("f", 0.0, 0.0, FREE))             # free runs never count
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 0.0
+
+
+def test_the_recorded_total_includes_the_unmetered_reserve(tmp_path):
+    _seed(tmp_path, _reserve("r", 25.0), _close("r", 24.5, 0.5))                  # 24.50 + 0.50 = 25.00 is all of it
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 25.0
+    for cap in ("10", "1", "0.51"):
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", cap, *SMALL], run_id="c1-z")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, cap
+    _seed(tmp_path, _reserve("r", 25.0), _close("r", 24.0, 0.5))                  # 24.50: room for a cap of 0.5
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "0.51", *SMALL, "--unmetered-reserve-usd", "0.01"],
+                    run_id="c1-zz")
+    assert code == c1.EXIT_REFUSED                                               # 24.5 + 0.51 > 25
+
+
+def test_the_ledger_lock_is_exclusive_and_the_check_and_reservation_are_one_step(tmp_path):
+    import fcntl
     ledger = _ledger(tmp_path)
-    ledger.write_text(json.dumps({"run_id": "old", "model": PAID, "metered_spent_usd": 15.0}) + "\n" +
-                      json.dumps({"run_id": "oldfree", "model": FREE, "metered_spent_usd": 0.0}) + "\n")
-    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10.01", *SMALL], run_id="c1-a")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                         # 15 + 10.01 > 25
-    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *SMALL], run_id="c1-b")
-    assert code == 0                                                               # 15 + 10 = 25: allowed
-    assert c1.prior_paid_spend(ledger) > 15.0                                      # the bench just logged its own spend
-    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *SMALL], run_id="c1-c")
-    assert code == 0                                                               # 15.00x + 5 is under 25
-    # free runs never count and are never refused for the ledger
-    ledger.write_text(json.dumps({"run_id": "old", "model": PAID, "metered_spent_usd": 24.9}) + "\n")
-    code, _, _ = go(tmp_path, ["--mode", "bench", "--cost-cap-usd", "10", *SMALL], run_id="c1-d")
-    assert code == 0
-    assert c1.prior_paid_spend(ledger) == 24.9                                     # the free run added 0
+    lock = ledger.with_name(ledger.name + ".lock")
+    with c1.ledger_lock(ledger):
+        with open(lock, "a") as other:
+            with pytest.raises(BlockingIOError):                                 # another process cannot get in meanwhile
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with open(lock, "a") as other:                                               # and it is released afterwards
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(other, fcntl.LOCK_UN)
+    # reserve_spend holds the lock for its check and its append
+    held = []
+    real_append = c1.append_ledger
+
+    def spying(path, rec):
+        with open(lock, "a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+        real_append(path, rec)
+    c1.append_ledger = spying
+    try:
+        c1.reserve_spend(ledger, "r1", PAID, 5.0)
+    finally:
+        c1.append_ledger = real_append
+    assert held == [True]
+
+
+def test_two_paid_runs_at_once_cannot_together_pass_the_total(tmp_path):
+    inner = []
+
+    def start_second_run():                 # while the first holds its reservation and has not spent a cent
+        code, b2, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *SMALL], run_id="c1-two")
+        inner.append((code, b2.opened))
+    backend = FakeBackend()
+    backend.open_hook = start_second_run
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "16", *SMALL], backend=backend)
+    assert code == 0 and inner == [(c1.EXIT_REFUSED, 0)]                         # 16 reserved + 10 > 25
+
+
+def test_a_failed_reservation_write_refuses_the_run_before_any_client(tmp_path, monkeypatch):
+    def broken(path, rec):
+        raise OSError("read-only file system")
+    monkeypatch.setattr(c1, "append_ledger", broken)
+    code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL])
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and backend.trainers == []
+    assert not any(e[0] == "score" for e in backend.events)
+    assert json.loads((run_dir / "final.json").read_text())["verdict"] == "INVALID: run errored"
+    code, backend, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-free")  # a free run has no reservation to fail
+    assert code == c1.EXIT_ERROR                                                  # but its zero close line cannot be written
+
+
+def test_a_failed_close_write_stamps_the_report_invalid_ledger(tmp_path, monkeypatch):
+    real = c1.append_ledger
+    calls = []
+
+    def second_fails(path, rec):
+        calls.append(rec["event"])
+        if rec["event"] == "close":
+            raise OSError("disk full")
+        real(path, rec)
+    monkeypatch.setattr(c1, "append_ledger", second_fails)
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--max-steps", "2", *SMALL])
+    final = json.loads((run_dir / "final.json").read_text())
+    assert calls == ["reserve", "close"] and code == c1.EXIT_ERROR and backend.closed == ["errored"]
+    assert final["status"] == "INVALID_LEDGER" and final["verdict"] == "INVALID: ledger write failed"
+    assert "PASS" not in final["verdict"] and "gates" not in final
+
+
+def test_a_paid_run_cannot_point_at_a_fresh_ledger_but_may_use_a_non_empty_one(tmp_path):
+    other = tmp_path / "other.jsonl"
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--spend-ledger", str(other), *SMALL], run_id="c1-o1")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and not other.exists()         # does not exist
+    other.write_text("")
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--spend-ledger", str(other), *SMALL], run_id="c1-o2")
+    assert code == c1.EXIT_REFUSED                                                          # empty
+    other.write_text(json.dumps(_close("old", 1.0)) + "\n")
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--spend-ledger", str(other), *SMALL], run_id="c1-o3")
+    assert code == 0 and len(other.read_text().splitlines()) == 3                          # non-empty: used, and appended to
+    default = _ledger(tmp_path)
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--spend-ledger", str(default), *SMALL], run_id="c1-o4")
+    assert code == 0                                                                        # the default path itself is fine
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(tmp_path / "free.jsonl"), *SMALL], run_id="c1-o5")
+    assert code == 0                                                                        # a free run may log anywhere
+
+
+def test_a_paid_run_may_not_lower_the_checkpoint_price():
+    for mode in ("bench", "train"):
+        for bad in ("0", "0.019", "0.0"):
+            with pytest.raises(SystemExit):
+                c1.parse_args(["--mode", mode, "--base-model", PAID, "--checkpoint-usd", bad])
+        assert c1.parse_args(["--mode", mode, "--base-model", PAID, "--checkpoint-usd", "0.02"]).checkpoint_usd == 0.02
+        assert c1.parse_args(["--mode", mode, "--base-model", PAID, "--checkpoint-usd", "0.5"]).checkpoint_usd == 0.5
+    assert c1.parse_args(["--mode", "train", "--checkpoint-usd", "0"]).checkpoint_usd == 0.0        # the free id: any value
+    c1.parse_args(["--mode", "dry", "--base-model", PAID, "--checkpoint-usd", "0"])                  # dry saves nothing
+
+
+def test_the_state_ttl_flag_reaches_every_save(tmp_path):
+    a = c1.parse_args(["--mode", "train"])
+    assert a.state_ttl_hours == 48
+    for bad in ("0", "0.5", "-1", "nan"):
+        with pytest.raises(SystemExit):
+            c1.parse_args(["--mode", "train", "--state-ttl-hours", bad])
+    _, backend, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "2", *SMALL])
+    assert backend.ttl == 48 * 3600
+    assert json.loads((run_dir / "prereg.json").read_text())["caps"]["state_ttl_hours"] == 48
+    _, backend, _ = go(tmp_path, ["--mode", "train", "--max-steps", "2", "--state-ttl-hours", "24", *SMALL], run_id="c1-ttl")
+    assert backend.ttl == 24 * 3600
+    # the real trainer wrapper hands that TTL to both SDK saves (a fake training client)
+    seen = []
+
+    class Res:
+        path = "tinker://x/y"
+
+    class Fut:
+        def result(self, timeout=None):
+            return Res()
+
+    class TC:
+        def save_state(self, name, ttl_seconds=None):
+            seen.append(("state", ttl_seconds))
+            return Fut()
+
+        def save_weights_for_sampler(self, name, ttl_seconds=None):
+            seen.append(("sampler", ttl_seconds))
+            return Fut()
+    t = c1.TinkerTrainer(None, TC(), "r", 24 * 3600)
+    t.save_state("a"), t.save_sampler("b")
+    assert seen == [("state", 86400), ("sampler", 86400)]
+    seen.clear()
+    t = c1.TinkerTrainer(None, TC(), "r")
+    t.save_state("a")
+    assert seen == [("state", 48 * 3600)] and "7 * 24" not in (GYM / "c1_train.py").read_text()
 
 
 def test_an_unreadable_ledger_refuses_a_paid_run_and_not_a_free_one(tmp_path):
+    _ledger(tmp_path).parent.mkdir(parents=True, exist_ok=True)
     _ledger(tmp_path).write_text("not json\n")
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-x")
     assert code == c1.EXIT_REFUSED and backend.opened == 0
@@ -1203,6 +1460,12 @@ def test_an_unreadable_ledger_refuses_a_paid_run_and_not_a_free_one(tmp_path):
     assert code == 0
     with pytest.raises(ValueError):
         c1.prior_paid_spend(_ledger(tmp_path))
+    for bad in ('{"event": "reserve", "run_id": "a", "model": "%s"}' % PAID,                  # no amount
+                '{"event": "wat", "run_id": "a", "model": "%s", "metered_spent_usd": 1}' % PAID,
+                '{"event": "close", "run_id": "a", "model": "%s", "metered_spent_usd": "nan"}' % PAID):
+        _ledger(tmp_path).write_text(bad + "\n")
+        with pytest.raises(ValueError):
+            c1.prior_paid_spend(_ledger(tmp_path))
 
 
 def test_the_default_ledger_lives_in_the_runs_folder(tmp_path):
