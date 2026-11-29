@@ -609,6 +609,17 @@ passing idea can trade at once.
     and HAR-RV; development on rows to 2024-12-31, and only rows after 2025-09-02 count as unseen. Scoring
     forecasts is not a trial; any P&L sizing backtest is a ledger attempt, run only if the forecast first
     beats EWMA and HAR-RV.
+  - 2026-11-28 INKLING PLAN, REVISION 2 (two off-family consults on the owner's brief): the research model is
+    an advisory checker and a probability source into the deterministic gate, never an order ticket. Its
+    first paid run (waits for the owner's yes and cap, about $10-25) trains one small attention-only adapter
+    on single-token choices: spotting look-ahead in a proposed rule, and spotting a wrong reading of a
+    prediction market's settlement rules, both on synthetic twins with held-out kinds. Free steps first: a
+    knowledge-cutoff probe on public non-trading events, and a parity check of local against cloud
+    probabilities. Market-facing training uses only data logged after the model's cutoff, copied from rows
+    the order-book collector already writes (never a second reader on that venue). The calibrated
+    prediction-market stage counts as a ledger attempt (N_global 44 to 45) and waits for about January 2027
+    data. Rejected from the brief: a devil's-advocate model, anonymised history, charts, rules taught to the
+    model instead of kept in code, P&L-scaled rewards, weekly retraining.
 
 ## 4. Finding what makes money (tests and ideas)
 
