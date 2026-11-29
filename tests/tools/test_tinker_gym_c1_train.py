@@ -33,7 +33,12 @@ PAID = c1.PAID_MODEL
 FREE = c1.FREE_MODEL
 GIT = {"head": "0123456789abcdef0123456789abcdef01234567", "gym_dir_dirty": False}
 SMALL = ["--train-count", "100", "--eval-count", "100", "--eval-n", "20", "--batch-size", "8", "--eval-every", "1000"]
-RES0 = ["--unmetered-reserve-usd", "0"]               # the cap tests use cents: no half-dollar reserve there
+UR = c1.MIN_PAID_UNMETERED_RESERVE_USD               # the smallest unmetered reserve a paid run may use
+RES0 = ["--unmetered-reserve-usd", repr(UR)]           # the cap tests compute the METERED budget; the cap flag adds UR
+
+
+def capa(budget):                                      # the --cost-cap-usd value that leaves `budget` for the meter
+    return repr(budget + UR)
 CK = c1.DEFAULT_CHECKPOINT_USD                        # a paid run may not charge less per checkpoint than this
 
 
@@ -179,7 +184,7 @@ def go(tmp_path, argv, backend=None, run_id="c1-test", env=None, **kw):
 
 
 def lines(path):
-    return [json.loads(l) for l in Path(path).read_text().splitlines()]
+    return [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
 
 
 @pytest.fixture(scope="module")
@@ -537,7 +542,7 @@ def test_the_cost_cap_stops_before_the_over_cap_call(tmp_path, capsys, data):
     R = E + c1.EVAL_CUSHION_USD                                    # kept back for the full eval of the selected checkpoint
     # room for the step-0 eval, two train steps, the last slice-a eval and the selected full eval - but not a third step
     cap = E + steps[0] + steps[1] + R + Ea + 2 * CK + 0.5 * steps[2]
-    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0, *SMALL])
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", capa(cap), *RES0, *SMALL])
     assert code == c1.EXIT_COST_CAP
     assert "cost cap reached" in capsys.readouterr().out
     assert backend.trainers[0].steps == 2                          # the third step was refused BEFORE it was made
@@ -555,14 +560,14 @@ def test_the_cost_cap_stops_before_the_over_cap_call(tmp_path, capsys, data):
     assert "gates" in final                                        # computed, but labelled
     # two-way: with room for a third step the run goes on
     cap2 = E + sum(steps[:3]) + R + Ea + 2 * CK + 0.5 * steps[3]
-    _, b2, _ = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap2), *RES0, *SMALL], run_id="c1-t2")
+    _, b2, _ = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", capa(cap2), *RES0, *SMALL], run_id="c1-t2")
     assert b2.trainers[0].steps == 3
 
 
 def test_a_cap_too_small_for_the_step_0_eval_stops_during_it(tmp_path, capsys, data):
     E, _, _, n_items = _costs(data)
     cap = 1.5 * E                         # step 0 needs E and keeps E more back for the final eval: it runs out half way
-    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0, *SMALL])
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", capa(cap), *RES0, *SMALL])
     assert code == c1.EXIT_COST_CAP and "cost cap reached" in capsys.readouterr().out
     final = json.loads((run_dir / "final.json").read_text())
     assert 0 < final["spent_usd"] <= cap and backend.trainers == []
@@ -730,7 +735,7 @@ def test_an_eval_only_frame_task_in_the_train_split_is_refused():
 
 
 def _reserve_run(tmp_path, cap, extra, run_id):
-    return go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0, *SMALL, *extra],
+    return go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", capa(cap), *RES0, *SMALL, *extra],
               run_id=run_id, download_dir=tmp_path / "dl")
 
 
@@ -1042,7 +1047,7 @@ def test_a_download_after_a_cost_cap_stop_is_allowed_and_logged(tmp_path, monkey
     monkeypatch.setattr(c1.c0(), "download_files", fake_download)
     E, Ea, steps, _ = _costs(data)
     cap = E + steps[0] + steps[1] + E + c1.EVAL_CUSHION_USD + Ea + 3 * CK + 0.5 * steps[2]   # 2 saves + the export
-    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0,
+    code, backend, run_dir = go(tmp_path, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", capa(cap), *RES0,
                                            "--download", *SMALL], download_dir=tmp_path / "dl")
     assert code == c1.EXIT_COST_CAP and any(e[0] == "export" for e in backend.events)
     assert json.loads((run_dir / "final.json").read_text())["download"]["status"] == "ok"
@@ -1310,7 +1315,7 @@ def test_the_recorded_total_includes_the_unmetered_reserve(tmp_path):
         code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", cap, *SMALL], run_id="c1-z")
         assert code == c1.EXIT_REFUSED and backend.opened == 0, cap
     _seed(tmp_path, _reserve("r", 25.0), _close("r", 24.0, 0.5))                  # 24.50: room for a cap of 0.5
-    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "0.51", *SMALL, "--unmetered-reserve-usd", "0.01"],
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "0.51", *SMALL, "--unmetered-reserve-usd", "0.25"],
                     run_id="c1-zz")
     assert code == c1.EXIT_REFUSED                                               # 24.5 + 0.51 > 25
 
@@ -1450,6 +1455,7 @@ def test_two_paid_runs_racing_past_the_unlocked_check_reserve_exactly_one(tmp_pa
     """Both runs read the ledger as empty before either has reserved (a barrier at the top of reserve_spend, before the
     lock): exactly one may reserve, and the total stays within the limit. Fails if the re-check is not under the lock."""
     import threading
+    _seed(tmp_path, _close("f", 0.0, 0.0, FREE))          # a ledger with content: the first-ever-run folder check is not in play
     barrier = threading.Barrier(2, timeout=20)
     results = {}
 
@@ -1476,19 +1482,37 @@ def test_two_paid_runs_racing_past_the_unlocked_check_reserve_exactly_one(tmp_pa
     assert c1.prior_paid_spend(_ledger(tmp_path)) < 16.6                            # one run's cap and a little, not two
 
 
-def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path):
+def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path, capsys):
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p1")
     assert code == 0 and _ledger(tmp_path).exists()
-    _ledger(tmp_path).unlink()                                                      # the owner's record is gone
+    bak = _ledger(tmp_path).with_name("spend_ledger.jsonl.bak")
+    assert bak.read_text() == _ledger(tmp_path).read_text()                         # the backup after the close
+    capsys.readouterr()
+    _ledger(tmp_path).unlink()                                                      # the record is gone, the backup is not
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p2")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "restore from .bak" in capsys.readouterr().err
+    bak.unlink()                                                                    # ... and now the backup too
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p2")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "c1-p1" in err
+    assert "create it empty" not in err and "final.json" in err and "delete that run folder's prereg.json" in err
+    assert c1.ledger_looks_deleted(tmp_path / "runs", _ledger(tmp_path)) == "c1-p1"
+    # an EMPTY ledger counts as missing
+    _ledger(tmp_path).write_text("")
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p2")
     assert code == c1.EXIT_REFUSED and backend.opened == 0
-    assert c1.ledger_looks_deleted(tmp_path / "runs", _ledger(tmp_path)) == "c1-p1"
-    code, _, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-f1")           # a free run is not held up
-    assert code == 0
-    _ledger(tmp_path).write_text("")                                                # the owner restores (here: empty) ...
+    _ledger(tmp_path).write_text("\n  \n")                                          # whitespace only is empty too
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p2")
+    assert code == c1.EXIT_REFUSED
+    # a free run is not held up, and does not create or append to the missing default ledger
+    _ledger(tmp_path).unlink()
+    code, _, _ = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-f1")
+    assert code == 0 and not _ledger(tmp_path).exists()
+    # restored from the run folders (here: a valid line) a paid run may go on
+    _seed(tmp_path, _close("c1-p1", 0.01))
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-p3")
-    assert code == 0                                                                # ... and a paid run may go on
-    # only a PAID prereg counts: a folder of free runs does not
+    assert code == 0
+    # only a PAID prereg counts: a folder of free runs does not, and an unreadable prereg is ignored
     fresh = tmp_path / "fresh"
     (fresh / "c1-x").mkdir(parents=True)
     (fresh / "c1-x" / "prereg.json").write_text(json.dumps({"base_model": FREE}))
@@ -1638,6 +1662,199 @@ def test_the_default_ledger_lives_in_the_runs_folder(tmp_path):
                    runs_dir=solo, git=GIT) == 0
     assert not (solo / "spend_ledger.jsonl").exists()
     assert c1.OWNER_C1_CAP_USD == 25.0
+
+
+# ------------------------------------------------------------------ repair round 5: tokens, backup, overflow
+
+def _today_id(letter):
+    from datetime import datetime
+    return f"c1-{datetime.now().strftime('%Y%m%d')}{letter}"
+
+
+def test_a_reused_run_id_cannot_cancel_a_crashed_runs_reservation(tmp_path, capsys):
+    # the verifier's repro: run A (cap 20) reserved and was killed; its folder was deleted; run B reuses the id and closes
+    tok_a, tok_b = "a" * 32, "b" * 32
+    _seed(tmp_path, {**_reserve("c1-ra", 20.0), "token": tok_a})
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 20.0
+    close_b = {**_close("c1-ra", 1.0, 0.5), "token": tok_b}
+    _seed(tmp_path, {**_reserve("c1-ra", 20.0), "token": tok_a}, {**_reserve("c1-ra", 1.0), "token": tok_b}, close_b)
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 20.0 + 1.5                      # B closed itself; A is still open at 20
+    _seed(tmp_path, {**_reserve("c1-ra", 20.0), "token": tok_a}, close_b)           # a close with no reservation of its own
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 20.0 + 1.5                      # counts at its own value, cancels nothing
+    _seed(tmp_path, {**_reserve("c1-ra", 20.0), "token": tok_a}, {**_close("c1-ra", 1.0, 0.5), "token": tok_a})
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 1.5                             # the matching token DOES close A
+    # through the program: the id is already in the ledger, so a paid run with it is refused under the lock
+    _seed(tmp_path, {**_reserve("c1-ra", 20.0), "token": tok_a})
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *SMALL], run_id="c1-ra")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 20.0                            # prior stays 20
+    with pytest.raises(c1.LedgerRefused, match="already in the ledger"):
+        c1.reserve_spend(_ledger(tmp_path), "c1-ra", PAID, 1.0)
+    # ... and a free run's line with that id blocks it too (any ledger line)
+    _seed(tmp_path, _close("c1-fr", 0.0, 0.0, FREE))
+    with pytest.raises(c1.LedgerRefused, match="already in the ledger"):
+        c1.reserve_spend(_ledger(tmp_path), "c1-fr", PAID, 1.0)
+
+
+def test_every_reservation_has_its_own_token_and_its_close_carries_it(tmp_path):
+    go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-k1")
+    go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-k2")
+    recs = lines(_ledger(tmp_path))
+    res = [r for r in recs if r["event"] == "reserve"]
+    clo = [r for r in recs if r["event"] == "close"]
+    assert len(res) == len(clo) == 2
+    assert all(isinstance(r["token"], str) and len(r["token"]) == 32 for r in res)
+    assert res[0]["token"] != res[1]["token"]
+    assert [c["token"] for c in clo] == [r["token"] for r in res]
+    assert [c["run_id"] for c in clo] == ["c1-k1", "c1-k2"]
+    for bad in (5, "", ["x"]):
+        _seed(tmp_path, {**_reserve("a", 1.0), "token": bad})
+        with pytest.raises(ValueError):
+            c1.prior_paid_spend(_ledger(tmp_path))
+
+
+def test_the_default_run_id_skips_ids_that_are_in_the_ledger(tmp_path):
+    from datetime import datetime
+    now = datetime(2026, 11, 30, 9, 0)
+    assert c1.make_run_id(tmp_path / "none", now) == "c1-20261130a"
+    assert c1.make_run_id(tmp_path / "none", now, taken={"c1-20261130a", "c1-20261130b"}) == "c1-20261130c"
+    _seed(tmp_path, {**_reserve(_today_id("a"), 5.0), "token": "t" * 32})             # a crashed run whose folder is gone
+    assert c1.ledger_run_ids(_ledger(tmp_path)) == {_today_id("a")}
+    backend = FakeBackend()
+    code = None
+    backend.run_dir = tmp_path / "runs" / _today_id("b")
+    code = c1.main(["--mode", "bench", "--base-model", PAID, *SMALL], backend=backend, environ=ENV, cwd=tmp_path,
+                   runs_dir=tmp_path / "runs", git=GIT)
+    assert code == 0 and (tmp_path / "runs" / _today_id("b")).is_dir() and not (tmp_path / "runs" / _today_id("a")).exists()
+
+
+def test_a_free_run_may_not_name_the_default_ledger_even_by_another_spelling(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    for spelling in (str(_ledger(tmp_path)), str(runs / ".." / "runs" / "spend_ledger.jsonl")):
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", spelling, *SMALL], run_id="c1-fd")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and not _ledger(tmp_path).exists()
+    (tmp_path / "alias").symlink_to(runs)
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(tmp_path / "alias" / "spend_ledger.jsonl"), *SMALL],
+                    run_id="c1-fd")
+    assert code == c1.EXIT_REFUSED                                                   # resolved: the same file
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(tmp_path / "elsewhere.jsonl"), *SMALL], run_id="c1-fe")
+    assert code == 0
+
+
+def test_the_reservation_check_is_repeated_under_the_lock_for_a_missing_or_empty_ledger(tmp_path):
+    runs = tmp_path / "runs"
+    (runs / "c1-old").mkdir(parents=True)
+    (runs / "c1-old" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    ledger = _ledger(tmp_path)
+    for setup in (lambda: None, lambda: ledger.write_text(""), lambda: ledger.write_text("\n")):
+        setup()
+        with pytest.raises(c1.LedgerRefused, match="c1-old"):
+            c1.reserve_spend(ledger, "c1-new", PAID, 1.0)
+        assert not ledger.exists() or ledger.read_text().strip() == ""              # nothing was created or appended
+    (runs / "c1-new").mkdir()                                                        # the run's own folder never blocks it
+    (runs / "c1-new" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (runs / "c1-old" / "prereg.json").unlink()
+    token = c1.reserve_spend(ledger, "c1-new", PAID, 1.0)
+    assert len(token) == 32 and lines(ledger)[0]["token"] == token
+    # a non-empty .bak beside a missing or empty ledger: restore from it
+    ledger.unlink()
+    with pytest.raises(c1.LedgerRefused, match="restore from .bak"):
+        c1.reserve_spend(ledger, "c1-new2", PAID, 1.0)
+    ledger.write_text("")
+    with pytest.raises(c1.LedgerRefused, match="restore from .bak"):
+        c1.reserve_spend(ledger, "c1-new2", PAID, 1.0)
+
+
+def test_the_ledger_is_backed_up_atomically_after_every_reservation_and_close(tmp_path):
+    seen = []
+    backend = FakeBackend()
+    ledger = _ledger(tmp_path)
+    bak = ledger.with_name("spend_ledger.jsonl.bak")
+    backend.open_hook = lambda: seen.append((bak.read_text() if bak.exists() else None, ledger.read_text()))
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], backend=backend)
+    assert code == 0
+    assert seen == [(seen[0][1], seen[0][1])] and "reserve" in seen[0][1]            # right after the reservation
+    assert bak.read_text() == ledger.read_text() and '"close"' in bak.read_text()   # and after the close
+    assert not (tmp_path / "runs" / "spend_ledger.jsonl.bak.tmp").exists()           # the temp file was renamed away
+    # the backup is a temp file plus a rename: a failure while writing the copy leaves the old backup whole
+    good = bak.read_text()
+    real_replace = os.replace
+    try:
+        os.replace = lambda *a: (_ for _ in ()).throw(OSError("rename failed"))
+        with pytest.raises(OSError):
+            c1.backup_ledger(ledger)
+    finally:
+        os.replace = real_replace
+    assert bak.read_text() == good
+    # free runs never write a backup
+    solo = tmp_path / "solo" / "spend_ledger.jsonl"
+    solo.parent.mkdir()
+    solo.write_text(json.dumps(_close("x", 0.0, 0.0, FREE)) + "\n")
+    b2 = FakeBackend()
+    b2.run_dir = solo.parent / "c1-s"
+    assert c1.main(["--mode", "bench", "--run-id", "c1-s", *SMALL], backend=b2, environ=ENV, cwd=tmp_path,
+                   runs_dir=solo.parent, git=GIT) == 0
+    assert not solo.with_name("spend_ledger.jsonl.bak").exists()
+
+
+def test_the_refusal_message_never_tells_the_owner_to_create_an_empty_ledger(tmp_path):
+    (tmp_path / "runs" / "c1-old").mkdir(parents=True)
+    (tmp_path / "runs" / "c1-old" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    msg = c1.ledger_missing_reason(tmp_path / "runs", _ledger(tmp_path))
+    assert msg and "create" not in msg.lower() and "final.json" in msg and ".bak" in msg and "delete that run folder's prereg.json" in msg
+    assert "create it empty" not in (GYM / "c1_train.py").read_text() and "create it empty" not in (GYM / "README.md").read_text()
+
+
+def test_a_huge_ledger_amount_is_a_clean_refusal_not_a_crash(tmp_path, capsys, monkeypatch):
+    big = "1" + "0" * 400                                                              # 10**400 overflows float()
+    for field in ("reserved_usd", "metered_spent_usd", "unmetered_reserve_usd", "recorded_usd"):
+        rec = {"event": "reserve", "run_id": "a", "model": PAID, "reserved_usd": 1} if field == "reserved_usd" else \
+              {"event": "close", "run_id": "a", "model": PAID, "metered_spent_usd": 1}
+        text = json.dumps(rec)[:-1] + f', "{field}": {big}}}'
+        _ledger(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+        _ledger(tmp_path).write_text(text.replace('"reserved_usd": 1, "reserved_usd"', '"reserved_usd"') + "\n")
+        with pytest.raises(ValueError):
+            c1.prior_paid_spend(_ledger(tmp_path))
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-ov")
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err and "refused:" in err, field
+    # an OverflowError from anywhere on the check is also a clean refusal
+    def boom(*a, **k):
+        raise OverflowError("int too large to convert to float")
+    monkeypatch.setattr(c1, "prior_paid_spend", boom)
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-ov2")
+    assert code == c1.EXIT_REFUSED and "Traceback" not in capsys.readouterr().err
+
+
+def test_a_paid_run_may_not_lower_the_unmetered_reserve_below_a_quarter_dollar():
+    for mode in ("bench", "train"):
+        for bad in ("0", "0.24", "0.249"):
+            with pytest.raises(SystemExit):
+                c1.parse_args(["--mode", mode, "--base-model", PAID, "--unmetered-reserve-usd", bad])
+        assert c1.parse_args(["--mode", mode, "--base-model", PAID, "--unmetered-reserve-usd", "0.25"]).unmetered_reserve_usd == 0.25
+    assert c1.parse_args(["--mode", "train", "--unmetered-reserve-usd", "0"]).unmetered_reserve_usd == 0.0    # the free id
+    c1.parse_args(["--mode", "dry", "--base-model", PAID, "--unmetered-reserve-usd", "0"])
+
+
+def test_closes_are_written_under_the_same_lock_as_reservations(tmp_path, monkeypatch):
+    import fcntl
+    lock = tmp_path / "runs" / "spend_ledger.lock"
+    real = c1.append_ledger
+    held = {}
+
+    def spy(path, rec):
+        with open(lock, "a") as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(other, fcntl.LOCK_UN)
+                held[rec["event"]] = False
+            except BlockingIOError:
+                held[rec["event"]] = True
+        real(path, rec)
+    monkeypatch.setattr(c1, "append_ledger", spy)
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL])
+    assert code == 0 and held == {"reserve": True, "close": True}
 
 
 # ---------------------------------------------------------- the real cookbook (gym venv, offline)

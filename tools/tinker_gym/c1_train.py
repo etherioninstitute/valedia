@@ -46,6 +46,7 @@ import subprocess
 import sys
 import time
 import traceback
+import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -65,6 +66,7 @@ HARD_CAP_USD = 25.0                      # a --cost-cap-usd above this is refuse
 DEFAULT_CAP_USD = 10.0
 DEFAULT_STATE_TTL_HOURS = 48           # saved states and samplers expire after this (storage is billed per GB-hour)
 MIN_PAID_CHECKPOINT_USD = 0.02          # a paid run may not lower the placeholder checkpoint price
+MIN_PAID_UNMETERED_RESERVE_USD = 0.25   # ... nor the reserve for what the meter does not count
 EXPORT_TTL_S = 3600
 RESULT_TIMEOUT_S = 900.0
 NLL_FLOOR = 1e-12                        # a probability below this counts as this in the mean NLL (finite JSON)
@@ -376,6 +378,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = ap.parse_args(argv)
     if args.mode in ("bench", "train") and is_paid(args.base_model) and args.checkpoint_usd < MIN_PAID_CHECKPOINT_USD:
         ap.error(f"--checkpoint-usd {args.checkpoint_usd} is below {MIN_PAID_CHECKPOINT_USD} on a paid model")
+    if (args.mode in ("bench", "train") and is_paid(args.base_model)
+            and args.unmetered_reserve_usd < MIN_PAID_UNMETERED_RESERVE_USD):
+        ap.error(f"--unmetered-reserve-usd {args.unmetered_reserve_usd} is below {MIN_PAID_UNMETERED_RESERVE_USD} on a paid model")
     if args.mode == "train":                     # a hard checkpoint budget, from the planned run, before anything else
         n_items = 3 * (args.train_count or 5000)          # per family: call 1 = tasks, call 2 = the positive half
         need = projected_checkpoints(n_items, args)
@@ -979,11 +984,11 @@ def git_info(repo_dir: Path = HERE) -> dict:
         return {"head": "unknown", "gym_dir_dirty": None}
 
 
-def make_run_id(runs_dir: Path = RUNS_DIR, now: datetime | None = None) -> str:
+def make_run_id(runs_dir: Path = RUNS_DIR, now: datetime | None = None, taken: set | None = None) -> str:
     """c1-YYYYMMDDx: today's date and the first letter a to z not yet used as a folder in runs_dir."""
     day = (now or datetime.now()).strftime("%Y%m%d")
     for letter in "abcdefghijklmnopqrstuvwxyz":
-        if not (Path(runs_dir) / f"c1-{day}{letter}").exists():
+        if not (Path(runs_dir) / f"c1-{day}{letter}").exists() and f"c1-{day}{letter}" not in (taken or ()):
             return f"c1-{day}{letter}"
     raise RuntimeError("26 runs today already")
 
@@ -1311,9 +1316,15 @@ def _amount(v, optional: bool = False):
     """A real number (int or float, not bool, not str), finite and at least 0; None passes only when optional."""
     if v is None and optional:
         return None
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise ValueError("bad amount")
-    return float(v)
+    try:
+        x = float(v)                                         # 10**400 overflows here: a bad amount, not a crash
+    except OverflowError:
+        raise ValueError("bad amount")
+    if not math.isfinite(x) or x < 0:
+        raise ValueError("bad amount")
+    return x
 
 
 def _read_ledger(path: Path) -> list[dict]:
@@ -1324,9 +1335,11 @@ def _read_ledger(path: Path) -> list[dict]:
         try:
             rec = json.loads(line)
             event = rec.get("event")
-            model, run_id = rec["model"], rec.get("run_id")
+            model, run_id, token = rec["model"], rec.get("run_id"), rec.get("token")
             if not isinstance(model, str) or not model or not (run_id is None or isinstance(run_id, str)):
                 raise ValueError("model and run id are strings")
+            if token is not None and (not isinstance(token, str) or not token):
+                raise ValueError("a token is a non-empty string")
             if event == "reserve":
                 amount, unmetered, recorded = _amount(rec["reserved_usd"]), 0.0, None
             elif event in ("close", None):                   # None: the old one-line format (metered spend only)
@@ -1338,46 +1351,101 @@ def _read_ledger(path: Path) -> list[dict]:
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ValueError(f"{Path(path).name} line {n} is not a spend record")
         recs.append({"event": event or "close", "run_id": run_id, "model": model, "amount": amount, "unmetered": unmetered,
-                     "recorded": recorded})
+                     "recorded": recorded, "token": token})
     return recs
 
 
 def prior_paid_spend(ledger: Path, model: str | None = None) -> float:
     """What the ledger says is already spoken for on paid models (all of them, or one model), conservatively:
-    a run with a RESERVATION and no close counts its full reserved cap; a closed run counts max(its metered spend plus
-    its unmetered reserve, its recorded total); a close with no reservation (the old line format) counts the same. A model
-    id the price table does not know is counted, never skipped; only a known free model counts nothing. A line that
-    cannot be read refuses the run (fail closed): the owner's total is not guessed."""
+    a RESERVATION carries a unique token; its close carries the same token and replaces it (a closed run counts
+    max(metered + unmetered reserve, recorded total)); a reservation with no close counts its full reserved cap; a close
+    whose token matches no reservation counts at its own value and cancels nothing, so a reused run id cannot cancel a
+    crashed run's reservation. Lines without a token (the old format) are paired by run id, as before. A model id the
+    price table does not know is counted, never skipped; only a known free model counts nothing. A line that cannot be
+    read refuses the run (fail closed): the owner's total is not guessed."""
     path = Path(ledger)
     if not path.exists():
         return 0.0
-    by_run: dict = {}
+    legacy: dict = {}
+    tokened: dict = {}
     total = 0.0
+
+    def closed(c):
+        return max(c["amount"] + c["unmetered"], c["recorded"] or 0.0)
     for n, rec in enumerate(_read_ledger(path)):
         m = rec["model"]
         if (m in PRICES and not is_paid(m)) or (model is not None and m != model):
             continue
-        key = rec["run_id"] if rec["run_id"] is not None else f"_anon{n}"
-        by_run.setdefault(key, {"reserve": [], "close": []})[rec["event"]].append(rec)
-    for runs in by_run.values():
-        total += sum(max(c["amount"] + c["unmetered"], c["recorded"] or 0.0) for c in runs["close"])
-        total += sum(r["amount"] for r in runs["reserve"][len(runs["close"]):])       # reservations never closed
+        if rec["token"] is not None:
+            tokened.setdefault(rec["token"], {"reserve": [], "close": []})[rec["event"]].append(rec)
+        else:
+            key = rec["run_id"] if rec["run_id"] is not None else f"_anon{n}"
+            legacy.setdefault(key, {"reserve": [], "close": []})[rec["event"]].append(rec)
+    for group in (tokened, legacy):
+        for runs in group.values():
+            total += sum(closed(c) for c in runs["close"])
+            total += sum(r["amount"] for r in runs["reserve"][len(runs["close"]):])    # reservations never closed
     return total
 
 
-def ledger_looks_deleted(runs_root: Path, ledger: Path) -> str | None:
-    """The name of a run folder that proves a paid run happened, when the ledger itself is missing (else None)."""
-    if Path(ledger).exists() or not Path(runs_root).is_dir():
+def _blank(path: Path) -> bool:
+    p = Path(path)
+    try:
+        return not p.exists() or not p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+
+
+def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
+    """The name of a run folder that proves a paid run happened, when the ledger is missing OR EMPTY (else None).
+    `skip` is the run asking, whose own folder (its prereg is written first) does not count."""
+    if not _blank(ledger) or not Path(runs_root).is_dir():
         return None
     for d in sorted(Path(runs_root).iterdir()):
         try:
-            if d.is_dir() and (d / "prereg.json").is_file():
+            if d.name != skip and d.is_dir() and (d / "prereg.json").is_file():
                 m = json.loads((d / "prereg.json").read_text(encoding="utf-8")).get("base_model")
                 if isinstance(m, str) and m in PRICES and is_paid(m):
                     return d.name
         except (OSError, ValueError, AttributeError):
             continue
     return None
+
+
+def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
+    """Why a paid run may not start although the ledger shows nothing: the ledger is missing or empty and either its
+    `.bak` holds records, or a run folder shows a paid run. None when the ledger has content (or no paid run ever was)."""
+    if not _blank(ledger):
+        return None
+    bak = Path(ledger).with_name(Path(ledger).name + ".bak")
+    if not _blank(bak):
+        return f"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak"
+    gone = ledger_looks_deleted(runs_root, ledger, skip)
+    if gone:
+        return (f"the spend ledger is missing or empty but run {gone} used a paid model: restore the ledger from its backup "
+                f"({Path(ledger).name}.bak) or from the run folders' final.json; if no paid run ever spent money, delete "
+                f"that run folder's prereg.json")
+    return None
+
+
+def backup_ledger(ledger: Path) -> None:
+    """Copy the ledger to `<ledger>.bak` in the same folder, atomically (a temp file, fsync, rename)."""
+    real = check_ledger_path(ledger)
+    bak, tmp = real.with_name(real.name + ".bak"), real.with_name(real.name + ".bak.tmp")
+    with open(tmp, "wb") as fh:
+        fh.write(real.read_bytes())
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, bak)
+
+
+def ledger_run_ids(ledger: Path) -> set:
+    """Every run id that appears in the ledger (best effort: an unreadable ledger gives the empty set here; the
+    start checks refuse it separately)."""
+    try:
+        return {r["run_id"] for r in _read_ledger(Path(ledger)) if r["run_id"]} if Path(ledger).exists() else set()
+    except (OSError, ValueError):
+        return set()
 
 
 @contextlib.contextmanager
@@ -1405,18 +1473,29 @@ def append_ledger(ledger: Path, rec: dict) -> None:
         os.fsync(fh.fileno())
 
 
-def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> None:
-    """Under the lock: read the ledger and re-check that prior spend + this run's full cap stays within the owner's
-    total, then append a RESERVATION of the whole cap (unmetered reserve included). Raises LedgerRefused or OSError;
-    nothing is spent. The read is INSIDE the lock, so two runs cannot both pass on the same old total."""
+def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
+    """Under the lock: refuse a ledger that looks missing, emptied or restorable from .bak, refuse a run id that is
+    already in the ledger, read the ledger and re-check that prior spend + this run's full cap stays within the owner's
+    total, then append a RESERVATION of the whole cap (unmetered reserve included) with a fresh unique token, and back
+    the ledger up. Returns the token (the close line must carry it). Raises LedgerRefused or OSError; nothing is spent.
+    The reads are INSIDE the lock, so two runs cannot both pass on the same old total."""
     if RESERVE_TEST_HOOK is not None:
         RESERVE_TEST_HOOK()
     with ledger_lock(ledger):
+        why = ledger_missing_reason(Path(ledger).parent, ledger, skip=run_id)
+        if why:
+            raise LedgerRefused(why)
+        if Path(ledger).exists() and run_id in ledger_run_ids(ledger):
+            raise LedgerRefused(f"run id {run_id} is already in the ledger: an id is never reused")
         prior = prior_paid_spend(ledger)
         if prior + cap_usd > OWNER_C1_CAP_USD:
             raise LedgerRefused(f"prior ${prior:.4f} + cap ${cap_usd:.2f} is over the owner's ${OWNER_C1_CAP_USD:g} for C1")
+        token = uuid.uuid4().hex
         append_ledger(ledger, {"event": "reserve", "run_id": run_id, "model": model, "reserved_usd": cap_usd,
-                               "status": "open", "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                               "status": "open", "token": token,
+                               "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        backup_ledger(ledger)
+        return token
 
 
 def _download_selected(trainer, selected: dict, last_step: int, dest: Path, max_bytes: int, meter=None) -> dict:
@@ -1462,7 +1541,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
     points: list[dict] = []
     trainer = None
     selected = None
-    code, interrupted, reserved, ledger_failed = EXIT_ERROR, False, False, False
+    code, interrupted, reserved, ledger_failed, token = EXIT_ERROR, False, False, False, None
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     budget = args.cost_cap_usd - args.unmetered_reserve_usd
     meter = CostMeter(price_for(args.base_model), budget, sink=metrics.write,
@@ -1524,9 +1603,9 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
             try:
                 if not ledger:
                     raise LedgerRefused("no spend ledger path")
-                reserve_spend(ledger, run_dir.name, args.base_model, args.cost_cap_usd)
+                token = reserve_spend(ledger, run_dir.name, args.base_model, args.cost_cap_usd)
                 reserved = True
-            except (LedgerRefused, OSError, ValueError, TypeError) as exc:
+            except (LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:
                 state["status"] = scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}")
                 log.error("%s", state["status"])
                 code = EXIT_REFUSED
@@ -1645,14 +1724,18 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                 try:
                     paid = is_paid(args.base_model)
                     unmetered = args.unmetered_reserve_usd if paid else 0.0
-                    append_ledger(ledger, {"event": "close", "run_id": run_dir.name, "model": args.base_model,
-                                           "mode": args.mode, "metered_spent_usd": meter.spent,
-                                           "unmetered_reserve_usd": unmetered, "recorded_usd": meter.spent + unmetered,
-                                           "checkpoints": meter.checkpoints,
-                                           "checkpoint_usd": meter.checkpoints * meter.checkpoint_usd,
-                                           "cap_usd": args.cost_cap_usd, "started_at": started,
-                                           "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                           "exit_code": code, "status": "closed"})
+                    with ledger_lock(ledger):                              # closes are written under the same lock
+                        append_ledger(ledger, {"event": "close", "run_id": run_dir.name, "model": args.base_model,
+                                               "token": token, "mode": args.mode, "metered_spent_usd": meter.spent,
+                                               "unmetered_reserve_usd": unmetered,
+                                               "recorded_usd": meter.spent + unmetered,
+                                               "checkpoints": meter.checkpoints,
+                                               "checkpoint_usd": meter.checkpoints * meter.checkpoint_usd,
+                                               "cap_usd": args.cost_cap_usd, "started_at": started,
+                                               "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                               "exit_code": code, "status": "closed"})
+                        if paid:
+                            backup_ledger(ledger)
                 except Exception as exc:
                     ledger_failed = True
                     state["ledger_failed"], state["status"] = True, "INVALID_LEDGER"
@@ -1742,18 +1825,19 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         else:
             try:
                 check_ledger_path(args.ledger_path)
-                gone = ledger_looks_deleted(root, args.ledger_path)
-                if gone:
-                    problems.append(f"the spend ledger is missing but run {gone} used a paid model: it looks deleted; "
-                                    f"restore it (or, if no paid spend exists, create it empty) before a paid run")
+                why = ledger_missing_reason(root, args.ledger_path)
+                if why:
+                    problems.append(why)
                 prior = prior_paid_spend(args.ledger_path)
-            except (OSError, ValueError, TypeError) as exc:
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
                 problems.append(f"the spend ledger cannot be used: {exc}")
             else:
                 if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:
                     problems.append(f"prior spend ${prior:.4f} + this cap ${args.cost_cap_usd:.2f} is over the owner's "
                                     f"${OWNER_C1_CAP_USD:g} for C1")
     elif args.spend_ledger:
+        if os.path.realpath(args.spend_ledger) == os.path.realpath(default_ledger(root)):
+            problems.append("a free run may not use --spend-ledger on the default ledger (only a paid run writes there)")
         args.ledger_path, args.ledger_explicit = Path(args.spend_ledger), True   # a free run's zero line may go anywhere
     if problems:
         for p in problems:
@@ -1777,7 +1861,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                   file=sys.stderr)
             return EXIT_REFUSED
     try:
-        run_id = args.run_id or make_run_id(root)
+        run_id = args.run_id or make_run_id(root, taken=ledger_run_ids(args.ledger_path))
         run_dir = c0().checked_subdir(root, run_id)
     except ValueError as exc:
         print(f"refused: {exc}", file=sys.stderr)

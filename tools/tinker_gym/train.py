@@ -48,6 +48,13 @@ def inside_git_repo(path: Path) -> bool:
     return any((d / ".git").exists() for d in (p, *p.parents))
 
 
+def model_problem(model: str) -> str | None:
+    """C0 is free-only by design: it has no cost cap and no spend ledger, so only a ':free' model id may run."""
+    if not isinstance(model, str) or not model.endswith(":free"):
+        return f"model {model!r} is not a ':free' id: C0 has no cost cap or ledger and runs on free models only"
+    return None
+
+
 def preflight(environ, cwd: Path) -> list[str]:
     """The reasons not to start (empty: go). Runs before tinker is imported. Reads variable NAMES and the one value
     of TINKER_TELEMETRY; never a key."""
@@ -267,6 +274,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     problems = preflight(os.environ, Path.cwd())
+    if model_problem(args.model):
+        problems.append(model_problem(args.model))
     if problems:
         for p in problems:
             print(f"refused: {p}", file=sys.stderr)

@@ -246,19 +246,24 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   `StorageBillingEvent`), after the run, at a rate the meter does not know and does not count. `--state-ttl-hours`
   (default 48, 1 to 168) sets how long each saved state and sampler is kept; nothing is deleted remotely by this driver.
 - **Spend ledger.** `<runs folder>/spend_ledger.jsonl`, append-only. A paid run (bench or train on a priced model)
-  ALWAYS uses this one ledger: `--spend-ledger` is refused on paid runs (a free run may log its zero line elsewhere, and
-  never creates the default one). Before opening any client a paid run takes an exclusive `flock` on `spend_ledger.lock`
-  in the ledger's real folder, re-reads the ledger inside the lock, and appends a RESERVATION of the full cost cap
-  (unmetered reserve included, status "open"); at the end it appends a CLOSE line with the metered spend, the unmetered
-  reserve and the checkpoint figures. The total is conservative: an open reservation counts its full cap (a crash or a
-  kill keeps it counted), a closed run counts max(metered + unmetered reserve, recorded total), and a model id the price
-  table does not know is counted, never skipped. Prior total + this run's cap must not pass 25 USD, the owner's total for
-  C1. Refused before any client exists: an unreadable ledger, any amount that is not a finite non-negative number (a bool
-  or a string is not), a model or run id that is not a string, a ledger or folder that is a symlink or a ledger with a
-  second hard link, a reservation that cannot be written, and a missing ledger beside a run folder whose prereg names a
-  paid model (it looks deleted: restore it, or create it empty if no paid spend exists). A CLOSE line that cannot be
-  written stamps final.json `INVALID_LEDGER` and exits non-zero. `--checkpoint-usd` below 0.02 on a paid model is
-  refused.
+  ALWAYS uses this one ledger: `--spend-ledger` is refused on paid runs, and a free run may not name the default ledger
+  either (it may log its zero line elsewhere, and only appends to the default ledger when it already exists). Before
+  opening any client a paid run takes an exclusive `flock` on `spend_ledger.lock` in the ledger's real folder and, inside
+  the lock, re-reads everything: it refuses a missing or empty ledger when `spend_ledger.jsonl.bak` holds records ("restore
+  from .bak") or a run folder shows a paid run, refuses a run id that is already on any ledger line, and refuses a total
+  over 25 USD (prior spend + this run's cap, the owner's total for C1). It then appends a RESERVATION of the full cost
+  cap (unmetered reserve included, status "open") with a fresh unique token, and copies the ledger to
+  `spend_ledger.jsonl.bak` (temp file, fsync, rename). At the end the CLOSE line, under the same lock, carries the same
+  token, the metered spend, the unmetered reserve and the checkpoint figures, and the backup is refreshed. Closes match
+  reservations by token only: a reservation with no close counts its full cap (a crash or a kill keeps it counted, and a
+  later run with the same id cannot cancel it), a close that matches no reservation counts at its own value, and a model
+  id the price table does not know is counted, never skipped. Refused before any client exists: an unreadable ledger,
+  any amount that is not a finite non-negative number (a bool, a string or 10**400 is not), a model, run id or token that
+  is not a string, a ledger or folder that is a symlink or a ledger with a second hard link, and a reservation that cannot
+  be written. If the ledger is gone: restore it from `.bak` or from the run folders' `final.json`; if no paid run ever
+  spent money, delete the prereg.json of the run folder that blocks it. A CLOSE line that cannot be written stamps
+  final.json `INVALID_LEDGER` and exits non-zero. A paid run may not lower `--checkpoint-usd` below 0.02 or
+  `--unmetered-reserve-usd` below 0.25.
 - **Eval slices** (`--eval-n` per slice per family): (a) in-distribution Call 1: neither a held-out class nor an
   eval-only phrasing frame; (b) held-out Call 1: a held-out class OR an eval-only frame (kalshi_traps'
   `eval_only_frame`); (c) unmixed Call 2, half train-class and half held-out-class answers; (d) a symmetric mixed
