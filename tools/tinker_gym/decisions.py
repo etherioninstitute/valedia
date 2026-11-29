@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Callable
 
 HERE = Path(__file__).resolve().parent
+CONFIG_PATH = HERE / "c1_config.json"       # the default C1 training config: data only, read from disk, no network
 
 MAX_CHOICES = 26                       # PrefixedChoiceRenderer: choice#A ... choice#Z
 CALL2_K_TRAIN = (3, 4, 5, 6)           # choices in a train call-2 item
@@ -121,6 +122,31 @@ def family(name: str) -> Family:
     if name not in _CACHE:
         _CACHE[name] = _BUILDERS[name]()
     return _CACHE[name]
+
+
+# ------------------------------------------------------------------------------------------ training config
+
+_ADAPTER_KEYS = {"rank": int, "train_mlp": bool, "train_attn": bool, "train_unembed": bool}
+
+
+def load_training_config(path: str | Path = CONFIG_PATH) -> dict:
+    """The default C1 training config (attention-only LoRA, rank 16). Raises ValueError on a missing, extra or
+    mistyped adapter key. Reads one local JSON file; nothing here talks to Tinker."""
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    adapter = cfg.get("adapter")
+    if not isinstance(adapter, dict) or set(adapter) != set(_ADAPTER_KEYS):
+        raise ValueError(f"adapter has exactly the keys {sorted(_ADAPTER_KEYS)}")
+    for k, typ in _ADAPTER_KEYS.items():
+        if type(adapter[k]) is not typ:
+            raise ValueError(f"adapter.{k} must be {typ.__name__}")
+    if adapter["rank"] < 1:
+        raise ValueError("adapter.rank must be positive")
+    return cfg
+
+
+def lora_kwargs(base_model: str, path: str | Path = CONFIG_PATH) -> dict:
+    """The keyword arguments for `service_client.create_lora_training_client(...)`, from the config file."""
+    return {"base_model": base_model, **load_training_config(path)["adapter"]}
 
 
 # -------------------------------------------------------------------------------------------- the items
