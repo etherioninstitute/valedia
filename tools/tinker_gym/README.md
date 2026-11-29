@@ -1,7 +1,9 @@
-# Tinker C0 gym
+# Tinker C0 gym (with the C1 grader and the C1 point-in-time family)
 
 A tiny reinforcement-learning environment that teaches Inkling-2-Mini to write a research idea the repository's own
 validators accept. C0 is one training step: 2 prompts x 2 samples, a checkpoint save, a throttled download attempt.
+C1 (design: `~/valedia-data/tinker_gym/C1_PLAN.md`) keeps C0's sandbox and validators as a **format gate only**; the
+reward comes from ground truth the generator knows.
 
 | File | Job |
 |---|---|
@@ -9,26 +11,46 @@ validators accept. C0 is one training step: 2 prompts x 2 samples, a checkpoint 
 | `snapshot.py` | read-only copy of the validator modules from one fixed commit, `SHA256SUMS`, verify |
 | `grade.py` | the grader: one answer on stdin, one JSON line out; a separate scrubbed process |
 | `train.py` | the C0 step (`--dry-run` stops before any network call) |
+| `pit_audit.py` | C1 family 1, the point-in-time (look-ahead) auditor: seeded tasks, train/eval splits, its grader |
 
-## What the grader checks
+## C1 point-in-time auditor (`pit_audit.py`)
+
+A short proposed rule on a made-up market (spec or prose, one labelled step per field); half clean, half leaky, every
+leaky task with a clean twin that differs only in the leaky step. 16 leak mechanisms; 4 of them
+(`HOLDOUT_MECHANISMS`, fixed by name) never leak in train and are half the leaks in eval. 5,000 train and 1,000 eval
+tasks by default, no repeats, no task in both splits (even with the ticker and name blanked). The answer is exactly
+`{"verdict": "clean"|"leaky", "mechanism": <enum>|null, "where": <step label>|null}`.
+Reward: +1 right verdict (and, when leaky, the exact mechanism and step); -1 a missed leak or a false flag on a clean
+twin; 0 a leak flagged with the wrong mechanism or step, an invalid answer, or a timeout. `diversity_scaled` is an
+optional batch penalty for one answer given to prompts that need different answers. On the eval split a constant
+answer, the audit's boilerplate, the copied prompt, always-clean and always-leaky all score a mean of 0 or less; the
+oracle scores +1 on every task (tests).
+
+## What the C0 grader checks (a format gate times ground truth)
 
 The answer is one JSON object `{"idea", "strategy", "prediction"}` (the exact format is in each prompt).
-Weights: `shape` 10, `spec` 30, `prediction` 25, `idea` 20, `consistent` 15. Not one strict JSON object: reward 0.
-All five pass: reward 1.0.
+Reward = 1 when every check passes and the strategy matches the task's ground truth, else 0: there is no partial
+credit for form, and without a task (`--task-json`) the reward is 0. A timeout is 0.
 
-- `shape` also needs the object alone: only whitespace (or one ```json fence) around it, as the prompt asks. Prose
-  around it still parses but loses these 10 points.
-- `consistent`: one ticker across idea and strategy, and (train.py passes `--task-json`) the task's own ticker, rule,
-  fixed parameters (window lengths), direction and stop loss.
+- `parsed`: exactly one strict JSON object and nothing else; only whitespace, or one ```json fence whose marks sit on
+  their own lines, may surround it.
+- `shape`: exactly the three top-level keys; every string plain (no control, zero-width or other invisible
+  character) and at most 500 characters; every number within +-1e6; the answer at most 4 KiB.
+- `consistent` (the ground truth): one ticker across idea and strategy, and the task's own ticker, rule, fixed
+  parameters (window lengths, and no others), direction and stop loss. The prompt states these in words only: it
+  never names the rule, a parameter key or the JSON value.
 
-- `spec`: `RuleStrategy.from_spec` (`research_loop/strategy.py`). `load_strategy` is never called: it executes `.py` files.
+- `spec`: `RuleStrategy.from_spec` (`research_loop/strategy.py`), with `enter`/`exit` inside the rule's score range;
+  `consistent` uses the same guarded call. `load_strategy` is never called: it executes `.py` files.
 - `prediction`: the pure field check of `Prediction` (`research_loop/gauntlet.py:82-103`), re-implemented in
-  `grade.py` and compared with the real class by a test. Importing `gauntlet` would pull 17 repo modules and
+  `grade.py` and compared with the real class by a test, plus the gym's bounds: `0 <= fail_if_sharpe_below <
+  sharpe <= 3`, `0.02 <= fail_if_drawdown_above <= 0.35`, `0 < win_rate < 1`, `-1 <= annual_return <= 2`. Importing `gauntlet` would pull 17 repo modules and
   cvxpy, statsmodels, sklearn, xgboost, polars (1.4 s against 0.2 s); the snapshot is four files instead.
 - `idea`: `HypothesisLedger(":memory:").propose` (`research_loop/ledger.py:157-171`) plus non-empty text fields.
-- Strict JSON: NaN, Infinity, `1e999`, duplicate keys and a second object are refused. The answer is capped at 16 KiB.
+- Strict JSON: NaN, Infinity, `1e999`, duplicate keys and anything after the object are refused.
 - The grader process: `python -I -B`, env only `HOME`, `PATH=/usr/bin:/bin`, `PYTHONNOUSERSITE=1`, cwd a fresh empty
-  temp folder, snapshot folder put first on `sys.path` by `grade.py` itself, 10 s hard timeout (reward 0).
+  temp folder, snapshot folder put first on `sys.path` by `grade.py` itself, 10 s hard timeout (reward 0); its own 8 s
+  alarm raises a `BaseException` that no check can swallow.
   It refuses to run if any `TINKER_*` variable is present or its working folder is not empty.
 
 ## One-time: build the snapshot
@@ -84,9 +106,13 @@ word "Valedia"; any credential or environment value; the grader's source or snap
 local. SDK telemetry is off (`TINKER_TELEMETRY=0`); the session name is the generic `c0-gym`; no `user_metadata` is
 sent (the cookbook's own recipes would attach a git revision; `train.py` does not use that code).
 
+`train.py` grades a sample only when the renderer reports a clean parse (its success flag); an empty, cut-off or
+unparseable sample is reward 0 and adds no datum.
+
 ## Tests
 
-    cd <worktree> && ~/valedia-data/bin/test-slot tinker-gym <repo .venv>/bin/python -m pytest -q -p no:cacheprovider \
-        --basetemp=/private/tmp/valedia-test-tmp/tinker-gym/bt tests/tools/test_tinker_gym.py
+    cd <worktree> && ~/valedia-data/bin/test-slot tinker-gym <repo .venv>/bin/python -m pytest -p no:cacheprovider \
+        --basetemp=/private/tmp/valedia-test-tmp/tinker-gym/bt tests/tools/test_tinker_gym.py \
+        tests/tools/test_tinker_gym_c1.py tests/tools/test_tinker_gym_pit.py
 
 Offline: no tinker import, no network. Snapshots are built under the test's temp folder.
