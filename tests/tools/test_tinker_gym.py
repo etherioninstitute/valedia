@@ -1,0 +1,500 @@
+"""Offline tests for tools/tinker_gym (the Tinker C0 gym): task generation, the grader, the snapshot, the launcher's
+refusals. No tinker import, no network. Snapshots are built under tmp_path from the pinned commit with `git archive`;
+the real snapshot under ~/valedia-data is never touched."""
+import ast
+import copy
+import importlib.util
+import io
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+GYM = REPO / "tools" / "tinker_gym"
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(f"_gym_test_{name}", GYM / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+gen_tasks, snapshot, grade, train = (_load(n) for n in ("gen_tasks", "snapshot", "grade", "train"))
+
+GOOD = {
+    "idea": {"idea": "A 20-day versus 100-day moving-average cross on SYN_A follows slow trends.",
+             "market": "SYN_A", "rationale": "Made-up trends persist for weeks.",
+             "conditions": "Works while the series trends for more than a month.",
+             "falsifier": "A Sharpe below 0.2 over the test windows would show the cross adds nothing."},
+    "strategy": {"name": "syn_a_ma_cross", "version": "1.0.0",
+                 "hypothesis": "A fast average above a slow one marks an up-trend", "market": ["SYN_A"],
+                 "entry": {"rule": "ma_cross", "fast": 20, "slow": 100, "enter": 0.01, "exit": 0.0,
+                            "direction": "long"},
+                 "risk": {"stop_loss_pct": 0.1}},
+    "prediction": {"annual_return": 0.06, "win_rate": 0.45, "sharpe": 0.5, "fail_if_sharpe_below": 0.2,
+                   "fail_if_drawdown_above": 0.3, "notes": "a guess", "claim": "edge"},
+}
+
+
+def answer(**edits):
+    """GOOD with dotted-path edits, e.g. answer(**{"prediction.win_rate": 2}); a value of KeyError deletes the key."""
+    obj = copy.deepcopy(GOOD)
+    for path, val in edits.items():
+        *parents, last = path.split(".")
+        node = obj
+        for p in parents:
+            node = node[p]
+        if val is KeyError:
+            del node[last]
+        else:
+            node[last] = val
+    return json.dumps(obj)
+
+
+# ------------------------------------------------------------------------------------------- fixtures
+
+@pytest.fixture(scope="module")
+def snap(tmp_path_factory):
+    if subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{snapshot.PINNED_SHA}^{{commit}}"],
+                      capture_output=True).returncode != 0:
+        pytest.skip("pinned commit not present in this checkout")
+    root = tmp_path_factory.mktemp("snaproot")
+    d = snapshot.build(snapshot.PINNED_SHA, root, REPO)
+    yield d
+    snapshot.make_writable(root)
+
+
+@pytest.fixture
+def tampered(snap, tmp_path):
+    """A writable copy of the snapshot to damage."""
+    dest = tmp_path / "copy"
+    shutil.copytree(snap, dest)
+    snapshot.make_writable(dest)
+    yield dest
+
+
+def run(text, snap, **kw):
+    return grade.run_grader(text, snapshot=snap, **kw)
+
+
+# ---------------------------------------------------------------------------------------- gen_tasks
+
+DENY = ("SPY QQQ IWM DIA VTI VOO TLT IEF GLD SLV USO XLE XLF XLK XLU XLV EEM EFA LQD DBC AAPL MSFT GOOG GOOGL AMZN "
+        "META NVDA TSLA NFLX AMD INTC JPM BAC XOM CVX BTC ETH BTC-USD ETH-USD SOL DOGE").split()
+
+
+def test_gen_tasks_is_deterministic_and_seeded():
+    a, b = gen_tasks.generate(7, 12), gen_tasks.generate(7, 12)
+    assert a == b
+    assert gen_tasks.generate(8, 12) != a
+    assert [t["id"] for t in a] == [f"task-{i:04d}" for i in range(12)]
+    assert gen_tasks.generate(7, 5) == a[:5]
+
+
+def test_gen_tasks_prompts_use_only_made_up_tickers():
+    tasks = gen_tasks.generate(3, 200)
+    for t in tasks:
+        assert t["market"] in gen_tasks.SYNTHETIC_TICKERS and t["market"].startswith("SYN_")
+        words = set(re.findall(r"[A-Za-z][A-Za-z0-9_-]*", t["prompt"]))
+        assert not words & set(DENY), words & set(DENY)
+        symbols = set(re.findall(r"\b[A-Z]{2,5}(?:_[A-Z])?\b", t["prompt"]))
+        stray = {s for s in symbols if s.startswith("SYN_")} - {t["market"]}
+        assert not stray
+        assert "Valedia" not in t["prompt"] and "valedia" not in t["prompt"]      # nothing about the project leaves
+
+
+def test_gen_tasks_write_jsonl_roundtrip(tmp_path):
+    out = tmp_path / "t" / "tasks.jsonl"
+    assert gen_tasks.main(["--seed", "1", "--count", "3", "--out", str(out)]) == 0
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert rows == gen_tasks.generate(1, 3)
+
+
+def test_every_generated_task_parameter_set_is_a_valid_rule_spec():
+    """The prompt's own parameters must be inside the rule library's ranges, or the task is unanswerable."""
+    from valedia_trader.research_loop.strategy import RuleStrategy
+    for t in gen_tasks.generate(0, 300):
+        RuleStrategy.from_spec({"name": "task_check", "version": "1.0.0", "hypothesis": "a made up test idea",
+                                "market": [t["market"]],
+                                "entry": {"rule": t["rule"], **t["params"], "enter": 0.5, "exit": 0.0,
+                                          "direction": "long"}})
+
+
+# ------------------------------------------------------------------------------------- grade.py, end to end
+
+def test_valid_answer_scores_one(snap):
+    r = run(answer(), snap, market="SYN_A")
+    assert r["reward"] == 1.0 and r["error"] is None, r
+    assert all(r["checks"].values()) and set(r["checks"]) == {"parsed", "shape", "spec", "prediction", "idea",
+                                                              "consistent"}
+
+
+def test_valid_answer_in_prose_and_fences_scores_one(snap):
+    text = "Sure, here it is:\n```json\n" + answer() + "\n```\nHope that helps."
+    assert run(text, snap)["reward"] == 1.0
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_nan_and_infinity_are_refused(snap, constant):
+    text = answer().replace('"sharpe": 0.5', f'"sharpe": {constant}')
+    assert constant in text
+    r = run(text, snap)
+    assert r["reward"] == 0.0 and r["checks"]["parsed"] is False, r
+    assert r["error"] and ("not allowed" in r["error"] or "out of range" in r["error"])
+
+
+def test_malformed_json_is_zero(snap):
+    for text in ('{"idea": {"idea": "x", ', "no braces at all", "", '{"a": 1,}', "{'idea': 1}"):
+        r = run(text, snap)
+        assert r["reward"] == 0.0 and not any(r["checks"].values()), (text, r)
+    r = run("{}", snap)                                  # valid JSON, wrong shape: parsed, but nothing else passes
+    assert r["reward"] == 0.0 and r["checks"]["parsed"] is True
+
+
+def test_oversized_answer_is_zero_even_if_valid_json(snap):
+    big = answer(**{"prediction.notes": "x" * (grade.MAX_ANSWER_BYTES + 100)})
+    assert len(big.encode()) > grade.MAX_ANSWER_BYTES
+    r = run(big, snap)
+    assert r["reward"] == 0.0 and "longer than" in r["error"]
+    just_fits = answer(**{"prediction.notes": "x" * 2000})
+    assert len(just_fits.encode()) < grade.MAX_ANSWER_BYTES and run(just_fits, snap)["reward"] == 1.0
+
+
+def test_partial_credit_follows_the_failed_check(snap):
+    assert run(answer(**{"prediction.win_rate": 1.5}), snap)["reward"] == 0.75           # prediction (25) lost
+    assert run(answer(**{"strategy.entry.rule": "teleport"}), snap)["reward"] == 0.70    # spec (30) lost
+    assert run(answer(**{"idea.falsifier": ""}), snap)["reward"] == 0.80                 # idea (20) lost
+    r = run(answer(**{"idea.market": "SYN_B"}), snap)                                    # consistent (15) lost
+    assert r["reward"] == 0.85 and r["checks"]["consistent"] is False
+    r = run(answer(), snap, market="SYN_Z")                                              # off the task's ticker
+    assert r["reward"] == 0.85 and r["checks"]["consistent"] is False
+
+
+def test_structure_errors(snap):
+    two = answer() + "\n" + answer()
+    assert run(two, snap)["reward"] == 0.0 and "more than one" in run(two, snap)["error"]
+    dup = answer().replace('"win_rate": 0.45', '"win_rate": 0.45, "win_rate": 0.5')
+    assert run(dup, snap)["reward"] == 0.0
+    extra = json.loads(answer())
+    extra["bonus"] = {}
+    r = run(json.dumps(extra), snap)
+    assert r["checks"]["shape"] is False and r["reward"] == 0.90
+    assert run("[1, 2, 3]", snap)["reward"] == 0.0
+
+
+def test_spec_validity_is_the_repos_own(snap):
+    for edit in ({"strategy.name": "Bad Name"}, {"strategy.version": "1.0"}, {"strategy.hypothesis": "too short"},
+                 {"strategy.entry.enter": -1.0}, {"strategy.entry.fast": 1}, {"strategy.risk": {"stop_loss_pct": 2}},
+                 {"strategy.entry.bogus": 1}, {"strategy.market": []}, {"strategy.hypothesis": ["a", "b", "c", "d"]}):
+        r = run(answer(**edit), snap)
+        assert r["checks"]["spec"] is False, (edit, r)
+    assert run(answer(**{"strategy.sizing": {"rule": "inverse_vol", "vol_window": 25, "position_vol": 0.02}}),
+               snap)["checks"]["spec"] is True
+
+
+def test_prediction_edge_cases(snap):
+    for edit in ({"prediction.win_rate": True}, {"prediction.sharpe": "1"}, {"prediction.claim": "other"},
+                 {"prediction.fail_if_drawdown_above": 0}, {"prediction.fail_if_drawdown_above": 1.01},
+                 {"prediction.annual_return": None}, {"prediction.sharpe": KeyError}, {"prediction.extra": 1},
+                 {"prediction.notes": 5}):
+        assert run(answer(**edit), snap)["checks"]["prediction"] is False, edit
+    assert run(answer(**{"prediction.fail_if_sharpe_below": -3, "prediction.fail_if_drawdown_above": 1}),
+               snap)["checks"]["prediction"] is True
+
+
+def test_grader_times_out_to_zero(snap):
+    r = run(answer(), snap, timeout=0.01)
+    assert r["reward"] == 0.0 and "timed out" in r["error"]
+
+
+def test_grader_environment_is_scrubbed(snap, monkeypatch):
+    monkeypatch.setenv("TINKER_TELEMETRY", "0")
+    monkeypatch.setenv("TINKER_API_KEY", "should-never-reach-the-grader")
+    monkeypatch.setenv("TINKER_CREDENTIAL_CMD", "echo no")
+    r = run(answer(), snap, debug=True)
+    d = r["debug"]
+    assert r["reward"] == 1.0
+    assert not [k for k in d["env_keys"] if k.upper().startswith("TINKER")]
+    assert {"HOME", "PATH", "PYTHONNOUSERSITE"} <= set(d["env_keys"])
+    # python itself may add a locale variable or a macOS text-encoding one; nothing else may be there
+    assert set(d["env_keys"]) <= {"HOME", "PATH", "PYTHONNOUSERSITE", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
+    assert d["cwd_entries"] == 0 and d["isolated"] is True
+    assert d["valedia_modules"] == ["valedia_trader", "valedia_trader.research_loop",
+                                    "valedia_trader.research_loop.ledger", "valedia_trader.research_loop.strategy"]
+    assert "should-never-reach-the-grader" not in json.dumps(r)
+
+
+def test_child_refuses_an_unscrubbed_environment(snap, tmp_path):
+    env = {**grade.scrubbed_env(), "TINKER_API_KEY": "value-that-must-not-be-echoed"}
+    p = subprocess.run([sys.executable, "-I", "-B", str(GYM / "grade.py"), "--snapshot", str(snap)],
+                       input=answer().encode(), capture_output=True, env=env, cwd=tmp_path)
+    out = json.loads(p.stdout.decode().strip().splitlines()[-1])
+    assert out["reward"] == 0.0 and "not scrubbed" in out["error"] and "TINKER_API_KEY" in out["error"]
+    assert "value-that-must-not-be-echoed" not in p.stdout.decode() + p.stderr.decode()
+
+
+def test_child_refuses_a_non_empty_working_folder(snap, tmp_path):
+    (tmp_path / "leftover.txt").write_text("x")
+    p = subprocess.run([sys.executable, "-I", "-B", str(GYM / "grade.py"), "--snapshot", str(snap)],
+                       input=answer().encode(), capture_output=True, env=grade.scrubbed_env(), cwd=tmp_path)
+    out = json.loads(p.stdout.decode().strip().splitlines()[-1])
+    assert out["reward"] == 0.0 and "not empty" in out["error"]
+
+
+def test_child_prints_exactly_one_line(snap, tmp_path):
+    p = subprocess.run([sys.executable, "-I", "-B", str(GYM / "grade.py"), "--snapshot", str(snap)],
+                       input=b"junk", capture_output=True, env=grade.scrubbed_env(), cwd=tmp_path)
+    assert p.returncode == 0 and len(p.stdout.decode().splitlines()) == 1
+
+
+def test_grader_never_calls_load_strategy():
+    """strategy.load_strategy execs .py files; the grader must not even name it in code."""
+    for f in ("grade.py", "train.py", "snapshot.py"):
+        tree = ast.parse((GYM / f).read_text())
+        names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | \
+                {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} | \
+                {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+        assert "load_strategy" not in names and "exec_module_of_model_text" not in names, f
+
+
+def test_grader_modules_load_from_the_snapshot_not_the_repo(snap, tmp_path):
+    import valedia_trader
+    assert Path(valedia_trader.__file__).resolve().is_relative_to(REPO), "tests must import the worktree's package"
+    assert Path(valedia_trader.__file__).resolve() != (snap / "valedia_trader" / "__init__.py").resolve()
+    r = run(answer(), snap, debug=True)
+    assert r["reward"] == 1.0   # the child checks it imported from the snapshot, else it reports an error
+
+
+# ------------------------------------------------------------- Prediction parity with the repo's own class
+
+def _real_prediction_accepts(d):
+    from valedia_trader.research_loop.gauntlet import Prediction
+    try:
+        Prediction(**d)
+        return True
+    except Exception:
+        return False
+
+
+def _gym_prediction_accepts(d):
+    d = dict(d)
+    d.pop("notes", None)          # the gym adds a str check on notes; the repo's class checks none
+    try:
+        grade.check_prediction(d)
+        return True
+    except Exception:
+        return False
+
+
+def test_prediction_check_matches_the_repos_class():
+    base = {"annual_return": 0.1, "win_rate": 0.5, "sharpe": 1.0, "fail_if_sharpe_below": 0.0,
+            "fail_if_drawdown_above": 0.2}
+    odd = [0, 1, -1, 0.0, 1.0, 1.0000001, -0.0000001, 1e308, 10 ** 400, True, False, None, "1", [], {}, float("nan"),
+           float("inf"), float("-inf"), 0.5]
+    cases = [dict(base)]
+    for k in base:
+        for v in odd:
+            cases.append({**base, k: v})
+        cases.append({kk: vv for kk, vv in base.items() if kk != k})
+    for v in ("edge", "exposure", "EDGE", "", None, 1, ["edge"]):
+        cases.append({**base, "claim": v})
+    cases += [{**base, "extra": 1}, {**base, "notes": "n"}, {}, [], "x", None]
+    mismatches = [c for c in cases if isinstance(c, dict) and _real_prediction_accepts(c) != _gym_prediction_accepts(c)]
+    assert not mismatches, mismatches[:3]
+    assert sum(_real_prediction_accepts(c) for c in cases if isinstance(c, dict)) >= 10        # not vacuous
+    assert sum(not _real_prediction_accepts(c) for c in cases if isinstance(c, dict)) >= 50
+
+
+# ------------------------------------------------------------------------------------------- snapshot
+
+def test_snapshot_contents_closure_and_modes(snap):
+    assert snap.name == f"snapshot_{snapshot.PINNED_SHA[:12]}"
+    assert not (snap / ".git").exists()
+    files = snapshot.verify(snap)
+    assert sorted(files) == sorted(snapshot.PATHS)
+    assert snapshot.check_closure(snap) == ["valedia_trader", "valedia_trader.research_loop",
+                                            "valedia_trader.research_loop.ledger",
+                                            "valedia_trader.research_loop.strategy"]
+    assert not any(os.access(snap / f, os.W_OK) for f in files)
+    sums = (snap / snapshot.MANIFEST).read_text().splitlines()
+    assert len(sums) == len(snapshot.PATHS) and all(re.fullmatch(r"[0-9a-f]{64}  \S+", s) for s in sums)
+    # the same bytes as the pinned commit
+    for f in files:
+        blob = subprocess.run(["git", "-C", str(REPO), "show", f"{snapshot.PINNED_SHA}:{f}"], capture_output=True).stdout
+        assert (snap / f).read_bytes() == blob
+
+
+def test_snapshot_rebuild_reuses_and_verifies(snap):
+    assert snapshot.build(snapshot.PINNED_SHA, snap.parent, REPO) == snap
+
+
+def test_changed_file_is_refused(tampered):
+    f = tampered / "valedia_trader" / "research_loop" / "strategy.py"
+    f.write_text(f.read_text() + "\n# tampered\n")
+    with pytest.raises(snapshot.SnapshotError, match="changed"):
+        snapshot.verify(tampered)
+    with pytest.raises(RuntimeError, match="changed"):        # grade.py loads its own copy of snapshot.py
+        grade.run_grader(answer(), snapshot=tampered)         # the launcher refuses before any grading
+
+
+def test_extra_and_missing_files_are_refused(tampered):
+    (tampered / "valedia_trader" / "evil.py").write_text("x = 1\n")
+    with pytest.raises(snapshot.SnapshotError, match=r"unlisted \['valedia_trader/evil.py'\]"):
+        snapshot.verify(tampered)
+    (tampered / "valedia_trader" / "evil.py").unlink()
+    (tampered / "valedia_trader" / "research_loop" / "ledger.py").unlink()
+    with pytest.raises(snapshot.SnapshotError, match=r"missing \['valedia_trader/research_loop/ledger.py'\]"):
+        snapshot.verify(tampered)
+
+
+def test_manifest_problems_are_refused(tampered):
+    m = tampered / snapshot.MANIFEST
+    m.write_text("not a manifest\n")
+    with pytest.raises(snapshot.SnapshotError, match="malformed"):
+        snapshot.verify(tampered)
+    m.unlink()
+    with pytest.raises(snapshot.SnapshotError, match="no snapshot"):
+        snapshot.verify(tampered)
+
+
+def test_a_git_checkout_is_refused(tampered):
+    (tampered / ".git").mkdir()
+    with pytest.raises(snapshot.SnapshotError):
+        snapshot.verify(tampered)
+
+
+def test_unknown_commit_is_not_built(tmp_path):
+    with pytest.raises(snapshot.SnapshotError):
+        snapshot.build("0" * 40, tmp_path, REPO)
+    assert not list(tmp_path.iterdir())
+
+
+def test_child_also_verifies_the_snapshot(snap, tampered, tmp_path):
+    f = tampered / "valedia_trader" / "__init__.py"
+    f.write_text(f.read_text() + "\n")
+    cwd = tmp_path / "empty"
+    cwd.mkdir()
+    p = subprocess.run([sys.executable, "-I", "-B", str(GYM / "grade.py"), "--snapshot", str(tampered)],
+                       input=answer().encode(), capture_output=True, env=grade.scrubbed_env(), cwd=cwd)
+    out = json.loads(p.stdout.decode().strip().splitlines()[-1])
+    assert out["reward"] == 0.0 and "SnapshotError" in out["error"]
+
+
+# ------------------------------------------------------------------------------- train.py's refusals
+
+OK_ENV = {"HOME": "/Users/someone", "TINKER_TELEMETRY": "0"}
+
+
+def test_train_preflight_accepts_a_clean_start(tmp_path):
+    assert train.preflight(OK_ENV, tmp_path) == []
+
+
+@pytest.mark.parametrize("env", [{"HOME": "/h"}, {"HOME": "/h", "TINKER_TELEMETRY": "1"},
+                                 {"HOME": "/h", "TINKER_TELEMETRY": "false"},
+                                 {"HOME": "/h", "TINKER_TELEMETRY": ""}])
+def test_train_refuses_without_telemetry_off(env, tmp_path):
+    assert any("TINKER_TELEMETRY" in p for p in train.preflight(env, tmp_path))
+
+
+def test_train_refuses_credential_cmd(tmp_path):
+    assert any("TINKER_CREDENTIAL_CMD" in p for p in train.preflight({**OK_ENV, "TINKER_CREDENTIAL_CMD": "x"}, tmp_path))
+
+
+def test_train_refuses_inside_a_git_repo(tmp_path):
+    (tmp_path / ".git").mkdir()
+    deep = tmp_path / "a" / "b"
+    deep.mkdir(parents=True)
+    assert any("git repository" in p for p in train.preflight(OK_ENV, deep))
+    assert train.inside_git_repo(tmp_path)
+    (tmp_path / "wt").mkdir()
+    (tmp_path / "wt" / ".git").write_text("gitdir: elsewhere\n")        # a worktree's .git is a file
+    assert train.inside_git_repo(tmp_path / "wt")
+
+
+def test_train_cli_refuses_before_importing_tinker(tmp_path):
+    """Run train.py for real with no telemetry setting: it must exit 2 at once, never reaching tinker."""
+    env = {"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin"}
+    p = subprocess.run([sys.executable, "-I", "-B", str(GYM / "train.py"), "--dry-run"], capture_output=True, text=True,
+                       env=env, cwd=tmp_path)
+    assert p.returncode == 2 and "TINKER_TELEMETRY" in p.stderr
+
+
+def test_train_imports_tinker_only_after_the_refusals():
+    tree = ast.parse((GYM / "train.py").read_text())
+    top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+    names = {(n.module if isinstance(n, ast.ImportFrom) else n.names[0].name).split(".")[0] for n in top}
+    assert "tinker" not in names and "tinker_cookbook" not in names and "torch" not in names
+    src = (GYM / "train.py").read_text()
+    assert src.index("preflight(os.environ") < src.index("import tinker")
+    assert src.index("if args.dry_run:") < src.index("tinker.ServiceClient(")
+
+
+def test_train_has_no_loop_flag():
+    src = (GYM / "train.py").read_text()
+    for flag in ("--steps", "--max-steps", "--epochs", "--loop", "--n-groups", "--group-size", "--batch-size"):
+        assert flag not in src
+    assert (train.N_GROUPS, train.GROUP_SIZE) == (2, 2)
+    assert train.DEFAULT_MODEL == "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def test_throttled_copy_never_exceeds_the_rate():
+    clock = _Clock()
+    src, dst = io.BytesIO(os.urandom(1) * 10_000_000), io.BytesIO()
+    n = train.throttled_copy(src, dst, max_bytes_per_s=3_000_000, chunk=65536, clock=clock, sleep=clock.sleep)
+    assert n == 10_000_000 == len(dst.getvalue())
+    assert n / clock.t <= 3_000_000 * 1.0001
+    assert clock.t >= 10_000_000 / 3_000_000 - 1e-9
+
+
+def test_download_files_refuses_traversal_and_honours_the_cap(tmp_path):
+    class Resp:
+        def __init__(self, data):
+            self.data, self.headers = io.BytesIO(data), {"Content-Length": str(len(data))}
+
+        def read(self, n=-1):
+            return self.data.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    files = {"adapter_config.json": b"{}", "adapter/model.bin": b"x" * 100, "z_big.bin": b"y" * 1000}
+    opener = lambda url: Resp(files[url])          # the "url" is the file name here
+    dest = tmp_path / "out"
+    r = train.download_files({k: k for k in files}, dest, max_total_bytes=500, opener=opener)
+    assert r["files"] == ["adapter/model.bin", "adapter_config.json"] and r["bytes"] == 102
+    assert r["stopped"] and "z_big.bin" in r["stopped"] and not (dest / "z_big.bin").exists()
+    assert (dest / "adapter" / "model.bin").read_bytes() == b"x" * 100
+    with pytest.raises(RuntimeError, match="unsafe"):
+        train.download_files({"../escape": "../escape"}, dest, 10**6, opener=lambda u: Resp(b"a"))
+    assert not (tmp_path / "escape").exists()
+
+
+def test_run_ids_and_paths_stay_under_the_gym_home():
+    assert train.make_run_id().startswith("c0-")
+    assert train.RUNS_DIR == Path.home() / "valedia-data" / "tinker_gym" / "runs"
+    assert train.DOWNLOAD_ROOT == Path.home() / "valedia-data" / "tinker.noindex"
+    assert train.MAX_BYTES_PER_S <= 3_000_000
+    assert train.centered([1.0, 0.0]) == [0.5, -0.5] and train.centered([0.3, 0.3]) == [0.0, 0.0]
