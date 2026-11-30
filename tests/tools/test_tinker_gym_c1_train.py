@@ -3832,7 +3832,7 @@ def test_restore_from_pin_runs_under_the_lock_and_says_when_the_folder_gate_stay
     assert held and all(held), held
 
 
-def test_a_failure_between_the_adoptions_and_the_top_up_leaves_the_pin_alone_so_restore_can_be_run_again(tmp_path, monkeypatch):
+def test_a_failure_between_the_adoptions_and_the_top_up_leaves_the_pin_alone_so_restore_can_be_run_again(tmp_path, monkeypatch, capsys):
     runs, ledger, pin_usd = _pinned_live(tmp_path, second=True)
     ledger.write_text("")                                                                       # cut to 0 ...
     _bak(tmp_path).unlink()
@@ -3845,7 +3845,10 @@ def test_a_failure_between_the_adoptions_and_the_top_up_leaves_the_pin_alone_so_
             raise OSError("disk full")
         real(path, rec)
     monkeypatch.setattr(c1, "append_ledger", fail_on_topup)
+    capsys.readouterr()
     assert _restore(tmp_path) == c1.EXIT_PARTIAL                                      # a close line was appended before the failure
+    err = capsys.readouterr().err
+    assert "the pin was NOT moved" in err and "the pin was moved" not in err and "can be run again" in err, err   # the words match the fact
     assert c1.pin_path(ledger).read_bytes() == pin_before                                       # the high-water mark was not moved
     assert c1.pin_problem(ledger) is not None
     monkeypatch.setattr(c1, "append_ledger", real)
@@ -5247,6 +5250,45 @@ def test_a_failed_rename_reports_a_cleared_prereg_that_is_present_and_a_prereg_t
     assert "observed now: prereg.json absent, prereg.json.cleared present" in err, err
     assert (d / "prereg.json.cleared").exists() and not (d / "prereg.json").exists()
     assert lines(ledger)[-1]["event"] == "orphan_cleared"
+
+
+def test_clear_orphan_refuses_when_another_folder_holds_unbooked_c0_evidence_whatever_else_it_shows(tmp_path, capsys):
+    """Repair 23: the other-folder loop must see C0 evidence that no other check sees (no checkpoint, so it 'never spent',
+    or a free prereg planted over it), and a legacy clearing line must not count as a booking."""
+    layouts = {
+        "C0 paid, no prereg, no checkpoint": lambda runs: _c0_folder(runs, "c0-other", model=PAID, checkpoint=False),
+        "C0 paid under a planted free prereg": lambda runs: _plant_free_prereg(_c0_folder(runs, "c0-other", model=PAID, checkpoint=False)),
+        "C0 unreadable log under a planted free prereg": lambda runs: _plant_free_prereg(_c0_folder(runs, "c0-other", log_ok=False)),
+    }
+    for n, (label, make) in enumerate(layouts.items()):
+        case = tmp_path / f"c{n}"
+        _healthy(case)
+        orph = _orphan(case, "c1-target")
+        make(case / "runs")
+        before = (_ledger(case).read_bytes(), _bak(case).read_bytes(), c1.pin_path(_ledger(case)).read_bytes())
+        capsys.readouterr()
+        assert _clear(case, "c1-target")[0] == c1.EXIT_REFUSED, label
+        err = capsys.readouterr().err
+        assert "c0-other" in err and "C0-style evidence that is not booked" in err and "nothing is cleared" in err, (label, err)
+        assert (_ledger(case).read_bytes(), _bak(case).read_bytes(), c1.pin_path(_ledger(case)).read_bytes()) == before
+        assert (orph / "prereg.json").exists()
+        # the way back: once that folder is BOOKED (adopt), the orphan clears
+        assert _adopt(case, "c0-other") == 0, label
+        assert _clear(case, "c1-target")[0] == 0, label
+    # a folder whose only ledger line is a legacy orphan_cleared: the loop skips every folder that has ANY ledger line, so the
+    # clearing of another orphan goes ahead, but the GATE does not count the legacy clearing as a booking and stays closed
+    case = tmp_path / "legacy"
+    _healthy(case)
+    _orphan(case, "c1-target")
+    _c0_folder(case / "runs", "c0-leg", model=PAID, checkpoint=False)
+    with open(_ledger(case), "a") as fh:
+        fh.write(json.dumps({"event": "orphan_cleared", "run_id": "c0-leg", "model": PAID}) + "\n")
+    _bak(case).write_bytes(_ledger(case).read_bytes())
+    c1.write_pin(_ledger(case), update=True)
+    assert _clear(case, "c1-target")[0] == 0
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg and "c0-leg" in msg and "adopt-folder --run-id c0-leg" in msg, msg                    # still closed on the legacy folder
+    assert _adopt(case, "c0-leg") == 0 and c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
 
 
 def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):
