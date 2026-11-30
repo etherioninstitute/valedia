@@ -28,7 +28,8 @@ no generated JSON and no format reward.
 Outputs, in ~/valedia-data/tinker_gym/runs/<run-id>/: prereg.json (written BEFORE step 0), metrics.jsonl (one line per
 eval point and one cost line per call), bench_step0.json, final.json, checkpoint_path.txt, train.log.
 
-Exit codes: 0 done; 1 error; 2 refused; 3 cost cap reached (final state written).
+Exit codes: 0 done; 1 error; 2 refused (nothing was changed); 3 cost cap reached (final state written); 4 partly done (a
+recovery command changed the ledger and then failed: the message says exactly what changed).
 
 Parked (known, not fixed here): a ledger line forged by someone who can already write the ledger, such as a $0 close
 carrying a reservation's token, cancels that reservation. The billing reconcile is the backstop.
@@ -72,7 +73,7 @@ DOWNLOAD_ROOT = Path.home() / "valedia-data" / "tinker.noindex"
 FREE_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 PAID_MODEL = "thinkingmachines/Inkling-2-Mini"
 
-EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP = 0, 1, 2, 3
+EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP, EXIT_PARTIAL = 0, 1, 2, 3, 4
 HARD_CAP_USD = 25.0                      # a --cost-cap-usd above this is refused at parse time
 DEFAULT_CAP_USD = 10.0
 DEFAULT_STATE_TTL_HOURS = 48           # saved states and samplers expire after this (storage is billed per GB-hour)
@@ -349,7 +350,9 @@ def _max_ckpt(text: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="C1: attention-only rank-16 LoRA on the decisions form (pit_audit + kalshi_traps)")
+    ap = argparse.ArgumentParser(description="C1: attention-only rank-16 LoRA on the decisions form (pit_audit + kalshi_traps)",
+                                 epilog="exit codes: 0 done; 1 error; 2 refused (nothing was changed); 3 cost cap reached; "
+                                        "4 partly done (clear-orphan changed the ledger and then failed: read its message)")
     ap.add_argument("--mode", choices=("dry", "bench", "train", "clear-orphan", "adopt-folder", "restore-from-pin"), required=True,
                     help="clear-orphan --run-id X: recover a first paid run that stopped before it reserved; "
                          "adopt-folder --run-id X: record a run folder the ledger has no line for; "
@@ -1010,7 +1013,7 @@ def make_run_id(runs_dir: Path = RUNS_DIR, now: datetime | None = None, taken: s
     for letter in "abcdefghijklmnopqrstuvwxyz":
         if not (Path(runs_dir) / f"c1-{day}{letter}").exists() and f"c1-{day}{letter}" not in (taken or ()):
             return f"c1-{day}{letter}"
-    raise RuntimeError("26 runs today already")
+    raise LedgerRefused("26 runs today already: pass --run-id to name another")
 
 
 class MetricsWriter:
@@ -1276,7 +1279,7 @@ def run_dry(args, backend, data: dict, slices: dict) -> int:
         try:
             codec = backend.codec(args.base_model)
         except Exception as exc:
-            why = f"{type(exc).__name__}: {str(exc)[:120]}"
+            why = _exc_text(exc, 120)
         try:
             lr = backend.default_lr(args.base_model)
         except Exception:
@@ -1734,6 +1737,26 @@ def _n(name) -> str:
     return "".join(out)
 
 
+def _exc_text(exc, limit: int | None = None) -> str:
+    """An exception made safe to print in one line. Our own LedgerRefused/LedgerPartial texts are built from escaped parts. An
+    OSError gives its type, its strerror and the escaped file name(s) (the path carries the spaces of a folder name); any
+    other exception gives its type and its escaped text (URLs and queries scrubbed first). Never `str(exc)` raw."""
+    name = type(exc).__name__
+    if isinstance(exc, LedgerRefused):
+        return _safe_line(scrub(str(exc)))               # built from escaped parts; control characters are escaped once more
+    if isinstance(exc, OSError) and (exc.strerror or exc.filename is not None):
+        parts = [name]
+        if exc.strerror:
+            parts.append(_safe_line(exc.strerror))
+        if exc.filename is not None:
+            parts.append(_n(exc.filename))
+        if getattr(exc, "filename2", None) is not None:
+            parts.append("-> " + _n(exc.filename2))
+        return ": ".join(parts)
+    text = scrub(str(exc))
+    return f"{name}: {_n(text[:limit] if limit else text)}"
+
+
 _UNLISTABLE = ("cannot be listed (no permission to read it, or it changed while it was read): it is treated as spend; the owner "
                "decides what it holds (restore its permissions so the gate can judge it; this gate never advises moving it out or "
                "removing it)")
@@ -1781,6 +1804,13 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
     if kind == "unreadable":
         return (f"repair it first (restore its permissions or contents; do not remove it), then record it with "
                 f"--mode adopt-folder --run-id {d.name}")           # d.name matched the run-id pattern (_command_name) above
+    if kind == "paid" and os.path.islink(d / "prereg.json"):
+        return (f"its prereg.json is a symbolic link, so it cannot be cleared as an orphan: record it with --mode adopt-folder "
+                f"--run-id {d.name}, which books its evidence or its run cap (the owner may prefer to decide)")    # d.name: pattern ok
+    if kind == "paid" and _c0_status(d)[0] in ("paid", "unreadable") and (d / "prereg.json").is_file():
+        return (f"it holds C0-style evidence of a paid model (a train.log and tasks.jsonl) next to its prereg.json, so it cannot "
+                f"be cleared as an orphan: record it with --mode adopt-folder --run-id {d.name}, which books its evidence or its "
+                f"run cap")                                                                  # d.name matched the run-id pattern above
     if kind == "paid" and not (d / "prereg.json").is_file():
         return (f"it is a C0-style folder (a train.log naming a non-free model, no prereg.json), so it cannot be cleared as an "
                 f"orphan: record it with --mode adopt-folder --run-id {d.name}, which books its evidence or, with none, the "
@@ -1803,6 +1833,15 @@ def _dir_key(path: Path):
     return (st.st_dev, st.st_ino)
 
 
+def _isdir_or_unknown(path: Path) -> bool:
+    """Path.is_dir(), except that an error (a parent that can be read but not searched raises PermissionError) means "cannot
+    tell", which is treated as a folder: the caller then fails to list it and refuses it as spend."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return True
+
+
 def _holds_run(x: Path, depth: int = 0, seen: set | None = None) -> bool:
     """Whether a folder, or anything below it, holds a run marker file (or cannot be read, nests too deep to judge, or is
     reached a second time through a link: a loop is never walked twice)."""
@@ -1818,7 +1857,7 @@ def _holds_run(x: Path, depth: int = 0, seen: set | None = None) -> bool:
         return True
     if any(m in names for m in RUN_MARKERS) or depth >= 6:
         return True
-    return any(_holds_run(x / n, depth + 1, seen) for n in names if (x / n).is_dir())
+    return any(_holds_run(x / n, depth + 1, seen) for n in names if _isdir_or_unknown(x / n))
 
 
 def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
@@ -1833,6 +1872,7 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         return                                           # (an unreadable ledger is refused by the other checks)
     ids = {r["run_id"] for r in recs if r["run_id"]}
     closed = {r["run_id"] for r in recs if r["event"] == "close" and r["run_id"]}
+    booked = {r["run_id"] for r in recs if r["run_id"] and r["event"] != "orphan_cleared"}     # a clearing books nothing
 
     def judge(d: Path, rel: str):
         kind, _model = _folder_status(d)
@@ -1842,7 +1882,8 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         if not shows:
             return None
         nested = "/" in rel
-        if d.name not in ids:
+        c0_paid = _c0_status(d)[0] in ("paid", "unreadable")      # a train.log naming a paid model: only a booking covers it
+        if d.name not in (booked if c0_paid else ids):
             return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} shows a paid run or real spend but the spend ledger has no line for it: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
                                   + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) else "")
@@ -1858,7 +1899,7 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
     def nested_runs(d: Path, rel: str):
         """Folders inside a run folder that hold run files: a run folder inside a run folder would never be judged."""
         try:
-            subs = sorted(x for x in d.iterdir() if x.is_dir())
+            subs = sorted(x for x in d.iterdir() if _isdir_or_unknown(x))
         except OSError:
             yield (False, rel, d, f"folder {_n(rel)} " + _UNLISTABLE)
             return
@@ -1890,7 +1931,14 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                 yield (False, rel, d, f"run folder {_n(rel)} is a symbolic link whose target is gone and cannot be judged: treated as spend; "
                                       f"restore its target (removing the link would hide whatever it led to)")
                 continue
-            if d.is_dir():
+            try:
+                is_folder = d.is_dir()
+            except OSError:                                   # e.g. PermissionError: the parent can be read but not searched
+                yield (False, rel, d, f"{_n(rel)} cannot be examined (a folder above it can be read but not searched): it is "
+                                      f"treated as spend; the owner decides what it holds (this gate never advises moving it out "
+                                      f"or removing it)")
+                continue
+            if is_folder:
                 if d.name == skip and top and _fresh_own(d):
                     continue
                 key = _dir_key(d)
@@ -2069,6 +2117,8 @@ def _exact_run_folder(runs_root: Path, run_id: str) -> Path:
     """The run folder named exactly `run_id` directly under runs_root (a symlink, a case alias or a loop is refused)."""
     try:
         folder = c0().checked_subdir(runs_root, run_id)      # the RESOLVED path: a symlink shows as its target
+    except ValueError:                                        # not a plain run id (c0 says why; it never echoes the id)
+        raise LedgerRefused(f"run id {_n(run_id)} is not a plain run id (1 to 64 characters of A-Z a-z 0-9 . _ -, no leading dot): refused")
     except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink ("Symlink loop")
         raise LedgerRefused(f"run id {_n(run_id)} cannot be resolved: {type(exc).__name__}")
     # (a symlink always resolves to a folder with another name, so the name test also refuses every symlink;
@@ -2235,7 +2285,7 @@ def _adopt_booking(runs_root: Path, ledger: Path, folder: Path, run_id: str, mov
         if not _blank(ledger) and _lines_missing(bak, ledger):
             raise LedgerRefused(f"the ledger lacks lines that {_n(bak.name)} holds: restore from .bak")
         recs = _read_ledger(ledger) if Path(ledger).exists() else []
-        mine = [r for r in recs if r["run_id"] and same_run(runs_root, r["run_id"], run_id)]
+        mine = [r for r in recs if r["run_id"] and r["event"] != "orphan_cleared" and same_run(runs_root, r["run_id"], run_id)]
         kind, model = _folder_status(folder)
         reserves = [r for r in mine if r["event"] == "reserve"]
         # the one folder with lines that may be adopted: a FINISHED paid run whose reservation is in the ledger but whose
@@ -2357,7 +2407,7 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
         for other in sorted(Path(runs_root).iterdir()):
             if other.name in ids or other.name == run_id:
                 continue
-            if not other.is_dir():                                  # (symlinked folders are followed, like the gate)
+            if not _isdir_or_unknown(other):                        # (symlinked folders are followed, like the gate)
                 continue
             okind, _m = _folder_status(other)
             if okind == "unreadable":
@@ -2368,8 +2418,14 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
                 raise LedgerRefused(f"run {_n(other.name)} used a paid model, shows spend and is not in the ledger: the "
                                     f"ledger looks deleted; nothing is cleared")
         prereg, cleared = folder / "prereg.json", folder / "prereg.json.cleared"
-        if os.path.islink(prereg) or not prereg.is_file():       # every step that can fail is checked BEFORE the ledger is touched
-            raise LedgerRefused(f"run {run_id} has no prereg.json to clear (a C0-style folder?): nothing was changed; "
+        if _c0_status(folder)[0] in ("paid", "unreadable"):     # C0-style evidence of a paid model: a clearing would hide it
+            raise LedgerRefused(f"run {run_id} holds C0-style evidence of a paid model (a train.log and tasks.jsonl), whether or "
+                                f"not it has a prereg.json: nothing was changed; use --mode adopt-folder --run-id {run_id}")   # run_id: validated
+        if os.path.islink(prereg):                                # every step that can fail is checked BEFORE the ledger is touched
+            raise LedgerRefused(f"run {run_id} has a prereg.json that is a symbolic link, so it cannot be renamed: nothing was "
+                                f"changed; use --mode adopt-folder --run-id {run_id} if it spent money")   # run_id: validated
+        if not prereg.is_file():
+            raise LedgerRefused(f"run {run_id} has no prereg.json to clear (perhaps a C0-style folder): nothing was changed; "
                                 f"use --mode adopt-folder --run-id {run_id} if it spent money")   # run_id: validated
         if os.path.lexists(cleared):
             raise LedgerRefused(f"run {run_id} already has a prereg.json.cleared: nothing was changed")
@@ -2388,12 +2444,15 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
                 update_pin(ledger)
         except (OSError, ValueError) as exc2:
             raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): the orphan_cleared line for run {run_id} WAS appended to "
-                                f"the ledger, but refreshing the backup or the pin failed ({type(exc2).__name__}): run "
-                                f"--mode restore-from-pin or restore spend_ledger.jsonl from its backup, or ask the owner")
+                                f"the ledger, which is complete, but refreshing the backup or the pin failed "
+                                f"({_exc_text(exc2)}). Nothing needs restoring (the ledger holds every line): the next paid run or "
+                                f"recorded folder refreshes them; if it keeps failing, check the disk and ask the owner")
         if err is not None:
+            seen_now = (f"observed now: prereg.json {'present' if os.path.lexists(prereg) else 'absent'}, "
+                        f"prereg.json.cleared {'present' if os.path.lexists(cleared) else 'absent'}")
             raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): the orphan_cleared line for run {run_id} WAS appended to "
-                                f"the ledger (and the backup and pin refreshed) but renaming its prereg.json failed "
-                                f"({type(err).__name__}): the run is cleared in the ledger and the folder still holds prereg.json")
+                                f"the ledger (and the backup and pin refreshed), but the rename of prereg.json to "
+                                f"prereg.json.cleared could not be done ({_exc_text(err)}); {seen_now}")
         return model
 
 
@@ -2515,7 +2574,7 @@ def _download_selected(trainer, selected: dict, last_step: int, dest: Path, max_
         write_json(dest / "manifest.json", manifest)
         return {"status": "ok", "files": rec["files"], "bytes": rec["bytes"], "dir": str(dest)}
     except Exception as exc:
-        return {"status": "failed", "error": scrub(f"{type(exc).__name__}: {str(exc)[:200]}")}
+        return {"status": "failed", "error": _exc_text(exc, 200)}
     finally:
         if cleanup:
             cleanup()
@@ -2606,7 +2665,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                 token = reserve_spend(ledger, run_dir.name, args.base_model, args.cost_cap_usd)
                 reserved = True
             except (LedgerRefused, OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-                state["status"] = _safe_line(scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}"))
+                state["status"] = f"refused: spend ledger: {_exc_text(exc, 160)}"
                 log.error("%s", state["status"])
                 code = EXIT_REFUSED
                 raise _Early()
@@ -2647,7 +2706,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                     meter.charge("train_step", train=toks, reserve_usd=train_reserve)   # keeps the money for the evals
                 except CostCapReached as exc:
                     print("cost cap reached")
-                    log.warning("cost cap reached: %s", exc)
+                    log.warning("cost cap reached: %s", _exc_text(exc))
                     stop, capped = "cost_cap_reached", True
                     break
                 out = trainer.train_step([d for d, _ in examples], lr)
@@ -2663,7 +2722,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                         last_eval_step = step
                     except CostCapReached as exc:
                         print("cost cap reached")
-                        log.warning("cost cap reached during an eval point: %s", exc)
+                        log.warning("cost cap reached during an eval point: %s", _exc_text(exc))
                         stop, capped, eval_capped = "cost_cap_reached", True, True
                         break
             if stop:
@@ -2675,7 +2734,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                 last_eval_step = step
             except CostCapReached as exc:
                 print("cost cap reached")
-                log.warning("cost cap reached at the last eval point: %s", exc)
+                log.warning("cost cap reached at the last eval point: %s", _exc_text(exc))
                 capped = True
         selected = select_checkpoint(points)
         if selected is not None:                                   # ONE full eval of the selected checkpoint
@@ -2688,14 +2747,14 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
         pass
     except CostCapReached as exc:
         print("cost cap reached")
-        log.warning("cost cap reached: %s", exc)
+        log.warning("cost cap reached: %s", _exc_text(exc))
         state["stop_reason"] = "cost_cap_reached"
         state["status"] = "cost cap reached"
         code = EXIT_COST_CAP
     except BaseException as exc:
         last = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
-        state["status"] = _safe_line(scrub(f"error: {type(exc).__name__}: {str(exc)[:200]}"))
-        log.error("run failed: %s at %s", _safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:300]}")),
+        state["status"] = f"error: {_exc_text(exc, 200)}"
+        log.error("run failed: %s at %s", _exc_text(exc, 300),
                   _safe_line(f"{Path(last.filename).name}:{last.lineno}") if last else "?")
         if isinstance(exc, KeyboardInterrupt):
             interrupted = True
@@ -2740,10 +2799,10 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                     state["ledger_failed"], state["status"] = True, "INVALID_LEDGER"
                     code = EXIT_ERROR
                     log.error("the spend ledger CLOSE line could not be written: %s",
-                              _safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:120]}")))
+                              _exc_text(exc, 120))
             _finish(run_dir, args, state, points, meter, selected, code)
         except Exception as exc:                       # a failed report is NOT swallowed: non-zero exit, stamped INVALID
-            err = _safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:200]}"))
+            err = _exc_text(exc, 200)
             log.error("writing the final report failed: %s", err)
             code = EXIT_ERROR
             try:
@@ -2819,7 +2878,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     try:
         checked_adapter(args.base_model)                 # before any client, any run folder
     except ValueError as exc:
-        problems.append(str(exc))
+        problems.append(_exc_text(exc))
     root = Path(runs_dir) if runs_dir is not None else RUNS_DIR
     args.ledger_path = default_ledger(root)                  # (read-only for a free run: the ids it must not reuse)
     if args.mode in ("bench", "train") and is_paid(args.base_model):       # the owner's total across runs
@@ -2834,7 +2893,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                     problems.append(why)
                 prior = prior_paid_spend(args.ledger_path)
             except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-                problems.append(f"the spend ledger cannot be used: {type(exc).__name__}: {exc}")
+                problems.append(f"the spend ledger cannot be used: {_exc_text(exc)}")
             else:
                 if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:
                     problems.append(f"prior spend ${prior:.4f} + this cap ${args.cost_cap_usd:.2f} is over the owner's "
@@ -2864,10 +2923,10 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         try:
             model = clear_orphan_prereg(root, args.ledger_path, args.run_id)
         except LedgerPartial as exc:
-            print(f"{_safe_line(scrub(exc))}", file=sys.stderr)
-            return EXIT_REFUSED
+            print(f"{_exc_text(exc)}", file=sys.stderr)
+            return EXIT_PARTIAL
         except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-            print(f"refused: {_safe_line(scrub(exc))}", file=sys.stderr)
+            print(f"refused: {_exc_text(exc)}", file=sys.stderr)
             return EXIT_REFUSED
         print(f"cleared the orphan prereg of {args.run_id} ({model}); logged in the ledger")
         return EXIT_OK
@@ -2875,7 +2934,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         try:
             out = restore_from_pin(root, args.ledger_path)
         except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-            print(f"refused: {_safe_line(scrub(exc))}", file=sys.stderr)
+            print(f"refused: {_exc_text(exc)}", file=sys.stderr)
             return EXIT_REFUSED
         for rid, usd in out["adopted"]:
             print(f"booked {rid}: ${usd:.6f}")
@@ -2889,7 +2948,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         try:
             amount = adopt_folder(root, args.ledger_path, args.run_id)
         except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-            print(f"refused: {_safe_line(scrub(exc))}", file=sys.stderr)
+            print(f"refused: {_exc_text(exc)}", file=sys.stderr)
             return EXIT_REFUSED
         print(f"adopted {args.run_id}: ${amount:.6f} recorded in the ledger")
         return EXIT_OK
@@ -2899,7 +2958,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         check_leakage(data)
         slices = build_eval_slices(data, args.eval_n, args.seed)
     except (LeakageError, ValueError) as exc:
-        print(f"refused: {_safe_line(exc)}", file=sys.stderr)
+        print(f"refused: {_exc_text(exc)}", file=sys.stderr)
         return EXIT_REFUSED
     if args.mode == "dry":
         return run_dry(args, backend, data, slices)
@@ -2914,7 +2973,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         run_id = args.run_id or make_run_id(root, taken=ledger_run_ids(args.ledger_path))
         run_dir = c0().checked_subdir(root, run_id)
     except (ValueError, RuntimeError) as exc:                 # a bad id, or the 27th automatic id of a day
-        print(f"refused: {_safe_line(exc)}", file=sys.stderr)
+        print(f"refused: {_exc_text(exc)}", file=sys.stderr)
         return EXIT_REFUSED
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     try:

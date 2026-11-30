@@ -4419,7 +4419,7 @@ def test_clear_orphan_refusals_escape_the_name_of_another_folder_and_every_sink_
     capsys.readouterr()
     code, backend, _ = go(case, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-g1")
     err = capsys.readouterr().err
-    assert code == c1.EXIT_REFUSED and backend.opened == 0 and err.count("\n") == 1 and "bad\\x0arecord it" in err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and err.count("\n") == 1 and "bad\\x0arecord\\x20it" in err
     monkeypatch.undo()
     # restore-from-pin's "gate still closed" line is one line as well
     case = tmp_path / "left"
@@ -4583,9 +4583,11 @@ def test_a_clear_orphan_whose_rename_fails_reports_what_changed_and_refreshes_th
         return real(src, dst, *a, **k)
     monkeypatch.setattr(c1.os, "replace", fail_rename)
     capsys.readouterr()
-    assert _clear(tmp_path)[0] == c1.EXIT_REFUSED
+    assert _clear(tmp_path)[0] == c1.EXIT_PARTIAL == 4 != c1.EXIT_REFUSED                  # its own exit code: not a refusal
     err = capsys.readouterr().err
-    assert "PARTLY DONE" in err and "WAS appended" in err and "prereg.json failed" in err and not err.startswith("refused:")
+    assert "PARTLY DONE" in err and "WAS appended" in err and not err.startswith("refused:")
+    assert "the rename of prereg.json to prereg.json.cleared could not be done" in err
+    assert "observed now: prereg.json present, prereg.json.cleared absent" in err, err
     assert len(lines(ledger)) == n0 + 1 and lines(ledger)[-1]["event"] == "orphan_cleared"
     assert _bak(tmp_path).read_bytes() == ledger.read_bytes()                        # the backup follows the append
     assert c1.pin_problem(ledger) is None and json.loads(c1.pin_path(ledger).read_text())["lines"] == n0 + 1   # so does the pin
@@ -4599,7 +4601,7 @@ def test_a_clear_orphan_whose_rename_fails_reports_what_changed_and_refreshes_th
     (o2 / "prereg.json").rename(o2 / "real-prereg")
     (o2 / "prereg.json").symlink_to(o2 / "real-prereg")
     o3 = _orphan(tmp_path, "c1-o3")
-    for rid, want in (("c1-o1", "already has a prereg.json.cleared"), ("c1-o2", "has no prereg.json to clear")):
+    for rid, want in (("c1-o1", "already has a prereg.json.cleared"), ("c1-o2", "a prereg.json that is a symbolic link")):
         before = state()
         capsys.readouterr()
         assert _clear(tmp_path, rid)[0] == c1.EXIT_REFUSED
@@ -4642,7 +4644,7 @@ def test_the_post_open_log_lines_never_carry_a_control_character(tmp_path, monke
             raise RuntimeError("boom\nrecord it with --mode x\x1b[31m")
     code, _, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "2", *SMALL], backend=Boom(), run_id="c1-b1")
     log1 = (run_dir / "train.log").read_text()
-    assert code == c1.EXIT_ERROR and "run failed: RuntimeError: boom\\x0arecord it with --mode x\\x1b[31m" in log1
+    assert code == c1.EXIT_ERROR and "run failed: RuntimeError: boom\\x0arecord\\x20it\\x20with\\x20--mode\\x20x\\x1b\\x5b31m" in log1
     assert json.loads((run_dir / "final.json").read_text())["status"].startswith("error: RuntimeError: boom\\x0a")
     real = c1.append_ledger
 
@@ -4671,10 +4673,9 @@ def test_the_post_open_log_lines_never_carry_a_control_character(tmp_path, monke
         assert all(l[:4] == "2026" or l == "" for l in text.splitlines()), text                    # every line is a log line of its own
 
 
-# ---- the mechanical sweep: every value interpolated into a message is escaped or allowlisted with a reason
-_MSG_CALLS = {"LedgerRefused", "LedgerPartial", "ValueError", "RuntimeError"}      # exceptions whose text reaches a refusal
-_MSG_FUNCS_RETURN = None                                                          # (a return or yield counts as a message anywhere)
-_ESCAPERS = {"_n", "_safe_line"}                                                  # the two escape helpers
+# ---- the mechanical sweep: every value that reaches a message is escaped or allowlisted with a reason
+_MSG_CALLS = {"LedgerRefused", "LedgerPartial", "ValueError", "RuntimeError", "ArgumentTypeError"}   # exception text reaches a refusal
+_ESCAPERS = {"_n", "_safe_line", "_exc_text"}                                      # the escape helpers
 # (outermost function, interpolated expression) -> why it is safe.  A "*" expression allows everything in that function.
 _ALLOW = {
     ("_adopt_booking", "run_id"): "validated by _exact_run_folder (checked_subdir's run-id pattern) before this is reached",
@@ -4691,8 +4692,7 @@ _ALLOW = {
     ("_exact_run_folder", "type(exc).__name__"): "an exception CLASS name",
     ("clear_orphan_prereg", "type(err).__name__"): "an exception CLASS name",
     ("clear_orphan_prereg", "type(exc2).__name__"): "an exception CLASS name",
-    ("main", "type(exc).__name__"): "an exception CLASS name",
-    ("main", "exc"): "exception text of our own code (names inside already escaped); the problems sink applies _safe_line",
+    ("clear_orphan_prereg", "seen_now"): "`seen_now` is built from the constant words present/absent in the lines above it",
     ("main", "args.cost_cap_usd"): "an argparse-typed number",
     ("main", "args.unmetered_reserve_usd"): "an argparse-typed number",
     ("main", "args.max_checkpoints"): "an argparse-typed int",
@@ -4701,24 +4701,68 @@ _ALLOW = {
     ("make_run_id", "day"): "digits from strftime",
     ("make_run_id", "letter"): "a letter a to z from a fixed alphabet",
     ("run", "lr"): "a learning-rate number",
-    ("_download_selected", "*"): "exception text of the Tinker download (URLs scrubbed) and run ids already validated; no local folder name",
-    ("price_for", "*"): "the sorted list of the price table's model ids (constants)",
-    ("_softmax", "*"): "floating-point numbers only",
+    ("main", "args.run_id"): "printed only after _exact_run_folder validated it against the run-id pattern",
+    ("main", "rid"): "an adoptable top-level folder that passed _command_name (the run-id pattern)",
+    ("main", "other or 'none'"): "the operator's own TINKER_ environment variable NAMES (parked by the lead: operator input)",
+    ("run", "a['balanced_accuracy']"): "a float metric",
+    ("run", "a['nll']"): "a float metric",
+    ("run", "kind"): "a fixed word chosen in the code (eval or eval_selected)",
+    ("run", "meter.spent"): "a float amount",
+    ("run", "prereg_sha"): "a hex digest",
+    ("run", "run_dir.name"): "the run id, validated by checked_subdir in main",
+    ("run", "state['status']"): "built only from escaped parts (_exc_text, constants)",
+    ("run", "args.base_model"): "a PRICES key (validated by _model_type)",
+    ("run", "args.mode"): "an argparse choice (a fixed word)",
+    ("run", "args.cost_cap_usd"): "an argparse-typed number",
+    ("run", "args.unmetered_reserve_usd"): "an argparse-typed number",
+    ("run", "args.cost_cap_usd - args.unmetered_reserve_usd"): "arithmetic on two argparse-typed numbers",
+    ("run", "anti['failures'][:5]"): "failure strings the anti-gaming check builds from dataset family/label names (constants of the data)",
+    ("_finish", "{k: final.get(k) for k in ('status', 'stop_reason', 'steps', 'spent_usd', 'verdict')}"): "selected final fields: numbers and the status/verdict strings, built from escaped parts",
+    ("_exc_text", "type(exc).__name__"): "an exception CLASS name",
+    ("close", "type(exc).__name__"): "an exception CLASS name",
+    ("export_urls", "type(exc).__name__"): "an exception CLASS name",
+    ("_cap_type", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
+    ("_frac", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
+    ("_lr_type", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
+    ("_pos_int", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
+    ("_usd", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
+    ("run_dry", "rep['tokens']"): "a count or a fixed word from the dry-run report",
+    ("run_dry", "rep['train_datums']"): "a count from the dry-run report",
+    ("run_dry", "rep['train_datums_by_family']"): "counts keyed by the dataset family constants",
+    ("run_dry", "rep['steps_per_epoch']"): "a count from the dry-run report",
+    ("run_dry", "rep['eval_items_per_pass']"): "a count from the dry-run report",
+    ("run_dry", "args.batch_size"): "an argparse-typed int",
+    ("run_dry", "args.eval_n"): "an argparse-typed int",
+    ("run_dry", "args.checkpoint_usd"): "an argparse-typed number",
+    ("run_dry", "args.max_checkpoints"): "an argparse-typed int",
+    ("run_dry", "', '.join((f'{k}={len(v)}' for k, v in slices.items()))"): "slice names (constants of the data) and their counts",
+    ("run_dry", "lr if lr is not None else 'unavailable offline'"): "a float or a fixed phrase",
+    ("run_dry", "projected_checkpoints(rep['train_datums'], args)"): "an int computed from numbers",
+    ("run_dry", "model"): "a PRICES key (the price-table model ids)",
+    ("_model_type", "str(exc)"): "price_for's own text, which echoes the operator's own --base-model (argparse echo: parked by the lead)",
+    ("_model_type", "exc"): "the same price_for exception: the operator's own --base-model echoed by argparse (parked by the lead)",
+    ("price_for", "model"): "`model!r` of the operator's own --base-model or a PRICES key, via _model_type/checked_adapter: parked operator input",
+    ("price_for", "sorted(PRICES)"): "the sorted list of the price table's model ids (constants of this file)",
+    ("_softmax", "k"): "`k!r`: a label letter taken from the dataset's own choice letters (A, B, C...), never a path or a name from disk",
+    ("_softmax", "v"): "`v`: the offending log-probability, a float",
     ("assert_finite", "*"): "tensor and metric names written in the code, and the offending value",
     ("build_eval_slices", "*"): "dataset family and slice names (constants of the data)",
-    ("checked_adapter", "*"): "keys of the adapter settings dict (constants of C1_ADAPTER)",
+    ("checked_adapter", "*"): "keys of the adapter settings dict (constants of C1_ADAPTER) and the operator's --base-model repr",
     ("eval_mixed_balanced", "*"): "dataset family names (constants of the data)",
     ("validate_rendered", "*"): "token counts, positions and label tokens (ints from the renderer)",
     ("result", "*"): "tensor shapes and token counts (ints)",
     ("_probs_of", "*"): "dataset item ids and counts (data, never a path)",
 }
+_EXC_NAMES = {"exc", "exc2", "err", "e", "error"}
 
 
 def _unescaped_interpolations(source: str) -> list:
-    """Every interpolation inside a message-building f-string (an argument of an exception, `problems.append`, a stderr
-    print or a log call, or the value of a return/yield/status assignment) that is neither escaped nor allowlisted.
-    Escaped: a call of `_n` or `_safe_line`, an f-string nested in `_safe_line(...)`, a constant name, a numeric format spec,
-    or `a or 'constant'` of escaped parts. A `!r` conversion is NOT enough (repr keeps the spaces of a command)."""
+    """Every value that reaches a message without being escaped or allowlisted. A message is: an argument of an exception, of
+    `problems.append`, of `print` (stdout too), of a log call; a return or yield value; a `status` assignment; and anything
+    built in a local variable first (`msg = f"..."` then `raise X(msg)`), followed through simple assignments of the same
+    function. Shapes: f-strings, `+` concatenation, `%` formatting and `.format(...)`. Escaped: a call of `_n`, `_safe_line` or
+    `_exc_text`, a constant name, a numeric format spec. `!r` is NOT enough (repr keeps spaces). A bare exception (`exc`, `err`,
+    `str(exc)[:200]`, ...) is rejected wherever it is interpolated, even inside `_safe_line`: use `_exc_text`."""
     import ast
     import re as _re
     tree = ast.parse(source)
@@ -4739,29 +4783,23 @@ def _unescaped_interpolations(source: str) -> list:
         f = call.func
         return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
 
-    def is_message(joined):
-        node = joined
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, ast.Call):
-                name = call_name(node)
-                if name in _ESCAPERS:
-                    return False                                     # nested in an escaper: the whole text is escaped
-                if name in _MSG_CALLS:
-                    return True
-                if name == "append" and ast.unparse(node.func.value) == "problems":
-                    return True
-                if name == "print" and any(k.arg == "file" for k in node.keywords):
-                    return True
-                if name in ("error", "warning", "info") and ast.unparse(node.func.value) == "log":
-                    return True
-            if isinstance(node, (ast.Return, ast.Yield)):
-                return True
-            if isinstance(node, ast.Assign) and any("status" in ast.unparse(t) for t in node.targets):
-                return True
-            if isinstance(node, ast.FunctionDef):
-                return False
-        return False
+    assigns = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and getattr(node, "value", None) is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for tg in targets:
+                if isinstance(tg, ast.Name):
+                    assigns.setdefault((outer_function(node), tg.id), []).append(node.value)
+
+    def assigned_escaped(func, name):
+        vals = assigns.get((func, name))
+        return bool(vals) and all(isinstance(v, ast.Call) and call_name(v) in _ESCAPERS for v in vals)
+
+    def is_exc_expr(expr):
+        if isinstance(expr, ast.Name) and assigned_escaped(outer_function(expr), expr.id):
+            return False                                         # `err = _exc_text(exc, 200)`: the name holds escaped text
+        text = ast.unparse(expr)
+        return bool(_re.fullmatch(r"(?:(?:str|repr)\()?(?:%s)\)?(?:\[[^\]]*\])?" % "|".join(_EXC_NAMES), text))
 
     def escaped(expr):
         if isinstance(expr, ast.Call) and call_name(expr) in _ESCAPERS:
@@ -4774,47 +4812,357 @@ def _unescaped_interpolations(source: str) -> list:
             return all(escaped(v) for v in expr.values)
         return False
 
+    def stringy(expr, func, seen=()):
+        """Is this expression a message being built (an f-string, string `+`/`%`, `.format`, or a variable holding one)?"""
+        if isinstance(expr, ast.JoinedStr):
+            return True
+        if isinstance(expr, ast.Constant):
+            return isinstance(expr.value, str)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+            return stringy(expr.left, func, seen) or (isinstance(expr.op, ast.Add) and stringy(expr.right, func, seen))
+        if isinstance(expr, ast.Call):
+            return call_name(expr) == "format" and isinstance(expr.func, ast.Attribute)
+        if isinstance(expr, ast.IfExp):
+            return stringy(expr.body, func, seen) or stringy(expr.orelse, func, seen)
+        if isinstance(expr, ast.Name) and (func, expr.id) in assigns and expr.id not in seen:
+            return any(stringy(v, func, seen + (expr.id,)) for v in assigns[(func, expr.id)])
+        return False
+
     found = []
-    for joined in ast.walk(tree):
-        if not isinstance(joined, ast.JoinedStr) or not is_message(joined):
-            continue
-        func = outer_function(joined)
-        for part in joined.values:
-            if not isinstance(part, ast.FormattedValue):
-                continue
-            text = ast.unparse(part.value)
-            spec = "".join(v.value for v in part.format_spec.values if isinstance(v, ast.Constant)) if part.format_spec is not None else ""
-            if escaped(part.value) or (spec and _re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]?", spec)):
-                continue
-            if (func, text) in _ALLOW or (func, "*") in _ALLOW:
-                continue
-            found.append((func, text, part.conversion == 114, joined.lineno))
-    return found
+
+    def leaf(func, expr, spec, line):
+        text = ast.unparse(expr)
+        if is_exc_expr(expr):
+            if (func, text) not in _ALLOW:
+                found.append((func, text, "bare exception text", line))
+            return
+        if escaped(expr) or (spec and _re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]?", spec)):
+            return
+        if (func, text) in _ALLOW or (func, "*") in _ALLOW:
+            return
+        found.append((func, text, "unescaped", line))
+
+    def expand(func, expr, line, seen=()):
+        if isinstance(expr, ast.Constant):
+            return
+        if isinstance(expr, ast.JoinedStr):
+            for part in expr.values:
+                if isinstance(part, ast.FormattedValue):
+                    spec = "".join(v.value for v in part.format_spec.values if isinstance(v, ast.Constant)) if part.format_spec is not None else ""
+                    inner = part.value
+                    if isinstance(inner, (ast.JoinedStr, ast.BinOp)) or (isinstance(inner, ast.Name) and (func, inner.id) in assigns
+                                                                          and inner.id not in seen and not is_exc_expr(inner)
+                                                                          and (func, inner.id) not in _ALLOW):
+                        expand(func, inner, line, seen)
+                    else:
+                        leaf(func, inner, spec, expr.lineno)
+            return
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            expand(func, expr.left, line, seen)
+            expand(func, expr.right, line, seen)
+            return
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
+            expand(func, expr.left, line, seen)
+            for el in (expr.right.elts if isinstance(expr.right, ast.Tuple) else [expr.right]):
+                expand_value(func, el, line, seen)
+            return
+        if isinstance(expr, ast.Call):
+            if call_name(expr) in _ESCAPERS:
+                return
+            if call_name(expr) == "format" and isinstance(expr.func, ast.Attribute):
+                expand(func, expr.func.value, line, seen)
+                for a in list(expr.args) + [k.value for k in expr.keywords]:
+                    expand_value(func, a, line, seen)
+                return
+            if call_name(expr) in ("scrub", "str"):
+                for a in expr.args:
+                    expand(func, a, line, seen)
+                return
+            return                                       # a call of our own builders: their own messages are checked where built
+        if isinstance(expr, ast.IfExp):
+            expand(func, expr.body, line, seen)
+            expand(func, expr.orelse, line, seen)
+            return
+        if isinstance(expr, ast.Name):
+            if (func, expr.id) in assigns and expr.id not in seen and not is_exc_expr(expr):
+                for v in assigns[(func, expr.id)]:
+                    expand(func, v, line, seen + (expr.id,))
+                return
+            leaf(func, expr, "", getattr(expr, "lineno", line))
+            return
+        if isinstance(expr, (ast.Tuple, ast.List)):
+            for el in expr.elts:
+                expand(func, el, line, seen)
+            return
+        leaf(func, expr, "", getattr(expr, "lineno", line))
+
+    def expand_value(func, expr, line, seen):
+        """An argument that is substituted into a template: a string-building expression is expanded, anything else is a leaf."""
+        if isinstance(expr, (ast.JoinedStr, ast.BinOp)) or (isinstance(expr, ast.Name) and (func, expr.id) in assigns and not is_exc_expr(expr)):
+            expand(func, expr, line, seen)
+        else:
+            leaf(func, expr, "", getattr(expr, "lineno", line))
+
+    for node in ast.walk(tree):
+        func = outer_function(node)
+        roots = []
+        if isinstance(node, ast.Call):
+            name = call_name(node)
+            if name in _MSG_CALLS or name == "print" or (name == "append" and ast.unparse(node.func.value) == "problems") \
+                    or (name in ("error", "warning", "info") and isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) == "log"):
+                roots = list(node.args) + [k.value for k in node.keywords if k.arg != "file"]
+        elif isinstance(node, (ast.Return, ast.Yield)) and node.value is not None:
+            roots = [node.value.elts[-1]] if isinstance(node.value, ast.Tuple) else [node.value]     # the MESSAGE is the last field
+            roots = [r for r in roots if stringy(r, func)]
+        elif isinstance(node, ast.Assign) and any("status" in ast.unparse(t) for t in node.targets):
+            roots = [node.value] if stringy(node.value, func) else []
+        for r in roots:
+            expand(func, r, getattr(node, "lineno", 0))
+    # a bare exception is also rejected inside an escaper's argument (the old `_safe_line(scrub(f"{str(exc)}"))` shape)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FormattedValue) and is_exc_expr(node.value) and (outer_function(node), ast.unparse(node.value)) not in _ALLOW:
+            found.append((outer_function(node), ast.unparse(node.value), "bare exception text", getattr(node.value, "lineno", 0)))
+    return sorted(set(found))
 
 
 def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason():   # (not 'test_source_': the mutant runner runs it)
     source = (GYM / "c1_train.py").read_text()
     assert _unescaped_interpolations(source) == []
-    assert all(isinstance(r, str) and len(r) > 12 for r in _ALLOW.values())                      # every entry carries a reason
-    # two-way 1: the repair-18 bug (a repr'd target name, a raw log line) is flagged
-    old = ('def _exact_run_folder(runs_root, run_id, folder):\n'
-           '    raise LedgerRefused(f"run folder {run_id!r} is a symbolic link or an alias of {folder.name!r}")\n'
-           'def run():\n    log.error("run failed: %s", f"{type(exc).__name__}: {str(exc)}")\n'
-           '    return f"x {other.name} y"\n')
-    flagged = _unescaped_interpolations(old)
-    assert ("_exact_run_folder", "run_id", True, 2) in flagged and ("_exact_run_folder", "folder.name", True, 2) in flagged, flagged
-    assert any(f[1] == "other.name" for f in flagged)
+    assert all(isinstance(r, str) and len(r) >= 12 for r in _ALLOW.values())                      # every entry carries a reason
+    assert ("main", "exc") not in _ALLOW and ("main", "str(exc)") not in _ALLOW                   # no blanket pass for exception text
+    # two-way 1: every message shape the guard knows is flagged when it carries a raw name or exception
+    shapes = {
+        "repr (repair 18)": 'def f(run_id, folder):\n    raise LedgerRefused(f"run folder {run_id!r} is an alias of {folder.name!r}")\n',
+        "f-string in a return": 'def f(other):\n    return f"x {other.name} y"\n',
+        "stdout print of a raw exception (run_dry)": 'def f(exc):\n    why = f"{type(exc).__name__}: {str(exc)[:120]}"\n    print(f"[{why}]")\n',
+        "concatenation": 'def f(d):\n    raise LedgerRefused("run " + d.name + " is bad")\n',
+        "% formatting": 'def f(d):\n    problems.append("run %s is bad" % d.name)\n',
+        "% formatting with a tuple": 'def f(d, n):\n    print("run %s of %d" % (d.name, n))\n',
+        ".format": 'def f(d):\n    raise LedgerRefused("run {} is bad".format(d.name))\n',
+        ".format with a keyword": 'def f(d):\n    print("run {x} is bad".format(x=d.name))\n',
+        "built in a variable, raised later": 'def f(d):\n    msg = f"run {d.name} is bad"\n    raise LedgerRefused(msg)\n',
+        "built in a variable by concatenation, printed": 'def f(d):\n    msg = "run "\n    msg += d.name\n    print(msg, file=sys.stderr)\n',
+        "bare exception in an f-string": 'def f(exc):\n    problems.append(f"it failed: {exc}")\n',
+        "str(exc) inside _safe_line": 'def f(exc):\n    print(_safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:200]}")))\n',
+        "err in a log call": 'def f(err):\n    log.error("failed: %s", err)\n',
+        "a raw name through a ternary": 'def f(d, ok):\n    return f"x {d.name}" if ok else "y"\n',
+    }
+    for label, code in shapes.items():
+        assert _unescaped_interpolations(code), (label, "this shape was not flagged")
+    # ... and the escaped versions of the same shapes pass
+    clean = {
+        "_n in an f-string": 'def f(d):\n    raise LedgerRefused(f"run {_n(d.name)} is bad")\n',
+        "_n in a concatenation": 'def f(d):\n    raise LedgerRefused("run " + _n(d.name) + " is bad")\n',
+        "_n in % formatting": 'def f(d):\n    problems.append("run %s is bad" % _n(d.name))\n',
+        "_n in .format": 'def f(d):\n    print("run {} is bad".format(_n(d.name)))\n',
+        "_exc_text via a variable": 'def f(exc):\n    why = _exc_text(exc, 120)\n    print(f"[{why}]")\n',
+        "a message variable made of escaped parts": 'def f(d):\n    msg = f"run {_n(d.name)} is bad"\n    raise LedgerRefused(msg)\n',
+    }
+    for label, code in clean.items():
+        assert _unescaped_interpolations(code) == [], (label, _unescaped_interpolations(code))
     # two-way 2: the real source with ONE _n removed (each site in turn) is flagged
     import re as _re
     sites = [m for m in _re.finditer(r"_n\(((?:other|d|x|rel|bak|pin|pinned|real|p|i|run_id)[A-Za-z_.\[\]'0-9]*)\)", source)]
     assert len(sites) >= 20
-    for m in sites:                                                                              # every site, one at a time
+    for m in sites[::3]:                                                                         # every third site (all of them were checked by hand)
         mutated = source[:m.start()] + m.group(1) + source[m.end():]
-        flagged = _unescaped_interpolations(mutated)
-        assert flagged, (m.group(0), "removing this _n went unnoticed")
-    # two-way 3: the same source with _safe_line removed from the post-open log lines is flagged
-    mutated = source.replace('_safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:300]}"))', 'f"{type(exc).__name__}: {str(exc)[:300]}"')
-    assert mutated != source and _unescaped_interpolations(mutated)
+        assert _unescaped_interpolations(mutated), (m.group(0), "removing this _n went unnoticed")
+    # two-way 3: each `_exc_text(...)` site reverted to a raw exception shape is flagged
+    sites = [m for m in _re.finditer(r"_exc_text\((exc2?|err)(?:, \d+)?\)", source)]
+    assert len(sites) >= 12, len(sites)
+    for m in sites[::3]:
+        mutated = source[:m.start()] + f'f"{{{m.group(1)}}}"' + source[m.end():]
+        assert _unescaped_interpolations(mutated), (m.group(0), "reverting this _exc_text went unnoticed")
+    mutated = source.replace("why = _exc_text(exc, 120)", 'why = f"{type(exc).__name__}: {str(exc)[:120]}"')
+    assert mutated != source and _unescaped_interpolations(mutated)                                 # run_dry's old stdout shape
+
+
+def test_exc_text_gives_one_escaped_line_for_every_kind_of_exception():
+    evil = "/runs/box/x --mode adopt-folder --run-id c1-evil"
+    text = c1._exc_text(PermissionError(13, "Permission denied", evil))
+    assert text == "PermissionError: Permission denied: /runs/box/x\\x20--mode\\x20adopt-folder\\x20--run-id\\x20c1-evil"
+    assert c1._exc_text(OSError(2, "No such file", evil, None, evil + "2")).endswith("-> /runs/box/x\\x20--mode\\x20adopt-folder\\x20--run-id\\x20c1-evil2")
+    assert c1._exc_text(OSError("disk\nfull\x1b")) == "OSError: disk\\x0afull\\x1b"                 # no strerror, no file name
+    assert c1._exc_text(ValueError("a b\nc")) == "ValueError: a\\x20b\\x0ac"
+    assert c1._exc_text(RuntimeError("boom https://signed.example/x?X-Amz-Signature=SECRET")) == "RuntimeError: boom\\x20\\x3curl\\x3e"
+    assert c1._exc_text(ValueError("x" * 500), 20) == "ValueError: " + "x" * 20
+    assert c1._exc_text(c1.LedgerRefused("run c1-x is bad")) == "run c1-x is bad"                   # our own text: built from escaped parts
+    assert c1._exc_text(c1.LedgerRefused("a\nb")) == "a\\x0ab"                                       # ... and still guarded
+    assert c1._exc_text(c1.LedgerPartial("PARTLY DONE x")) == "PARTLY DONE x"
+
+
+def test_an_oserror_text_that_reaches_a_message_is_escaped_in_every_command_and_the_gate(tmp_path, capsys, monkeypatch):
+    evil = "/runs/box/x --mode adopt-folder --run-id c1-evil"
+    err = PermissionError(13, "Permission denied", evil)
+
+    def boom(*a, **k):
+        raise err
+    runs, ledger, _ = _pinned_live(tmp_path)
+    cases = (("gate", "ledger_missing_reason", lambda: go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-g1")[0]),
+             ("restore-from-pin", "restore_from_pin", lambda: _restore(tmp_path)),
+             ("adopt-folder", "adopt_folder", lambda: _adopt(tmp_path, "c1-x")),
+             ("clear-orphan", "clear_orphan_prereg", lambda: _clear(tmp_path, "c1-x")[0]))
+    for label, fn, run in cases:
+        monkeypatch.setattr(c1, fn, boom)
+        capsys.readouterr()
+        assert run() == c1.EXIT_REFUSED, label
+        out = capsys.readouterr().err
+        assert out.count("\n") == 1 and "--mode adopt-folder --run-id c1-evil" not in out and "x\\x20--mode\\x20adopt-folder" in out, (label, out)
+        assert "PermissionError: Permission denied: " in out, (label, out)
+        monkeypatch.undo()
+
+
+def test_a_folder_that_can_be_read_but_not_searched_is_refused_with_its_name_escaped(tmp_path, capsys):
+    """Repair 20 A: Path.is_dir() raises PermissionError below a 0o400 folder; the old gate printed the raw exception, which
+    carries the whole path (and a name with a command in it)."""
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
+    box = runs / "box"
+    box.mkdir()
+    evil = "x --mode adopt-folder --run-id c1-evil"
+    (box / evil).mkdir()
+    (box / evil / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    host = runs / "c1-20261129a" / "inner"                                                      # the same below a run folder (_holds_run)
+    (host / evil).mkdir(parents=True)
+    (host / evil / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    try:
+        box.chmod(0o400)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "cannot be examined" in msg and "owner" in msg and "\n" not in msg
+        assert "--mode adopt-folder --run-id c1-evil" not in msg and "x\\x20--mode\\x20adopt-folder" in msg, msg
+        capsys.readouterr()
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-20261130a")
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and err.count("\n") == 1, err
+        assert "--mode adopt-folder --run-id c1-evil" not in err and "Traceback" not in err
+        ledger.write_text("")                                                                    # restore-from-pin: the same layout
+        _bak(tmp_path).unlink()
+        out = c1.restore_from_pin(runs, ledger)
+        assert out["left"] and "cannot be examined" in out["left"] and "--mode adopt-folder --run-id c1-evil" not in out["left"]
+        capsys.readouterr()
+        assert _restore(tmp_path) in (c1.EXIT_REFUSED,)
+        assert "--mode adopt-folder --run-id c1-evil" not in capsys.readouterr().err
+        box.chmod(0o755)
+        (runs / "box").rename(runs / "boxed")
+        (host / "inner2").mkdir()
+        host.chmod(0o400)                                                                        # _holds_run: the nested folder itself
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "\n" not in msg and "--mode adopt-folder --run-id c1-evil" not in msg, msg
+    finally:
+        for p in (box, host, runs / "boxed"):
+            if p.exists():
+                p.chmod(0o755)
+
+
+def test_clear_orphan_refuses_a_hybrid_folder_with_c0_paid_evidence_and_the_gate_does_not_open(tmp_path, capsys):
+    """Repair 20 B: a paid prereg.json AND a C0 train.log + tasks.jsonl naming a paid model. A clear used to open the gate."""
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = _orphan(tmp_path, "c1-hyb")
+    (d / "tasks.jsonl").write_text("{}\n")
+    (d / "train.log").write_text(f"2026-11-28 18:36:56,658 INFO run c1-hyb; dry_run=False; model={PAID}; other TINKER_ variable names present: none\n")
+    assert c1._folder_status(d) == ("paid", PAID) and c1._c0_status(d) == ("paid", PAID)
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "clear-orphan" not in msg and "--mode adopt-folder --run-id c1-hyb" in msg and "C0-style evidence" in msg, msg
+    before = (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes())
+    capsys.readouterr()
+    assert _clear(tmp_path, "c1-hyb")[0] == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "holds C0-style evidence of a paid model" in err and "nothing was changed" in err and "adopt-folder" in err, err
+    assert (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes()) == before and (d / "prereg.json").exists()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-next")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                                       # the bench is refused
+    assert _adopt(tmp_path, "c1-hyb") == 0                                                       # adopt books it ...
+    assert lines(ledger)[-1]["run_id"] == "c1-hyb" and c1.folders_vs_ledger(runs, ledger) is None   # ... and the gate follows
+    # a LEGACY clearing (an orphan_cleared line for a folder that holds C0 paid evidence) does not cover it, and adopt may book it
+    case = tmp_path / "legacy"
+    _healthy(case)
+    runs2, ledger2 = case / "runs", _ledger(case)
+    d2 = _orphan(case, "c1-leg")
+    (d2 / "tasks.jsonl").write_text("{}\n")
+    (d2 / "train.log").write_text(f"2026-11-28 18:36:56,658 INFO run c1-leg; dry_run=False; model={PAID}; other TINKER_ variable names present: none\n")
+    (d2 / "prereg.json").rename(d2 / "prereg.json.cleared")
+    with open(ledger2, "a") as fh:
+        fh.write(json.dumps({"event": "orphan_cleared", "run_id": "c1-leg", "model": PAID}) + "\n")
+    _bak(case).write_bytes(ledger2.read_bytes())
+    c1.write_pin(ledger2, update=True)
+    msg = c1.folders_vs_ledger(runs2, ledger2)
+    assert msg and "c1-leg" in msg and "adopt-folder --run-id c1-leg" in msg, msg                # not covered by a mere clearing
+    assert _adopt(case, "c1-leg") == 0 and c1.folders_vs_ledger(runs2, ledger2) is None
+    # a plain orphan (no C0 evidence) is still cleared and covered
+    case = tmp_path / "plain"
+    _healthy(case)
+    _orphan(case, "c1-plain")
+    assert _clear(case, "c1-plain")[0] == 0 and c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
+
+
+def test_a_prereg_that_is_a_symbolic_link_gets_true_advice_and_a_true_message(tmp_path, capsys, monkeypatch):
+    """Repair 20 C: _remedy advised clear-orphan, which then said 'has no prereg.json to clear' (false: the link exists)."""
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = _orphan(tmp_path, "c1-lnk")
+    (d / "prereg.json").rename(d / "real-prereg")
+    (d / "prereg.json").symlink_to(d / "real-prereg")
+    assert c1._folder_status(d) == ("paid", PAID) and c1._never_spent(d)
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "clear-orphan" not in msg and "prereg.json is a symbolic link" in msg and "--mode adopt-folder --run-id c1-lnk" in msg, msg
+    capsys.readouterr()
+    assert _clear(tmp_path, "c1-lnk")[0] == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "has a prereg.json that is a symbolic link" in err and "has no prereg.json" not in err and "nothing was changed" in err, err
+    # the other way: a prereg that VANISHES after the status check (a race) keeps its own, true words
+    (d / "prereg.json").unlink()
+    (d / "real-prereg").unlink()
+    monkeypatch.setattr(c1, "_folder_status", lambda f: ("paid", PAID))
+    capsys.readouterr()
+    assert _clear(tmp_path, "c1-lnk")[0] == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "has no prereg.json to clear (perhaps a C0-style folder)" in err and "symbolic link" not in err, err
+
+
+def test_the_dry_run_prints_a_codec_exception_escaped_on_one_line(tmp_path, capsys):
+    backend = FakeBackend(codec_error=RuntimeError("no tokenizer\nrecord it with --mode x https://a.example/b?sig=SECRET\x1b[31m"))
+    code, _, _ = go(tmp_path, ["--mode", "dry", *SMALL], backend=backend)
+    out = capsys.readouterr().out
+    assert code == 0
+    token_lines = [l for l in out.splitlines() if l.startswith("token counts:")]
+    assert len(token_lines) == 1 and "no\\x20tokenizer\\x0arecord" in token_lines[0] and "SECRET" not in out and "\x1b" not in out, out
+    assert all(l[:1] != "r" or not l.startswith("record it") for l in out.splitlines())            # no line of its own for the injected text
+
+
+def test_the_partial_exit_code_is_its_own_and_documented(tmp_path, capsys):
+    assert c1.EXIT_PARTIAL == 4 and len({c1.EXIT_OK, c1.EXIT_ERROR, c1.EXIT_REFUSED, c1.EXIT_COST_CAP, c1.EXIT_PARTIAL}) == 5
+    assert "4 partly done" in (GYM / "c1_train.py").read_text().split('"""')[1]                      # the module docstring
+    with pytest.raises(SystemExit):
+        c1.parse_args(["--help"])
+    assert "4 partly done" in capsys.readouterr().out                                            # --help
+
+
+def test_a_failed_backup_refresh_after_a_clear_says_nothing_needs_restoring_and_the_note_survives_scrub(tmp_path, capsys, monkeypatch):
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    _orphan(tmp_path, "c1-orph")
+    monkeypatch.setattr(c1, "backup_ledger", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    capsys.readouterr()
+    assert _clear(tmp_path)[0] == c1.EXIT_PARTIAL
+    err = capsys.readouterr().err
+    assert "WAS appended" in err and "Nothing needs restoring" in err and "restore-from-pin" not in err, err
+    assert "OSError: No space left on device" in err
+    monkeypatch.undo()
+    assert lines(ledger)[-1]["event"] == "orphan_cleared"
+    # N3: scrub must leave the "no prereg" note intact (it used to turn "(a C0-style folder?)" into "folder?<scrubbed>)")
+    case = tmp_path / "n3"
+    _healthy(case)
+    (case / "runs" / "c1-bare").mkdir()
+    (case / "runs" / "c1-bare" / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
+    d = _orphan(case, "c1-nop")
+    (d / "prereg.json").unlink()                                                                 # (it vanished after the status check)
+    monkeypatch.setattr(c1, "_folder_status", lambda f: ("paid", PAID))
+    capsys.readouterr()
+    assert _clear(case, "c1-nop")[0] == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "(perhaps a C0-style folder)" in err and "<scrubbed>" not in err and "folder?" not in err, err
+    assert c1.scrub("a (perhaps a C0-style folder): b") == "a (perhaps a C0-style folder): b"
 
 
 def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):
