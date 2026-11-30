@@ -1081,13 +1081,32 @@ def build_all(out_dir: str | Path, cfg: dict | None = None, seed: int | None = N
 
 
 def load_jsonl(path: str | Path) -> list[dict]:
-    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    """The JSON objects of a .jsonl file; a line that is not an object is a ValueError (one refusal, never a TypeError later)."""
+    out = []
+    for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if line.strip():
+            rec = json.loads(line)
+            if not isinstance(rec, dict):
+                raise ValueError(f"{Path(path).name} line {n} is not a JSON object")
+            out.append(rec)
+    return out
+
+
+def check_manifest(manifest, names: tuple[str, ...] = ()) -> None:
+    """The manifest is an object with `files`, an object of {name: {"sha256": text}} holding every name asked for: else a ValueError."""
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        raise ValueError("manifest.json must be an object with a files object")
+    for name in names or tuple(manifest["files"]):
+        entry = manifest["files"].get(name)
+        if not isinstance(entry, dict) or not isinstance(entry.get("sha256"), str):
+            raise ValueError(f"manifest.json files has no sha256 for {name}")
 
 
 def verify_heldout(out_dir: str | Path) -> None:
     """Raises ValueError unless the locked held-out file matches the manifest hash and is read-only."""
     out = Path(out_dir)
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    check_manifest(manifest, (HELDOUT_NAME,))
     p = out / HELDOUT_NAME
     if _sha(p.read_text(encoding="utf-8")) != manifest["files"][HELDOUT_NAME]["sha256"]:
         raise ValueError("the held-out file does not match its recorded hash")

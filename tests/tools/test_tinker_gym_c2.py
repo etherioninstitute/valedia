@@ -608,8 +608,8 @@ class Rig:
         run_dir.mkdir(exist_ok=True)
         return self.M.make_ctx(self.cfg, self.data, backend, backend.codec("m"), run_meter, meters, writer, run_dir, {})
 
-    def main(self, backend, *extra, paid=False, runs=Ellipsis, run_id="c2-test-a", checkpoint="tinker://fake/weights/c1"):
-        argv = ["--data-dir", str(self.data_dir), "--config", str(self.cfg_path), "--out-dir", str(self.tmp / "out")]
+    def main(self, backend, *extra, paid=False, runs=Ellipsis, run_id="c2-test-a", checkpoint="tinker://fake/weights/c1", config=None, data_dir=None):
+        argv = ["--data-dir", str(data_dir or self.data_dir), "--config", str(config or self.cfg_path), "--out-dir", str(self.tmp / "out")]
         if paid:
             argv += ["--paid", "--run-id", run_id, "--c1-checkpoint", checkpoint]
         with stubbed_git(self.M, self.cfg_path):
@@ -983,6 +983,59 @@ def chk_control_arm_cap(M, tmp, data_dir):
     except M.c1.CostCapReached:
         pass
     assert ctx.meters["control"].spent <= 0.03 and not backend.steps
+
+
+def _ulps(x, n=2):
+    """x and its n neighbours on each side (one ulp apart), ascending: the states exactly at, one ulp under and one ulp over a boundary."""
+    lo = hi = x
+    out = [x]
+    for _ in range(n):
+        lo, hi = math.nextafter(lo, 0.0), math.nextafter(hi, math.inf)
+        out += [lo, hi]
+    return sorted(out)
+
+
+def _control_boundary(M, tmp, data_dir, cap, tag):
+    """run_control alone in the state the verifier reproduced: checkpoint price 0.02, two control steps of six items, arm cap `cap`."""
+    rig = Rig(sub(tmp, tag), data_dir, M=M, train__checkpoint_usd=0.02, control__steps=2, control__batch=6, caps_usd__control_arm=cap)
+    backend = M.FakeBackend()
+    ctx = rig.ctx(backend)
+    res = M.run_control(ctx, stage1_stub())
+    recs = [json.loads(l) for l in (rig.tmp / "metrics.jsonl").read_text().splitlines()]
+    return res, ctx, backend, [r for r in recs if r.get("kind") == "control_step"]
+
+
+def _control_exact_cap(M, tmp, data_dir):
+    """The arm cap at which the last control step passes with ZERO slack: cap == spent after the step + the final-eval reserve (as the meter adds them)."""
+    res, ctx, backend, steps = _control_boundary(M, tmp, data_dir, 10.0, "uncapped")
+    assert res["stop"] == "steps_done" and len(steps) == 2 and ctx.meters["control"].arm.checkpoints == 2
+    return steps[-1]["spent_usd"] + M.final_eval_cost(ctx, ctx.meters["control"])
+
+
+def control_boundary_observations(M, tmp, data_dir):
+    """What run_control does with the arm cap exactly at the last step's requirement and 1 and 2 ulps either side of it, keyed by the offset."""
+    exact = _control_exact_cap(M, tmp, data_dir)
+    obs = {}
+    for k, cap in zip(range(-2, 3), _ulps(exact)):
+        res, ctx, backend, _ = _control_boundary(M, tmp, data_dir, cap, f"u{k}")
+        arm = ctx.meters["control"].arm
+        obs[k] = (res["stop"], res["cap_in"], res["steps"], arm.checkpoints, tuple(backend.trainer.state_saves), tuple(backend.trainer.sampler_saves),
+                  arm.spent, ctx.run_meter.checkpoints)
+    return exact, obs
+
+
+def chk_the_control_sampler_save_trips_at_the_exact_boundary(M, tmp, data_dir):
+    """The control arm's second save is charged with reserve R - 2 ck right after a step charged with R: with the cap exactly at spent + R the sum
+    spent + ck + (R - 2 ck) rounds one ulp past the cap, so the save CAN trip (the first save has a slack of ck and cannot). The run must end
+    there: the save charged, inside the cap handler, never made unpaid."""
+    exact, obs = control_boundary_observations(M, tmp, data_dir)
+    assert exact == 0.05690945                                                    # the verifier's reproduced state
+    under, at, over = obs[-1], obs[0], obs[1]
+    assert at[:3] == ("cost_cap_reached", "control_sampler_save", 2)             # the step passed, the second save tripped
+    assert at[3] == 1 and at[4] == ("c2-control",) and at[5] == () and at[7] == 1     # one checkpoint metered, the state saved, NO sampler save made unpaid
+    assert over[:3] == ("steps_done", None, 2) and over[3] == 2 and over[4] == ("c2-control",) and over[5] == ("c2-control-sampler",)
+    assert under[:3] == ("cost_cap_reached", "control_step", 1) and under[3:6] == (0, (), ())     # one ulp under: the last step itself is refused
+    assert all(obs[k][:3] == ("cost_cap_reached", "control_step", 1) for k in (-2, -1)) and all(obs[k][1] is None for k in (1, 2))
 
 
 def chk_final_evaluation_money_is_kept(M, tmp, data_dir):
@@ -1876,6 +1929,272 @@ def chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit(M, tmp, data_dir
     assert _only_close_after(backend, ("submit", "c2-control-sampler"))
 
 
+def chk_the_control_sampler_save_ends_a_paid_run_at_the_exact_boundary(M, tmp, data_dir):
+    """Through main: a paid run whose control arm cap is exactly the last control step's requirement ends in `control_sampler_save` (exit 3, one close
+    line, hold released), the state saved and the sampler never saved unpaid; one ulp over the cap it completes. (The prompts grow after the estimate was made,
+    so that the exact requirement is above the estimate the run was admitted on: with a correct cost model this state is out of reach of main.)"""
+    seen = {}
+    orig = M.run_control
+
+    def spy(ctx, stage1):
+        seen["ctx"] = ctx
+        return orig(ctx, stage1)
+    kw = dict(train__checkpoint_usd=0.02, control__steps=2, control__batch=6, train__rl_max_steps=2)
+    M.run_control = spy
+    try:
+        rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "bm_u", inflate=6, **kw)
+    finally:
+        M.run_control = orig
+    assert code == M.EXIT_OK
+    ctx = seen["ctx"]
+    steps = [json.loads(l) for l in (runs / "c2-test-a" / "metrics.jsonl").read_text().splitlines() if '"kind": "control_step"' in l]
+    exact = steps[-1]["spent_usd"] + M.final_eval_cost(ctx, ctx.meters["control"])
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "bm_x", inflate=6, caps_usd__control_arm=exact, **kw)
+    final = _cap_run_common(M, rig, runs, code, out, prior, "control")
+    assert final["stopped_in"] == "control_sampler_save" and final["result"]["control"]["steps"] == 2 and set(final["final_evals"]) == {"rl"}
+    assert backend.trainer.state_saves == ["c2-control"] and backend.trainer.sampler_saves == []      # the sampler save was never made unpaid
+    assert backend.call_log[-1][0] == "close" and _only_close_after(backend, ("save_state", "c2-control"))
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "bm_o", inflate=6, caps_usd__control_arm=math.nextafter(exact, math.inf), **kw)
+    assert code == M.EXIT_OK and backend.trainer.sampler_saves == ["c2-control-sampler"]
+
+
+# ---- a config or a data file of the wrong shape is one refusal, before anything is reserved, opened or run
+
+def _bad_configs(cfg):
+    def mut(f):
+        c = copy.deepcopy(cfg)
+        f(c)
+        return c
+    return {
+        "checkpoint_usd is a string": (mut(lambda c: c["train"].__setitem__("checkpoint_usd", "0.02")), "train.checkpoint_usd"),
+        "caps_usd.total is a string": (mut(lambda c: c["caps_usd"].__setitem__("total", "13.0")), "caps_usd.total"),
+        "caps_usd.rl_arm is null": (mut(lambda c: c["caps_usd"].__setitem__("rl_arm", None)), "caps_usd.rl_arm"),
+        "gates is a list": (mut(lambda c: c.__setitem__("gates", [1, 2])), "gates"),
+        "train is a list": (mut(lambda c: c.__setitem__("train", [])), "train"),
+        "reward is a string": (mut(lambda c: c.__setitem__("reward", "x")), "reward"),
+        "price table is null": (mut(lambda c: c.__setitem__("price_usd_per_mtok", None)), "price_usd_per_mtok"),
+        "base_model is a number": (mut(lambda c: c["train"].__setitem__("base_model", 7)), "train.base_model"),
+        "group_size is a bool": (mut(lambda c: c["train"].__setitem__("group_size", True)), "train.group_size"),
+        "group_size is a float": (mut(lambda c: c["train"].__setitem__("group_size", 6.5)), "train.group_size"),
+        "p grid is a string": (mut(lambda c: c["gates"].__setitem__("constant_p_grid", "0.5")), "gates.constant_p_grid"),
+        "p grid holds a string": (mut(lambda c: c["gates"].__setitem__("constant_p_grid", [0.5, "x"])), "gates.constant_p_grid"),
+        "heldout_pin.sha256 is a number": (mut(lambda c: c["heldout_pin"].__setitem__("sha256", 5)), "heldout_pin.sha256"),
+        "preflight is a list": (mut(lambda c: c.__setitem__("preflight", [12])), "preflight"),
+        "a section is missing": (mut(lambda c: c.pop("control")), "control"),
+        "a key is missing": (mut(lambda c: c["train"].pop("lr_rl")), "train.lr_rl"),
+        "the top level is a list": ([1, 2, 3], "root"),
+        "the top level is a string": ("config", "root"),
+        "the top level is null": (None, "root"),
+    }
+
+
+def _write_bad_data(data_dir, tmp, which):
+    """A copy of the data folder in which one file has the wrong shape (its manifest hash updated, so only the shape is wrong), and the held-out pin if it changed."""
+    import shutil
+    out = Path(tmp) / f"data_{which}"
+    shutil.copytree(data_dir, out)
+    man = json.loads((out / "manifest.json").read_text())
+    heldout = out / T.HELDOUT_NAME
+
+    def rewrite(name, f):
+        path = out / name
+        path.chmod(0o644)
+        lines = [l for l in path.read_text().splitlines() if l.strip()]
+        path.write_text("\n".join(f(lines)) + "\n")
+        man["files"][name]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest() if name != T.HELDOUT_NAME else T._sha(path.read_text(encoding="utf-8"))
+        if name == T.HELDOUT_NAME:
+            path.chmod(0o444)
+    first = lambda lines: [json.dumps([1, 2])] + lines[1:]
+    bad_item = lambda key, value: (lambda lines: [json.dumps({**json.loads(lines[0]), key: value})] + lines[1:])
+    if which == "train line is a list":
+        rewrite("train.jsonl", first)
+    elif which == "dev line is a string":
+        rewrite("dev.jsonl", lambda lines: [json.dumps("x")] + lines[1:])
+    elif which == "held-out line is a list":
+        rewrite(T.HELDOUT_NAME, first)
+    elif which == "replay line is null":
+        rewrite("replay.jsonl", lambda lines: ["null"] + lines[1:])
+    elif which == "train template is a list (unhashable)":
+        rewrite("train.jsonl", bad_item("template", ["a"]))
+    elif which == "train truth is a number":
+        rewrite("train.jsonl", bad_item("truth", 3))
+    elif which == "held-out question is null":
+        rewrite(T.HELDOUT_NAME, bad_item("question", None))
+    elif which == "replay choices is a string":
+        rewrite("replay.jsonl", bad_item("choices", "abc"))
+    elif which == "replay answer is not a label":
+        rewrite("replay.jsonl", bad_item("answer", "no-such-label"))
+    elif which == "manifest is a list":
+        (out / "manifest.json").write_text(json.dumps([1, 2]))
+        return out, None
+    elif which == "manifest files is a list":
+        man["files"] = []
+    elif which == "manifest entry is a list":
+        man["files"]["train.jsonl"] = [1]
+    elif which == "manifest sha256 is a number":
+        man["files"]["dev.jsonl"] = {"sha256": 12, "items": 1}
+    elif which == "manifest is a string":
+        (out / "manifest.json").write_text(json.dumps("m"))
+        return out, None
+    else:
+        raise AssertionError(which)
+    (out / "manifest.json").write_text(json.dumps(man))
+    return out, man["files"][T.HELDOUT_NAME]["sha256"] if isinstance(man["files"], dict) and isinstance(man["files"].get(T.HELDOUT_NAME), dict) else None
+
+
+DATA_SHAPES = ("train line is a list", "dev line is a string", "held-out line is a list", "replay line is null", "train template is a list (unhashable)",
+               "train truth is a number", "held-out question is null", "replay choices is a string", "replay answer is not a label",
+               "manifest is a list", "manifest is a string", "manifest files is a list", "manifest entry is a list", "manifest sha256 is a number")
+
+
+def _main_must_return(rig, backend, **kw):
+    """rig.main(...), where an exception that escapes main is a test failure (an AssertionError), not a crash of the checker."""
+    try:
+        return rig.main(backend, **kw)
+    except Exception as exc:  # noqa: BLE001
+        raise AssertionError(f"main raised {type(exc).__name__} instead of returning an exit code: {str(exc)[:120]}") from exc
+
+
+def _one_refusal(M, rig, code, out, err, backend, runs=None, before=None, mention=None):
+    assert code == M.EXIT_REFUSED, (code, err)
+    lines = err.splitlines()
+    assert len(lines) == 1 and lines[0].startswith("refused: ") and "Traceback" not in err, err                 # one escaped line, never a traceback
+    assert all(c.isprintable() for c in lines[0])
+    assert out == "" and backend.call_log == [] and backend.codec_calls == 0                                    # nothing printed, no client opened or called
+    if mention:
+        assert mention in err, (mention, err)
+    if runs is not None:
+        assert raw_tree(runs.parent) == before                                                                   # nothing reserved, no folder made
+
+
+def chk_a_config_or_data_file_of_the_wrong_shape_is_one_refusal(M, tmp, data_dir):
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "shape"), data_dir, M=M)
+    good = rig.cfg
+    for paid in (False, True):
+        for n, (name, (bad, mention)) in enumerate(_bad_configs(good).items()):
+            path = sub(tmp, "shape") / f"bad_{int(paid)}_{n}.json"
+            path.write_text(json.dumps(bad), encoding="utf-8")
+            runs = sub(tmp, f"w{int(paid)}_{n}") / "runs"
+            write_ledger(runs, 1.0)
+            before = raw_tree(runs.parent)
+            backend = M.FakeBackend()
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = _main_must_return(rig, backend, paid=paid, runs=runs, config=path)
+            _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None, mention if mention != "root" else "config")
+    for n, which in enumerate(DATA_SHAPES):
+        bad_dir, pin = _write_bad_data(data_dir, sub(tmp, "shape"), which)
+        cfg = copy.deepcopy(good)
+        if pin:
+            cfg["heldout_pin"]["sha256"] = pin                                                                  # the pin follows the file: only its shape is wrong
+        path = sub(tmp, "shape") / f"data_cfg_{n}.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        for paid in (False, True):
+            runs = sub(tmp, f"dw{int(paid)}_{n}") / "runs"
+            write_ledger(runs, 1.0)
+            before = raw_tree(runs.parent)
+            backend = M.FakeBackend()
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = _main_must_return(rig, backend, paid=paid, runs=runs, config=path, data_dir=bad_dir)
+            _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None)
+    ok = M.FakeBackend()                                                                                          # two-way: the same rig with good files runs
+    assert _main_must_return(rig, ok, config=rig.cfg_path) == M.EXIT_OK
+
+
+def chk_a_failing_client_close_is_recorded_and_keeps_the_exit_code(M, tmp, data_dir):
+    import contextlib
+    import io
+    orig = M.FakeBackend.close
+    seen = {}
+
+    def bad_close(self, status):
+        seen["status"] = status
+        orig(self, status)
+        raise RuntimeError("close failed\nrm -rf /tmp/x \x1b[31m")
+    M.FakeBackend.close = bad_close
+    try:
+        rig = Rig(sub(tmp, "cl"), data_dir, M=M)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = _main_must_return(rig, M.FakeBackend())                                                     # a dry run ending well
+        assert code == M.EXIT_OK and seen["status"] == "success"
+        lines = err.getvalue().splitlines()
+        assert len(lines) == 1 and lines[0].startswith("closing the client failed: RuntimeError: close") and all(c.isprintable() for c in lines[0]) and "\\x0a" in lines[0]
+        runs = sub(tmp, "cl") / "runs"                                                                         # a paid run ending at a cost cap keeps its exit code 3 and close line
+        write_ledger(runs, 1.0)
+        rig2, runs2, backend, code2, out2, prior = _capped_paid_run(M, tmp, data_dir, "clcap", inflate=10, caps_usd__rl_arm=0.43)
+        assert code2 == M.EXIT_COST_CAP and seen["status"] == "interrupted" and len(closes(runs2, "c2-test-a")) == 1
+        assert closes(runs2, "c2-test-a")[0]["exit_code"] == M.EXIT_COST_CAP
+        assert json.loads((runs2 / "c2-test-a" / "final.json").read_text())["exit_code"] == M.EXIT_COST_CAP
+    finally:
+        M.FakeBackend.close = orig
+
+
+# ---- the money held back for the final evaluation: every charge says how much, and the table below is the plan's (and the code's)
+
+RESERVE_TABLE = {                                  # (arm, call) -> what that call holds back (R = final_eval_cost, ck = the checkpoint price)
+    ("stage1", "stage1_step"): "R", ("stage1", "save_state"): "R - 2 ck", ("stage1", "save_sampler"): "R - 2 ck",
+    ("rl", "require"): "R", ("rl", "save_sampler"): "R", ("rl", "dev_eval"): "R", ("rl", "save_state"): "R", ("rl", "rl_step"): "R",
+    ("control", "control_step"): "R", ("control", "save_state"): "R - 2 ck", ("control", "save_sampler"): "R - 2 ck",
+}                                                  # every other charge (the three final evaluations of an arm) holds back nothing
+
+
+def reserve_observations(M, tmp, data_dir):
+    """(R, ck, [(arm, call, reserve)]) of every charge, checkpoint charge and direct requirement of a whole run (both arms; the dev score improves, so
+    the RL arm saves states): what each call site hands the meter as the money to hold back."""
+    rig = Rig(sub(tmp, "rv"), data_dir, M=M, train__rl_max_steps=6, train__eval_every=2, train__early_stop_patience=99, control__steps=3)
+    ctx = rig.ctx(M.FakeBackend(skill=0.2, skill_gain=0.08))
+    names = {id(m): n for n, m in ctx.meters.items()}
+    rec = []
+    o_charge, o_ck, o_req = M.GuardedMeter.charge, M.GuardedMeter.charge_checkpoint, M.GuardedMeter.require
+
+    def charge(self, call, **kw):
+        rec.append((names[id(self)], call, kw.get("reserve_usd", 0.0)))
+        return o_charge(self, call, **kw)
+
+    def ck_(self, call, reserve_usd=0.0):
+        rec.append((names[id(self)], call, reserve_usd))
+        return o_ck(self, call, reserve_usd)
+
+    def req(self, usd, reserve_usd=0.0):
+        if sys._getframe(1).f_code.co_name == "run_rl":                            # the step requirement (the saves and charges call require too)
+            rec.append((names[id(self)], "require", reserve_usd))
+        return o_req(self, usd, reserve_usd)
+    M.GuardedMeter.charge, M.GuardedMeter.charge_checkpoint, M.GuardedMeter.require = charge, ck_, req
+    try:
+        M.run_all(ctx, "fake://c1", ("rl", "control"))
+    finally:
+        M.GuardedMeter.charge, M.GuardedMeter.charge_checkpoint, M.GuardedMeter.require = o_charge, o_ck, o_req
+    return M.final_eval_cost(ctx, ctx.meters["rl"]), ctx.run_meter.checkpoint_usd, rec
+
+
+def chk_every_reserve_argument_is_the_final_eval_money(M, tmp, data_dir):
+    R, ck, rec = reserve_observations(M, tmp, data_dir)
+    value = {"R": R, "R - 2 ck": R - 2 * ck}
+    seen = set()
+    for arm, call, res in rec:
+        if (arm, call) in RESERVE_TABLE:
+            assert res == value[RESERVE_TABLE[(arm, call)]], (arm, call, res, RESERVE_TABLE[(arm, call)])
+            seen.add((arm, call))
+        else:
+            assert res == 0.0, (arm, call, res)                                    # the final evaluations hold nothing back
+    assert seen == set(RESERVE_TABLE), sorted(set(RESERVE_TABLE) - seen)          # and no site of the table went unexercised
+    assert any(res == 0.0 for _, _, res in rec) and R > 2 * ck > 0
+
+
+def chk_the_dev_eval_holds_back_the_final_eval_money(M, tmp, data_dir):
+    """A cost model that goes wrong in the first dev evaluation (prompts 9800 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
+    evaluation, charged with the final-eval money held back, stops there; with that reserve dropped it runs on into the RL steps."""
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "dv", inflate=1, backend_kw=dict(burst_when=("c2-rl-step0000", 3, 9800)),
+                                                            caps_usd__rl_arm=0.43)
+    final = _cap_run_common(M, rig, runs, code, out, prior, "rl")
+    assert final["stopped_in"] == "dev_eval"
+    assert sum(1 for c in backend.call_log if c == ("submit", "fake://sampler/c2-rl-step0000")) == 3 and _only_close_after(backend, ("submit", "c2-rl-step0000"))
+
+
 # ---- every cap phase: a burst that trips the cap IN that phase, then the run must end there (no swallowing, nothing after but close)
 
 PHASE_CASES = {
@@ -1888,7 +2207,10 @@ PHASE_CASES = {
 }
 # Phases that cannot trip a cost cap, each with its proof (the two property tests below): the save is charged inside a requirement that
 # already covers it. "start" is the initial value, overwritten by the first statement of the loop.
-UNREACHABLE_PHASES = {"sampler_save", "control_state_save", "control_sampler_save", "start"}
+UNREACHABLE_PHASES = {"sampler_save", "control_state_save", "start"}
+# The control arm's second save CAN trip, but only with the cap within 2 ulps of the last step's requirement (spent + R): proved by the property test
+# `test_the_control_saves_after_a_step_that_passed` and run through run_control and through main at the exact state, never swallowed.
+BOUNDARY_PHASES = {"control_sampler_save"}
 
 
 def _phase_run(M, tmp, data_dir, phase):
@@ -1924,77 +2246,144 @@ def phase_observations(M, tmp, data_dir):
     return obs
 
 
+def rl_boundary_observations(M, tmp, data_dir):
+    """The RL arm's first step requirement is spent + need + R with spent = 0: run the arm with the cap exactly there and 1 and 2 ulps either side
+    (the states where a swallow of the sampler save's cap error would show, if it could)."""
+    seen = []
+    orig = M.GuardedMeter.require
+
+    def spy(self, usd, reserve_usd=0.0):
+        seen.append((self.arm.spent, usd, reserve_usd))
+        return orig(self, usd, reserve_usd)
+    M.GuardedMeter.require = spy
+    try:
+        rl_run(M, sub(tmp, "probe"), data_dir)
+    finally:
+        M.GuardedMeter.require = orig
+    spent, need, reserve = seen[0]
+    assert spent == 0.0 and need > 0 and reserve > 0
+    exact = spent + need + reserve
+    obs = {}
+    for k, cap in zip(range(-2, 3), _ulps(exact)):
+        _, backend, ctx, res = rl_run(M, sub(tmp, f"rl{k}"), data_dir, caps_usd__rl_arm=cap)
+        obs[k] = (res["stop"], res["cap_in"], res["steps"], ctx.meters["rl"].arm.checkpoints, tuple(backend.trainer.state_saves if backend.trainer else ()),
+                  tuple(backend.trainer.sampler_saves if backend.trainer else ()), ctx.meters["rl"].arm.spent)
+    return obs
+
+
 def chk_a_swallow_at_an_unreachable_site_changes_nothing(M, tmp, data_dir):
+    """Equivalent mutants (a swallow at the RL sampler save and at the control arm's FIRST save) match the real code in every phase case AND in the
+    boundary states (cap exactly at the requirement, 1 and 2 ulps either side) of the control arm and of the RL arm's first step. A swallow at the
+    control arm's SECOND save does not: the exact state differs (that mutant is killed here)."""
     real = phase_observations(TR, sub(tmp, "real"), data_dir)
     assert phase_observations(M, sub(tmp, "mut"), data_dir) == real
+    assert control_boundary_observations(M, sub(tmp, "cb"), data_dir) == control_boundary_observations(TR, sub(tmp, "cr"), data_dir)
+    assert rl_boundary_observations(M, sub(tmp, "rb"), data_dir) == rl_boundary_observations(TR, sub(tmp, "rr"), data_dir)
 
 
 def test_every_phase_name_in_the_code_has_a_case_or_a_proof():
     import re
     src = (GYM / "c2_train.py").read_text(encoding="utf-8")
     literals = set(re.findall(r'phase = "([a-z_]+)"', src))
-    assert literals == set(PHASE_CASES) | UNREACHABLE_PHASES, sorted(literals ^ (set(PHASE_CASES) | UNREACHABLE_PHASES))
-    assert set(PHASE_CASES) & UNREACHABLE_PHASES == set()
+    known = set(PHASE_CASES) | UNREACHABLE_PHASES | BOUNDARY_PHASES
+    assert literals == known, sorted(literals ^ known)
+    assert not (set(PHASE_CASES) & UNREACHABLE_PHASES) and not (known - literals) and len([p for p in (PHASE_CASES, UNREACHABLE_PHASES, BOUNDARY_PHASES) for _ in p]) == len(known)
     # two-way: a phase added to the code and not to the tests is seen
-    assert set(re.findall(r'phase = "([a-z_]+)"', src + '\n    phase = "a_new_phase"\n')) - (set(PHASE_CASES) | UNREACHABLE_PHASES) == {"a_new_phase"}
+    assert set(re.findall(r'phase = "([a-z_]+)"', src + '\n    phase = "a_new_phase"\n')) - known == {"a_new_phase"}
+
+
+def _meters(rng, ck, arm_cap, run_cap, arm_spent, run_spent):
+    price = C1.price_for(C1.PAID_MODEL)
+    arm, run = C1.CostMeter(price, arm_cap, checkpoint_usd=ck), C1.CostMeter(price, run_cap, checkpoint_usd=ck)
+    arm.spent, run.spent = arm_spent, run_spent
+    return TR.GuardedMeter(run, arm)
 
 
 def test_the_sampler_save_cannot_trip_the_cap_before_the_step_requirement_does():
     """RL arm: the requirement `need` of a step that saves a sampler contains that save (need >= ck), so when `charge_checkpoint` would raise,
-    `require(need, reserve)` has already raised: a swallow of the save's CostCapReached is equivalent."""
+    `require(need, reserve)` has already raised: a swallow of the save's CostCapReached is equivalent (float addition is monotone, and the two
+    sums are formed in the same order). Sampled uniformly AND seeded on the boundary: the cap exactly at spent + need + reserve and 1 and 2 ulps
+    either side of it, on the arm cap and (separately) on the run cap, with need = ck exactly, ck plus one ulp and ck plus more."""
     import random
-    price = C1.price_for(C1.PAID_MODEL)
     rng = random.Random(9)
-    seen_require_only = 0
+    seen_require_only, seeded = 0, 0
     for _ in range(4000):
         ck = rng.choice((0.001, 0.0137, 0.02))
         arm_cap, run_cap = rng.uniform(0.0, 1.0), rng.uniform(0.0, 1.0)
-        arm, run = C1.CostMeter(price, arm_cap, checkpoint_usd=ck), C1.CostMeter(price, run_cap, checkpoint_usd=ck)
-        arm.spent, run.spent = rng.uniform(0, arm_cap), rng.uniform(0, run_cap)
-        g = TR.GuardedMeter(run, arm)
-        reserve, extra = rng.uniform(0, 0.3), rng.uniform(0, 0.3)
-        need = ck + extra                                                          # a step with a refresh: its requirement holds the save
-        try:
-            g.require(need, reserve)
-            require_raises = False
-        except C1.CostCapReached:
-            require_raises = True
-        try:
-            g.charge_checkpoint("save_sampler", reserve_usd=reserve)
-            save_raises = False
-        except C1.CostCapReached:
-            save_raises = True
-        assert not save_raises or require_raises                                   # the save raises only where the requirement already had
-        seen_require_only += require_raises and not save_raises
+        spent_a, spent_r = rng.uniform(0, arm_cap), rng.uniform(0, run_cap)
+        reserve = rng.uniform(0, 0.3)
+        extra = rng.choice((0.0, rng.uniform(0, 0.3), 1e-12, rng.uniform(0, 0.3)))
+        need = ck + extra                                                         # a step with a refresh: its requirement holds the save
+        cases = [(arm_cap, run_cap)]
+        for cap in _ulps(spent_a + need + reserve) + _ulps(math.nextafter(spent_a + ck + reserve, 1.0)):     # the arm cap on the boundary
+            cases.append((cap, 1e9))
+        for cap in _ulps(spent_r + need + reserve):                               # the run cap on the boundary
+            cases.append((1e9, cap))
+        for n, (ac, rc) in enumerate(cases):
+            g = _meters(rng, ck, ac, rc, spent_a, spent_r)
+            try:
+                g.require(need, reserve)
+                require_raises = False
+            except C1.CostCapReached:
+                require_raises = True
+            try:
+                g.charge_checkpoint("save_sampler", reserve_usd=reserve)
+                save_raises = False
+            except C1.CostCapReached:
+                save_raises = True
+            assert not save_raises or require_raises, (ck, extra, ac, rc)       # the save raises only where the requirement already had
+            seen_require_only += require_raises and not save_raises
+            seeded += n > 0 and require_raises != (spent_a + need + reserve > ac or spent_r + need + reserve > rc)
     assert seen_require_only > 100                                                 # and the converse fails: the requirement is the stricter check
+    assert seeded == 0
 
 
-def test_the_control_saves_cannot_trip_after_a_step_that_passed():
-    """Control arm: its saves are charged with reserve R - 2 ck right after a last step charged with reserve R, so a passing step implies passing saves."""
+def test_the_control_saves_after_a_step_that_passed():
+    """Control arm: its saves are charged with reserve R - 2 ck right after a last step charged with reserve R. The FIRST save has a slack of ck
+    (spent + ck + R - 2 ck = spent + R - ck) and can never trip; the SECOND returns to spent + R exactly, so with the cap exactly at the step's
+    requirement it rounds one ulp past the cap and CAN trip (the verifier's repro), and only within 2 ulps of it. States seeded on that boundary, on the arm
+    cap and separately on the run cap, 1 and 2 ulps either side."""
     import random
-    price = C1.price_for(C1.PAID_MODEL)
     rng = random.Random(11)
-    wrong_reserve_trips = 0
-    for _ in range(4000):
-        ck = rng.choice((0.001, 0.0137, 0.02))
+    first_trips, second_trips_at, second_trips_off, boundary_cases, wrong_reserve_trips = 0, 0, 0, 0, 0
+    for _ in range(3000):
+        ck = rng.choice((0.02, 0.0137, 0.05))                                      # paid runs may not go under 0.02
         arm_cap, run_cap = rng.uniform(0.0, 1.0), rng.uniform(0.0, 1.0)
-        arm, run = C1.CostMeter(price, arm_cap, checkpoint_usd=ck), C1.CostMeter(price, run_cap, checkpoint_usd=ck)
-        arm.spent, run.spent = rng.uniform(0, arm_cap), rng.uniform(0, run_cap)
-        g = TR.GuardedMeter(run, arm)
+        spent_a, spent_r = rng.uniform(0, arm_cap), rng.uniform(0, run_cap)
         reserve = 2 * ck + rng.uniform(0, 0.3)                                      # final_eval_cost always contains the two saves
-        try:
-            g.charge("control_step", train=rng.randint(0, 600_000), reserve_usd=reserve)
-        except C1.CostCapReached:
-            continue                                                               # the arm ended at its step: no saves are reached
-        g.charge_checkpoint("save_state", reserve_usd=reserve - 2 * ck)            # must not raise
-        g.charge_checkpoint("save_sampler", reserve_usd=reserve - 2 * ck)
-        # two-way: with the whole reserve instead (a wrong argument) the same saves CAN trip
-        arm2, run2 = C1.CostMeter(price, arm_cap, checkpoint_usd=ck), C1.CostMeter(price, run_cap, checkpoint_usd=ck)
-        arm2.spent, run2.spent = arm.spent, run.spent
-        try:
-            TR.GuardedMeter(run2, arm2).charge_checkpoint("save_state", reserve_usd=reserve)
-        except C1.CostCapReached:
-            wrong_reserve_trips += 1
+        toks = rng.randint(0, 600_000)
+        cost = TR.GuardedMeter(*([C1.CostMeter(C1.price_for(C1.PAID_MODEL), 1.0)] * 2)).project(train=toks)
+        cases = [(arm_cap, run_cap, None)]
+        for k, cap in zip(range(-2, 3), _ulps(spent_a + cost + reserve)):
+            cases.append((cap, 1e9, k))
+        for k, cap in zip(range(-2, 3), _ulps(spent_r + cost + reserve)):
+            cases.append((1e9, cap, k))
+        for ac, rc, k in cases:
+            g = _meters(rng, ck, ac, rc, spent_a, spent_r)
+            try:
+                g.charge("control_step", train=toks, reserve_usd=reserve)
+            except C1.CostCapReached:
+                continue                                                           # the arm ended at its step: no saves are reached
+            boundary_cases += k == 0
+            try:
+                g.charge_checkpoint("save_state", reserve_usd=reserve - 2 * ck)
+            except C1.CostCapReached:
+                first_trips += 1
+                continue
+            try:
+                g.charge_checkpoint("save_sampler", reserve_usd=reserve - 2 * ck)
+            except C1.CostCapReached:
+                second_trips_at += k in (0, 1, 2)
+                second_trips_off += k not in (0, 1, 2)                              # (the rounding of the three sums can carry 1 or 2 ulps)
+            # two-way: with the whole reserve instead (a wrong argument) the first save CAN trip as well
+            g2 = _meters(rng, ck, ac, rc, spent_a, spent_r)
+            try:
+                g2.charge("control_step", train=toks, reserve_usd=reserve)
+                g2.charge_checkpoint("save_state", reserve_usd=reserve)
+            except C1.CostCapReached:
+                wrong_reserve_trips += 1
+    assert first_trips == 0 and second_trips_off == 0                              # the first save never trips; the second only within 2 ulps of the boundary
+    assert boundary_cases > 100 and second_trips_at > 20                           # and it does trip there, often enough to be seen
     assert wrong_reserve_trips > 20
 
 
@@ -2035,7 +2424,14 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "arm_cap_prints_once": chk_an_arm_cap_prints_once,
                 "one_long_prompt_trips_the_cap": chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit,
                 "every_cap_phase": chk_every_cap_phase_ends_the_run_there,
-                "swallow_at_unreachable_site_changes_nothing": chk_a_swallow_at_an_unreachable_site_changes_nothing}
+                "swallow_at_unreachable_site_changes_nothing": chk_a_swallow_at_an_unreachable_site_changes_nothing,
+                "config_and_data_shapes": chk_a_config_or_data_file_of_the_wrong_shape_is_one_refusal,
+                "failing_close_keeps_exit_code": chk_a_failing_client_close_is_recorded_and_keeps_the_exit_code,
+                "dev_and_saves_follow_n_dev": lambda M, tmp, data_dir: chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M),   # (defined further down)
+                "reserve_arguments": chk_every_reserve_argument_is_the_final_eval_money,
+                "dev_eval_holds_back_final_eval_money": chk_the_dev_eval_holds_back_the_final_eval_money,
+                "control_sampler_save_boundary": chk_the_control_sampler_save_trips_at_the_exact_boundary,
+                "control_sampler_save_through_main": chk_the_control_sampler_save_ends_a_paid_run_at_the_exact_boundary}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -2216,10 +2612,58 @@ MUTANTS = [
      [('        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n        state = trainer.save_state("c2-control")\n',
        '        try:\n            meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n        except c1.CostCapReached:\n            pass\n'
        '        state = trainer.save_state("c2-control")\n')], ["swallow_at_unreachable_site_changes_nothing"]),
-    ("Y8_control_sampler_save_cap_swallowed_EQUIVALENT",
+    ("Y8_control_sampler_save_cap_swallowed",
      [('        meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n        sampler = trainer.save_sampler("c2-control-sampler")\n',
        '        try:\n            meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n        except c1.CostCapReached:\n            pass\n'
-       '        sampler = trainer.save_sampler("c2-control-sampler")\n')], ["swallow_at_unreachable_site_changes_nothing"]),
+       '        sampler = trainer.save_sampler("c2-control-sampler")\n')],
+     ["control_sampler_save_boundary", "swallow_at_unreachable_site_changes_nothing", "control_sampler_save_through_main"]),
+    ('Z1_dev_eval_reserve_dropped',
+     [('                res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n',
+       '                res = evaluate(ctx, sampler, dev, meter, 0.0, "dev_eval")\n')], ['reserve_arguments', 'dev_eval_holds_back_final_eval_money']),
+    ('Z2_stage1_step_reserve_dropped',
+     [('            meter.charge("stage1_step", train=toks, reserve_usd=final_reserve)\n',
+       '            meter.charge("stage1_step", train=toks, reserve_usd=0.0)\n')], ['reserve_arguments']),
+    ('Z3_stage1_state_save_reserve_dropped',
+     [('    meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n    state = trainer.save_state("c2-stage1")\n',
+       '    meter.charge_checkpoint("save_state", reserve_usd=0.0)\n    state = trainer.save_state("c2-stage1")\n')], ['reserve_arguments']),
+    ('Z4_stage1_sampler_save_reserve_dropped',
+     [('    meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n    sampler = trainer.save_sampler("c2-stage1-sampler")\n',
+       '    meter.charge_checkpoint("save_sampler", reserve_usd=0.0)\n    sampler = trainer.save_sampler("c2-stage1-sampler")\n')], ['reserve_arguments']),
+    ('Z5_rl_requirement_reserve_dropped',
+     [('            meter.require(need, final_reserve)                          # the whole step, before any call of it\n',
+       '            meter.require(need, 0.0)\n')], ['reserve_arguments', 'step_requirement_exact']),
+    ('Z6_rl_sampler_save_reserve_dropped',
+     [('                meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve)\n                sampler_path',
+       '                meter.charge_checkpoint("save_sampler", reserve_usd=0.0)\n                sampler_path')], ['reserve_arguments']),
+    ('Z7_rl_state_save_reserve_dropped',
+     [('                        meter.charge_checkpoint("save_state", reserve_usd=final_reserve)\n                        best',
+       '                        meter.charge_checkpoint("save_state", reserve_usd=0.0)\n                        best')], ['reserve_arguments']),
+    ('Z8_rl_step_not_given_the_reserve',
+     [('            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)\n',
+       '            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, 0.0)\n')], ['reserve_arguments']),
+    ('Z9_rl_step_charge_drops_the_reserve',
+     [('train=proj["train"], reserve_usd=reserve)',
+       'train=proj["train"], reserve_usd=0.0)')], ['reserve_arguments']),
+    ('Z10_control_step_reserve_dropped',
+     [('            meter.charge("control_step", train=toks, reserve_usd=final_reserve)\n',
+       '            meter.charge("control_step", train=toks, reserve_usd=0.0)\n')], ['reserve_arguments']),
+    ('Z11_control_state_save_reserve_dropped',
+     [('        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n        state = trainer.save_state("c2-control")\n',
+       '        meter.charge_checkpoint("save_state", reserve_usd=0.0)\n        state = trainer.save_state("c2-control")\n')], ['reserve_arguments']),
+    ('Z12_control_sampler_save_reserve_dropped',
+     [('        meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n        sampler = trainer.save_sampler("c2-control-sampler")\n',
+       '        meter.charge_checkpoint("save_sampler", reserve_usd=0.0)\n        sampler = trainer.save_sampler("c2-control-sampler")\n')], ['reserve_arguments']),
+    ("V1_config_types_not_checked", [("    problems = config_type_problems(cfg, ref)\n", "    problems = []\n")], ["config_and_data_shapes"]),
+    ("V2_manifest_entries_not_checked", [('    T.check_manifest(manifest, ("train.jsonl", "dev.jsonl", "replay.jsonl", T.HELDOUT_NAME))\n', "    pass\n")], ["config_and_data_shapes"]),
+    ("V3_audit_items_not_checked", [("            why = _audit_item_problem(item)\n", "            why = None\n")], ["config_and_data_shapes"]),
+    ("V4_replay_items_not_checked", [("        why = _replay_item_problem(item)\n", "        why = None\n")], ["config_and_data_shapes"]),
+    ("V5_a_failing_close_escapes",
+     [('                    print(_safe_line("closing the client failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")), file=sys.stderr)\n', "                    raise\n")],
+     ["failing_close_keeps_exit_code"]),
+    ("V6_a_failing_close_changes_the_exit_code",
+     [('                    print(_safe_line("closing the client failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")), file=sys.stderr)\n',
+       "                    code = EXIT_ERROR\n")], ["failing_close_keeps_exit_code"]),
+    ("V7_dev_state_saves_typed_as_seven", [('out["rl_dev_evals"] + n_dev * ck', 'out["rl_dev_evals"] + 7 * ck')], ["dev_and_saves_follow_n_dev"]),
     ("X1_dev_eval_cap_swallowed",
      [('                res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n',
        '                try:\n                    res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n'
@@ -2607,6 +3051,164 @@ def test_the_plans_cost_figures_are_the_codes():
     assert f"{c1s['tokens']:,} pseudo-tokens" in text
 
 
+def _plan_arithmetic_cells(text):
+    rows = {}
+    for line in text.splitlines():
+        if line.startswith("|") and not line.startswith("|---"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) >= 3:
+                rows[cells[0].replace("*", "")] = cells[1]
+    return rows
+
+
+def expected_arithmetic(cfg, mean, call1_tokens, call1_n, n_heldout, n_family, n_dev_evals):
+    """The arithmetic column of the plan's two cost tables, every number computed from the config, the measured inputs and the estimate's own
+    formulas (so a token count the plan carries that the code does not give is a failure, not a footnote)."""
+    t, c, p, tk = cfg["train"], cfg["control"], cfg["price_usd_per_mtok"], cfg["token_estimates"]
+    P, G, mt, rep_n, rep = t["prompts_per_step"], t["group_size"], t["max_tokens"], t["replay_per_step"], tk["replay"]
+    ck, seqs = t["checkpoint_usd"], t["prompts_per_step"] * t["group_size"]
+    ref_tokens = seqs * (mean + mt)
+    sft_tokens = t["sft_examples"] * (mean + tk["completion"]) + (t["sft_examples"] // t["sft_batch"] + 1) * rep_n * rep
+    ctl_tokens = c["batch"] * (mean + tk["completion"]) + rep_n * rep
+    per_item = (mean * p["prefill"] + mt * p["sample"])
+    return {
+        "sampling prefill": f"{P} prompts x {mean:g} = {P * mean:,.0f} tokens x {p['prefill']:.2f}/1e6 (once per prompt)",
+        "sampling cache hits": (f"{P} x {G - 1} other samples x {mean:g} = {P * (G - 1) * mean:,.0f} tokens x {p['cached']:.3f}/1e6 "
+                                f"(billed as prefix-cache hits: tinker/types/sample_response.py:46-50)"),
+        "sample tokens": f"{P} x {G} x {mt} = {seqs * mt:,} x {p['sample']:.2f}/1e6",
+        "reference scoring": f"{seqs} x ({mean:g} + {mt}) = {ref_tokens:,.0f} tokens x {p['prefill']:.2f}/1e6",
+        "training": f"({ref_tokens:,.0f} + {rep_n} x {rep}) = {ref_tokens + rep_n * rep:,.0f} tokens x {p['train']:.2f}/1e6",
+        "Stage 1": (f"{t['sft_examples']} x ({mean:g} + {tk['completion']}) + {t['sft_examples'] // t['sft_batch'] + 1} x {rep_n} x {rep} = "
+                    f"{sft_tokens:,.0f} tokens x {p['train']:.2f}/1e6, + 2 saves {2 * ck:g}"),
+        "Final evaluation (each)": (f"{n_heldout} held-out + {n_family} dev event_knowledge items at ({mean:g} x {p['prefill']:.2f} + {mt} x {p['sample']:.2f})/1e6 each, "
+                                    f"+ Call-1: {call1_tokens:,} x {p['prefill']:.2f}/1e6 + {call1_n} x {p['sample']:.2f}/1e6, + 0.01"),
+        "RL dev evals + saves": (f"{n_dev_evals} x ({t['dev_n']} x {per_item:.3f}e-6 + {ck:g}) + {n_dev_evals} state saves x {ck:g}"),
+        "Control arm: 80 steps": f"{c['steps']} x ({c['batch']} x ({mean:g} + {tk['completion']}) + {rep_n} x {rep}) = {ctl_tokens:,.1f} tokens x {p['train']:.2f}/1e6 each",
+        "Control saves": f"2 x {ck:g}",
+    }
+
+
+def test_the_plans_arithmetic_column_is_the_codes():
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    cells = _plan_arithmetic_cells(text)
+    n_dev_evals = cfg["train"]["rl_max_steps"] // cfg["train"]["eval_every"] + 1
+    want = expected_arithmetic(cfg, 309.355, 117861, 400, cfg["heldout_pin"]["items"], len(_family_stub(cfg)), n_dev_evals)
+    for label, cell in want.items():
+        assert cells.get(label) == cell, (label, cells.get(label), cell)
+    # two-way: each token count of the table is load-bearing (one changed digit is a different cell)
+    for label, old, new in (("Stage 1", "264,093", "264,094"), ("sampling prefill", "9,899", "9,898"), ("sampling cache hits", "49,497", "49,496"),
+                            ("reference scoring", "78,596", "78,597"), ("training", "80,576", "80,577"), ("Control arm: 80 steps", "10,484.5", "10,484.6")):
+        assert old in want[label] and want[label].replace(old, new) != cells[label], label
+    assert TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)["n_dev_evals"] == n_dev_evals
+
+
+def _family_stub(cfg):
+    return [i for i in _stub_data(cfg)["dev"] if i["family"] == "event_knowledge"]
+
+
+def chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M, tmp=None, data_dir=None):
+    """`rl_dev_and_saves` was `rl_dev_evals + 7 * ck`: right only when 7 dev evaluations happen. It is the dev evaluations plus one state save for
+    each of them, whatever rl_max_steps and eval_every are."""
+    for steps, every in ((60, 10), (40, 8), (12, 5), (30, 30)):
+        cfg = full_cfg()
+        cfg["train"].update({"rl_max_steps": steps, "eval_every": every})
+        n = steps // every + 1
+        e = M.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)
+        ck = cfg["train"]["checkpoint_usd"]
+        assert e["n_dev_evals"] == n
+        assert e["rl_dev_and_saves"] == pytest.approx(e["rl_dev_evals"] + n * ck, abs=1e-12)
+        assert e["rl_arm"] == pytest.approx(e["rl_steps_total"] + e["rl_dev_and_saves"] + e["final_eval_each"], abs=1e-12)
+    assert {steps // every + 1 for steps, every in ((60, 10), (40, 8), (12, 5), (30, 30))} != {7}              # at least one config where n != 7
+
+
+def test_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations():
+    chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(TR)
+
+
+def test_the_plans_reserve_table_is_the_codes():
+    """The plan's table of what each call holds back (R, R - 2 ck, 0) lists exactly the calls and values of RESERVE_TABLE, which the run itself is checked against
+    (`every_reserve_argument`): the sentence "as `evaluate` does" is not a claim the plan can make alone."""
+    import re
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    known = {call for _, call in RESERVE_TABLE}
+    arms = {"Stage 1": "stage1", "RL arm": "rl", "Control arm": "control"}
+    got = {}
+    in_table = False
+    for line in text.splitlines():
+        if line.startswith("| Call | Reserve held back |"):
+            in_table = True
+            continue
+        if in_table and line.startswith("|---"):
+            continue
+        if in_table and line.startswith("|"):
+            label, value = [c.strip() for c in line.strip().strip("|").split("|")[:2]]
+            arm = next((v for k, v in arms.items() if label.startswith(k)), None)
+            if arm is None:
+                assert "final evaluations" in label and value.startswith("0 "), label
+                continue
+            for call in re.findall(r"`([a-z_0-9]+)`", label):
+                if call in known:
+                    got[(arm, call)] = value
+        elif in_table:
+            break
+    assert got == RESERVE_TABLE, sorted(set(got.items()) ^ set(RESERVE_TABLE.items()))
+    assert "(as `evaluate` does)" in text
+
+
+def _main_handlers(source):
+    import ast
+    tree = ast.parse(source)
+    main = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "main")
+    out = []
+    for n in ast.walk(main):
+        if isinstance(n, ast.ExceptHandler):
+            t = n.type
+            out.append([None] if t is None else [ast.unparse(x) for x in (t.elts if isinstance(t, ast.Tuple) else [t])])
+    return out
+
+
+def test_mains_except_clauses_stay_narrow():
+    """The refusal of a bad config or data file is the validators' (a ValueError with one message), not a catch-all in main."""
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    handlers = _main_handlers(src)
+    assert handlers
+    flat = {x for h in handlers for x in h}
+    assert not flat & {None, "Exception", "BaseException", "AttributeError"}, flat                                  # (the ledger's own handlers name their errors)
+    assert sum(1 for h in handlers if set(h) == {"ValueError", "KeyError", "OSError"}) == 2                           # config load, data load: no TypeError
+    widened = src.replace("except (ValueError, KeyError, OSError) as exc:\n        print(_safe_line(f\"refused: {exc}\"), file=sys.stderr)\n        return EXIT_REFUSED\n    arms",
+                          "except Exception as exc:\n        print(_safe_line(f\"refused: {exc}\"), file=sys.stderr)\n        return EXIT_REFUSED\n    arms")
+    assert widened != src and "Exception" in {x for h in _main_handlers(widened) for x in h}                       # two-way: a widened handler is seen
+
+
+def test_jsonl_lines_and_manifests_of_the_wrong_shape_raise_a_value_error(tmp_path):
+    good = tmp_path / "g.jsonl"
+    good.write_text('{"a": 1}\n\n{"b": 2}\n')
+    assert T.load_jsonl(good) == [{"a": 1}, {"b": 2}]
+    for text in ('[1, 2]\n', '{"a": 1}\n"x"\n', 'null\n', '3\n'):
+        bad = tmp_path / "b.jsonl"
+        bad.write_text(text)
+        with pytest.raises(ValueError, match="b.jsonl line [12] is not a JSON object"):
+            T.load_jsonl(bad)
+    T.check_manifest({"files": {"x": {"sha256": "ab"}}}, ("x",))
+    for m in ([], "m", None, {"files": []}, {"files": {"x": [1]}}, {"files": {"x": {"sha256": 3}}}, {"files": {}}):
+        with pytest.raises(ValueError):
+            T.check_manifest(m, ("x",))
+
+
+def test_the_config_type_check_names_the_place_and_accepts_the_committed_file():
+    ref = full_cfg()
+    assert TR.config_type_problems(ref, ref) == []
+    assert TR.config_type_problems(small_cfg(), ref) == []
+    assert TR.config_type_problems({**ref, "train": {**ref["train"], "lr_rl": "x"}}, ref) == ["config train.lr_rl must be a number, not str"]
+    assert TR.config_type_problems([], ref) == ["config root must be an object, not list"]
+    assert TR.config_type_problems({**ref, "gates": []}, ref) == ["config gates must be an object, not list"]
+    many = TR.config_type_problems({k: [] for k in ref}, ref)
+    assert len(many) == len(ref)                                                                                  # one problem per place, not a pile
+    assert TR.config_type_problems({**ref, "forgetting_eval": {**ref["forgetting_eval"], "c1_train_count": None}}, ref) == []   # null is allowed where the committed file has it
+    assert TR.config_type_problems({**ref, "forgetting_eval": {**ref["forgetting_eval"], "c1_train_count": "3"}}, ref)
+
+
 def test_the_cost_table_test_can_fail():
     cfg = full_cfg()
     e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)
@@ -2688,7 +3290,10 @@ _C2_ALLOW = {
     ("run_stage1", "steps"): "a loop counter (an int)",
     ("run_stage1", "-(-len(items) // t['sft_batch'])"): "an int computed from the item count and the batch size",
     ("run_all", "r['steps']"): "a step counter (an int) returned by run_rl or run_control",
-    ("load_data", "name"): "the loop variable over the literal tuple ('train', 'dev', 'replay')",
+    ("load_data", "name"): "the loop variable over the literal tuples ('train', 'dev', 'replay') and ('train', 'dev', 'heldout')",
+    ("load_data", "n"): "the counter of an enumerate over the items (an int)",
+    ("load_data", "why"): "the text `_audit_item_problem` or `_replay_item_problem` returns: fixed words and their own literal key names",
+    ("load_config", "len(problems) - 6"): "a count of problems found (an int)",
     ("main", "args.run_id"): "validated by c0().checked_subdir (the run-id pattern) a few lines before it is printed",
     ("checkpoint_problem", "more"): "a literal string chosen on the line above (empty or ' (the listing had more pages)')",
     ("_run", "est['fits']"): "a dict of booleans computed by estimate()",

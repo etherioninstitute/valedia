@@ -71,13 +71,66 @@ def tasks():
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP = c1.EXIT_OK, c1.EXIT_ERROR, c1.EXIT_REFUSED, c1.EXIT_COST_CAP
 CONFIG_PATH = HERE / "c2_config.json"
+_SCHEMA_PATH = HERE / "c2_config.json"                 # the committed file the types are read from (never swapped, unlike CONFIG_PATH in tests)
 PLAN_PATH = HERE / "c2_plan.md"
 PAID_TOTAL_CAP = 13.0                                   # a paid run books exactly this (the owner's number), never another
 CONFIG_IN_REPO = "tools/tinker_gym/c2_config.json"
 
 
+def _leaf_problem(v, ref) -> str | None:
+    """Why `v` is not the kind of value `ref` (the committed config's value at that place) is, or None."""
+    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+    if ref is None:
+        return None if v is None or (isinstance(v, int) and not isinstance(v, bool)) else "a whole number or null"
+    if isinstance(ref, bool):
+        return None if isinstance(v, bool) else "true or false"
+    if isinstance(ref, int):
+        return None if isinstance(v, int) and not isinstance(v, bool) else "a whole number"
+    if isinstance(ref, float):
+        return None if num(v) else "a number"
+    if isinstance(ref, str):
+        return None if isinstance(v, str) else "a string"
+    if isinstance(ref, list):
+        if not isinstance(v, list):
+            return "a list"
+        for x in (v if ref else []):
+            bad = _leaf_problem(x, ref[0])
+            if bad:
+                return f"a list whose items are each {bad}"
+        return None
+    return None
+
+
+def config_type_problems(cfg, ref, path: str = "") -> list[str]:
+    """Every place where `cfg` has the wrong kind of value or lacks a key the committed config has (the types come from c2_config.json itself): a
+    string where a number goes, a list where a section goes, a top-level list. One entry per place; keys are the committed file's own."""
+    if isinstance(ref, dict):
+        if not isinstance(cfg, dict):
+            return [f"config {path or 'root'} must be an object, not {type(cfg).__name__}"]
+        out = []
+        for k, rv in ref.items():
+            name = f"{path}.{k}" if path else k
+            if k not in cfg:
+                out.append(f"config {name} is missing")
+            else:
+                out += config_type_problems(cfg[k], rv, name)
+        return out
+    why = _leaf_problem(cfg, ref)
+    return [f"config {path} must be {why}, not {type(cfg).__name__}"] if why else []
+
+
 def load_config(path: str | Path = CONFIG_PATH) -> dict:
-    cfg = rw.load_config(path)
+    """The config at `path`, its types checked against the committed c2_config.json before anything reads a value: a ValueError (one refusal) for a
+    file that is not JSON, not an object, or holds the wrong kind of value anywhere, before any value is compared or added."""
+    try:
+        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+        ref = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    except RecursionError:
+        raise ValueError("the config nests too deeply to read") from None
+    problems = config_type_problems(cfg, ref)
+    if problems:
+        raise ValueError("; ".join(problems[:6]) + (f"; and {len(problems) - 6} more" if len(problems) > 6 else ""))
+    rw.reward_config(cfg["reward"])                                 # validated here, so a bad file stops the run early
     check_config(cfg)
     return cfg
 
@@ -1195,6 +1248,29 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
 
 # ------------------------------------------------------------------------------------------------ data, plan, main
 
+def _audit_item_problem(item: dict) -> str | None:
+    """Why an audit item (train, dev or held-out) cannot be used, or None: the keys and kinds the trainer reads."""
+    for k in ("id", "split", "template", "family", "truth", "question"):
+        if not isinstance(item.get(k), str):
+            return f"{k} must be text"
+    if item["truth"] not in ("LEAK", "CLEAN", "UNCLEAR"):
+        return "truth must be LEAK, CLEAN or UNCLEAR"
+    return None
+
+
+def _replay_item_problem(item: dict) -> str | None:
+    """Why a replay item (C1's train mix) cannot be used, or None."""
+    for k in ("id", "split", "family", "question", "answer"):
+        if not isinstance(item.get(k), str):
+            return f"{k} must be text"
+    ch = item.get("choices")
+    if not (isinstance(ch, list) and ch and all(isinstance(c, list) and c and isinstance(c[0], str) for c in ch)):
+        return "choices must be a list of [label, text] pairs"
+    if item["answer"] not in [c[0] for c in ch]:
+        return "answer must be one of the choice labels"
+    return None
+
+
 def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
     T = tasks()
     T.verify_heldout(data_dir)                                      # hash and read-only, before anything is read for use
@@ -1203,11 +1279,21 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
         if got != pinned_sha:
             raise ValueError(f"the held-out set's hash {_n(got[:12])} is not the pinned {_n(pinned_sha[:12])} in c2_config.json")
     manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    T.check_manifest(manifest, ("train.jsonl", "dev.jsonl", "replay.jsonl", T.HELDOUT_NAME))
     out = {"manifest": manifest, "train": T.load_jsonl(data_dir / "train.jsonl"), "dev": T.load_jsonl(data_dir / "dev.jsonl"),
            "heldout": T.load_jsonl(data_dir / T.HELDOUT_NAME), "replay": T.load_jsonl(data_dir / "replay.jsonl")}
     for name in ("train", "dev", "replay"):
         if hashlib.sha256((data_dir / (f"{name}.jsonl")).read_bytes()).hexdigest() != manifest["files"][f"{name}.jsonl"]["sha256"]:
             raise ValueError(f"{name}.jsonl does not match the manifest")
+    for name in ("train", "dev", "heldout"):
+        for n, item in enumerate(out[name], 1):
+            why = _audit_item_problem(item)
+            if why:
+                raise ValueError(f"{name} item {n}: {why}")
+    for n, item in enumerate(out["replay"], 1):
+        why = _replay_item_problem(item)
+        if why:
+            raise ValueError(f"replay item {n}: {why}")
     if any(i["split"] != "heldout" for i in out["heldout"]) or any(i["split"] != "train" for i in out["train"]):
         raise ValueError("an item sits in the wrong split file")
     ids_h = {i["template"] for i in out["heldout"]}
@@ -1248,6 +1334,7 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
                             "training": price(train=seqs * (mean_prompt + mt) + t["replay_per_step"] * rep_len), "checkpoint": ck}
     dev_eval = price(prefill=t["dev_n"] * mean_prompt, sample=t["dev_n"] * mt)
     n_dev = t["rl_max_steps"] // t["eval_every"] + 1
+    out["n_dev_evals"] = n_dev
     out["rl_dev_evals"] = n_dev * (dev_eval + ck)
     held = price(prefill=len(data["heldout"]) * mean_prompt, sample=len(data["heldout"]) * mt)
     call1_cost = price(prefill=call1["tokens"], sample=call1["n"]) if call1 else price(prefill=400 * rep_len, sample=400)
@@ -1255,7 +1342,7 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
     fam = price(prefill=fam_n * mean_prompt, sample=fam_n * mt)
     out["final_eval_each"] = held + fam + call1_cost + 0.01
     out["rl_steps_total"] = t["rl_max_steps"] * per_step
-    out["rl_dev_and_saves"] = out["rl_dev_evals"] + 7 * ck
+    out["rl_dev_and_saves"] = out["rl_dev_evals"] + n_dev * ck       # each dev evaluation: its sampler save (in rl_dev_evals) and, at most, one state save
     out["rl_arm"] = out["rl_steps_total"] + out["rl_dev_and_saves"] + out["final_eval_each"]
     out["control_steps_total"] = c["steps"] * price(train=c["batch"] * (mean_prompt + ans) + t["replay_per_step"] * rep_len)
     out["control_saves"] = 2 * ck
@@ -1537,7 +1624,10 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             print(_safe_line("writing the final report failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")), file=sys.stderr)
         try:
             if writer is not None:                                   # a client exists only past the reservation
-                backend.close(c1.session_status(code, interrupted))
+                try:
+                    backend.close(c1.session_status(code, interrupted))
+                except Exception as exc:  # noqa: BLE001           # a close that fails is recorded; it never replaces the run's own ending
+                    print(_safe_line("closing the client failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")), file=sys.stderr)
         finally:
             if writer is not None:
                 writer.close()

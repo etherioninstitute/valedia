@@ -202,7 +202,7 @@ Prices (`c1_train.PRICES`, USD per million tokens): prefill 0.15, sample 0.50, t
 (about 320 tokens x 0.75 / 1e6). The trainer charges an UPPER BOUND before each step (every sample assumed to run to `max_tokens` 100;
 real answers average 39 tokens), so the recorded spend is conservative.
 
-Every figure in the two tables below is recomputed from `estimate` by `test_the_plans_cost_figures_are_the_codes` (4 decimals), so the plan cannot drift from the code.
+Every dollar figure in the two tables below is recomputed from `estimate` by `test_the_plans_cost_figures_are_the_codes` (4 decimals), and every number of the arithmetic column, the token counts included (264,093 for Stage 1, 9,899, 49,497, 78,596 and 80,576 for a step, 10,484.5 for a control step, the dev-evaluation and state-save counts), is rebuilt from the config and the same formulas by `test_the_plans_arithmetic_column_is_the_codes`, so the plan cannot drift from the code.
 Inputs measured offline with the real tokenizer (the gym venv, network blocked): mean prompt 309.355 tokens over the first 200 train items; C1's Call-1 slice 117,861 tokens over 400 items.
 
 One RL step (P=32 prompts, G=6, mean prompt 309.355 tokens, max 100 completion tokens, 6 replay items of 330 tokens, one sampler checkpoint of $0.02). Sampling with `num_samples` = G bills the prompt's prefill once at the full rate; "for `num_samples > 1` the prompt is shared ... the remaining `num_samples - 1` is billed as cache hits" (tinker/types/sample_response.py:46-50), so the other G-1 prompts are charged at the cached rate ($0.015/M, `c1_train.PRICES`). If the service billed them at the full rate instead, the extra would be 49,497 tokens x (0.15 - 0.015)/1e6 = $0.00668 per step, $0.401 over 60 steps (the full-rate cost of those tokens is $0.0074; $0.00668 is the part above the cached charge already in the estimate). That fallback gives a run total of $8.250 ($8.750 with the reserve) and an RL arm of $7.131, inside the 13.0 booking and the 9.0 RL cap, and the $0.401 extra is also inside the $0.50 unmetered reserve:
@@ -280,18 +280,41 @@ Caps (`caps_usd`): stage 1 + reference eval 0.8, RL arm 9.0, control arm 1.9, un
 - A paid run uses the repo's own `c2_config.json` only: the path must be that file, its bytes must equal its copy at HEAD (`git show HEAD:./c2_config.json`), and `caps_usd.total` must be exactly
   13.0; `prereg.json` records the file's sha256. Any other config is refused. The locked held-out set must hash to `heldout_pin.sha256` in that file, and `c2_tasks.py` refuses to
   overwrite an existing locked set without `--overwrite-locked-heldout`.
-- Every step's charge holds back the final-evaluation money (`reserve_usd`, as `evaluate` does), on top of the whole-step requirement checked before it starts; both are tested to the nanodollar (the arm cap set a hair
-  under and exactly at the requirement of a plain step, an eval step and the last point, with a non-round checkpoint price).
+- Every charge that precedes a stage's or an arm's own work holds back the money for that arm's final evaluation (`reserve_usd`), on top of the whole-step requirement checked before it starts; both are tested to the nanodollar
+  (the arm cap set a hair under and exactly at the requirement of a plain step, an eval step and the last point, with a non-round checkpoint price). `R` is `final_eval_cost` (held-out, the family items, C1's Call-1 slice, two saves and
+  0.01) and `ck` the checkpoint price. What each call hands the meter, recorded from a whole run (`every_reserve_argument`) and killed for each one dropped (mutants Z1-Z12):
+
+| Call | Reserve held back |
+|---|---|
+| Stage 1: `stage1_step` | R |
+| Stage 1: `save_state`, `save_sampler` | R - 2 ck |
+| RL arm: the step requirement (`require`), `save_sampler`, `dev_eval` (as `evaluate` does), `save_state`, `rl_step` | R |
+| Control arm: `control_step` | R |
+| Control arm: `save_state`, `save_sampler` | R - 2 ck |
+| the three final evaluations of an arm (held-out, family items, C1's Call-1 slice) | 0 (nothing is held for after them) |
+
+  The dev evaluation's reserve is also shown by behaviour: a cost model that goes wrong in the first dev evaluation (prompts 9800 times longer after its third call, RL arm cap 0.43) ends the run in `dev_eval` after 3 submits, 0.020288 spent;
+  with the reserve dropped it ran on into the RL steps (0.391162 spent, 8 submits).
 - A dry run deletes its own temporary output folder when it ends (an explicit `--out-dir` is kept). It never touches the runs folder: no ledger read, no owner-room figure, a temporary output folder. Tested by watching every open, read, stat and listing under a sentinel runs
   path (a mutant that reads the ledger is caught).
 - Every cap phase is tested (`every_cap_phase`): the RL arm's `step_requirement`, `dev_eval`, `state_save` and `rl_step`, and the control arm's `control_step`, each tripped by one long prompt after which costs go back down,
-  each ending the run (exit 3, one close line, hold released, `stopped_in` the phase, no client call after the one that preceded the cap). Three phases cannot trip a cost cap and are proven so, not skipped: the RL `sampler_save`
-  (its charge sits inside the step requirement, which already covers it: `charge_checkpoint` raises only where `require(need >= ck)` has) and the control arm's two saves (charged with reserve R - 2 ck right after a step that
-  passed with reserve R). A swallow at those three sites is an equivalent mutant (the same phase runs give identical results); two property tests make the proof, with the converse shown. A test fails when the code names a phase that has neither a case nor a proof.
+  each ending the run (exit 3, one close line, hold released, `stopped_in` the phase, no client call after the one that preceded the cap). Two phases cannot trip a cost cap and are proven so, not skipped: the RL `sampler_save`
+  (its charge sits inside the step requirement, which already covers it: `charge_checkpoint` raises only where `require(need >= ck)` has, because float addition is monotone and the two sums are formed in the same order) and the control arm's
+  `control_state_save` (charged with reserve R - 2 ck right after a step charged with R, so it has a slack of ck, far above one ulp). A swallow at those two sites is an equivalent mutant: the same phase runs give identical results, AND so do
+  the boundary states, where the arm cap is exactly the requirement and 1 and 2 ulps either side of it (the RL arm's first step; the control arm's last step), and two property tests seeded on that boundary (on the arm cap and, separately, on
+  the run cap) make the proof, with the converse shown. The control arm's second save, `control_sampler_save`, is NOT unreachable: it is charged with reserve R - 2 ck after the state save, so its sum returns to spent + R, and with the arm cap
+  exactly at the last step's requirement (cap == spent + R) the three-term float sum rounds one ulp past the cap and the save trips (checkpoint price 0.02, two control steps of six items: cap 0.05690945; the run ends there, the state saved
+  and no sampler save made unpaid). It trips only within 2 ulps of that boundary. It is tested as a phase of its own, through `run_control` at the exact state and one ulp either side, and through `main` (a paid run, prompts 6 times longer than
+  estimated so the exact requirement is above the estimate the run was admitted on), and a swallow of its cap error (Y8) is killed. A test fails when the code names a phase that has no case, no boundary test or no proof.
 - A cap hit anywhere (Stage 1, the RL arm, the control arm, a dev, final or reference evaluation) ends the run: exit 3, "cost cap reached" printed, one close line with the true spend, the hold released,
   and final.json reports every stage and arm that finished with its numbers (`stage1`, `reference`, `result`, `final_evals`) plus `stopped_at` (the stage where the cap hit) and a verdict
   "COST CAP in <stage>: finished ...; no gate verdict counts [stopped at a cost cap]". A truncated Stage 1 is not saved. Tested with a Stage-1 cap sweep, an RL-arm cap and a control-arm cap
   (no later stage's metrics, trainer or evaluation exists), and a cap inside the reference and the RL final evaluation (patched).
+- A config or data file of the wrong shape is one refusal (exit 2, one escaped line, nothing printed to stdout, no client opened, nothing reserved, no folder made), dry or paid: `load_config` checks every value's kind against the committed
+  `c2_config.json` (a string where a number goes, a list where a section goes, a top-level list, a missing key, a bool or a float where a whole number goes) before any value is compared; `load_data` requires a manifest that is an object with
+  a `sha256` text for each file, every `.jsonl` line an object, and the keys and kinds the trainer reads in every audit and replay item. `main` catches only `ValueError`, `KeyError` and `OSError` around them (a test fails if that is widened).
+  Each shape is run through `main`, dry and paid (`config_and_data_shapes`).
+- A client `close()` that raises does not escape `main`: it is printed as one escaped line ("closing the client failed: ...") and the run keeps its own exit code (a dry run's 0, a cost cap's 3); its close line and `final.json` were written before it.
 - The session is closed with C1's `session_status` (`success`, `errored` or `interrupted`, the values `ServiceClient.close` accepts).
 - The spend paths are mutation-tested (`tests/tools/test_tinker_gym_c2.py`, `test_each_spend_mutant_is_killed`): the trainer's source is edited in memory and the
   spend checks must fail. Mutants: stop-before-crossing disabled; an off-by-one that lets one step past the cap; each per-arm cap (stage 1, RL, control) ignored;
@@ -302,7 +325,7 @@ Caps (`caps_usd`): stage 1 + reference eval 0.8, RL arm 9.0, control arm 1.9, un
   dev eval left out of the step projection; an unpaired G6 bootstrap; an existing run folder unchecked; the checkpoint-price, unmetered-reserve, hard-cap and owner-$25 checks removed; the Call-1
   hold-back guessed per item (first item's length x n, the wrong slice, left out of the final-eval hold-back); an unknown checkpoint expiry accepted; uncommitted, staged-only, missing-from-HEAD or symlinked code accepted;
   provenance limited to four files; the step requirement missing its state save, its sampler save, its last-point cost or all but one dev item; the step charge without its reserve; a top-level cost-cap stop that
-  ends as an error or forgets its status; a dry run that keeps its temp folder; a swallowed cap at each RL and control site (step requirement, dev eval, state save, rl_step, control step; the state save skipped with its charge); a swallow at the three unreachable sites (equivalent, shown identical); a Stage-1 cap hit not counted; an arm cap that does not end the run (RL, or the control arm saving after its cap); the stage, the finished stage-1/arm records not kept in the result; the cache-hit prefill left out of the step projection; the tokenizer loaded before the paid checks. Every one is killed, and every check passes on the real trainer.
+  ends as an error or forgets its status; a dry run that keeps its temp folder; a swallowed cap at each RL and control site (step requirement, dev eval, state save, rl_step, control step; the state save skipped with its charge); a swallow at the two unreachable sites (equivalent, shown identical in the phase runs and in the boundary states) and at the control arm's second save (killed at the exact boundary); a config or data file of the wrong shape not refused (V1-V4), a failing client close that escapes or changes the exit code (V5-V6), the state-save count typed as 7 (V7); the reserve dropped at each of the twelve call sites that hold the final-evaluation money back (Z1-Z12, including the dev evaluation's); a Stage-1 cap hit not counted; an arm cap that does not end the run (RL, or the control arm saving after its cap); the stage, the finished stage-1/arm records not kept in the result; the cache-hit prefill left out of the step projection; the tokenizer loaded before the paid checks. Every one is killed, and every check passes on the real trainer.
 - Default is a dry run: a fake client (no `tinker` import), the network blocked (`c1_train.network_blocked`), no ledger write. `TINKER_TELEMETRY` must be `0` (C0's preflight),
   the working folder outside any git repository, `TINKER_CREDENTIAL_CMD`, `TINKER_BASE_URL`, `TINKER_API_KEY` unset. It never reads a credential file; the SDK finds its own.
 
