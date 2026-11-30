@@ -1815,7 +1815,8 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
     if kind == "paid" and os.path.islink(d / "prereg.json"):
         return (f"its prereg.json is a symbolic link, so it cannot be cleared as an orphan: record it with --mode adopt-folder "
                 f"--run-id {d.name}, which books its evidence or its run cap (the owner may prefer to decide)")    # d.name: pattern ok
-    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and (d / "prereg.json").is_file():
+    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and (d / "prereg.json").is_file() \
+            and not (kind == "paid" and _only_a_never_spent_run(d, _m)):
         return (f"it holds {_c0_words(d)} next to its prereg.json, so it cannot "
                 f"be cleared as an orphan: record it with --mode adopt-folder --run-id {d.name}, which books its evidence or its "
                 f"run cap")                                                                  # d.name matched the run-id pattern above
@@ -1880,20 +1881,23 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         return                                           # (an unreadable ledger is refused by the other checks)
     def paid_line(r):                                     # a free-model line books no paid spend (it could be a forged $0 line)
         return not (r["model"] in PRICES and not is_paid(r["model"]))
+    cleared = {r["run_id"]: r["model"] for r in recs if r["run_id"] and r["event"] == "orphan_cleared"}
     ids = {r["run_id"] for r in recs if r["run_id"]}
     closed = {r["run_id"] for r in recs if r["event"] == "close" and r["run_id"] and paid_line(r)}
     booked = {r["run_id"] for r in recs if r["run_id"] and r["event"] != "orphan_cleared" and paid_line(r)}   # a clearing books nothing
 
     def judge(d: Path, rel: str):
         kind, _model = _folder_status(d)
-        if kind == "unreadable":
+        if kind == "unreadable" and _prereg_or_folder_unreadable(d):      # (an unreadable LOG alone is C0 evidence: a paid booking covers it)
             return False, f"run folder {_n(rel)} (or its prereg or log) cannot be read or understood: treated as spend; repair it (do not remove it: that would hide its spend)"
         c0_paid = _c0_evidence(d) is not None        # C0 evidence of a paid model, whatever prereg.json says: only a booking covers it
         shows = kind == "paid" or c0_paid or (kind in ("none", "free") and _shows_money(d, free=kind == "free"))
         if not shows:
             return None
         nested = "/" in rel
-        if d.name not in (booked if (c0_paid or kind == "paid") else ids):
+        cleared_ok = d.name in cleared and d.name not in booked and _only_a_never_spent_run(d, cleared[d.name])
+        covered = d.name in booked or cleared_ok               # only a PAID booking (or a clearing of a never-spent run) covers evidence of spend
+        if not covered:
             what = (f"holds {_c0_words(d)}" if c0_paid else "shows a paid run or real spend")
             has = (f"the spend ledger's only line for it is a clearing or a free-model line, which books no paid spend"
                    if d.name in ids else "the spend ledger has no line for it")
@@ -1901,7 +1905,7 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                                   f"was cut or replaced, or the folder was never ledgered. "
                                   + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) else "")
                                   + _remedy(d, ledger))
-        if (kind == "paid" and (d / "final.json").exists() and d.name not in closed
+        if (kind == "paid" and not cleared_ok and (d / "final.json").exists() and d.name not in closed
                 and _final_status(d) != "INVALID_LEDGER"):
             return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} shows a finished paid run but the spend ledger has no close line for it: the ledger "
                                   f"was cut or replaced. Restore it from its backup or from the run folders' final.json, "
@@ -2140,6 +2144,42 @@ def _c0_evidence(folder: Path) -> str | None:
     return None
 
 
+def _log_model_ids(folder: Path) -> set | None:
+    """The set of model ids a folder's train.log names, or None when there is no readable log."""
+    try:
+        text = (Path(folder) / "train.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return set(_LOG_MODEL.findall(text))
+
+
+def _only_a_never_spent_run(folder: Path, model: str) -> bool:
+    """True when everything a folder holds is exactly what a run of `model` that stopped before spending anything leaves: its
+    prereg (paid, the same model, or already renamed to .cleared) or none, a train.log that names only that model (or none),
+    no tasks.jsonl, no checkpoint record, no cost, eval, train or final spend. A clearing covers ONLY such a folder; anything
+    that appeared next to it later (a checkpoint, a second model in the log, a tasks.jsonl) is not covered."""
+    f = Path(folder)
+    try:
+        if os.path.lexists(f / "tasks.jsonl") or any(os.path.lexists(f / n) for n in CHECKPOINT_FILES):
+            return False
+        if os.path.lexists(f / "prereg.json"):
+            if os.path.islink(f / "prereg.json") or _folder_status(f) != ("paid", model):
+                return False
+        if os.path.lexists(f / "train.log"):
+            ids = _log_model_ids(f)
+            if _c0_status(f)[0] == "unreadable" or ids is None or not ids <= {model}:
+                return False
+        return _never_spent(f) and not _shows_money(f)
+    except OSError:
+        return False
+
+
+def _adoptable_orphan(folder: Path) -> bool:
+    """A paid-prereg folder that is only a never-spent run of its own model (another orphan beside the one being cleared)."""
+    kind, model = _folder_status(folder)
+    return kind == "paid" and model is not None and _only_a_never_spent_run(folder, model)
+
+
 def _folder_status(folder: Path) -> tuple[str, str | None]:
     """("none", None) no prereg.json; ("free", model); ("paid", model); or ("unreadable", None) when the folder or its
     prereg cannot be read or parsed: that is treated as spend by the orphan checks, never skipped. A folder that cannot be
@@ -2165,6 +2205,17 @@ def _folder_status(folder: Path) -> tuple[str, str | None]:
     if isinstance(m, str) and m in PRICES:
         return ("paid" if is_paid(m) else "free"), m
     return "unreadable", None
+
+
+def _prereg_or_folder_unreadable(folder: Path) -> bool:
+    """True when the folder cannot be listed or holds a prereg.json entry (whatever it is) that `_folder_status` cannot judge."""
+    try:
+        os.listdir(folder)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return os.path.lexists(Path(folder) / "prereg.json")
 
 
 def _exact_run_folder(runs_root: Path, run_id: str) -> Path:
@@ -2502,10 +2553,10 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
                 raise LedgerRefused(f"run {_n(other.name)} used a paid model, shows spend and is not in the ledger: the "
                                     f"ledger looks deleted; nothing is cleared")
         for _adoptable, rel, _d, why_other in _scan_folders(runs_root, ledger, skip=run_id):    # whatever would close the GATE
-            if rel != run_id:                                       # (loops, dangling links, unlistable or nested folders, strays...)
+            if rel != run_id and ("/" in rel or not _adoptable_orphan(_d)):   # (another plain TOP-LEVEL orphan beside it does not block; loops, dangling links, unlistable or nested folders, strays...)
                 raise LedgerRefused(f"the gate is closed on another entry, so nothing is cleared: {why_other}")
         prereg, cleared = folder / "prereg.json", folder / "prereg.json.cleared"
-        if _c0_evidence(folder) is not None:     # C0-style evidence of a paid model, or unreadable: a clearing would hide it
+        if _c0_evidence(folder) is not None and not _only_a_never_spent_run(folder, model):   # evidence a clearing would hide
             raise LedgerRefused(f"run {run_id} holds {_c0_words(folder)}, whether or "
                                 f"not it has a prereg.json: nothing was changed; use --mode adopt-folder --run-id {run_id}")   # run_id: validated
         if os.path.islink(prereg):                                # every step that can fail is checked BEFORE the ledger is touched

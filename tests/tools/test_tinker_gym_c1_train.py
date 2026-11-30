@@ -2430,7 +2430,13 @@ def test_the_paid_gate_pins_a_healthy_unpinned_ledger_before_it_decides(tmp_path
     assert not pin.exists()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *SMALL], run_id="c1-g1")
     assert code == c1.EXIT_REFUSED and backend.opened == 0                    # 25 + 1 > 25: the gate says no ...
-    assert pin.exists() and json.loads(pin.read_text())["ledger"] == os.path.realpath(ledger)   # ... after pinning the ledger
+    assert not pin.exists() and not (tmp_path / "runs" / "c1-g1").exists()    # ... and a refusal creates no pin and no run folder
+    other = tmp_path / "ahead"                                                # a healthy unpinned ledger with room: the run goes ahead
+    _seed(other, _close("old", 1.0, 0.5))
+    assert not (other / "spend_ledger.pin").exists()
+    code, backend, _ = go(other, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *RES0, *SMALL], run_id="c1-g0")
+    assert code == 0 and (other / "spend_ledger.pin").exists()               # a run that goes ahead pins the ledger
+    assert c1.ensure_pin(ledger) is True and pin.exists()                    # (the pin the refused run did not write)
     runs = tmp_path / "runs"
     capsys.readouterr()
     runs.rename(tmp_path / "runs.aside")                                     # now runs/ is moved aside
@@ -4599,18 +4605,21 @@ def test_a_clear_orphan_whose_rename_fails_reports_what_changed_and_refreshes_th
     # the checks that can fail run BEFORE the append: nothing changes for each of them (a fresh orphan for each)
     def state():
         return (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes())
-    o1 = _orphan(tmp_path, "c1-o1")
-    (o1 / "prereg.json.cleared").write_text("an earlier clearing")
-    o2 = _orphan(tmp_path, "c1-o2")
-    (o2 / "prereg.json").rename(o2 / "real-prereg")
-    (o2 / "prereg.json").symlink_to(o2 / "real-prereg")
-    o3 = _orphan(tmp_path, "c1-o3")
-    for rid, want in (("c1-o1", "already has a prereg.json.cleared"), ("c1-o2", "a prereg.json that is a symbolic link")):
+    def refused_with(rid, want):
         before = state()
         capsys.readouterr()
         assert _clear(tmp_path, rid)[0] == c1.EXIT_REFUSED
         err = capsys.readouterr().err
         assert want in err and "nothing was changed" in err and state() == before, (rid, err)
+        shutil_rm(runs / rid)                                                        # one at a time: a left-over one would close the gate
+    o1 = _orphan(tmp_path, "c1-o1")
+    (o1 / "prereg.json.cleared").write_text("an earlier clearing")
+    refused_with("c1-o1", "already has a prereg.json.cleared")
+    o2 = _orphan(tmp_path, "c1-o2")
+    (o2 / "prereg.json").rename(o2 / "real-prereg")
+    (o2 / "prereg.json").symlink_to(o2 / "real-prereg")
+    refused_with("c1-o2", "a prereg.json that is a symbolic link")
+    o3 = _orphan(tmp_path, "c1-o3")
     o3.chmod(0o500)                                                                  # not writable: the rename could not succeed
     try:
         before = state()
@@ -5334,8 +5343,8 @@ def test_clear_orphan_refuses_when_another_folder_holds_unbooked_c0_evidence_wha
         # the way back: once that folder is BOOKED (adopt), the orphan clears
         assert _adopt(case, "c0-other") == 0, label
         assert _clear(case, "c1-target")[0] == 0, label
-    # a folder whose only ledger line is a legacy orphan_cleared: the loop skips every folder that has ANY ledger line, so the
-    # clearing of another orphan goes ahead, but the GATE does not count the legacy clearing as a booking and stays closed
+    # a folder whose only ledger line is a legacy orphan_cleared: the GATE does not count it as a booking and stays closed, so the
+    # clearing of another orphan refuses too (the loop skips folders with ledger lines, but the gate scan after it does not)
     case = tmp_path / "legacy"
     _healthy(case)
     _orphan(case, "c1-target")
@@ -5344,10 +5353,18 @@ def test_clear_orphan_refuses_when_another_folder_holds_unbooked_c0_evidence_wha
         fh.write(json.dumps({"event": "orphan_cleared", "run_id": "c0-leg", "model": PAID}) + "\n")
     _bak(case).write_bytes(_ledger(case).read_bytes())
     c1.write_pin(_ledger(case), update=True)
-    assert _clear(case, "c1-target")[0] == 0
+    capsys.readouterr()
+    before = (_ledger(case).read_bytes(), _bak(case).read_bytes(), c1.pin_path(_ledger(case)).read_bytes())
+    assert _clear(case, "c1-target")[0] == c1.EXIT_REFUSED                                          # Repair 24: whenever the gate is closed
+    err = capsys.readouterr().err
+    assert "c0-leg" in err and "nothing is cleared" in err and "adopt-folder --run-id c0-leg" in err, err
+    assert (_ledger(case).read_bytes(), _bak(case).read_bytes(), c1.pin_path(_ledger(case)).read_bytes()) == before
     msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
-    assert msg and "c0-leg" in msg and "adopt-folder --run-id c0-leg" in msg, msg                    # still closed on the legacy folder
-    assert _adopt(case, "c0-leg") == 0 and c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
+    assert msg and "c0-leg" in msg and "adopt-folder --run-id c0-leg" in msg, msg                    # closed on the legacy folder
+    assert _adopt(case, "c0-leg") == 0
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg and "c0-leg" not in msg and "c1-target" in msg                                        # only the plain orphan is left
+    assert _clear(case, "c1-target")[0] == 0 and c1.folders_vs_ledger(case / "runs", _ledger(case)) is None   # the way back
 
 
 def _c0_line(model, name="x"):
@@ -5456,7 +5473,8 @@ def test_property_no_folder_layout_with_paid_or_unreadable_evidence_opens_the_ba
     ledger = _ledger(tmp_path)
     refused = passed = benched = 0
     for n, lay in enumerate(layouts):
-        shutil_rm(runs)
+        if runs.exists():
+            shutil_rm(runs)
         runs.mkdir()
         (tmp_path / "spend_ledger.pin").unlink(missing_ok=True)
         rows = [{**_reserve("c1-base", 5.0), "token": "b" * 32}, {**_close("c1-base", 1.0), "token": "b" * 32}]
@@ -5506,7 +5524,8 @@ def _hook_failing(stage_to_fail, cut=None):
     def hook(stage, path):
         if stage == stage_to_fail:
             if cut:
-                os.truncate(path, os.path.getsize(path) - cut)
+                with open(path, "r+b") as fh:                          # not os.truncate: the writer's own cut-back uses that
+                    fh.truncate(os.path.getsize(path) - cut)
             raise OSError(5, "I/O error (injected)")
     return hook
 
@@ -5722,6 +5741,7 @@ def test_an_incomplete_free_folder_with_only_a_checkpoint_is_not_counted_as_spen
     free = runs / "c1-freeckpt"
     free.mkdir(parents=True)
     (free / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (free / "train.log").write_text(_c0_line(FREE))                                         # its own log vouches that the model is free
     (free / "checkpoint_path.txt").write_text("tinker://x\n")                              # a free run's checkpoint costs nothing
     assert c1.close_evidence(free, "free") == {"metered": 0.0, "unmetered": 0.0, "recorded": 0.0}
     assert _adopt(tmp_path, "c1-freeckpt") == 0 and lines(_ledger(tmp_path))[-1]["recorded_usd"] == 0.0
