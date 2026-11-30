@@ -611,6 +611,21 @@ class Ctx:
         return self.codec.encode_prompt(item)
 
 
+FAMILY_PAIR = ("tape_lag", "event_knowledge")      # the near-neighbour pair the gate report compares (plan section 1)
+
+
+def family_items(ctx: Ctx) -> list[dict]:
+    """The dev items of the train family that `tape_lag` (held out) resembles: scored once at the final point so the report can
+    set held-out tape_lag BA beside in-distribution event_knowledge BA. Dev is never used for the gates."""
+    return [i for i in ctx.dev if i["family"] == FAMILY_PAIR[1]]
+
+
+def final_eval_cost(ctx: Ctx, meter) -> float:
+    """The money one final evaluation needs (held-out, the family items, C1's Call-1 slice, two saves): held back from every step."""
+    return (_eval_cost(ctx, meter, ctx.heldout) + _eval_cost(ctx, meter, family_items(ctx)) + ctx.state["call1_cost"]
+            + 2 * ctx.run_meter.checkpoint_usd + 0.01)
+
+
 def _eval_cost(ctx: Ctx, meter, items: list[dict]) -> float:
     t = ctx.cfg["train"]
     return sum(meter.project(prefill=len(ctx.prompt(i)), sample=t["max_tokens"]) for i in items)
@@ -678,7 +693,7 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
     meter = ctx.meters["stage1"]
     trainer = ctx.backend.trainer_from_state(c1_state, int(t["state_ttl_hours"] * 3600))
     items = _batch_order(ctx.train, t["seed"], -1)[: t["sft_examples"]]
-    final_reserve = 2 * ctx.run_meter.checkpoint_usd + _eval_cost(ctx, meter, ctx.heldout) + ctx.state["call1_cost"] + 0.01
+    final_reserve = final_eval_cost(ctx, meter)
     steps = 0
     for i in range(0, len(items), t["sft_batch"]):
         batch = items[i:i + t["sft_batch"]]
@@ -730,7 +745,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
     dev = ctx.dev[: t["dev_n"]]
     stopper = EarlyStopper(t["early_stop_patience"], t["early_stop_min_delta"])
     ck = ctx.run_meter.checkpoint_usd
-    final_reserve = _eval_cost(ctx, meter, ctx.heldout) + ctx.state["call1_cost"] + 2 * ck + 0.01
+    final_reserve = final_eval_cost(ctx, meter)
     dev_cost = _eval_cost(ctx, meter, dev)
     best = {"step": 0, "sampler": stage1["sampler"], "state": stage1["state"], "dev": None}
     sampler_path, sampler, steps, stop, history = None, None, 0, None, []
@@ -846,7 +861,7 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
     trainer = ctx.backend.trainer_from_state(stage1["state"], int(t["state_ttl_hours"] * 3600))
     wmap = {"LEAK": c["weight_leak"], "CLEAN": c["weight_clean"], "UNCLEAR": c["weight_unclear"]}
     ck = ctx.run_meter.checkpoint_usd
-    final_reserve = _eval_cost(ctx, meter, ctx.heldout) + ctx.state["call1_cost"] + 2 * ck + 0.01
+    final_reserve = final_eval_cost(ctx, meter)
     steps, stop = 0, None
     try:
         for step in range(c["steps"]):
@@ -885,8 +900,16 @@ def final_eval(ctx: Ctx, name: str, sampler_path: str, meter, reference: dict | 
     """ONE evaluation of `sampler_path` on the locked held-out set, plus C1's held-out Call-1 slice; gates for an arm."""
     sampler = ctx.backend.sampler(sampler_path)
     res = evaluate(ctx, sampler, ctx.heldout, meter, 0.0, f"{name}_heldout_eval")
+    fam = evaluate(ctx, sampler, family_items(ctx), meter, 0.0, f"{name}_family_eval")
     call1 = call1_heldout_ba(ctx, sampler_path, meter, 0.0)
-    out = {"name": name, "sampler": sampler_path, "heldout": res["metrics"], "call1_heldout_ba": call1}
+    tl = res["metrics"]["by_family"].get(FAMILY_PAIR[0], {})
+    ek = fam["metrics"]["by_family"].get(FAMILY_PAIR[1], {})
+    gap = (ek["balanced_accuracy"] - tl["balanced_accuracy"]
+           if ek.get("balanced_accuracy") is not None and tl.get("balanced_accuracy") is not None else None)
+    out = {"name": name, "sampler": sampler_path, "heldout": res["metrics"], "call1_heldout_ba": call1,
+           "family_report": {FAMILY_PAIR[0] + "_heldout": tl, FAMILY_PAIR[1] + "_dev": ek, "dev_minus_heldout_ba": gap,
+                             "note": "reported for the reader; no gate. tape_lag is held out, event_knowledge is a train family "
+                                     "(dev items, in-distribution)"}}
     if reference is not None:
         out.update(compute_gates(res["metrics"], reference["heldout"], call1, ctx.cfg["gates"]))
     ctx.writer.write({"kind": "final_eval", **out})
@@ -963,7 +986,9 @@ def estimate(cfg: dict, data: dict, codec) -> dict:
     out["rl_dev_evals"] = n_dev * (dev_eval + ck)
     held = price(prefill=len(data["heldout"]) * mean_prompt, sample=len(data["heldout"]) * mt)
     call1 = price(prefill=400 * rep_len, sample=400)
-    out["final_eval_each"] = held + call1 + 0.01
+    fam_n = sum(1 for i in data["dev"] if i["family"] == FAMILY_PAIR[1])
+    fam = price(prefill=fam_n * mean_prompt, sample=fam_n * mt)
+    out["final_eval_each"] = held + fam + call1 + 0.01
     out["rl_arm"] = t["rl_max_steps"] * per_step + out["rl_dev_evals"] + 7 * ck + out["final_eval_each"]
     out["control_arm"] = (c["steps"] * (price(train=c["batch"] * (mean_prompt + ans) + t["replay_per_step"] * rep_len)) + 2 * ck
                           + out["final_eval_each"])

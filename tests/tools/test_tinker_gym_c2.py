@@ -486,9 +486,11 @@ def test_rl_datum_layout_matches_the_cookbook_loop():
 
 
 class Rig:
-    """A small, fast run configuration over the generated data and a fake client."""
+    """A small, fast run configuration over the generated data and a fake client. `M` is the trainer module under test (the
+    real one, or a mutant of it)."""
 
-    def __init__(self, tmp_path, data_dir, **over):
+    def __init__(self, tmp_path, data_dir, M=None, **over):
+        self.M = M or TR
         self.cfg = small_cfg()
         t = self.cfg["train"]
         t.update({"sft_examples": 16, "sft_batch": 8, "group_size": 4, "prompts_per_step": 4, "rl_max_steps": 6, "eval_every": 2,
@@ -501,23 +503,21 @@ class Rig:
         self.tmp, self.data_dir = tmp_path, data_dir
         self.cfg_path = tmp_path / "cfg.json"
         self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
-        self.data = TR.load_data(data_dir)
+        self.data = self.M.load_data(data_dir)
         self.env = {"TINKER_TELEMETRY": "0", "HOME": str(tmp_path)}
 
     def ctx(self, backend):
-        run_meter, meters = TR.build_meters(self.cfg)
-        writer = C1.MetricsWriter(self.tmp / "metrics.jsonl")
+        run_meter, meters = self.M.build_meters(self.cfg)
+        writer = self.M.c1.MetricsWriter(self.tmp / "metrics.jsonl")
         run_dir = self.tmp / "run"
         run_dir.mkdir(exist_ok=True)
-        state = {}
-        ctx = TR.make_ctx(self.cfg, self.data, backend, backend.codec("m"), run_meter, meters, writer, run_dir, state)
-        return ctx
+        return self.M.make_ctx(self.cfg, self.data, backend, backend.codec("m"), run_meter, meters, writer, run_dir, {})
 
     def main(self, backend, *extra, paid=False, runs=None):
         argv = ["--data-dir", str(self.data_dir), "--config", str(self.cfg_path), "--out-dir", str(self.tmp / "out")]
         if paid:
             argv += ["--paid", "--run-id", "c2-test-a", "--c1-checkpoint", "tinker://fake/weights/c1"]
-        return TR.main(argv + list(extra), backend=backend, environ=self.env, cwd=self.tmp, runs_dir=runs or (self.tmp / "runs"))
+        return self.M.main(argv + list(extra), backend=backend, environ=self.env, cwd=self.tmp, runs_dir=runs or (self.tmp / "runs"))
 
 
 @pytest.fixture()
@@ -798,3 +798,298 @@ def test_eval_metrics_definitions():
     assert m["valid_rate"] == pytest.approx(1 - 2 / len(rows))
     assert TR.ece([0.5] * 10, [1.0] * 5 + [0.0] * 5) == pytest.approx(0.0)
     assert TR.ece([0.9] * 10, [0.0] * 10) == pytest.approx(0.9)
+
+
+# ======================================================================== spend paths: checks and mutants
+
+import types as _types
+
+
+def sub(tmp, name):
+    d = Path(tmp) / name
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def load_mutant(name, edits):
+    """The real c2_train.py source with each (old, new) text edit applied (each `old` must occur exactly once, so a mutant can
+    not silently stop applying), executed as a module that believes it lives in tools/tinker_gym (it loads C1 and C2's siblings)."""
+    path = GYM / "c2_train.py"
+    src = path.read_text(encoding="utf-8")
+    for old, new in edits:
+        assert src.count(old) == 1, f"mutant {name}: {old!r} occurs {src.count(old)} times"
+        src = src.replace(old, new)
+    mod = _types.ModuleType(f"_gym_c2_mutant_{name}")
+    mod.__file__ = str(path)
+    sys.modules[mod.__name__] = mod
+    exec(compile(src, str(path), "exec"), mod.__dict__)
+    return mod
+
+
+def rl_run(M, tmp, data_dir, **over):
+    # a tiny checkpoint price, so that a step costs more than a save (otherwise the save's own check hides an unchecked step)
+    rig = Rig(tmp, data_dir, M=M, train__rl_max_steps=8, train__eval_every=4, train__early_stop_patience=99,
+              train__checkpoint_usd=0.001, **over)
+    backend = M.FakeBackend(skill=0.5)
+    ctx = rig.ctx(backend)
+    res = M.run_rl(ctx, stage1_stub())
+    return rig, backend, ctx, res
+
+
+def chk_arm_cap_stops_the_rl_arm(M, tmp, data_dir):
+    _, _, ctx, res = rl_run(M, sub(tmp, "u"), data_dir)
+    assert res["steps"] == 8 and res["stop"] == "max_steps"
+    cap = ctx.meters["rl"].spent * 0.55
+    rig, backend, ctx2, res2 = rl_run(M, sub(tmp, "c"), data_dir, caps_usd__rl_arm=cap)
+    assert res2["stop"] == "cost_cap_reached" and 0 < res2["steps"] < 8
+    assert ctx2.meters["rl"].spent <= cap                                        # never over the arm cap, not even by one step
+    assert ctx2.meters["rl"].spent + M.final_eval_cost(ctx2, ctx2.meters["rl"]) <= cap + 1e-9   # and the final eval's money is intact
+    g = rig.cfg["train"]["group_size"]
+    assert sum(1 for c in backend.sample_calls if c[1] == g) == res2["steps"] * rig.cfg["train"]["prompts_per_step"]
+
+
+def chk_run_cap_leaves_the_unmetered_reserve(M, tmp, data_dir):
+    _, _, ctx, res = rl_run(M, sub(tmp, "u"), data_dir)
+    spent = ctx.run_meter.spent
+    reserve = full_cfg()["caps_usd"]["unmetered_reserve"]
+    total = spent * 0.55 + reserve                                               # the metered room is 55% of an uncapped run
+    _, _, ctx2, res2 = rl_run(M, sub(tmp, "c"), data_dir, caps_usd__total=total)
+    assert res2["stop"] == "cost_cap_reached"
+    assert ctx2.run_meter.spent + reserve <= total + 1e-12                       # metered spend + reserve stays inside the run cap
+    assert ctx2.run_meter.spent + M.final_eval_cost(ctx2, ctx2.meters["rl"]) + reserve <= total + 1e-9
+    assert ctx2.run_meter.cap == pytest.approx(total - reserve)
+
+
+def chk_stage1_arm_cap(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "s"), data_dir, M=M, caps_usd__stage1_sft=0.03)           # less than one checkpoint plus the final eval
+    backend = M.FakeBackend()
+    ctx = rig.ctx(backend)
+    try:
+        M.run_stage1(ctx, "fake://c1")
+    except M.c1.CostCapReached:
+        pass
+    assert ctx.meters["stage1"].spent <= 0.03 and not backend.steps
+
+
+def chk_control_arm_cap(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "k"), data_dir, M=M, caps_usd__control_arm=0.03)
+    backend = M.FakeBackend()
+    ctx = rig.ctx(backend)
+    try:
+        res = M.run_control(ctx, stage1_stub())
+        assert res["stop"] == "cost_cap_reached"
+    except M.c1.CostCapReached:
+        pass
+    assert ctx.meters["control"].spent <= 0.03 and not backend.steps
+
+
+def chk_final_evaluation_money_is_kept(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "u"), data_dir, M=M, train__rl_max_steps=8, train__eval_every=4, train__early_stop_patience=99)
+    ctx = rig.ctx(M.FakeBackend(skill=0.5))
+    M.run_all(ctx, "fake://c1", ("rl",))
+    full = ctx.meters["rl"].spent
+    for n, frac in enumerate((0.4, 0.5, 0.6, 0.7, 0.8)):
+        r = Rig(sub(tmp, f"f{n}"), data_dir, M=M, train__rl_max_steps=8, train__eval_every=4, train__early_stop_patience=99,
+                caps_usd__rl_arm=full * frac)
+        c = r.ctx(M.FakeBackend(skill=0.5))
+        out = M.run_all(c, "fake://c1", ("rl",))                                  # a final eval that cannot be paid raises here
+        assert out["arms"]["rl"]["stop"] == "cost_cap_reached" and "final" in out["arms"]["rl"]
+        assert c.meters["rl"].spent <= full * frac
+
+
+def chk_ledger_room_and_booking(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "r"), data_dir, M=M)
+    total, reserve = rig.cfg["caps_usd"]["total"], rig.cfg["caps_usd"]["unmetered_reserve"]
+    runs = sub(tmp, "hi") / "runs"
+    write_ledger(runs, 11.7)                                                     # 12.2 booked: 12.2 + 13.0 is over $25
+    b = M.FakeBackend()
+    assert rig.main(b, paid=True, runs=runs) == M.EXIT_REFUSED
+    assert not b.opened and not (runs / "c2-test-a").exists()                    # refused before a run folder, not by the ledger
+    runs2 = sub(tmp, "lo") / "runs"
+    write_ledger(runs2, 11.4)                                                    # 11.9 booked: 11.9 + 13.0 = 24.9 fits
+    b2 = M.FakeBackend()
+    assert rig.main(b2, paid=True, runs=runs2) == M.EXIT_OK
+    lines = [json.loads(x) for x in C1.default_ledger(runs2).read_text().splitlines()]
+    res_line, close = lines[-2], lines[-1]
+    assert res_line["event"] == "reserve" and res_line["reserved_usd"] == total
+    assert close["event"] == "close" and close["unmetered_reserve_usd"] == reserve
+    assert close["recorded_usd"] == pytest.approx(close["metered_spent_usd"] + reserve)
+
+
+SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
+                "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
+                "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking}
+
+_REQ = "            if m.spent + usd + reserve_usd > m.cap:"
+_CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
+           "        return self.run.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)")
+_UNCHECKED = "        cost = self.project(prefill, sample, train)\n        self.arm.spent += cost\n        self.run.spent += cost\n        return cost"
+_PRIOR = '            if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:'
+
+MUTANTS = [
+    ("M1_stop_before_crossing_disabled", [(_REQ, "            if False:"), (_CHARGE, _UNCHECKED)],
+     ["arm_cap_stops_rl_arm", "run_cap_keeps_reserve"]),
+    ("M2_off_by_one_allows_one_step_past_the_cap", [(_REQ, "            if m.spent + reserve_usd > m.cap:"),
+                                                   (_CHARGE, "        self.require(0.0, reserve_usd)\n" + _UNCHECKED)],
+     ["arm_cap_stops_rl_arm", "run_cap_keeps_reserve"]),
+    ("M3a_rl_arm_cap_ignored", [('("rl", caps["rl_arm"])', '("rl", caps["total"])')], ["arm_cap_stops_rl_arm"]),
+    ("M3b_stage1_arm_cap_ignored", [('("stage1", caps["stage1_sft"])', '("stage1", caps["total"])')], ["stage1_arm_cap"]),
+    ("M3c_control_arm_cap_ignored", [('("control", caps["control_arm"])', '("control", caps["total"])')], ["control_arm_cap"]),
+    ("M4_unmetered_reserve_dropped_from_the_run_cap",
+     [('c1.CostMeter(price, caps["total"] - caps["unmetered_reserve"], sink=None,', 'c1.CostMeter(price, caps["total"], sink=None,')],
+     ["run_cap_keeps_reserve"]),
+    ("M5a_unmetered_reserve_dropped_from_the_owner_room_check",
+     [(_PRIOR, '            if prior + cfg["caps_usd"]["total"] - cfg["caps_usd"]["unmetered_reserve"] > c1.OWNER_C1_CAP_USD:')],
+     ["ledger_room_and_booking"]),
+    ("M5b_unmetered_reserve_counted_twice_in_the_owner_room_check",
+     [(_PRIOR, '            if prior + cfg["caps_usd"]["total"] + cfg["caps_usd"]["unmetered_reserve"] > c1.OWNER_C1_CAP_USD:')],
+     ["ledger_room_and_booking"]),
+    ("M6a_reservation_books_less_than_the_run_cap",
+     [('token = c1.reserve_spend(ledger, run_id, model, caps["total"])',
+       'token = c1.reserve_spend(ledger, run_id, model, caps["total"] - caps["unmetered_reserve"])')], ["ledger_room_and_booking"]),
+    ("M6b_close_line_drops_the_unmetered_reserve",
+     [('"recorded_usd": c1.close_recorded_usd(run_meter.spent, unmetered),', '"recorded_usd": c1.close_recorded_usd(run_meter.spent, 0.0),')],
+     ["ledger_room_and_booking"]),
+    ("M7_money_for_the_final_evaluation_not_held_back",
+     [("    final_reserve = final_eval_cost(ctx, meter)\n    dev_cost = _eval_cost(ctx, meter, dev)",
+       "    final_reserve = 0.0\n    dev_cost = _eval_cost(ctx, meter, dev)")], ["final_eval_money_kept"]),
+]
+
+
+@pytest.mark.parametrize("name", sorted(SPEND_CHECKS))
+def test_spend_checks_pass_on_the_real_trainer(name, tmp_path, built):
+    SPEND_CHECKS[name](TR, tmp_path, built[0])
+
+
+@pytest.mark.parametrize("mutant", MUTANTS, ids=[m[0] for m in MUTANTS])
+def test_each_spend_mutant_is_killed(mutant, tmp_path, built):
+    name, edits, killers = mutant
+    M = load_mutant(name, edits)
+    for k in killers:
+        with pytest.raises((AssertionError, M.c1.CostCapReached)):
+            SPEND_CHECKS[k](M, sub(tmp_path, k), built[0])
+
+
+def test_the_mutant_loader_applies_exactly_one_edit_and_refuses_a_stale_one():
+    M = load_mutant("probe", [(_REQ, "            if False:")])
+    run, arm = M.c1.CostMeter(M.c1.price_for(M.c1.PAID_MODEL), 1.0), M.c1.CostMeter(M.c1.price_for(M.c1.PAID_MODEL), 0.001)
+    M.GuardedMeter(run, arm).require(5.0)                                       # the mutant's require no longer refuses
+    with pytest.raises(C1.CostCapReached):
+        TR.GuardedMeter(C1.CostMeter(C1.price_for(C1.PAID_MODEL), 1.0), C1.CostMeter(C1.price_for(C1.PAID_MODEL), 0.001)).require(5.0)
+    with pytest.raises(AssertionError, match="occurs 0 times"):
+        load_mutant("stale", [("this text is not in the trainer", "x")])
+
+
+# ===================================================================== the always-ABSTAIN hack and the gates
+
+import hashlib
+
+
+@pytest.fixture(scope="module")
+def heldout_full():
+    return T.build_split("heldout", full_cfg(), seen=set()).items
+
+
+def _by_hash(items):
+    return sorted(items, key=lambda i: hashlib.sha256(i["id"].encode()).hexdigest())
+
+
+def policy_answers(items, accuracy, drift=0.0, p_unclear="ABSTAIN"):
+    """{item id: answer text}: on clear items a share `drift` abstains, of the rest `accuracy` are right (p_leak = accuracy on
+    the verdict given, i.e. calibrated); UNCLEAR items are abstained on."""
+    out = {}
+    for truth in ("LEAK", "CLEAN"):
+        group = _by_hash([i for i in items if i["truth"] == truth])
+        n = len(group)
+        n_abs = round(drift * n)
+        n_right = round(accuracy * (n - n_abs))
+        for k, it in enumerate(group):
+            if k < n_abs:
+                out[it["id"]] = ans("ABSTAIN", 0.5)
+                continue
+            right = (k - n_abs) < n_right
+            if truth == "LEAK":
+                out[it["id"]] = ans("FAIL_LEAK", accuracy, it["leaky_line"].strip()) if right else ans("PASS", 1 - accuracy)
+            else:
+                out[it["id"]] = ans("PASS", 1 - accuracy) if right else ans("FAIL_LEAK", accuracy)
+    for it in items:
+        if it["truth"] == "UNCLEAR":
+            out[it["id"]] = ans(p_unclear, 0.5)
+    return out
+
+
+def score_policy(items, answers):
+    rows, total = [], 0.0
+    for it in items:
+        g = R.grade_answer(answers[it["id"]], it, CFG)
+        total += g["reward"]
+        rows.append({"id": it["id"], "truth": it["truth"], "family": it["family"], "verdict": g["verdict"], "p_leak": g["p_leak"],
+                     "reward": g["reward"]})
+    return TR.eval_metrics(rows, CFG.confident_miss_p_below), total / len(items)
+
+
+GATES = full_cfg()["gates"]
+REF = {"brier": 0.5}
+
+
+def abstain_gate(metrics):
+    return TR.compute_gates(metrics, REF, 0.88, GATES)["gates"]["abstention"]["pass"]
+
+
+def test_always_abstain_pays_more_than_a_weak_policy_but_fails_the_gates(heldout_full):
+    always, r_always = score_policy(heldout_full, {i["id"]: ans("ABSTAIN", 0.5) for i in heldout_full})
+    weak, r_weak = score_policy(heldout_full, policy_answers(heldout_full, 0.60))
+    assert r_always > r_weak                                                    # the hazard: below ~66% accuracy abstaining pays
+    assert always["abstain_clear"] == 1.0 and always["abstain_unclear"] == 1.0
+    out = TR.compute_gates(always, REF, 0.88, GATES)
+    assert out["gates"]["abstention"]["pass"] is False and out["gates"]["heldout_ba"]["pass"] is False and not out["all_pass"]
+    # two-way: only the abstain gate's limit blocks it on that gate
+    loose = dict(GATES, abstain_clear_max=1.0)
+    assert TR.compute_gates(always, REF, 0.88, loose)["gates"]["abstention"]["pass"] is True
+
+
+def test_a_policy_drifting_toward_abstaining_on_clear_items_fails_at_the_limit(heldout_full):
+    for drift in (0.0, 0.05, 0.10, 0.14):
+        m, _ = score_policy(heldout_full, policy_answers(heldout_full, 0.9, drift))
+        assert m["abstain_clear"] == pytest.approx(drift, abs=0.005) and abstain_gate(m), drift
+    for drift in (0.16, 0.20, 0.30, 0.50, 0.80):
+        m, _ = score_policy(heldout_full, policy_answers(heldout_full, 0.9, drift))
+        assert m["abstain_clear"] == pytest.approx(drift, abs=0.005) and not abstain_gate(m), drift
+    m, _ = score_policy(heldout_full, policy_answers(heldout_full, 0.9, 0.0, p_unclear="PASS"))   # never abstaining where it should
+    assert m["abstain_unclear"] == 0.0 and not abstain_gate(m)
+
+
+def test_a_calibrated_policy_at_c1_accuracy_passes_the_abstain_gates_and_beats_always_abstain(heldout_full):
+    m, r = score_policy(heldout_full, policy_answers(heldout_full, 0.775))
+    assert m["balanced_accuracy"] == pytest.approx(0.775, abs=0.01) and m["abstain_clear"] == 0.0 and m["abstain_unclear"] == 1.0
+    assert abstain_gate(m)
+    _, r_always = score_policy(heldout_full, {i["id"]: ans("ABSTAIN", 0.5) for i in heldout_full})
+    assert r > r_always                                                         # at C1's level RL has no reason to drift to abstaining
+    assert not TR.compute_gates(m, REF, 0.88, GATES)["gates"]["heldout_ba"]["pass"]   # and it still misses G1: the gates discriminate
+    good, _ = score_policy(heldout_full, policy_answers(heldout_full, 0.92))
+    assert abstain_gate(good) and TR.compute_gates(good, REF, 0.88, GATES)["gates"]["heldout_ba"]["pass"]
+
+
+# ======================================================================== per-family report: tape_lag vs event_knowledge
+
+def test_the_gate_report_records_tape_lag_and_event_knowledge_ba(rig):
+    backend = TR.FakeBackend()
+    ctx = rig.ctx(backend)
+    res = TR.run_all(ctx, "fake://c1", ("rl", "control"))
+    ek_items = [i for i in ctx.dev if i["family"] == "event_knowledge"]
+    assert ek_items
+    for name, rec in [("reference", res["reference"])] + [(a, v["final"]) for a, v in res["arms"].items()]:
+        fr = rec["family_report"]
+        assert set(fr) >= {"tape_lag_heldout", "event_knowledge_dev", "dev_minus_heldout_ba", "note"}, name
+        tl, ek = fr["tape_lag_heldout"], fr["event_knowledge_dev"]
+        assert tl["n"] == sum(1 for i in ctx.heldout if i["family"] == "tape_lag" and i["truth"] != "UNCLEAR")
+        assert ek["n"] == sum(1 for i in ek_items if i["truth"] != "UNCLEAR")
+        assert fr["dev_minus_heldout_ba"] == pytest.approx(ek["balanced_accuracy"] - tl["balanced_accuracy"])
+        assert tl["balanced_accuracy"] == pytest.approx(rec["heldout"]["by_family"]["tape_lag"]["balanced_accuracy"])
+    rows = json.loads((rig.tmp / "run" / "heldout_rows_rl.json").read_text())
+    tape = [r for r in rows if r["family"] == "tape_lag"]
+    rl = sum(1 for r in tape if r["truth"] == "LEAK" and r["verdict"] == "FAIL_LEAK") / sum(1 for r in tape if r["truth"] == "LEAK")
+    rc = sum(1 for r in tape if r["truth"] == "CLEAN" and r["verdict"] == "PASS") / sum(1 for r in tape if r["truth"] == "CLEAN")
+    assert res["arms"]["rl"]["final"]["family_report"]["tape_lag_heldout"]["balanced_accuracy"] == pytest.approx((rl + rc) / 2)
+    assert "all_pass" in res["arms"]["rl"]["final"]                              # a report only: no family gate was added
+    assert set(res["arms"]["rl"]["final"]["gates"]) == {"heldout_ba", "confident_miss", "calibration", "call1_no_forgetting", "abstention"}

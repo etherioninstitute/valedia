@@ -9,6 +9,20 @@ Why C2: C1 (supervised LoRA, `c1-20261129a`, state `tinker://e658c150-71f5-5834-
 passed its training gates, but on the pit_audit family the held-out balanced accuracy (BA) is 0.775 (Brier 0.2228), and every
 error was a confident missed leak. C1's pooled held-out Call-1 slice (b, both families, n=400) has BA 0.8775.
 
+## 0. Pre-registered choices (fixed before any paid run; recorded in `prereg.json` through the plan's sha256)
+
+These two choices are not in the owner's list. They are decided here, now, and the run's gates are read against them; changing either
+after a paid run starts invalidates the run.
+
+- **P1. Payoff for committing on an UNCLEAR item.** PASS on an UNCLEAR item pays `unclear_commit_pass` = -1.0; FAIL_LEAK on an UNCLEAR
+  item pays `unclear_commit_fail_leak` = -0.5; neither has a calibration term. Reason: a guess on an under-specified snippet must pay
+  less than abstaining (+0.9), and a PASS there can wave through a real leak, so it is the worse guess. Both are named parameters in
+  `c2_config.json`.
+- **P2. The control arm starts from the shared Stage-1 branch point.** "From the same C1 start" is implemented as: C1 state -> one
+  Stage-1 warm-up (600 train items teaching the JSON schema, with replay) run once -> both the RL arm and the weighted-cross-entropy
+  control arm start from that one Stage-1 state. There are not two separate warm-ups. The only difference between the arms is the update rule
+  (and, for RL, the KL leash to the Stage-1 sampler); the control also sees the same replay items and the same number of train prompts.
+
 ## 1. Pre-registered gates
 
 All gates are measured ONCE per arm on the locked held-out set (750 items: 300 LEAK, 300 CLEAN, 150 UNCLEAR; leak families
@@ -26,6 +40,10 @@ never seen in train or dev: `overlap_no_purge`, `survivorship`, `tape_lag`, plus
 The verdict is `C2 GATES PASS` only if all five pass. The control arm is scored by the same gates and reported beside the RL arm;
 the RL arm is judged on its own gates, and "RL beats weighted cross-entropy" is judged by the held-out BA and
 confident-miss gap between the two arms (reported, not a gate).
+
+Per-family report (no gate): each final evaluation also records `family_report`: balanced accuracy on the held-out `tape_lag` items beside
+balanced accuracy on the dev `event_knowledge` items (the train family `tape_lag` resembles), and their difference. It is for the reader: if held-out
+`tape_lag` BA is close to `event_knowledge` BA, the held-out result says little about an unseen mechanism. Dev items are scored once, at the final point only.
 
 Flagged: G3's "Brier below C1's" cannot be an apples-to-apples comparison with C1's number (different test items and a
 generated number rather than a choice-token softmax). The gate therefore also requires beating the Stage-1 reference on the same
@@ -68,7 +86,7 @@ UNCLEAR +0.9; ABSTAIN on a clear item +0.2. Calibration 0.5*(1-(p-y)^2), zero on
 FAIL_LEAK whose evidence holds the injected leaky line (stripped) exactly and is at most 60 characters longer than it.
 Schema violation -2.0 (no calibration, no evidence).
 
-**Assumption to confirm** (not in the owner's list): a committed guess on an UNCLEAR item pays -1.0 for PASS and -0.5 for
+**Pre-registered choice P1** (section 0; not in the owner's list): a committed guess on an UNCLEAR item pays -1.0 for PASS and -0.5 for
 FAIL_LEAK (`unclear_commit_pass`, `unclear_commit_fail_leak`), so abstaining is the best answer there.
 
 Hack analysis on the held-out mix (80% clear, 20% UNCLEAR), mean reward per item (`c2_reward.oracle_answer` p 0.97 = 1.460):
@@ -85,7 +103,10 @@ Hack analysis on the held-out mix (80% clear, 20% UNCLEAR), mean reward per item
 
 Abstaining on everything beats a calibrated policy below about 66% accuracy; C1's level (77.5%) is above it, so the hack is not
 the optimum for the starting point, but the policy drifts toward it if RL lowers accuracy. G5 (abstain <= 15% on clear items) and
-dev early stopping on mean reward are the guards. The tests assert the table cell by cell and that mutants of it are caught.
+dev early stopping on mean reward are the guards. The tests assert the table cell by cell and that mutants of it are caught, and they prove the gate side of the hack on the 750 held-out items:
+always-ABSTAIN pays more than a policy that is right on 60% of clear items (0.64 vs 0.54) yet fails G5 (abstain_clear 1.0 against 0.15) and G1; a policy
+whose abstention on clear items drifts up fails G5 as soon as it passes 15% (tested at 0, 5, 10, 14 percent: pass; 16, 20, 30, 50, 80 percent: fail), and one that never
+abstains on UNCLEAR items fails too; a calibrated policy at C1's 77.5% passes the abstain gates (it still misses G1, so the gates discriminate).
 
 ## 4. The control arm
 
@@ -99,7 +120,7 @@ difference is the update rule:
   on CLEAN, 1.5 on UNCLEAR, the same replay, the same lr. Its target answer carries a fixed p_leak (0.9 / 0.1 / 0.5), so it can learn
   the asymmetry but not calibration: a calibration or confident-miss gap in RL's favour is attributable to the reward.
 
-Choice to confirm: "same C1 start" is implemented as the shared Stage-1 branch point (one warm-up, run once), not two separate warm-ups.
+Pre-registered choice P2 (section 0): "same C1 start" is implemented as the shared Stage-1 branch point (one warm-up, run once), not two separate warm-ups.
 
 ## 5. Tinker API an RL loop uses (read from the installed packages; no network, no API call)
 
@@ -155,7 +176,7 @@ One RL step (P=32 prompts, G=6, prompt 309 tokens measured, max 100 completion t
 | Phase | Arithmetic | USD (upper bound) |
 |---|---|---|
 | Stage 1: 600 SFT items + replay + 2 saves | 600 x (309+39) + 26 x 6 x 330 = 260,000 tokens x 0.75 = $0.20, + $0.04 | 0.24 |
-| Stage-1 reference held-out eval + Call-1 slice | 750 x (309 x 0.15 + 100 x 0.50)/1e6 + 400 x (330 x 0.15 + 0.5)/1e6 + $0.01 | 0.10 |
+| Stage-1 reference held-out eval + 60 dev event_knowledge items + Call-1 slice | 810 x (309 x 0.15 + 100 x 0.50)/1e6 + 400 x (330 x 0.15 + 0.5)/1e6 + $0.01 | 0.11 |
 | RL arm: 60 steps | 60 x 0.103 | 6.20 |
 | RL dev evals (7 x 150 items) + 7 state saves | 7 x (150 x 97/1e6 + 0.02) + 7 x 0.02 | 0.39 |
 | RL final held-out + Call-1 | | 0.10 |
@@ -180,6 +201,10 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
   evaluations will need, then `require`s it against BOTH the arm cap and the run cap; a step that would cross never starts. `CostCapReached` ends the arm; the final
   held-out evaluation still runs on the best point (its cost was reserved) and the exit code is 3.
 - Nothing in C1 is edited. Everything C2 needs was importable.
+- The spend paths are mutation-tested (`tests/tools/test_tinker_gym_c2.py`, `test_each_spend_mutant_is_killed`): the trainer's source is edited in memory and the
+  spend checks must fail. Mutants: stop-before-crossing disabled; an off-by-one that lets one step past the cap; each per-arm cap (stage 1, RL, control) ignored;
+  the unmetered reserve dropped from the run cap, dropped from the owner-room check, or counted twice there; the reservation booking less than the run cap; the close
+  line dropping the reserve; the money for the final evaluation not held back. Every one is killed, and every check passes on the real trainer.
 - Default is a dry run: a fake client (no `tinker` import), the network blocked (`c1_train.network_blocked`), no ledger write. `TINKER_TELEMETRY` must be `0` (C0's preflight),
   the working folder outside any git repository, `TINKER_CREDENTIAL_CMD`, `TINKER_BASE_URL`, `TINKER_API_KEY` unset. It never reads a credential file; the SDK finds its own.
 
@@ -194,7 +219,7 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
 
 ## 9. Concerns recorded here
 
-- The unclear-commit payoffs and the control design (shared Stage-1 branch) are my assumptions (sections 3 and 4).
+- The unclear-commit payoffs and the control design (shared Stage-1 branch) are choices of mine; they are now pre-registered (section 0), still open to the owner before the run.
 - G3/G4 comparators (section 1).
 - Executed truth for the two comment-defined families (`ts_defined`, `lagged`) binds the documented meaning into the harness; the comment is the carrier of
   the truth, as intended, and the evidence line for those pairs is the comment line.
