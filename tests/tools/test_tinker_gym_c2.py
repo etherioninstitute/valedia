@@ -2373,7 +2373,7 @@ def chk_a_partial_ledger_write_exits_4_with_one_escaped_line(M, tmp, data_dir):
 
     def append_cannot_roll_back(partial):
         def f(ledger, rec):
-            if rec.get("event") == "close":
+            if rec.get("event") == "close" and rec.get("run_id") == "c2-test-a":                  # (not the fixture's own old close line, written through the same function)
                 raise M.c1.LedgerAppendFailed(ValueError(boom_text), partial)
             return real_append(ledger, rec)
         return f
