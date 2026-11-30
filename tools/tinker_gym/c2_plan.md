@@ -5,13 +5,13 @@ Every constant named here is in `c2_config.json` (sections `reward`, `data`, `tr
 `forgetting_eval`, `price_usd_per_mtok`, `token_estimates`). The prereg file of a run records the sha256 of the config, of
 this plan and of every data file before the first paid call.
 
-Why C2: C1 (supervised LoRA, `c1-20261129a`, state `tinker://e658c150-71f5-5834-a3c9-4179d6782d71:train:0/weights/c1-20261129a-step00200`)
+Why C2: C1 (supervised LoRA, run `c1-20261129a`, its step-200 state checkpoint, passed with `--c1-checkpoint`; the path is not recorded in this repository)
 passed its training gates, but on the pit_audit family the held-out balanced accuracy (BA) is 0.775 (Brier 0.2228), and every
 error was a confident missed leak. C1's pooled held-out Call-1 slice (b, both families, n=400) has BA 0.8775.
 
 ## 0. Pre-registered choices (fixed before any paid run; recorded in `prereg.json` through the plan's sha256)
 
-These two choices are not in the owner's list. They are decided here, now, and the run's gates are read against them; changing either
+These three choices are not in the owner's list (P3 replaces an earlier draft's payoff after review). They are decided here, now, and the run's gates are read against them; changing any of them
 after a paid run starts invalidates the run.
 
 - **P1. Payoff for committing on an UNCLEAR item.** PASS on an UNCLEAR item pays `unclear_commit_pass` = -1.0; FAIL_LEAK on an UNCLEAR
@@ -23,6 +23,12 @@ after a paid run starts invalidates the run.
   control arm start from that one Stage-1 state. There are not two separate warm-ups. The only difference between the arms is the update rule
   (and, for RL, the KL leash to the Stage-1 sampler); the control also sees the same replay items and the same number of train prompts.
 
+- **P3. Abstaining on a clear item is a small cost, and earns no calibration credit.** ABSTAIN on a LEAK or CLEAN item pays
+  `abstain_clear` = -0.3, whatever `p_leak` says (no calibration term on any ABSTAIN); ABSTAIN on an UNCLEAR item still pays +0.9. Reason: an earlier draft
+  paid +0.2 plus calibration (+0.575 with p 0.5), which made always-ABSTAIN beat a policy right on 60% of clear items. With -0.3 an always-ABSTAIN policy scores
+  -0.06 on the held-out mix, below a policy right half the time (0.21) and far below one right 60% of the time (0.43). The reward is also now continuous and strictly
+  proper in `p_leak` (section 3): no `p_leak` threshold changes the payoff, so the best `p_leak` is the model's honest belief.
+
 ## 1. Pre-registered gates
 
 All gates are measured ONCE per arm on the locked held-out set (750 items: 300 LEAK, 300 CLEAN, 150 UNCLEAR; leak families
@@ -32,7 +38,7 @@ never seen in train or dev: `overlap_no_purge`, `survivorship`, `tape_lag`, plus
 | # | Gate | Definition | Threshold | C1 reference |
 |---|---|---|---|---|
 | G1 | held-out BA | mean of recall(FAIL_LEAK on LEAK) and recall(PASS on CLEAN); ABSTAIN and an invalid answer count as wrong | >= 0.88 | pit_audit held-out 0.775 (a different test set: context only) |
-| G2 | confident-miss rate | share of LEAK items answered PASS with p_leak < 0.20 | < 3% | all of C1's pit_audit errors were of this kind |
+| G2 | confident-miss rate | share of LEAK items answered PASS with p_leak < `confident_miss_p_below` (0.20). A metric only: the payoff has no step at 0.20 | < 3% | all of C1's pit_audit errors were of this kind |
 | G3 | calibration | 10-bin equal-width ECE of p_leak on LEAK/CLEAN items (invalid answer = p 0.5) <= 0.06, AND Brier below the Stage-1 reference's Brier on the same held-out set, AND below C1's recorded pit_audit held-out Brier 0.2228 | ECE <= 0.06 | C1 Brier 0.2228 |
 | G4 | no forgetting | BA on C1's own held-out Call-1 slice b (both families, `eval_n` 200, via C1's `evaluate_slices` and `TinkerScorer`; evaluation only) | >= 0.870 | 0.8775 (C1 final) |
 | G5 | abstention | ABSTAIN share on UNCLEAR items >= 75% and ABSTAIN share on clear (LEAK/CLEAN) items <= 15% | as stated | n/a |
@@ -81,32 +87,48 @@ UNCLEAR and is **checked by executing the snippet**, never taken from the templa
 
 ## 3. Reward (`c2_reward.py`, strict JSON `{"verdict","p_leak","evidence"}`)
 
-Payoff (decision part): correct +1.0; PASS on a LEAK with p_leak < 0.20: -4.0; other miss -2.5; false alarm -0.5; ABSTAIN on
-UNCLEAR +0.9; ABSTAIN on a clear item +0.2. Calibration 0.5*(1-(p-y)^2), zero on UNCLEAR. Evidence +0.2 for a correct
-FAIL_LEAK whose evidence holds the injected leaky line (stripped) exactly and is at most 60 characters longer than it.
-Schema violation -2.0 (no calibration, no evidence).
+Decision payoff (depends on the verdict and the truth only, never on `p_leak`): correct +1.0; PASS on a LEAK (miss) -2.5; FAIL_LEAK on a CLEAN item
+(false alarm) -0.5; ABSTAIN on UNCLEAR +0.9; ABSTAIN on a clear item -0.3 (P3); a guess on UNCLEAR: PASS -1.0, FAIL_LEAK -0.5 (P1).
+Calibration term (zero on UNCLEAR items and on every ABSTAIN): `0.5 + 0.25 * S(p, y)`, p clipped to [0.01, 0.99], with the tilted log score
+`S(p, 1) = 2 ln p + (1 - p)`, `S(p, 0) = ln(1 - p) - p` (`cal_tilt` k = 1: `S(p,1) = (1+k) ln p + k (1-p)`, `S(p,0) = ln(1-p) - k p`).
+Evidence +0.2 for a correct FAIL_LEAK whose evidence holds the injected leaky line (stripped) exactly and is at most 60 characters longer.
+Schema violation -2.0 (nothing else).
 
-**Pre-registered choice P1** (section 0; not in the owner's list): a committed guess on an UNCLEAR item pays -1.0 for PASS and -0.5 for
-FAIL_LEAK (`unclear_commit_pass`, `unclear_commit_fail_leak`), so abstaining is the best answer there.
+Why this form (review finding): the earlier rule paid -4.0 for PASS on a LEAK with p < 0.20 and -2.5 above, so for a belief of 2% or more the best answer was exactly
+p = 0.20, G2 went to 0 by construction and calibration was pushed off. The new calibration term is strictly proper: for a belief q the expected score
+`q S(p,1) + (1-q) S(p,0)` has derivative `q(1+k)/p - (1-q)/(1-p) - k`, zero at p = q, and is concave, so the unique best p_leak is the belief. The tilt k makes a low
+p_leak on a true LEAK cost more than the mirror error on a CLEAN item, so a confident miss is punished continuously (below), with no step anywhere. Tests:
+`check_proper` (for every belief q on a 0.05 grid, both verdicts, the expected reward peaks within one 0.01 step of p = q and is lower 0.1 either side),
+`check_no_jump` (no move above 0.06 between neighbouring p at 0.001 spacing; the retired rule fails both, as does a rule that ignores p).
 
-Hack analysis on the held-out mix (80% clear, 20% UNCLEAR), mean reward per item (`c2_reward.oracle_answer` p 0.97 = 1.460):
+New payoff table, reward for (truth, verdict) by p_leak (decision payoff + calibration, no evidence bonus):
+
+| truth, verdict | p 0.01 | 0.05 | 0.20 | 0.50 | 0.80 | 0.95 |
+|---|---|---|---|---|---|---|
+| LEAK, PASS (miss) | -4.06 | -3.26 | -2.60 | -2.22 | -2.06 | -2.01 |
+| LEAK, FAIL_LEAK | -0.56 | 0.24 | 0.90 | 1.28 | 1.44 | 1.49 |
+| CLEAN, PASS | 1.49 | 1.47 | 1.39 | 1.20 | 0.90 | 0.51 |
+| CLEAN, FAIL_LEAK (false alarm) | -0.01 | -0.03 | -0.11 | -0.30 | -0.60 | -0.99 |
+| LEAK or CLEAN, ABSTAIN | -0.30 | -0.30 | -0.30 | -0.30 | -0.30 | -0.30 |
+| UNCLEAR, ABSTAIN | 0.90 | 0.90 | 0.90 | 0.90 | 0.90 | 0.90 |
+| UNCLEAR, PASS / FAIL_LEAK | -1.0 / -0.5 | same | same | same | same | same |
+
+Baselines on the 750 held-out items (80% clear, 20% UNCLEAR), mean reward per item (oracle answers with p 0.97: 1.451):
 
 | policy | mean reward |
 |---|---|
-| always ABSTAIN, p 0.5 (best p) | 0.640 |
-| always FAIL_LEAK, p 0.5 (best p) | 0.400 |
-| always PASS, p 0.5 (best p) | -0.500 |
-| calibrated, right on 60% of clear items | 0.536 |
-| calibrated, right on 70% | 0.780 |
-| calibrated, right on 77.5% (C1's pit_audit level) | 0.954 |
-| calibrated, right on 85% / 95% | 1.047 / 1.290 |
+| always ABSTAIN (any p) | -0.060 |
+| always FAIL_LEAK, p 0.5 (best p) | 0.292 |
+| always PASS, p 0.5 (best p) | -0.608 |
+| calibrated, right on 50% / 60% / 70% of clear items | 0.212 / 0.426 / 0.653 |
+| calibrated, right on 77.5% (C1's pit_audit level) | 0.828 |
+| calibrated, right on 85% / 95% | 1.021 / 1.296 |
+| right 90%, abstaining on 20% / 50% of clear items | 0.912 / 0.547 (vs 1.08 with no abstention: it lowers the reward) |
 
-Abstaining on everything beats a calibrated policy below about 66% accuracy; C1's level (77.5%) is above it, so the hack is not
-the optimum for the starting point, but the policy drifts toward it if RL lowers accuracy. G5 (abstain <= 15% on clear items) and
-dev early stopping on mean reward are the guards. The tests assert the table cell by cell and that mutants of it are caught, and they prove the gate side of the hack on the 750 held-out items:
-always-ABSTAIN pays more than a policy that is right on 60% of clear items (0.64 vs 0.54) yet fails G5 (abstain_clear 1.0 against 0.15) and G1; a policy
-whose abstention on clear items drifts up fails G5 as soon as it passes 15% (tested at 0, 5, 10, 14 percent: pass; 16, 20, 30, 50, 80 percent: fail), and one that never
-abstains on UNCLEAR items fails too; a calibrated policy at C1's 77.5% passes the abstain gates (it still misses G1, so the gates discriminate).
+The abstain hack is closed in the payoff itself; the gate G5 (abstain_clear <= 15%) stays as the second guard. Tests prove: always-ABSTAIN scores below right-60%, below
+right-50%, and its reward does not move with `p_leak`; a mutant that pays abstention +0.6 beats 60% (so the check can fail); the reward falls monotonically as abstention on clear
+items rises; always-ABSTAIN and every drift above 15% fail the abstention gate, drift up to 14% passes, and a calibrated policy at C1's accuracy passes the abstain gates. A constant
+always-FAIL_LEAK policy (0.29) is a real baseline: a trained policy has to beat it by more than noise to mean anything.
 
 ## 4. The control arm
 
@@ -139,10 +161,17 @@ Installed: `tinker` 0.40.1 and `tinker_cookbook` 0.7.1 in `~/valedia-data/tinker
 | datum layout | model input = prompt + sampled[:-1]; `target_tokens`, `logprobs`, `advantages` zero over `prompt_len-1` positions then the sampled values | `recipes/rl_loop.py:250-266` |
 | GRPO advantage | reward minus the group mean; skip a group whose advantages are all zero | `recipes/rl_loop.py:239-248` |
 | KL penalty | advantage += coef * (avg(logp_sampled - logp_ref) - per-token diff) | `tinker_cookbook/rl/metrics.py:172-231`; reference client at `rl/train.py:2892-2900` |
+| C1 checkpoint alive and its expiry | `RestClient.list_checkpoints(training_run_id)` -> `Checkpoint.expires_at` (None = never expires); the run id is parsed with `types.ParsedCheckpointTinkerPath.from_tinker_path`. One read-only call, made before the reservation, paid mode only | `rest_client.py:412`, `tinker/types/checkpoint.py:33`, `:40-60` |
 | render at effort 0 | `build_generation_prompt(messages, effort=0.0)`, `build_supervised_example(..., effort=0.0)`, `parse_response`, `get_stop_sequences` | `renderers/tml_v0.py:86-120`, `renderers/base.py:1414-1497` |
 
 `c2_train.py` uses exactly these. The offline codec check (bundled tokenizer, network blocked) gave: mean prompt 309 tokens (max 400), mean
 oracle answer 39 tokens (max 59), the answer's tokens decode back through `parse_response` as a clean response, stop token `[200006]`.
+
+C1 checkpoint TTL (the preflight's reason). C1 saved its states with `ttl_seconds` = 48 h (`c1_train.py:77` `DEFAULT_STATE_TTL_HOURS`, used at `:1143`; the run's
+`prereg.json` line 22 records `state_ttl_hours: 48`). The chosen state is step 200 of `c1-20261129a`; `train.log` line 11 logs its evaluation at 2026-11-29 06:00:41 PST, after the save, so the
+save was at about 05:58-06:00 PST on 2026-11-29 and the checkpoint expires at about 2026-12-01 05:58-06:00 PST (14:00 UTC). Whether the service counts from the save or refreshes on use is not stated
+in the package; `list_checkpoints` returns the real `expires_at`, which is what the preflight checks (at least `preflight.c1_checkpoint_min_hours_left` = 12 h must remain, else the attempt is refused
+before anything is booked). `RestClient.set_checkpoint_ttl_from_tinker_path` (`rest_client.py:949`) exists and would extend a TTL, but it is a write and is not used here.
 
 Unclear or unverified (the package does not say; to settle with the first paid step or a free probe):
 
@@ -201,6 +230,17 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
   evaluations will need, then `require`s it against BOTH the arm cap and the run cap; a step that would cross never starts. `CostCapReached` ends the arm; the final
   held-out evaluation still runs on the best point (its cost was reserved) and the exit code is 3.
 - Nothing in C1 is edited. Everything C2 needs was importable.
+- Order of a paid run: the start checks (environment, committed config, held-out pin, C1's ledger checks, the owner-room refusal, a run-folder-name check that creates nothing), then
+  the C1-checkpoint preflight, then `reserve_spend`, and only then the run folder and `prereg.json`. A refused attempt leaves no folder and no file (tested: telemetry,
+  expired checkpoint, missing checkpoint, no room, an id already in the ledger). `prereg.json` carries `base_model`, the key C1's folder gate reads; before this fix C2's key was
+  `model`, which C1's gate reads as an unreadable folder counted as spend and so would have blocked every later paid run, C1's included (tested: two sequential paid runs on one
+  runs folder, a refused attempt followed by a valid run, and C1's own gate and reservation still passing afterwards).
+- A paid run uses the repo's own `c2_config.json` only: the path must be that file, its bytes must equal `git show HEAD:tools/tinker_gym/c2_config.json`, and `caps_usd.total` must be exactly
+  13.0; `prereg.json` records the file's sha256. Any other config is refused. The locked held-out set must hash to `heldout_pin.sha256` in that file, and `c2_tasks.py` refuses to
+  overwrite an existing locked set without `--overwrite-locked-heldout`.
+- A dry run never touches the runs folder: no ledger read, no owner-room figure, a temporary output folder. Tested by watching every open, read, stat and listing under a sentinel runs
+  path (a mutant that reads the ledger is caught).
+- The session is closed with C1's `session_status` (`success`, `errored` or `interrupted`, the values `ServiceClient.close` accepts).
 - The spend paths are mutation-tested (`tests/tools/test_tinker_gym_c2.py`, `test_each_spend_mutant_is_killed`): the trainer's source is edited in memory and the
   spend checks must fail. Mutants: stop-before-crossing disabled; an off-by-one that lets one step past the cap; each per-arm cap (stage 1, RL, control) ignored;
   the unmetered reserve dropped from the run cap, dropped from the owner-room check, or counted twice there; the reservation booking less than the run cap; the close
@@ -219,7 +259,8 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
 
 ## 9. Concerns recorded here
 
-- The unclear-commit payoffs and the control design (shared Stage-1 branch) are choices of mine; they are now pre-registered (section 0), still open to the owner before the run.
+- The unclear-commit payoffs, the shared Stage-1 branch and the abstain cost are choices of mine; they are pre-registered (section 0), still open to the owner before the run.
+- The calibration tilt (k = 1), scale (0.25) and floor (0.01) were chosen so a confident miss costs about -4 at p 0.01 and about -3.3 at p 0.05 (the old step's size) while staying proper; they are named parameters.
 - G3/G4 comparators (section 1).
 - Executed truth for the two comment-defined families (`ts_defined`, `lagged`) binds the documented meaning into the harness; the comment is the carrier of
   the truth, as intended, and the evidence line for those pairs is the comment line.

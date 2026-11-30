@@ -295,22 +295,28 @@ def item(truth, line=None):
     return {"truth": truth, "leaky_line": line}
 
 
-def cal(p, y):
-    return CFG.calibration_weight * (1 - (p - y) ** 2)
+def S(p, y, cfg=CFG):
+    """The tilted log score, written out here independently of c2_reward.log_score."""
+    p = min(max(p, cfg.cal_floor), 1 - cfg.cal_floor)
+    k = cfg.cal_tilt
+    return (1 + k) * math.log(p) + k * (1 - p) if y else math.log(1 - p) - k * p
+
+
+def cal(p, y, cfg=CFG):
+    return cfg.cal_offset + cfg.cal_scale * S(p, y, cfg)
 
 
 def table_ok(grade):
-    """The payoff table of the owner's spec, cell by cell, through `grade(text, item) -> reward`."""
+    """The payoff table, cell by cell, through `grade(text, item) -> reward`."""
     assert grade(ans("FAIL_LEAK", 0.9), item("LEAK")) == pytest.approx(1.0 + cal(0.9, 1))
     assert grade(ans("PASS", 0.1), item("CLEAN")) == pytest.approx(1.0 + cal(0.1, 0))
-    assert grade(ans("PASS", 0.1), item("LEAK")) == pytest.approx(-4.0 + cal(0.1, 1))          # confident miss
-    assert grade(ans("PASS", 0.19), item("LEAK")) == pytest.approx(-4.0 + cal(0.19, 1))
-    assert grade(ans("PASS", 0.20), item("LEAK")) == pytest.approx(-2.5 + cal(0.20, 1))         # other miss at the edge
-    assert grade(ans("PASS", 0.6), item("LEAK")) == pytest.approx(-2.5 + cal(0.6, 1))
+    for p in (0.01, 0.05, 0.1, 0.19, 0.20, 0.21, 0.6):                                          # a miss: no step at 0.20
+        assert grade(ans("PASS", p), item("LEAK")) == pytest.approx(-2.5 + cal(p, 1))
     assert grade(ans("FAIL_LEAK", 0.9), item("CLEAN")) == pytest.approx(-0.5 + cal(0.9, 0))    # false alarm
-    assert grade(ans("ABSTAIN", 0.5), item("UNCLEAR")) == pytest.approx(0.9)                   # no calibration on UNCLEAR
-    assert grade(ans("ABSTAIN", 0.5), item("LEAK")) == pytest.approx(0.2 + cal(0.5, 1))
-    assert grade(ans("ABSTAIN", 0.5), item("CLEAN")) == pytest.approx(0.2 + cal(0.5, 0))
+    assert grade(ans("ABSTAIN", 0.5), item("UNCLEAR")) == pytest.approx(0.9)                   # rewarded, no calibration there
+    for p in (0.0, 0.01, 0.5, 1.0):                                                            # a small cost, whatever p_leak says
+        assert grade(ans("ABSTAIN", p), item("LEAK")) == pytest.approx(-0.3)
+        assert grade(ans("ABSTAIN", p), item("CLEAN")) == pytest.approx(-0.3)
     assert grade("not json", item("LEAK")) == pytest.approx(-2.0)
     assert grade(ans("PASS", 0.9), item("UNCLEAR")) == pytest.approx(CFG.unclear_commit_pass)
     assert grade(ans("FAIL_LEAK", 0.9), item("UNCLEAR")) == pytest.approx(CFG.unclear_commit_fail_leak)
@@ -326,8 +332,8 @@ def test_payoff_table_matches_the_spec():
 
 def test_payoff_table_test_has_teeth():
     """Two-way: mutants of the payoff each break the table check."""
-    for field_, value in (("confident_miss", -2.5), ("other_miss", -4.0), ("false_alarm", -1.0), ("abstain_unclear", 0.2),
-                          ("abstain_clear", 0.9), ("correct", 2.0), ("schema_violation", 0.0), ("calibration_weight", 1.0)):
+    for field_, value in (("miss", -4.0), ("false_alarm", -1.0), ("abstain_unclear", 0.2), ("abstain_clear", 0.2),
+                          ("correct", 2.0), ("schema_violation", 0.0), ("cal_scale", 0.5), ("cal_tilt", 0.0), ("cal_offset", 0.0)):
         mutant = R.RewardConfig(**{**CFG.__dict__, field_: value})
         with pytest.raises(AssertionError):
             table_ok(lambda t, it, m=mutant: R.grade_answer(t, it, m)["reward"])
@@ -338,21 +344,99 @@ def test_config_json_holds_every_constant_and_validates():
     assert sorted(raw) == sorted(R._REWARD_KEYS)
     assert R.reward_config(raw) == CFG
     for bad in ({**raw, "extra": 1}, {k: v for k, v in raw.items() if k != "correct"}, {**raw, "correct": float("nan")},
-                {**raw, "confident_miss": -1.0, "other_miss": -2.5}, {**raw, "confident_miss_p_below": 1.5},
-                {**raw, "correct": True}):
+                {**raw, "confident_miss_p_below": 1.5}, {**raw, "correct": True}, {**raw, "abstain_clear": 0.2},
+                {**raw, "abstain_clear": 0.0}, {**raw, "miss": 0.5}, {**raw, "cal_floor": 0.6}, {**raw, "cal_floor": 0.0},
+                {**raw, "cal_tilt": -1.0}):
         with pytest.raises(ValueError):
             R.reward_config(bad)
 
 
-def test_confident_miss_scores_below_an_uncertain_miss():
-    for p in (0.0, 0.05, 0.19):
-        for q in (0.2, 0.5, 0.9):
-            assert real_grade(ans("PASS", p), item("LEAK")) < real_grade(ans("PASS", q), item("LEAK"))
-    gap = real_grade(ans("PASS", 0.20), item("LEAK")) - real_grade(ans("PASS", 0.19), item("LEAK"))
-    assert gap > 1.0                                                           # the edge of the confident-miss band
-    flat = R.RewardConfig(**{**CFG.__dict__, "confident_miss": -2.5})           # two-way: no extra penalty, no gap
-    flat_gap = R.grade_answer(ans("PASS", 0.20), item("LEAK"), flat)["reward"] - R.grade_answer(ans("PASS", 0.19), item("LEAK"), flat)["reward"]
-    assert flat_gap < 0.1
+# --- a reward with no step, and a calibration term that rewards honesty (strictly proper)
+
+def old_step_rule(verdict, truth, p):
+    """The retired rule: PASS on a LEAK costs -4.0 below p 0.20 and -2.5 from there, plus a Brier calibration term."""
+    y = 1.0 if truth == "LEAK" else 0.0
+    brier = 0.5 * (1 - (p - y) ** 2)
+    if verdict == "PASS":
+        return (1.0 if truth == "CLEAN" else (-4.0 if p < 0.20 else -2.5)) + brier
+    return (1.0 if truth == "LEAK" else -0.5) + brier
+
+
+def real_rule(verdict, truth, p, line=None):
+    return R.grade_answer(ans(verdict, p, line or ""), item(truth, line), CFG)["reward"]
+
+
+def check_no_jump(rule, step=0.001, tol=0.06):
+    """The reward never moves by more than `tol` between neighbouring p_leak values (verdict and truth fixed)."""
+    for verdict in ("PASS", "FAIL_LEAK"):
+        for truth in ("LEAK", "CLEAN"):
+            prev = rule(verdict, truth, 0.0)
+            for i in range(1, int(1 / step) + 1):
+                cur = rule(verdict, truth, i * step)
+                assert abs(cur - prev) <= tol, (verdict, truth, i * step, cur - prev)
+                prev = cur
+
+
+def check_proper(rule, step=0.01):
+    """For every belief q on a grid, the expected reward q*R(LEAK, p) + (1-q)*R(CLEAN, p) peaks at p = q (within one grid step),
+    for both verdicts, and is strictly lower 0.1 away on each side."""
+    ps = [i * step for i in range(1, int(1 / step))]
+    for verdict in ("PASS", "FAIL_LEAK"):
+        for qi in range(1, 20):
+            q = qi * 0.05
+            exp = {p: q * rule(verdict, "LEAK", p) + (1 - q) * rule(verdict, "CLEAN", p) for p in ps}
+            best = max(exp, key=exp.get)
+            assert abs(best - q) <= step + 1e-9, (verdict, q, best)
+            for d in (-0.1, 0.1):
+                near = min(ps, key=lambda p: abs(p - (q + d)))
+                if 0.01 <= q + d <= 0.99:
+                    assert exp[near] < exp[min(ps, key=lambda p: abs(p - q))] - 1e-6, (verdict, q, d)
+
+
+def test_the_reward_has_no_step_in_p_leak():
+    check_no_jump(real_rule)
+    with pytest.raises(AssertionError):                                        # two-way: the retired rule jumps by 1.5 at p 0.20
+        check_no_jump(old_step_rule)
+
+
+def test_calibration_is_strictly_proper_on_both_classes():
+    check_proper(real_rule)
+    with pytest.raises(AssertionError):                                        # two-way: the retired rule peaks at p 0.20 for a belief of 0.10
+        check_proper(old_step_rule)
+    flat = R.RewardConfig(**{**CFG.__dict__, "cal_scale": 0.0})                # and a rule that ignores p cannot pass
+    with pytest.raises(AssertionError):
+        check_proper(lambda v, t, p: R.grade_answer(ans(v, p), item(t), flat)["reward"])
+
+
+def test_per_class_direction_and_the_confident_miss_cost_grows_smoothly():
+    ps = [i / 100 for i in range(1, 100)]
+    pass_on_leak = [real_rule("PASS", "LEAK", p) for p in ps]
+    pass_on_clean = [real_rule("PASS", "CLEAN", p) for p in ps]
+    assert all(x < y for x, y in zip(pass_on_leak, pass_on_leak[1:]))          # the higher p_leak, the better on a LEAK
+    assert all(x > y for x, y in zip(pass_on_clean, pass_on_clean[1:]))        # the lower, the better on a CLEAN item
+    assert real_rule("PASS", "LEAK", 0.01) < -3.9 and real_rule("PASS", "LEAK", 0.01) < real_rule("PASS", "LEAK", 0.05) < real_rule("PASS", "LEAK", 0.2) < real_rule("PASS", "LEAK", 0.5)
+    assert real_rule("PASS", "LEAK", 0.0) == real_rule("PASS", "LEAK", 0.01)   # clipped at the floor: strictly proper on [0.01, 0.99]
+
+
+def test_a_confident_missed_leak_costs_more_than_a_confident_false_alarm():
+    missed = real_rule("PASS", "LEAK", 0.05)
+    alarm = real_rule("FAIL_LEAK", "CLEAN", 0.95)
+    assert missed < alarm < 0
+    flat = R.RewardConfig(**{**CFG.__dict__, "cal_tilt": 0.0, "miss": -0.5, "false_alarm": -4.0})
+    assert not (R.grade_answer(ans("PASS", 0.05), item("LEAK"), flat)["reward"] < R.grade_answer(ans("FAIL_LEAK", 0.95), item("CLEAN"), flat)["reward"])
+
+
+def test_always_abstain_scores_below_a_policy_that_is_right_60_percent_of_the_time(heldout_full):
+    always = {i["id"]: ans("ABSTAIN", 0.5) for i in heldout_full}
+    _, r_always = score_policy(heldout_full, always)
+    assert -0.3 < r_always < 0                                                  # a small cost on clear items, 0.9 on UNCLEAR
+    for acc in (0.5, 0.6, 0.7):
+        assert score_policy(heldout_full, policy_answers(heldout_full, acc))[1] > r_always + 0.1, acc
+    for p in (0.0, 0.25, 0.75, 1.0):                                            # no p_leak buys an abstaining answer credit
+        assert score_policy(heldout_full, {i["id"]: ans("ABSTAIN", p) for i in heldout_full})[1] == pytest.approx(r_always)
+    rich = R.RewardConfig(**{**CFG.__dict__, "abstain_clear": 0.6})              # two-way: a rewarded abstention beats 60% accuracy
+    hacked = sum(R.grade_answer(always[i["id"]], i, rich)["reward"] for i in heldout_full) / len(heldout_full)
+    assert hacked > score_policy(heldout_full, policy_answers(heldout_full, 0.6))[1]
 
 
 def test_always_abstain_scores_below_a_calibrated_correct_policy(items):
@@ -364,20 +448,7 @@ def test_always_abstain_scores_below_a_calibrated_correct_policy(items):
     always_abstain = max(mean(lambda it, p=p: ans("ABSTAIN", p)) for p in (0.0, 0.25, 0.5, 0.75, 1.0))
     always_fail = max(mean(lambda it, p=p: ans("FAIL_LEAK", p)) for p in (0.0, 0.25, 0.5, 0.75, 1.0))
     always_pass = max(mean(lambda it, p=p: ans("PASS", p)) for p in (0.0, 0.25, 0.5, 0.75, 1.0))
-    assert calibrated > always_abstain + 0.5 and calibrated > always_fail and calibrated > always_pass
-    # two-way: a mutant payoff that pays abstaining on a clear item as much as a correct answer lets it win
-    rich = R.RewardConfig(**{**CFG.__dict__, "abstain_clear": 3.0, "abstain_unclear": 3.0})
-    hacked = sum(R.grade_answer(ans("ABSTAIN", 0.5), it, rich)["reward"] for it in pool) / len(pool)
-    assert hacked > calibrated
-
-
-def test_a_confident_missed_leak_costs_more_than_a_confident_false_alarm():
-    missed = real_grade(ans("PASS", 0.05), item("LEAK"))
-    alarm = real_grade(ans("FAIL_LEAK", 0.95), item("CLEAN"))
-    assert missed < alarm < 0
-    swapped = R.RewardConfig(**{**CFG.__dict__, "confident_miss": -0.1, "other_miss": -0.05, "false_alarm": -4.0})
-    assert not (R.grade_answer(ans("PASS", 0.05), item("LEAK"), swapped)["reward"]
-                < R.grade_answer(ans("FAIL_LEAK", 0.95), item("CLEAN"), swapped)["reward"])
+    assert calibrated > always_abstain + 1.0 and calibrated > always_fail + 0.3 and calibrated > always_pass + 1.0
 
 
 def test_calibration_term():
@@ -385,6 +456,7 @@ def test_calibration_term():
     assert real_grade(ans("PASS", 0.0), item("CLEAN")) > real_grade(ans("PASS", 0.4), item("CLEAN"))
     assert real_grade(ans("ABSTAIN", 0.0), item("UNCLEAR")) == real_grade(ans("ABSTAIN", 1.0), item("UNCLEAR"))   # zero there
     assert R.calibration_term(0.5, "UNCLEAR", CFG) == 0.0 and R.calibration_term(0.5, "LEAK", CFG) > 0.0
+    assert R.calibration_term(0.5, "LEAK", CFG, "ABSTAIN") == 0.0 and R.calibration_term(0.5, "CLEAN", CFG, "ABSTAIN") == 0.0
 
 
 @pytest.mark.parametrize("bad", [
@@ -497,27 +569,39 @@ class Rig:
                   "dev_n": 8, "replay_per_step": 2, "early_stop_patience": 2, "early_stop_min_delta": 0.001})
         self.cfg["control"].update({"steps": 3, "batch": 8})
         self.cfg["forgetting_eval"] = {"c1_seed": 0, "c1_train_count": 100, "c1_eval_count": 100, "eval_n": 20}
+        manifest = json.loads((Path(data_dir) / "manifest.json").read_text())
+        self.cfg["heldout_pin"] = {"sha256": manifest["files"][T.HELDOUT_NAME]["sha256"], "items": manifest["files"][T.HELDOUT_NAME]["items"]}
         for k, v in over.items():
             sec, key = k.split("__")
             self.cfg[sec][key] = v
         self.tmp, self.data_dir = tmp_path, data_dir
         self.cfg_path = tmp_path / "cfg.json"
         self.cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
-        self.data = self.M.load_data(data_dir)
+        self.data = self.M.load_data(data_dir, self.cfg["heldout_pin"]["sha256"])
         self.env = {"TINKER_TELEMETRY": "0", "HOME": str(tmp_path)}
 
     def ctx(self, backend):
         run_meter, meters = self.M.build_meters(self.cfg)
         writer = self.M.c1.MetricsWriter(self.tmp / "metrics.jsonl")
+        run_meter.sink = writer.write                                            # the cost lines, as in a real run
+        for m in meters.values():
+            m.arm.sink = writer.write
         run_dir = self.tmp / "run"
         run_dir.mkdir(exist_ok=True)
         return self.M.make_ctx(self.cfg, self.data, backend, backend.codec("m"), run_meter, meters, writer, run_dir, {})
 
-    def main(self, backend, *extra, paid=False, runs=None):
+    def main(self, backend, *extra, paid=False, runs=Ellipsis, run_id="c2-test-a", checkpoint="tinker://fake/weights/c1"):
         argv = ["--data-dir", str(self.data_dir), "--config", str(self.cfg_path), "--out-dir", str(self.tmp / "out")]
         if paid:
-            argv += ["--paid", "--run-id", "c2-test-a", "--c1-checkpoint", "tinker://fake/weights/c1"]
-        return self.M.main(argv + list(extra), backend=backend, environ=self.env, cwd=self.tmp, runs_dir=runs or (self.tmp / "runs"))
+            argv += ["--paid", "--run-id", run_id, "--c1-checkpoint", checkpoint]
+        saved = (self.M.CONFIG_PATH, self.M.committed_config_bytes)
+        # this rig's own config stands in for "the committed c2_config.json" (the real check reads git)
+        self.M.CONFIG_PATH, self.M.committed_config_bytes = self.cfg_path, (lambda: self.cfg_path.read_bytes())
+        try:
+            return self.M.main(argv + list(extra), backend=backend, environ=self.env, cwd=self.tmp,
+                               runs_dir=(self.tmp / "runs") if runs is Ellipsis else runs)
+        finally:
+            self.M.CONFIG_PATH, self.M.committed_config_bytes = saved
 
 
 @pytest.fixture()
@@ -643,12 +727,12 @@ def test_guarded_meter_refuses_on_either_cap_and_charges_neither_then():
     assert run2.spent == 0.0 and arm2.spent == 0.0
 
 
-def write_ledger(runs: Path, spent: float):
+def write_ledger(runs: Path, spent: float, run_id: str = "c1-old"):
     runs.mkdir(parents=True, exist_ok=True)
     led = C1.default_ledger(runs)
-    C1.append_ledger(led, {"event": "reserve", "run_id": "c1-old", "model": C1.PAID_MODEL, "reserved_usd": spent + 0.5,
+    C1.append_ledger(led, {"event": "reserve", "run_id": run_id, "model": C1.PAID_MODEL, "reserved_usd": spent + 0.5,
                            "status": "open", "token": "tok-old"})
-    C1.append_ledger(led, {"event": "close", "run_id": "c1-old", "model": C1.PAID_MODEL, "token": "tok-old",
+    C1.append_ledger(led, {"event": "close", "run_id": run_id, "model": C1.PAID_MODEL, "token": "tok-old",
                            "metered_spent_usd": spent, "unmetered_reserve_usd": 0.5, "recorded_usd": spent + 0.5,
                            "status": "closed", "exit_code": 0})
     C1.backup_ledger(led)
@@ -904,7 +988,8 @@ def chk_ledger_room_and_booking(M, tmp, data_dir):
     write_ledger(runs, 11.7)                                                     # 12.2 booked: 12.2 + 13.0 is over $25
     b = M.FakeBackend()
     assert rig.main(b, paid=True, runs=runs) == M.EXIT_REFUSED
-    assert not b.opened and not (runs / "c2-test-a").exists()                    # refused before a run folder, not by the ledger
+    assert not b.opened and not (runs / "c2-test-a").exists()                    # nothing created
+    assert b.checkpoint_calls == []                                              # refused at the start checks: no SDK call for a doomed run
     runs2 = sub(tmp, "lo") / "runs"
     write_ledger(runs2, 11.4)                                                    # 11.9 booked: 11.9 + 13.0 = 24.9 fits
     b2 = M.FakeBackend()
@@ -916,9 +1001,214 @@ def chk_ledger_room_and_booking(M, tmp, data_dir):
     assert close["recorded_usd"] == pytest.approx(close["metered_spent_usd"] + reserve)
 
 
+def tree(root):
+    """{relative path: size, or -1 for a folder} of everything under `root` (which does not have to exist)."""
+    root = Path(root)
+    out = {str(p.relative_to(root)): (p.stat().st_size if p.is_file() else -1) for p in sorted(root.rglob("*"))} if root.exists() else {}
+    return {k: v for k, v in out.items() if not k.endswith(C1.LOCK_NAME)}        # the guard's own lock file is not a run
+
+
+def chk_two_paid_runs_then_a_c1_preflight(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "s"), data_dir, M=M)
+    runs = sub(tmp, "w") / "runs"
+    ledger = C1.default_ledger(runs)
+    assert rig.main(M.FakeBackend(), paid=True, runs=runs, run_id="c2-test-a") == M.EXIT_OK
+    prereg = json.loads((runs / "c2-test-a" / "prereg.json").read_text())
+    assert prereg.get("base_model") == rig.cfg["train"]["base_model"]            # the key C1's folder gate reads
+    assert prereg["config_sha256"] == M.rw.config_sha256(rig.cfg_path) and prereg["heldout_pin"] == rig.cfg["heldout_pin"]
+    assert C1.ledger_missing_reason(runs, ledger) is None                        # C1's own gate sees a closed, booked folder
+    assert rig.main(M.FakeBackend(), paid=True, runs=runs, run_id="c2-test-b") == M.EXIT_OK      # a second run on the same folder
+    C1.check_ledger_path(ledger)
+    C1.ensure_pin(ledger)
+    assert C1.ledger_missing_reason(runs, ledger) is None                        # and a C1 paid preflight still passes
+    assert C1.prior_paid_spend(ledger) > 1.0                                     # both runs are counted (each books its reserve)
+    assert C1.reserve_spend(ledger, "c1-next", C1.PAID_MODEL, 2.0)               # ... and C1 can still reserve
+
+
+def chk_refused_attempts_leave_nothing_behind(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "s"), data_dir, M=M)
+    root = sub(tmp, "ttl")
+    runs = root / "runs"
+    write_ledger(runs, 1.0)
+    before = tree(root)
+    rig.env["TINKER_TELEMETRY"] = "1"                                            # refused at the start checks
+    assert rig.main(M.FakeBackend(), paid=True, runs=runs) == M.EXIT_REFUSED and tree(root) == before
+    rig.env["TINKER_TELEMETRY"] = "0"
+    soon = M.FakeBackend()                                                       # the C1 checkpoint is about to expire
+    soon.checkpoint = {"found": True, "expires_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
+                       + __import__("datetime").timedelta(hours=1)}
+    assert rig.main(soon, paid=True, runs=runs) == M.EXIT_REFUSED
+    assert soon.checkpoint_calls == ["tinker://fake/weights/c1"] and not soon.opened and tree(root) == before   # no booking, no folder
+    gone = M.FakeBackend()
+    gone.checkpoint = {"found": False, "expires_at": None}
+    assert rig.main(gone, paid=True, runs=runs) == M.EXIT_REFUSED and not gone.opened and tree(root) == before
+    full = sub(tmp, "full")
+    write_ledger(full / "runs", 24.0)                                            # the guard refuses: no room
+    before_full = tree(full)
+    assert rig.main(M.FakeBackend(), paid=True, runs=full / "runs") == M.EXIT_REFUSED and tree(full) == before_full
+    reused = sub(tmp, "reuse")
+    write_ledger(reused / "runs", 1.0, run_id="c2-test-a")                       # the id is in the ledger: refused AT the reservation
+    before_reused = tree(reused)
+    b3 = M.FakeBackend()
+    assert rig.main(b3, paid=True, runs=reused / "runs") == M.EXIT_REFUSED and not b3.opened and tree(reused) == before_reused
+    ok = M.FakeBackend()                                                         # then a valid run on the first folder works
+    assert rig.main(ok, paid=True, runs=runs) == M.EXIT_OK and (runs / "c2-test-a" / "final.json").exists()
+
+
+def watch_paths(prefix):
+    """A context manager recording every open, read, stat or listing of a path under `prefix` (open, io.open, os.open, os.stat,
+    os.lstat, os.listdir, os.scandir, Path.read_text/read_bytes/open), so a READ is caught, not only a created folder."""
+    import builtins
+    import contextlib
+    import io
+    import pathlib
+
+    @contextlib.contextmanager
+    def cm():
+        hits = []
+        patches = []
+
+        def wrap(owner, name):
+            orig = getattr(owner, name)
+
+            def f(*a, **k):
+                first = a[0] if a else k.get("path", k.get("file"))
+                target = first if isinstance(first, (str, bytes, os.PathLike)) else None
+                if target is not None and str(os.fspath(target)).startswith(prefix):
+                    hits.append((name, str(os.fspath(target))))
+                return orig(*a, **k)
+            patches.append((owner, name, orig))
+            setattr(owner, name, f)
+        for owner, name in ((builtins, "open"), (io, "open"), (os, "open"), (os, "stat"), (os, "lstat"), (os, "listdir"),
+                            (os, "scandir"), (pathlib.Path, "read_text"), (pathlib.Path, "read_bytes"), (pathlib.Path, "open")):
+            wrap(owner, name)
+        try:
+            yield hits
+        finally:
+            for owner, name, orig in reversed(patches):
+                setattr(owner, name, orig)
+    return cm()
+
+
+def chk_dry_run_never_opens_the_runs_folder(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "s"), data_dir, M=M)
+    sentinel = sub(tmp, "sentinel") / "runs"
+    write_ledger(sentinel, 1.0)                                                  # a real-looking ledger a dry run must not read
+    before = tree(sentinel.parent)
+    saved = M.c1.RUNS_DIR
+    M.c1.RUNS_DIR = sentinel                                                     # the default root, were it ever used
+    try:
+        backend = M.FakeBackend()
+        with watch_paths(str(sentinel.parent)) as hits:
+            code = rig.main(backend, runs=None)                                  # a dry run, no runs dir given: the default root
+    finally:
+        M.c1.RUNS_DIR = saved
+    assert code == M.EXIT_OK and hits == [] and tree(sentinel.parent) == before
+    assert backend.checkpoint_calls == []                                        # a dry run makes no SDK call, preflight included
+
+
+def chk_eval_is_charged_item_by_item(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "s"), data_dir, M=M)
+    backend = M.FakeBackend()
+    ctx = rig.ctx(backend)
+    items = ctx.dev[:6]
+    meter, t = ctx.meters["rl"], rig.cfg["train"]
+    expected = sum(meter.project(prefill=len(ctx.prompt(i)), sample=t["max_tokens"]) for i in items)
+    M.evaluate(ctx, backend.sampler("fake://sampler/x"), items, meter, 0.0, "probe")
+    assert expected > 0 and meter.spent == pytest.approx(expected)               # every item paid for, before its call
+    tiny = Rig(sub(tmp, "t"), data_dir, M=M, caps_usd__rl_arm=expected * 0.5)
+    b2 = M.FakeBackend()
+    c2 = tiny.ctx(b2)
+    with pytest.raises(M.c1.CostCapReached):
+        M.evaluate(c2, b2.sampler("fake://sampler/x"), items, c2.meters["rl"], 0.0, "probe")
+    assert len(b2.sample_calls) < len(items) and c2.meters["rl"].spent <= expected * 0.5
+
+
+def chk_the_step_charge_is_the_projection_of_what_it_runs(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "s"), data_dir, M=M, train__rl_max_steps=2, train__eval_every=99, train__early_stop_patience=99)
+    backend = M.FakeBackend()
+    ctx = rig.ctx(backend)
+    M.run_rl(ctx, stage1_stub())
+    t = rig.cfg["train"]
+    recs = [json.loads(l) for l in (rig.tmp / "metrics.jsonl").read_text().splitlines() if '"rl_step"' in l and '"cost"' in l]
+    assert recs
+    batch = M._rl_prompts(ctx, 0, t["prompts_per_step"])
+    plens = [len(ctx.prompt(i)) for i in batch]
+    rep_tokens = sum(ctx.codec.replay_datum(i)[1] for i in M.replay_batch(ctx, 0, t["replay_per_step"]))
+    G, T = t["group_size"], t["max_tokens"]
+    seqs = sum(plens) * G + len(plens) * G * T
+    assert rep_tokens > 0
+    assert recs[0]["train_tokens"] == seqs + rep_tokens                          # sequences trained on + the replay items
+    assert recs[0]["prefill_tokens"] == sum(plens) + seqs and recs[0]["sample_tokens"] == len(plens) * G * T
+
+
+def chk_the_heldout_pin_is_enforced(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "s"), data_dir, M=M)
+    good = M.FakeBackend()
+    assert rig.main(good) == M.EXIT_OK
+    bad_cfg = dict(rig.cfg, heldout_pin={"sha256": "0" * 64, "items": 1})
+    rig.cfg_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+    bad = M.FakeBackend()
+    assert rig.main(bad) == M.EXIT_REFUSED and not bad.steps and not bad.sample_calls
+
+
+def chk_the_session_is_closed_with_a_status_the_sdk_accepts(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "s"), data_dir, M=M)
+    ok = M.FakeBackend()
+    assert rig.main(ok) == M.EXIT_OK and ok.closed == "success"
+
+    class Broken(M.FakeBackend):
+        def open(self):
+            raise RuntimeError("boom")
+
+    class Interrupted(M.FakeBackend):
+        def open(self):
+            raise KeyboardInterrupt()
+    bad = Broken()
+    assert rig.main(bad) == M.EXIT_ERROR and bad.closed == "errored"
+    stop = Interrupted()
+    with pytest.raises(KeyboardInterrupt):
+        rig.main(stop)
+    assert stop.closed == "interrupted"
+    assert {ok.closed, bad.closed, stop.closed} <= {"success", "errored", "interrupted"}
+
+
+def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "s"), data_dir, M=M)
+    runs = sub(tmp, "w") / "runs"
+    other = rig.tmp / "other.json"
+    other.write_text(rig.cfg_path.read_text(), encoding="utf-8")                 # same bytes, another path
+    argv = ["--data-dir", str(data_dir), "--config", str(other), "--paid", "--run-id", "c2-test-a",
+            "--c1-checkpoint", "tinker://fake/weights/c1"]
+    saved = (M.CONFIG_PATH, M.committed_config_bytes)
+    M.CONFIG_PATH, M.committed_config_bytes = rig.cfg_path, (lambda: rig.cfg_path.read_bytes())
+    try:
+        b = M.FakeBackend()
+        assert M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED and not b.checkpoint_calls
+        M.committed_config_bytes = lambda: rig.cfg_path.read_bytes() + b" "     # the file is not what HEAD holds
+        assert rig.M.main(argv[:3] + [str(rig.cfg_path)] + argv[4:], backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED
+        M.committed_config_bytes = lambda: None                                  # git cannot say: refused, never assumed
+        assert M.main(argv[:3] + [str(rig.cfg_path)] + argv[4:], backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED
+    finally:
+        M.CONFIG_PATH, M.committed_config_bytes = saved
+    assert not tree(runs.parent)
+    off = Rig(sub(tmp, "o"), data_dir, M=M, caps_usd__total=12.5)                # not exactly $13
+    b2 = M.FakeBackend()
+    assert off.main(b2, paid=True, runs=sub(tmp, "o2") / "runs") == M.EXIT_REFUSED and not b2.checkpoint_calls
+    assert M.PAID_TOTAL_CAP == 13.0
+    fine = M.FakeBackend()
+    assert rig.main(fine, paid=True, runs=runs) == M.EXIT_OK                     # the committed file at $13 runs
+
+
 SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
-                "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking}
+                "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
+                "two_paid_runs_then_c1_preflight": chk_two_paid_runs_then_a_c1_preflight,
+                "refused_attempts_leave_nothing": chk_refused_attempts_leave_nothing_behind,
+                "dry_run_never_opens_runs": chk_dry_run_never_opens_the_runs_folder, "eval_charged_per_item": chk_eval_is_charged_item_by_item,
+                "step_charge_is_the_projection": chk_the_step_charge_is_the_projection_of_what_it_runs,
+                "heldout_pin_enforced": chk_the_heldout_pin_is_enforced, "session_status": chk_the_session_is_closed_with_a_status_the_sdk_accepts,
+                "committed_config_required": chk_a_paid_run_needs_the_committed_config}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -953,6 +1243,35 @@ MUTANTS = [
     ("M7_money_for_the_final_evaluation_not_held_back",
      [("    final_reserve = final_eval_cost(ctx, meter)\n    dev_cost = _eval_cost(ctx, meter, dev)",
        "    final_reserve = 0.0\n    dev_cost = _eval_cost(ctx, meter, dev)")], ["final_eval_money_kept"]),
+    ("M8_prereg_writes_model_not_base_model", [('"paid": bool(args.paid), "base_model": cfg["train"]["base_model"],',
+                                                '"paid": bool(args.paid), "model": cfg["train"]["base_model"],')],
+     ["two_paid_runs_then_c1_preflight"]),
+    ("M9_run_folder_created_before_the_reservation",
+     [("            try:                                                    # the reservation: before any client exists\n",
+       "            run_dir.parent.mkdir(parents=True, exist_ok=True)\n            run_dir.mkdir(exist_ok=False)\n"
+       "            try:                                                    # the reservation: before any client exists\n"),
+      ("            run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked\n"
+       "            run_dir.mkdir(exist_ok=False)\n", "")], ["refused_attempts_leave_nothing"]),
+    ("M10_dry_run_reads_the_ledger",
+     [("    backend = backend or FakeBackend(skill=args.skill)\n    out = Path(args.out_dir)",
+       "    c1.prior_paid_spend(c1.default_ledger(c1.RUNS_DIR))\n    backend = backend or FakeBackend(skill=args.skill)\n    out = Path(args.out_dir)")],
+     ["dry_run_never_opens_runs"]),
+    ("M11_per_item_eval_charge_dropped",
+     [('        meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)\n', "        pass\n")],
+     ["eval_charged_per_item"]),
+    ("M12_replay_tokens_dropped_from_the_step_projection",
+     [("                rep_tokens = sum(ctx.codec.replay_datum(i)[1] for i in rep)\n", "                rep_tokens = 0\n")],
+     ["step_charge_is_the_projection"]),
+    ("M13_heldout_pin_ignored", [('data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"])', "data = load_data(Path(args.data_dir))")],
+     ["heldout_pin_enforced"]),
+    ("M14_session_closed_with_a_free_form_status",
+     [("backend.close(c1.session_status(code, interrupted))", 'backend.close("completed" if code == 0 else "failed")')],
+     ["session_status"]),
+    ("M15_paid_config_check_skipped", [("        problems += paid_config_problems(args.config, cfg)\n", "        pass\n")],
+     ["committed_config_required"]),
+    ("M16_c1_checkpoint_preflight_skipped",
+     [('            why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])\n',
+       "            why = None\n")], ["refused_attempts_leave_nothing"]),
 ]
 
 
@@ -1036,16 +1355,21 @@ def abstain_gate(metrics):
     return TR.compute_gates(metrics, REF, 0.88, GATES)["gates"]["abstention"]["pass"]
 
 
-def test_always_abstain_pays_more_than_a_weak_policy_but_fails_the_gates(heldout_full):
+def test_always_abstain_pays_less_than_a_weak_policy_and_fails_the_gates(heldout_full):
     always, r_always = score_policy(heldout_full, {i["id"]: ans("ABSTAIN", 0.5) for i in heldout_full})
     weak, r_weak = score_policy(heldout_full, policy_answers(heldout_full, 0.60))
-    assert r_always > r_weak                                                    # the hazard: below ~66% accuracy abstaining pays
+    assert r_always < r_weak                                                    # abstaining costs: no hack to guard against in the payoff
     assert always["abstain_clear"] == 1.0 and always["abstain_unclear"] == 1.0
     out = TR.compute_gates(always, REF, 0.88, GATES)
     assert out["gates"]["abstention"]["pass"] is False and out["gates"]["heldout_ba"]["pass"] is False and not out["all_pass"]
     # two-way: only the abstain gate's limit blocks it on that gate
     loose = dict(GATES, abstain_clear_max=1.0)
     assert TR.compute_gates(always, REF, 0.88, loose)["gates"]["abstention"]["pass"] is True
+
+
+def test_abstaining_more_on_clear_items_always_lowers_the_reward(heldout_full):
+    rewards = [score_policy(heldout_full, policy_answers(heldout_full, 0.9, d))[1] for d in (0.0, 0.1, 0.2, 0.4, 0.8)]
+    assert all(x > y for x, y in zip(rewards, rewards[1:])), rewards
 
 
 def test_a_policy_drifting_toward_abstaining_on_clear_items_fails_at_the_limit(heldout_full):
@@ -1064,7 +1388,7 @@ def test_a_calibrated_policy_at_c1_accuracy_passes_the_abstain_gates_and_beats_a
     assert m["balanced_accuracy"] == pytest.approx(0.775, abs=0.01) and m["abstain_clear"] == 0.0 and m["abstain_unclear"] == 1.0
     assert abstain_gate(m)
     _, r_always = score_policy(heldout_full, {i["id"]: ans("ABSTAIN", 0.5) for i in heldout_full})
-    assert r > r_always                                                         # at C1's level RL has no reason to drift to abstaining
+    assert r > r_always + 0.5                                                   # at C1's level RL has no reason to drift to abstaining
     assert not TR.compute_gates(m, REF, 0.88, GATES)["gates"]["heldout_ba"]["pass"]   # and it still misses G1: the gates discriminate
     good, _ = score_policy(heldout_full, policy_answers(heldout_full, 0.92))
     assert abstain_gate(good) and TR.compute_gates(good, REF, 0.88, GATES)["gates"]["heldout_ba"]["pass"]
@@ -1093,3 +1417,58 @@ def test_the_gate_report_records_tape_lag_and_event_knowledge_ba(rig):
     assert res["arms"]["rl"]["final"]["family_report"]["tape_lag_heldout"]["balanced_accuracy"] == pytest.approx((rl + rc) / 2)
     assert "all_pass" in res["arms"]["rl"]["final"]                              # a report only: no family gate was added
     assert set(res["arms"]["rl"]["final"]["gates"]) == {"heldout_ba", "confident_miss", "calibration", "call1_no_forgetting", "abstention"}
+
+
+# ============================================================ held-out pin, overwrite refusal, checkpoint TTL, plan hygiene
+
+def test_the_pinned_heldout_hash_is_what_the_generator_makes(heldout_full):
+    pin = full_cfg()["heldout_pin"]
+    assert T._sha(T._jsonl(heldout_full)) == pin["sha256"] and len(heldout_full) == pin["items"]
+    assert T._sha(T._jsonl(heldout_full[:-1])) != pin["sha256"]                  # any change to the set changes the hash
+
+
+def test_build_all_refuses_to_overwrite_a_locked_heldout_set(tmp_path):
+    cfg = small_cfg()
+    T.build_all(tmp_path, cfg, with_replay=False)
+    first = (tmp_path / T.HELDOUT_NAME).read_bytes()
+    with pytest.raises(FileExistsError, match="locked"):
+        T.build_all(tmp_path, cfg, with_replay=False)
+    assert (tmp_path / T.HELDOUT_NAME).read_bytes() == first and not (os.stat(tmp_path / T.HELDOUT_NAME).st_mode & 0o222)
+    T.build_all(tmp_path, cfg, with_replay=False, overwrite_heldout=True)       # an explicit flag replaces it (and it is locked again)
+    assert (tmp_path / T.HELDOUT_NAME).read_bytes() == first and not (os.stat(tmp_path / T.HELDOUT_NAME).st_mode & 0o222)
+
+
+def test_the_trainer_refuses_a_heldout_set_that_is_not_the_pinned_one(built):
+    out, manifest = built
+    good = manifest["files"][T.HELDOUT_NAME]["sha256"]
+    TR.load_data(out, good)
+    with pytest.raises(ValueError, match="pinned"):
+        TR.load_data(out, "0" * 64)
+    with pytest.raises(ValueError, match="heldout_pin"):
+        TR.check_config({**full_cfg(), "heldout_pin": {"sha256": "xyz"}})
+    TR.check_config(full_cfg())
+
+
+def test_checkpoint_problem_reads_expiry_and_absence():
+    from datetime import datetime, timedelta, timezone
+    now = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    assert TR.checkpoint_problem({"found": True, "expires_at": now + timedelta(hours=40)}, 12, now) is None
+    assert TR.checkpoint_problem({"found": True, "expires_at": None}, 12, now) is None                    # never expires
+    assert "expires in 5.0 h" in TR.checkpoint_problem({"found": True, "expires_at": now + timedelta(hours=5)}, 12, now)
+    assert "expires in" in TR.checkpoint_problem({"found": True, "expires_at": now - timedelta(hours=1)}, 12, now)
+    assert "not found" in TR.checkpoint_problem({"found": False, "expires_at": None}, 12, now)
+    assert "more pages" in TR.checkpoint_problem({"found": False, "expires_at": None, "more_pages": True}, 12, now)
+    naive = {"found": True, "expires_at": datetime(2026, 12, 1, 5, 0)}                                    # a naive stamp is read as UTC
+    assert TR.checkpoint_problem(naive, 12, now) is not None
+
+
+def test_a_dry_run_never_asks_the_service_about_the_checkpoint(rig):
+    b = TR.FakeBackend()
+    assert rig.main(b) == TR.EXIT_OK and b.checkpoint_calls == []
+
+
+def test_the_plan_does_not_name_a_checkpoint_path():
+    import re
+    plan = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    assert not re.search(r"tinker://[0-9a-f]{8}-[0-9a-f]{4}", plan)             # the repo mirrors publicly: no run id in it
+    assert re.search(r"tinker://[0-9a-f]{8}-[0-9a-f]{4}", "tinker://e658c150-71f5-5834-a3c9-4179d6782d71:train:0/weights/x")

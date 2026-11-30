@@ -32,11 +32,12 @@ import logging
 import math
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import traceback
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,8 @@ def tasks():
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP = c1.EXIT_OK, c1.EXIT_ERROR, c1.EXIT_REFUSED, c1.EXIT_COST_CAP
 CONFIG_PATH = HERE / "c2_config.json"
 PLAN_PATH = HERE / "c2_plan.md"
+PAID_TOTAL_CAP = 13.0                                   # a paid run books exactly this (the owner's number), never another
+CONFIG_IN_REPO = "tools/tinker_gym/c2_config.json"
 
 
 def load_config(path: str | Path = CONFIG_PATH) -> dict:
@@ -93,6 +96,11 @@ def check_config(cfg: dict) -> None:
     arm_sum = caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"]
     if arm_sum + caps["unmetered_reserve"] > caps["total"] + 1e-9:
         raise ValueError(f"arm caps {arm_sum:.2f} + unmetered reserve {caps['unmetered_reserve']} exceed the total {caps['total']}")
+    pin = cfg.get("heldout_pin", {})
+    if not (isinstance(pin.get("sha256"), str) and len(pin["sha256"]) == 64 and all(c in "0123456789abcdef" for c in pin["sha256"])):
+        raise ValueError("c2_config.json heldout_pin.sha256 must be a 64-character lowercase hex hash")
+    if not cfg.get("preflight", {}).get("c1_checkpoint_min_hours_left", 0) > 0:
+        raise ValueError("preflight.c1_checkpoint_min_hours_left must be above 0")
     if t["group_size"] < 2:
         raise ValueError("group_size must be at least 2 (the advantage is reward minus the group mean)")
     if not 0 <= t["kl_coef"] < 10 or t["lr_rl"] <= 0 or t["lr_sft"] <= 0:
@@ -101,6 +109,32 @@ def check_config(cfg: dict) -> None:
         raise ValueError("loss_fn must be importance_sampling, ppo or cispo")
     if t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"] + 1:
         raise ValueError("the control arm must see at least as many train prompts as the RL arm")
+
+
+def committed_config_bytes() -> bytes | None:
+    """c2_config.json as committed at HEAD (git show, read-only), or None if git or the file is unavailable."""
+    try:
+        out = subprocess.run(["git", "-C", str(HERE), "show", f"HEAD:{CONFIG_IN_REPO}"], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def paid_config_problems(config_path: str | Path, cfg: dict) -> list[str]:
+    """A paid run uses the committed c2_config.json and nothing else: the repo's own file (not another path), byte for byte
+    what HEAD holds, with caps_usd.total exactly PAID_TOTAL_CAP. The file's sha256 goes into prereg.json."""
+    problems = []
+    if Path(config_path).resolve() != CONFIG_PATH.resolve():
+        problems.append(f"a paid run uses the repo's own {CONFIG_PATH.name}: --config {config_path} is refused")
+    else:
+        committed = committed_config_bytes()
+        if committed is None:
+            problems.append("the committed c2_config.json could not be read from git (a paid run needs the committed file)")
+        elif committed != Path(config_path).read_bytes():
+            problems.append("c2_config.json differs from the committed one (commit it, or restore it) before a paid run")
+    if cfg["caps_usd"]["total"] != PAID_TOTAL_CAP:
+        problems.append(f"a paid run books exactly ${PAID_TOTAL_CAP:g}: caps_usd.total is {cfg['caps_usd']['total']}")
+    return problems
 
 
 # ------------------------------------------------------------------------------------------------ pure pieces
@@ -413,9 +447,15 @@ class FakeBackend:
         self.ref_shift = 0.0
         self.closed = None
         self.started_from: list = []
+        self.checkpoint_calls: list = []
+        self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
 
     def codec(self, model: str) -> FakeCodec:
         return FakeCodec()
+
+    def checkpoint_status(self, path: str) -> dict:
+        self.checkpoint_calls.append(path)
+        return dict(self.checkpoint)
 
     def open(self) -> None:
         self.opened = True
@@ -448,6 +488,17 @@ class TinkerC2Backend:
 
     def codec(self, model: str):
         return _TinkerCodec(model)
+
+    def checkpoint_status(self, path: str) -> dict:
+        """One read-only call before anything is reserved: `RestClient.list_checkpoints(training_run_id)`
+        (tinker/lib/public_interfaces/rest_client.py:412; each `Checkpoint` has `expires_at`, tinker/types/checkpoint.py:33)."""
+        import tinker
+        run_id = tinker.types.ParsedCheckpointTinkerPath.from_tinker_path(path).training_run_id
+        resp = tinker.RestClient().list_checkpoints(run_id).result(timeout=c1.RESULT_TIMEOUT_S)
+        for ck in resp.checkpoints:
+            if ck.tinker_path == path:
+                return {"found": True, "expires_at": ck.expires_at}
+        return {"found": False, "expires_at": None, "more_pages": getattr(resp, "cursor", None) is not None}
 
     def open(self) -> None:
         import tinker
@@ -941,9 +992,13 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...]) -> dict:
 
 # ------------------------------------------------------------------------------------------------ data, plan, main
 
-def load_data(data_dir: Path) -> dict:
+def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
     T = tasks()
     T.verify_heldout(data_dir)                                      # hash and read-only, before anything is read for use
+    if pinned_sha is not None:
+        got = hashlib.sha256((data_dir / T.HELDOUT_NAME).read_bytes()).hexdigest()
+        if got != pinned_sha:
+            raise ValueError(f"the held-out set's hash {got[:12]} is not the pinned {pinned_sha[:12]} in c2_config.json")
     manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
     out = {"manifest": manifest, "train": T.load_jsonl(data_dir / "train.jsonl"), "dev": T.load_jsonl(data_dir / "dev.jsonl"),
            "heldout": T.load_jsonl(data_dir / T.HELDOUT_NAME), "replay": T.load_jsonl(data_dir / "replay.jsonl")}
@@ -1016,8 +1071,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str) -> dict:
-    return {"run_id": run_id, "paid": bool(args.paid), "model": cfg["train"]["base_model"], "c1_checkpoint": c1_state,
-            "config_sha256": rw.config_sha256(args.config), "arms": args.arms,
+    return {"run_id": run_id, "paid": bool(args.paid), "base_model": cfg["train"]["base_model"],   # base_model: what C1's folder gate reads
+            "c1_checkpoint": c1_state, "config_sha256": rw.config_sha256(args.config), "heldout_pin": cfg["heldout_pin"],
+            "arms": args.arms,
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "caps_usd": cfg["caps_usd"],
             "estimate": est, "reward": cfg["reward"], "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -1071,18 +1127,19 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         problems.append("--paid needs --c1-checkpoint tinker://... (the C1 state path)")
     if args.paid and not args.run_id:
         problems.append("--paid needs an explicit --run-id")
+    if args.paid:
+        problems += paid_config_problems(args.config, cfg)
     if not c1.is_paid(cfg["train"]["base_model"]):
         problems.append("the base model is not a paid model id the guard knows")
-    root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
-    ledger = c1.default_ledger(root)
-    prior = None
     try:
-        data_dir = Path(args.data_dir)
-        data = load_data(data_dir)
+        data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"])
     except (ValueError, OSError, KeyError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED
+    root = ledger = run_dir = None
     if args.paid:
+        root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
+        ledger = c1.default_ledger(root)
         try:                                                     # C1's start checks, the same functions in the same order
             c1.check_ledger_path(ledger)
             c1.ensure_pin(ledger)
@@ -1096,45 +1153,51 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:
                 problems.append(f"prior spend ${prior:.4f} + this cap ${cfg['caps_usd']['total']:.2f} is over the owner's "
                                 f"${c1.OWNER_C1_CAP_USD:g} for C1. " + c1._OWNER_DECIDES)
+        if args.run_id:
+            try:                                                 # a name check only: nothing is created before the reservation
+                run_dir = c1.c0().checked_subdir(root, args.run_id)
+                if run_dir.exists():
+                    problems.append(f"run folder {args.run_id} already exists")
+            except (ValueError, RuntimeError) as exc:
+                problems.append(str(exc))
     if problems:
         for p in problems:
             print(f"refused: {p}", file=sys.stderr)
         return EXIT_REFUSED
     if args.paid:
         backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
-        run_id = args.run_id
-        try:
-            run_dir = c1.c0().checked_subdir(root, run_id)
-        except (ValueError, RuntimeError) as exc:
-            print(f"refused: {exc}", file=sys.stderr)
-            return EXIT_REFUSED
-        run_dir.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            run_dir.mkdir(exist_ok=False)
-        except FileExistsError:
-            print(f"refused: run folder {run_id} already exists", file=sys.stderr)
-            return EXIT_REFUSED
-        c1_state = args.c1_checkpoint
-    else:
-        backend = backend or FakeBackend(skill=args.skill)
-        run_id = args.run_id or "c2-dry"
-        run_dir = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="c2-dry-"))
-        run_dir.mkdir(parents=True, exist_ok=True)
-        c1_state = "fake://c1-state"
-    if args.paid:
-        return _run(args, cfg, data, backend, run_id, run_dir, c1_state, arms, ledger, prior)
-    with c1.network_blocked():                                    # a dry run proves it touches no network
-        return _run(args, cfg, data, backend, run_id, run_dir, c1_state, arms, ledger, prior)
+        return _run(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, ledger)
+    # a dry run: a fake client, a temporary folder, no ledger, no runs folder, and the network blocked
+    backend = backend or FakeBackend(skill=args.skill)
+    out = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="c2-dry-"))
+    with c1.network_blocked():
+        return _run(args, cfg, data, backend, args.run_id or "c2-dry", out, "fake://c1-state", arms, None)
 
 
-def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, ledger: Path, prior) -> int:
+def checkpoint_problem(status: dict, min_hours_left: float, now: datetime | None = None) -> str | None:
+    """Why the C1 checkpoint cannot be used (not found, expired, or too close to its expiry for the run), else None."""
+    if not status.get("found"):
+        more = " (the listing had more pages)" if status.get("more_pages") else ""
+        return f"the C1 checkpoint was not found on the service{more}: it may have expired (48 h TTL)"
+    exp = status.get("expires_at")
+    if exp is None:
+        return None
+    now = now or datetime.now(timezone.utc)
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    left = (exp - now).total_seconds() / 3600.0
+    if left < min_hours_left:
+        return (f"the C1 checkpoint expires in {left:.1f} h, under the {min_hours_left:g} h this run needs "
+                f"(expires_at {exp.isoformat(timespec='minutes')})")
+    return None
+
+
+def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, ledger) -> int:
+    """Paid: preflight, the reservation, and only then the run folder. Dry: no ledger at all. A refusal leaves nothing behind."""
     caps, t = cfg["caps_usd"], cfg["train"]
     model = t["base_model"]
     run_meter, meters = build_meters(cfg)
-    writer = c1.MetricsWriter(run_dir / "metrics.jsonl")
-    run_meter.sink = writer.write
-    for m in meters.values():
-        m.arm.sink = writer.write
+    writer = None
     state: dict[str, Any] = {"run_id": run_id, "paid": bool(args.paid), "status": "started", "arms": list(arms)}
     code, token, reserved, started = EXIT_ERROR, None, False, datetime.now(timezone.utc).isoformat(timespec="seconds")
     result: dict = {}
@@ -1142,28 +1205,23 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     try:
         codec = backend.codec(model)
         est = estimate(cfg, data, codec)
-        prereg = _prereg(args, cfg, data, est, c1_state, run_id)
-        (run_dir / "prereg.json").write_text(json.dumps(prereg, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
-        prereg_sha = c1.sha256_file(run_dir / "prereg.json")
-        state["prereg_sha256"] = prereg_sha
-        room = None
-        try:                                                        # read-only: what the owner's $25 still has room for
-            room = c1.OWNER_C1_CAP_USD - c1.prior_paid_spend(ledger)
-        except (OSError, ValueError, TypeError, OverflowError):
-            pass
         print(json.dumps({"plan": {"paid": bool(args.paid), "arms": list(arms), "model": model, "mean_prompt_tokens":
                                    round(est["mean_prompt_tokens"], 1),
                                    "estimate_usd": {k: round(v, 4) for k, v in est.items() if isinstance(v, float) and k != "mean_prompt_tokens"},
-                                   "caps_usd": caps, "fits": est["fits"],
-                                   "owner_room_usd": None if room is None else round(room, 4),
-                                   "run_cap_booked_usd": caps["total"]}}, sort_keys=True))
+                                   "caps_usd": caps, "fits": est["fits"], "run_cap_booked_usd": caps["total"]}}, sort_keys=True))
         if not all(est["fits"].values()):
             state["status"] = f"refused: the estimate does not fit the caps: {est['fits']}"
             print(state["status"], file=sys.stderr)
             code = EXIT_REFUSED
             raise _Stop()
-        if args.paid:                                               # the reservation: before any client exists
-            try:
+        if args.paid:
+            why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
+            if why:                                                 # before the reservation: nothing booked, nothing created
+                state["status"] = f"refused: {why}"
+                print(state["status"], file=sys.stderr)
+                code = EXIT_REFUSED
+                raise _Stop()
+            try:                                                    # the reservation: before any client exists
                 token = c1.reserve_spend(ledger, run_id, model, caps["total"])
                 reserved = True
             except (c1.LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:
@@ -1171,6 +1229,17 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 print(state["status"], file=sys.stderr)
                 code = EXIT_REFUSED
                 raise _Stop()
+            run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked
+            run_dir.mkdir(exist_ok=False)
+        else:
+            run_dir.mkdir(parents=True, exist_ok=True)
+        writer = c1.MetricsWriter(run_dir / "metrics.jsonl")
+        run_meter.sink = writer.write
+        for m in meters.values():
+            m.arm.sink = writer.write
+        prereg = _prereg(args, cfg, data, est, c1_state, run_id)
+        (run_dir / "prereg.json").write_text(json.dumps(prereg, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
+        state["prereg_sha256"] = c1.sha256_file(run_dir / "prereg.json")
         backend.open()
         ctx = make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state)
         result = run_all(ctx, c1_state, tuple(arms))
@@ -1212,15 +1281,18 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                     state["ledger_failed"], state["status"], code = True, "INVALID_LEDGER", EXIT_ERROR
                     print("the spend ledger CLOSE line could not be written: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:120]}"),
                           file=sys.stderr)
-            final = _final(run_dir, args, state, result, run_meter, meters, code)
-            print(json.dumps({k: final.get(k) for k in ("status", "paid", "spent_usd", "verdict", "exit_code")}))
+            if writer is not None:                                   # a refusal before the reservation wrote no folder at all
+                final = _final(run_dir, args, state, result, run_meter, meters, code)
+                print(json.dumps({k: final.get(k) for k in ("status", "paid", "spent_usd", "verdict", "exit_code")}))
         except Exception as exc:  # noqa: BLE001
             code = EXIT_ERROR
             print("writing the final report failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}"), file=sys.stderr)
         try:
-            backend.close("interrupted" if interrupted else ("completed" if code in (EXIT_OK, EXIT_COST_CAP) else "failed"))
+            if writer is not None:                                   # a client exists only past the reservation
+                backend.close(c1.session_status(code, interrupted))
         finally:
-            writer.close()
+            if writer is not None:
+                writer.close()
     return code
 
 

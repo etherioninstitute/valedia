@@ -1033,11 +1033,15 @@ def counts_of(items: list[dict]) -> dict:
 HELDOUT_NAME = "heldout.LOCKED.jsonl"
 
 
-def build_all(out_dir: str | Path, cfg: dict | None = None, seed: int | None = None, with_replay: bool = True) -> dict:
+def build_all(out_dir: str | Path, cfg: dict | None = None, seed: int | None = None, with_replay: bool = True,
+              overwrite_heldout: bool = False) -> dict:
     """Writes train.jsonl, dev.jsonl, heldout.LOCKED.jsonl (read-only), replay.jsonl and manifest.json into `out_dir`;
     returns the manifest (counts per class and split, drops by executed-truth disagreement, SHA-256 of every file)."""
     cfg = cfg or load_config()
     out = Path(out_dir)
+    if (out / HELDOUT_NAME).exists() and not overwrite_heldout:       # the locked set is never replaced by accident
+        raise FileExistsError(f"{out / HELDOUT_NAME} exists and is locked: pass overwrite_heldout=True "
+                              f"(--overwrite-locked-heldout) to replace it, and re-pin its hash in c2_config.json")
     out.mkdir(parents=True, exist_ok=True)
     seen: set = set()
     builds = {s: build_split(s, cfg, seed, seen) for s in SPLITS}
@@ -1095,8 +1099,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--no-replay", action="store_true")
+    ap.add_argument("--overwrite-locked-heldout", action="store_true",
+                    help="replace an existing locked held-out file (then re-pin its hash in c2_config.json)")
     args = ap.parse_args(argv)
-    m = build_all(args.out_dir, with_replay=not args.no_replay)
+    m = build_all(args.out_dir, with_replay=not args.no_replay, overwrite_heldout=args.overwrite_locked_heldout)
     print(json.dumps({s: {k: v[k] for k in ("total", "by_truth", "dropped_items_total")} for s, v in m["splits"].items()}))
     return 0
 

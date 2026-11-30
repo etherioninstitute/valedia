@@ -1,15 +1,17 @@
 {
   "reward": {
     "correct": 1.0,
-    "confident_miss": -4.0,
-    "confident_miss_p_below": 0.2,
-    "other_miss": -2.5,
+    "miss": -2.5,
     "false_alarm": -0.5,
     "abstain_unclear": 0.9,
-    "abstain_clear": 0.2,
+    "abstain_clear": -0.3,
     "unclear_commit_fail_leak": -0.5,
     "unclear_commit_pass": -1.0,
-    "calibration_weight": 0.5,
+    "cal_offset": 0.5,
+    "cal_scale": 0.25,
+    "cal_tilt": 1.0,
+    "cal_floor": 0.01,
+    "confident_miss_p_below": 0.2,
     "evidence_bonus": 0.2,
     "evidence_max_chars": 240,
     "evidence_max_slack_chars": 60,
@@ -107,5 +109,12 @@
     "c1_train_count": null,
     "c1_eval_count": null,
     "eval_n": 200
+  },
+  "heldout_pin": {
+    "sha256": "639839e6e0e5e58bcb0a073b7e1d3ab7dc347449502fabaaf762653a49a5c0bd",
+    "items": 750
+  },
+  "preflight": {
+    "c1_checkpoint_min_hours_left": 12
   }
 }

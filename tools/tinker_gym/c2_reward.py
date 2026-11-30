@@ -8,19 +8,27 @@ Ground truth of an item is LEAK, CLEAN or UNCLEAR (c2_tasks.py). Payoff (every c
 c2_config.json, section "reward"):
 
     decision    correct answer (PASS on CLEAN, FAIL_LEAK on LEAK)                     correct
-                PASS on a LEAK, p_leak < confident_miss_p_below                       confident_miss
-                PASS on a LEAK otherwise                                              other_miss
-                FAIL_LEAK on a CLEAN item                                             false_alarm
-                ABSTAIN on UNCLEAR / on a clear (LEAK or CLEAN) item                  abstain_unclear / abstain_clear
+                PASS on a LEAK (a miss; nothing in it depends on p_leak)              miss
+                FAIL_LEAK on a CLEAN item (a false alarm)                             false_alarm
+                ABSTAIN on UNCLEAR                                                    abstain_unclear (a reward)
+                ABSTAIN on a clear (LEAK or CLEAN) item                               abstain_clear (a small COST, negative)
                 PASS or FAIL_LEAK on UNCLEAR (a guess)                                unclear_commit_pass / _fail_leak
-    calibration calibration_weight * (1 - (p_leak - y)^2), y = 1 on LEAK, 0 on CLEAN; zero on UNCLEAR
+    calibration cal_offset + cal_scale * S(p', y), p' = clip(p_leak, cal_floor, 1 - cal_floor), y = 1 on LEAK, 0 on CLEAN,
+                with the tilted log score
+                    S(p, 1) = (1 + k) ln p + k (1 - p)        S(p, 0) = ln(1 - p) - k p          (k = cal_tilt)
+                S is STRICTLY PROPER on [cal_floor, 1 - cal_floor]: for a belief q the expected score q S(p,1) + (1-q) S(p,0) has
+                its unique maximum at p = q (derivative q(1+k)/p - (1-q)/(1-p) - k, zero at p = q, concave). The tilt makes a
+                low p_leak on a true LEAK cost more than the mirror error on a CLEAN item: a confident miss is punished through
+                the calibration term, continuously in p_leak, with no step anywhere. Zero on UNCLEAR items and on an ABSTAIN
+                (an abstaining answer earns no calibration credit).
     evidence    +evidence_bonus when FAIL_LEAK on a LEAK item and the evidence holds the injected leaky line
                 (stripped) as an exact substring and is at most len(line) + evidence_max_slack_chars long, so
                 pasting the whole snippet earns nothing
     schema      any violation: schema_violation, and nothing else (no calibration, no evidence)
 
-The two unclear-commit payoffs are not in the owner's list; they are this module's assumption (config, flagged in
-c2_plan.md): a committed guess on an under-specified item must pay less than abstaining.
+`confident_miss_p_below` is not in the payoff: it is the threshold of the gate G2 metric (a PASS on a LEAK with p_leak below it).
+
+The two unclear-commit payoffs and the abstain-on-clear cost are pre-registered choices (c2_plan.md section 0).
 """
 from __future__ import annotations
 
@@ -40,8 +48,8 @@ VERDICTS = ("PASS", "FAIL_LEAK", "ABSTAIN")
 TRUTHS = ("LEAK", "CLEAN", "UNCLEAR")
 ANSWER_KEYS = ("evidence", "p_leak", "verdict")
 
-_REWARD_KEYS = ("correct", "confident_miss", "confident_miss_p_below", "other_miss", "false_alarm", "abstain_unclear",
-                "abstain_clear", "unclear_commit_fail_leak", "unclear_commit_pass", "calibration_weight",
+_REWARD_KEYS = ("correct", "miss", "false_alarm", "abstain_unclear", "abstain_clear", "unclear_commit_fail_leak",
+                "unclear_commit_pass", "cal_offset", "cal_scale", "cal_tilt", "cal_floor", "confident_miss_p_below",
                 "evidence_bonus", "evidence_max_chars", "evidence_max_slack_chars", "schema_violation",
                 "max_answer_bytes")
 
@@ -60,20 +68,25 @@ _grade = _load_grade()
 @dataclass(frozen=True)
 class RewardConfig:
     correct: float
-    confident_miss: float
-    confident_miss_p_below: float
-    other_miss: float
+    miss: float
     false_alarm: float
     abstain_unclear: float
     abstain_clear: float
     unclear_commit_fail_leak: float
     unclear_commit_pass: float
-    calibration_weight: float
+    cal_offset: float
+    cal_scale: float
+    cal_tilt: float
+    cal_floor: float
+    confident_miss_p_below: float
     evidence_bonus: float
     evidence_max_chars: int
     evidence_max_slack_chars: int
     schema_violation: float
     max_answer_bytes: int
+
+
+_INT_KEYS = ("evidence_max_chars", "evidence_max_slack_chars", "max_answer_bytes")
 
 
 def reward_config(raw: dict) -> RewardConfig:
@@ -83,17 +96,20 @@ def reward_config(raw: dict) -> RewardConfig:
     for k, v in raw.items():
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
             raise ValueError(f"reward config {k}: a finite number is required")
-    for k in ("evidence_max_chars", "evidence_max_slack_chars", "max_answer_bytes"):
+    for k in _INT_KEYS:
         if int(raw[k]) != raw[k] or raw[k] < 0:
             raise ValueError(f"reward config {k}: a non-negative whole number is required")
     if not 0 < raw["confident_miss_p_below"] < 1:
         raise ValueError("confident_miss_p_below must be inside (0, 1)")
-    if not raw["confident_miss"] < raw["other_miss"] < 0:
-        raise ValueError("a confident miss must cost more than another miss, and both must be negative")
-    if raw["calibration_weight"] < 0 or raw["evidence_bonus"] < 0:
-        raise ValueError("the calibration weight and the evidence bonus may not be negative")
-    return RewardConfig(**{k: (int(raw[k]) if k in ("evidence_max_chars", "evidence_max_slack_chars",
-                                                   "max_answer_bytes") else float(raw[k])) for k in _REWARD_KEYS})
+    if not 0 < raw["cal_floor"] < 0.5:
+        raise ValueError("cal_floor must be inside (0, 0.5)")
+    if raw["miss"] >= 0 or raw["false_alarm"] >= 0:
+        raise ValueError("a miss and a false alarm must be negative")
+    if raw["abstain_clear"] >= 0:
+        raise ValueError("abstaining on a clear item must cost something (abstain_clear < 0)")
+    if raw["cal_scale"] < 0 or raw["cal_tilt"] < 0 or raw["evidence_bonus"] < 0:
+        raise ValueError("cal_scale, cal_tilt and the evidence bonus may not be negative")
+    return RewardConfig(**{k: (int(raw[k]) if k in _INT_KEYS else float(raw[k])) for k in _REWARD_KEYS})
 
 
 def load_config(path: str | Path = CONFIG_PATH) -> dict:
@@ -148,8 +164,8 @@ def parse_answer(text: str, cfg: RewardConfig | None = None) -> dict:
 
 # ------------------------------------------------------------------------------------------------ payoff
 
-def decision_payoff(verdict: str, p_leak: float, truth: str, cfg: RewardConfig) -> float:
-    """The decision part of the payoff (no calibration, no evidence)."""
+def decision_payoff(verdict: str, truth: str, cfg: RewardConfig) -> float:
+    """The decision part of the payoff: it depends on the verdict and the truth only, never on p_leak."""
     if truth not in TRUTHS or verdict not in VERDICTS:
         raise ValueError("unknown truth or verdict")
     if verdict == "ABSTAIN":
@@ -157,17 +173,22 @@ def decision_payoff(verdict: str, p_leak: float, truth: str, cfg: RewardConfig) 
     if truth == "UNCLEAR":
         return cfg.unclear_commit_pass if verdict == "PASS" else cfg.unclear_commit_fail_leak
     if truth == "LEAK":
-        if verdict == "FAIL_LEAK":
-            return cfg.correct
-        return cfg.confident_miss if p_leak < cfg.confident_miss_p_below else cfg.other_miss
+        return cfg.correct if verdict == "FAIL_LEAK" else cfg.miss
     return cfg.correct if verdict == "PASS" else cfg.false_alarm
 
 
-def calibration_term(p_leak: float, truth: str, cfg: RewardConfig) -> float:
-    if truth == "UNCLEAR":
+def log_score(p_leak: float, truth: str, cfg: RewardConfig) -> float:
+    """The tilted log score S (<= 0, 0 at the right extreme) of the module docstring, p clipped to [cal_floor, 1 - cal_floor]."""
+    p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor)
+    k = cfg.cal_tilt
+    return (1.0 + k) * math.log(p) + k * (1.0 - p) if truth == "LEAK" else math.log(1.0 - p) - k * p
+
+
+def calibration_term(p_leak: float, truth: str, cfg: RewardConfig, verdict: str | None = None) -> float:
+    """Zero on UNCLEAR items and on an ABSTAIN; otherwise cal_offset + cal_scale * S."""
+    if truth == "UNCLEAR" or verdict == "ABSTAIN":
         return 0.0
-    y = 1.0 if truth == "LEAK" else 0.0
-    return cfg.calibration_weight * (1.0 - (p_leak - y) ** 2)
+    return cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)
 
 
 def evidence_term(parsed: dict, item: dict, cfg: RewardConfig) -> float:
@@ -185,8 +206,8 @@ def evidence_term(parsed: dict, item: dict, cfg: RewardConfig) -> float:
 def score_parsed(parsed: dict, item: dict, cfg: RewardConfig | None = None) -> dict:
     cfg = cfg or default_reward_config()
     truth = item["truth"]
-    d = decision_payoff(parsed["verdict"], parsed["p_leak"], truth, cfg)
-    c = calibration_term(parsed["p_leak"], truth, cfg)
+    d = decision_payoff(parsed["verdict"], truth, cfg)
+    c = calibration_term(parsed["p_leak"], truth, cfg, parsed["verdict"])
     e = evidence_term(parsed, item, cfg)
     return {"reward": d + c + e, "decision": d, "calibration": c, "evidence": e}
 
@@ -232,5 +253,5 @@ def payoff_table(cfg: RewardConfig | None = None) -> list[dict]:
         for verdict in VERDICTS:
             for p in (0.05, 0.5, 0.95):
                 rows.append({"truth": truth, "verdict": verdict, "p_leak": p,
-                             "reward": decision_payoff(verdict, p, truth, cfg) + calibration_term(p, truth, cfg)})
+                             "reward": decision_payoff(verdict, truth, cfg) + calibration_term(p, truth, cfg, verdict)})
     return rows
