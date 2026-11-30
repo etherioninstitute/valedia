@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -1701,8 +1702,21 @@ MAX_WALK_DEPTH = 8                                      # sub-folders below runs
 
 
 def _command_name(name: str) -> bool:
-    """Whether a folder name can be given to `--run-id` (a plain run id: no leading dot)."""
-    return bool(c0()._RUN_ID.fullmatch(name))
+    """Whether a folder name can be given to `--run-id` on the command line: a plain run id (no leading dot) that does not
+    start with "-" either (argparse would read `--run-id -x` as an option and exit 2)."""
+    return bool(c0()._RUN_ID.fullmatch(name)) and not name.startswith("-")
+
+
+def _link_state(d: Path) -> str | None:
+    """None for a path that resolves (or is no link); "loop" for a symlink loop (`x -> x`, or a ring of links); "gone" for a
+    symlink whose target does not exist."""
+    if not os.path.islink(d):
+        return None
+    try:
+        os.stat(d)
+    except OSError as exc:
+        return "loop" if exc.errno == errno.ELOOP else "gone"
+    return None
 
 
 def _pinned_and_healthy(ledger: Path) -> bool:
@@ -1717,7 +1731,11 @@ def _pinned_and_healthy(ledger: Path) -> bool:
 def _remedy(d: Path, ledger: Path | None = None) -> str:
     """The command that actually clears a folder the ledger has no line for. Never clear-orphan unless the ledger is
     healthy and pinned (otherwise a cut reservation looks like an orphan): then adopt-folder, which books the run cap."""
-    if os.path.islink(d) and not d.exists():
+    link = _link_state(d)
+    if link == "loop":
+        return ("it is a symbolic link loop: the owner decides what it led to (this gate never advises removing the link "
+                "or moving it out)")
+    if link == "gone" or (os.path.islink(d) and not d.exists()):
         return "restore its target (removing the link would hide whatever it led to), then re-run the gate"
     if not _command_name(d.name):
         return _OWNER_FOLDER
@@ -1734,15 +1752,31 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
     return f"record it with --mode adopt-folder --run-id {d.name} (its spend is taken from its own cost evidence, its run cap if that is incomplete)"
 
 
-def _holds_run(x: Path, depth: int = 0) -> bool:
-    """Whether a folder, or anything below it, holds a run marker file (or cannot be read, or nests too deep to judge)."""
+def _dir_key(path: Path):
+    """(device, inode) of a folder, following links: the identity the scan uses to never visit one folder twice."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _holds_run(x: Path, depth: int = 0, seen: set | None = None) -> bool:
+    """Whether a folder, or anything below it, holds a run marker file (or cannot be read, nests too deep to judge, or is
+    reached a second time through a link: a loop is never walked twice)."""
+    seen = set() if seen is None else seen
+    key = _dir_key(x)
+    if key is not None:
+        if key in seen:
+            return True
+        seen.add(key)
     try:
         names = os.listdir(x)
     except OSError:
         return True
     if any(m in names for m in RUN_MARKERS) or depth >= 6:
         return True
-    return any(_holds_run(x / n, depth + 1) for n in names if (x / n).is_dir())
+    return any(_holds_run(x / n, depth + 1, seen) for n in names if (x / n).is_dir())
 
 
 def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
@@ -1769,7 +1803,8 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         if d.name not in ids:
             return (not nested and _command_name(d.name)), (f"run folder {rel} shows a paid run or real spend but the spend ledger has no line for it: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
-                                  + (f"Move it back into runs/ first, then " if nested else "") + _remedy(d, ledger))
+                                  + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) else "")
+                                  + _remedy(d, ledger))
         if (kind == "paid" and (d / "final.json").exists() and d.name not in closed
                 and _final_status(d) != "INVALID_LEDGER"):
             return (not nested and _command_name(d.name)), (f"run folder {rel} shows a finished paid run but the spend ledger has no close line for it: the ledger "
@@ -1792,17 +1827,32 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                        + (f"move it out to its own folder directly in runs/ (it must stay inside runs/), then record it with "
                           f"--mode adopt-folder --run-id {x.name}" if _command_name(x.name) else _OWNER_FOLDER))
 
+    seen = {k for k in (_dir_key(root),) if k is not None}               # every folder is visited once: the scan is linear
+
     def walk(base: Path, rel_base: str, depth: int = 0):
         top = not rel_base
         for d in sorted(base.iterdir()):
             rel = rel_base + d.name
-            if os.path.islink(d) and not d.exists():
+            link = _link_state(d)
+            if link == "loop":
+                yield (False, rel, d, f"run folder {rel} is a symbolic link loop and cannot be judged: treated as spend; the "
+                                      f"owner decides what it led to (this gate never advises removing the link or moving it out)")
+                continue
+            if link == "gone" or (os.path.islink(d) and not d.exists()):
                 yield (False, rel, d, f"run folder {rel} is a symbolic link whose target is gone and cannot be judged: treated as spend; "
                                       f"restore its target (removing the link would hide whatever it led to)")
                 continue
             if d.is_dir():
                 if d.name == skip and top and _fresh_own(d):
                     continue
+                key = _dir_key(d)
+                if key is not None:
+                    if key in seen:
+                        yield (False, rel, d, f"{rel} in runs/ is a folder already reached by another path (a symbolic link loop, "
+                                              f"or two links to one folder): it is treated as spend; the owner decides what it "
+                                              f"holds (this gate never advises moving it out or removing it)")
+                        continue
+                    seen.add(key)
                 try:
                     is_run = any(m in os.listdir(d) for m in RUN_MARKERS)
                 except OSError:

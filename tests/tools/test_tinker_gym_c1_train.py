@@ -3,6 +3,7 @@ injected by parameter: no tinker import, no network, no credentials. Each test p
 check in both directions). The one test that needs the real cookbook runs in the gym venv's own process and skips
 without it."""
 import ast
+import contextlib
 import copy
 import importlib.util
 import json
@@ -4066,7 +4067,7 @@ def test_a_folder_chain_a_thousand_levels_deep_is_a_clean_refusal_not_a_recursio
     assert code == c1.EXIT_REFUSED and backend.opened == 0
 
 
-def test_the_scan_judges_nine_levels_of_containers_and_refuses_the_next_one(tmp_path):
+def test_the_scan_judges_eight_container_levels_and_refuses_the_ninth(tmp_path):
     runs, ledger = _live_layout(tmp_path)
     assert c1.ensure_pin(ledger) is True
     chain = runs / "archive"
@@ -4080,6 +4081,129 @@ def test_the_scan_judges_nine_levels_of_containers_and_refuses_the_next_one(tmp_
     assert msg and "nested more than" in msg
     (chain / "a").rmdir()
     assert c1.folders_vs_ledger(runs, ledger) is None                                          # and back
+
+
+def test_a_folder_named_with_a_leading_dash_or_dot_names_no_command_and_gets_no_move_advice(tmp_path, capsys):
+    """`--run-id -x` is read by argparse as an option, so no command can name such a folder: the owner decides. Inside a
+    container a non-command name also gets no 'Move it back' advice. A plain name still names its command."""
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
+    paid = json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}})
+    for name in ("-x", "--x", "-"):
+        d = runs / name
+        d.mkdir()
+        (d / "prereg.json").write_text(paid)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "owner" in msg and f"--run-id {name}" not in msg and "adopt-folder" not in msg and "clear-orphan" not in msg, (name, msg)
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-20261130a")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and "owner" in capsys.readouterr().err
+        shutil_rm(d)
+        assert c1.folders_vs_ledger(runs, ledger) is None, name                                # the way back
+    for name in ("a-b", "x-", "c1-y"):                                                         # a dash inside or at the end is a plain run id
+        d = runs / name
+        d.mkdir()
+        (d / "prereg.json").write_text(paid)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and f"--run-id {name}" in msg, (name, msg)
+        shutil_rm(d)
+    (runs / "archive").mkdir()
+    for name in (".hid", "-d", "c1-z"):
+        d = runs / "archive" / name
+        d.mkdir()
+        (d / "prereg.json").write_text(paid)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        if name == "c1-z":
+            assert msg and "Move it back into runs/ first" in msg and "--run-id c1-z" in msg
+        else:
+            assert msg and "owner" in msg and "move it back" not in msg.lower() and f"--run-id {name}" not in msg, (name, msg)
+        shutil_rm(d)
+    assert c1.folders_vs_ledger(runs, ledger) is None
+
+
+@contextlib.contextmanager
+def _deadline(seconds):
+    """Fail (instead of hanging) when a scan that must be linear is not: SIGALRM raises inside the pure-Python walk."""
+    import signal
+
+    def fire(*_a):
+        raise AssertionError(f"the scan took more than {seconds} s: it is not linear")
+    old = signal.signal(signal.SIGALRM, fire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def test_symlink_loops_are_visited_once_so_the_scan_is_linear_and_every_loop_is_refused(tmp_path):
+    import time
+    runs, ledger, pin_usd = _pinned_live(tmp_path)
+    ring = runs / "ring"
+    (ring / "sub").mkdir(parents=True)
+    for i in range(5):                                                                          # five links back to the folder itself ...
+        (ring / f"l{i}").symlink_to(ring)
+        (ring / "sub" / f"m{i}").symlink_to(ring)                                               # ... and five more from below
+        (ring / "sub" / f"n{i}").symlink_to(ring / "sub")
+    t0 = time.perf_counter()
+    with _deadline(10):
+        findings = list(c1._scan_folders(runs, ledger))
+        msg = c1.folders_vs_ledger(runs, ledger)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, elapsed
+    assert findings and all("already reached" in m for _a, _r, _d, m in findings) and msg and "already reached" in msg
+    assert len(findings) <= 15                                                                  # one per link, not one per path
+    ledger.write_text("")                                                                       # restore-from-pin under the lock stays fast too
+    _bak(tmp_path).unlink()
+    t0 = time.perf_counter()
+    with _deadline(10):
+        out = c1.restore_from_pin(runs, ledger)
+    assert time.perf_counter() - t0 < 2.0 and out["left"] and "already reached" in out["left"]
+    assert c1.prior_paid_spend(ledger) >= pin_usd - 1e-9
+    shutil_rm(ring)                                                                             # the way back: no loop, the gate opens
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    sub = runs / "c1-20261129a" / "sub"                                                         # loops INSIDE a run folder (the nested probe)
+    sub.mkdir()
+    for i in range(10):
+        (sub / f"s{i}").symlink_to(sub)
+    t0 = time.perf_counter()
+    with _deadline(10):
+        msg = c1.folders_vs_ledger(runs, ledger)
+    assert time.perf_counter() - t0 < 2.0 and msg and "holds a nested folder sub/" in msg
+    shutil_rm(sub)
+    assert c1.folders_vs_ledger(runs, ledger) is None
+
+
+def test_a_link_to_a_folder_already_in_runs_is_refused_and_a_self_loop_is_called_a_loop_not_gone(tmp_path):
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
+    (runs / "alias").symlink_to(runs / "c1-20261129a")                                          # two names for one run folder
+    assert c1.folders_vs_ledger(runs, ledger)                                                  # refused (the alias has no ledger line)
+    assert any("already reached" in m for _a, _r, _d, m in c1._scan_folders(runs, ledger))     # and the twin is never judged twice
+    (runs / "alias").unlink()
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    (runs / "up").symlink_to(runs)                                                              # a link up to runs/ itself
+    first = next(iter(c1._scan_folders(runs, ledger)))
+    assert first[1] == "up" and "already reached" in first[3]                                  # caught at the link, not a level below
+    (runs / "up").unlink()
+    (runs / "x").symlink_to("x")                                                                # x -> x
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "symbolic link loop" in msg and "target is gone" not in msg and "x" in msg
+    assert "owner" in msg and "advises removing the link" in msg
+    assert "symbolic link loop" in c1._remedy(runs / "x", ledger)
+    (runs / "x").unlink()
+    (runs / "y").symlink_to(runs / "nowhere")                                                   # a dangling link is still "gone"
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "target is gone" in msg and "symbolic link loop" not in msg
+    assert "restore its target" in c1._remedy(runs / "y", ledger)
+    (runs / "y").unlink()
+    (runs / "p").symlink_to("q")                                                                # a two-link ring
+    (runs / "q").symlink_to("p")
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "symbolic link loop" in msg
+    (runs / "p").unlink()
+    (runs / "q").unlink()
+    assert c1.folders_vs_ledger(runs, ledger) is None
 
 
 def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):
