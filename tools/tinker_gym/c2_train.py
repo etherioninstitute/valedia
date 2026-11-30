@@ -1837,7 +1837,18 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                         print(_safe_line("PARTLY DONE (not a refusal of nothing): the close line WAS appended to the ledger, which is complete, but refreshing "
                                          "the backup or the pin failed (" + _exc_text(exc, 120) + "); nothing needs restoring: the next paid run refreshes them"),
                               file=sys.stderr)
-                    else:
+                    elif isinstance(exc, c1.LedgerAppendFailed):    # C1's append rolls back what it can; this one could NOT: the ledger is DIFFERENT now (exit 4)
+                        state["ledger_partial"] = True
+                        if exc.partial:                              # it ends in a half line: every command refuses until the backup is restored
+                            state["ledger_failed"] = True
+                        print(_safe_line("PARTLY DONE (not a refusal of nothing): the write of the close line to the ledger failed (" + _exc_text(exc.cause, 120)
+                                         + ") and the ledger is now DIFFERENT: "
+                                         + ("it ends in a half line that is not a record, so every command refuses until spend_ledger.jsonl is restored from its backup "
+                                            "(spend_ledger.jsonl.bak) or the owner repairs it" if exc.partial else
+                                            "it holds the close line, whole, but the backup and the pin were not refreshed (nothing needs restoring: the next paid run "
+                                            "refreshes them)")),
+                              file=sys.stderr)
+                    else:                                            # the ledger is as it was: the close line is not in it
                         state["ledger_failed"], state["status"], code = True, "INVALID_LEDGER", EXIT_ERROR
                         print(_safe_line("the spend ledger CLOSE line could not be written: " + _exc_text(exc, 120)),
                               file=sys.stderr)
