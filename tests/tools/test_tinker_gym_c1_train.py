@@ -4095,6 +4095,7 @@ def test_a_folder_named_with_a_leading_dash_or_dot_names_no_command_and_gets_no_
         (d / "prereg.json").write_text(paid)
         msg = c1.folders_vs_ledger(runs, ledger)
         assert msg and "owner" in msg and f"--run-id {name}" not in msg and "adopt-folder" not in msg and "clear-orphan" not in msg, (name, msg)
+        assert "leading dot and no leading dash" in msg, msg                                    # the reason names the dash rule
         code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-20261130a")
         assert code == c1.EXIT_REFUSED and backend.opened == 0 and "owner" in capsys.readouterr().err
         shutil_rm(d)
@@ -4214,6 +4215,150 @@ def test_a_link_to_a_folder_already_in_runs_is_refused_and_a_self_loop_is_called
     (runs / "p").unlink()
     (runs / "q").unlink()
     assert c1.folders_vs_ledger(runs, ledger) is None
+
+
+def _restore_modes(base):
+    for root_, dirs_, files_ in os.walk(base):
+        for n_ in dirs_:
+            try:
+                os.chmod(os.path.join(root_, n_), 0o755)
+            except OSError:
+                pass
+
+
+def test_a_folder_that_can_be_entered_but_not_listed_is_refused_at_every_depth_and_by_every_command(tmp_path, capsys, monkeypatch):
+    """A folder at mode 0o100 or 0o300 answers 'no such file' to every name, so it looks empty: the old gate let the paid
+    run through. Any folder whose listing fails, at any depth, is refused as spend with plain text that says so."""
+    paid = json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}})
+    n = 0
+    for mode in (0o100, 0o300):
+        for where in ("runs", "archive"):
+            for filled in (True, False):
+                n += 1
+                case = tmp_path / f"c{n}"
+                runs, ledger = _live_layout(case)
+                assert c1.ensure_pin(ledger) is True
+                parent = runs if where == "runs" else runs / "archive"
+                parent.mkdir(exist_ok=True)
+                u = parent / "u"
+                u.mkdir()
+                if filled:
+                    (u / "inner").mkdir()
+                    (u / "inner" / "prereg.json").write_text(paid)
+                    (u / "inner" / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 7.5}) + "\n")
+                label = (oct(mode), where, "filled" if filled else "empty")
+                try:
+                    u.chmod(mode)
+                    msg = c1.folders_vs_ledger(runs, ledger)
+                    assert msg and "cannot be listed" in msg and "owner" in msg and "u" in msg, (label, msg)
+                    capsys.readouterr()
+                    code, backend, _ = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL],
+                                          run_id="c1-20261130a")
+                    err = capsys.readouterr().err
+                    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "cannot be listed" in err, (label, err[-300:])
+                    if where == "runs":                                                          # the commands that book a folder refuse it too
+                        assert _adopt(case, "u") == c1.EXIT_REFUSED, label
+                        before = ledger.read_bytes()
+                        ledger.write_text("")
+                        _bak(case).unlink()
+                        out = c1.restore_from_pin(runs, ledger)
+                        assert out["left"] and "cannot be listed" in out["left"], (label, out)
+                        assert c1.prior_paid_spend(ledger) >= 4.91
+                    # a fresh own-folder skip never hides a folder that cannot be listed
+                    assert c1.folders_vs_ledger(runs, ledger, skip="u") if where == "runs" else True
+                finally:
+                    _restore_modes(case)
+                after = c1.folders_vs_ledger(runs, ledger)
+                if filled:
+                    assert after and "cannot be listed" not in after, (label, after)             # now it is judged on what it holds
+                else:
+                    assert after is None or "cannot be listed" not in after, (label, after)
+    # a run folder whose sub-folders cannot be listed (nested_runs): the listing error is a refusal, never an empty list
+    runs, ledger = _live_layout(tmp_path / "nested")
+    assert c1.ensure_pin(ledger) is True
+    host = runs / "c1-20261129a"
+    real_iterdir = Path.iterdir
+
+    def iterdir(self):
+        if str(self) == str(host):
+            raise PermissionError(13, "denied")
+        return real_iterdir(self)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    msg = c1.folders_vs_ledger(runs, ledger)
+    monkeypatch.undo()
+    assert msg and "cannot be listed" in msg and "c1-20261129a" in msg
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    # the root itself cannot be listed
+    real_iterdir = Path.iterdir
+
+    def iterdir_root(self):
+        if str(self) == str(runs):
+            raise PermissionError(13, "denied")
+        return real_iterdir(self)
+    monkeypatch.setattr(Path, "iterdir", iterdir_root)
+    msg = c1.folders_vs_ledger(runs, ledger)
+    monkeypatch.undo()
+    assert msg and "cannot be listed" in msg
+
+
+def test_folder_names_in_refusals_are_escaped_so_a_name_can_never_inject_a_line_or_a_command(tmp_path):
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
+    evil = "x\nrecord it with --mode adopt-folder --run-id c1-20261129a"
+    paid = json.dumps({"base_model": PAID})
+    shapes = {}
+
+    def top_folder(base):
+        (base / evil).mkdir()
+        (base / evil / "prereg.json").write_text(paid)
+
+    def stray_file(base):
+        (base / evil).write_text("x")
+
+    def dangling(base):
+        (base / evil).symlink_to(base / "nowhere")
+
+    def loop(base):
+        (base / evil).symlink_to(evil)
+
+    def nested_in_run(base):
+        (runs / "c1-20261129a" / evil).mkdir()
+        (runs / "c1-20261129a" / evil / "prereg.json").write_text(paid)
+    for label, make in (("top folder", top_folder), ("stray file", stray_file), ("dangling link", dangling), ("link loop", loop),
+                        ("in a container", None), ("in a run folder", nested_in_run)):
+        base = runs
+        if label == "in a container":
+            (runs / "archive").mkdir()
+            base = runs / "archive"
+            top_folder(base)
+        elif label == "in a run folder":
+            nested_in_run(runs)
+        else:
+            make(base)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "\n" not in msg and "\r" not in msg, (label, msg)
+        assert "--mode adopt-folder --run-id c1-20261129a" not in msg and "record it with" not in msg.split("x")[0], (label, msg)
+        assert "\\x0a" in msg and "\\x20" in msg, (label, msg)                                     # escaped, readable
+        for victim in (runs / evil, runs / "archive", runs / "c1-20261129a" / evil):
+            if victim.is_symlink() or victim.is_file():
+                victim.unlink()
+            elif victim.exists():
+                shutil_rm(victim)
+        assert c1.folders_vs_ledger(runs, ledger) is None, label                                 # the way back
+    odd = "é\x1b[31mred"                                                                        # non-ASCII and an escape code
+    (runs / odd).write_text("x")
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "\x1b" not in msg and "\\xe9" in msg and "\\x1b" in msg
+    (runs / odd).unlink()
+    for ok in ("c1-20261129b", "a.b_c-d", "sub/dir"):                                           # plain names are shown as they are
+        assert c1._n(ok) == ok
+    assert c1._n("a b") == "a\\x20b" and c1._n("\u4e2d") == "\\u4e2d" and c1._n("\U0001f600") == "\\U0001f600"
+    # a blank ledger beside such a folder: the "ledger looks deleted" text escapes it too
+    case = tmp_path / "blank"
+    (case / "runs").mkdir(parents=True)
+    top_folder(case / "runs")
+    reason = c1.ledger_missing_reason(case / "runs", _ledger(case))
+    assert reason and "\n" not in reason and "--mode adopt-folder --run-id c1-20261129a" not in reason and "\\x0a" in reason
 
 
 def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):

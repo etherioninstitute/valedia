@@ -1476,6 +1476,10 @@ def _shows_money(folder: Path, free: bool = False) -> bool:
 def _fresh_own(folder: Path) -> bool:
     """The asking run's own folder, as a reservation sees it: a fresh prereg and nothing else (no cost, eval or train
     line, no final.json, no checkpoint). Only such a folder is skipped; any other is judged like every other folder."""
+    try:
+        os.listdir(folder)                              # a folder that cannot be listed is never "fresh and empty"
+    except OSError:
+        return False
     return _never_spent(folder) and not (Path(folder) / "final.json").exists()
 
 
@@ -1695,10 +1699,31 @@ def _ignorable_file(d: Path) -> bool:
     return not _is_archive_bytes(head)
 
 
-_OWNER_FOLDER = ("its name cannot be given to a command (it is not a plain run id: no leading dot, 1 to 64 characters of "
-                 "A-Z a-z 0-9 . _ -), so no command can book it: the owner decides what it cost (restore spend_ledger.jsonl "
+_OWNER_FOLDER = ("its name cannot be given to a command (it is not a plain run id: no leading dot and no leading dash, "
+                 "1 to 64 characters of A-Z a-z 0-9 . _ -), so no command can book it: the owner decides what it cost (restore spend_ledger.jsonl "
                  "from its backup, or confirm the run's real spend). This gate never advises moving or removing it")
 MAX_WALK_DEPTH = 8                                      # sub-folders below runs/ that the scan will descend through
+
+
+def _n(name) -> str:
+    """A folder name made safe to print in a refusal: anything but letters, digits and . _ - / becomes a \\xNN, \\uNNNN
+    or \\UNNNNNNNN escape (so a newline, a space or an escape code in a name can never make a line, or a command, of its own)."""
+    out = []
+    for c in str(name):
+        if c.isascii() and (c.isalnum() or c in "._-/"):
+            out.append(c)
+        elif ord(c) < 0x100:
+            out.append(f"\\x{ord(c):02x}")
+        elif ord(c) < 0x10000:
+            out.append(f"\\u{ord(c):04x}")
+        else:
+            out.append(f"\\U{ord(c):08x}")
+    return "".join(out)
+
+
+_UNLISTABLE = ("cannot be listed (no permission to read it, or it changed while it was read): it is treated as spend; the owner "
+               "decides what it holds (restore its permissions so the gate can judge it; this gate never advises moving it out or "
+               "removing it)")
 
 
 def _command_name(name: str) -> bool:
@@ -1795,21 +1820,21 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
     def judge(d: Path, rel: str):
         kind, _model = _folder_status(d)
         if kind == "unreadable":
-            return False, f"run folder {rel} (or its prereg or log) cannot be read or understood: treated as spend; repair it (do not remove it: that would hide its spend)"
+            return False, f"run folder {_n(rel)} (or its prereg or log) cannot be read or understood: treated as spend; repair it (do not remove it: that would hide its spend)"
         shows = kind == "paid" or (kind in ("none", "free") and _shows_money(d, free=kind == "free"))
         if not shows:
             return None
         nested = "/" in rel
         if d.name not in ids:
-            return (not nested and _command_name(d.name)), (f"run folder {rel} shows a paid run or real spend but the spend ledger has no line for it: the ledger "
+            return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} shows a paid run or real spend but the spend ledger has no line for it: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
                                   + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) else "")
                                   + _remedy(d, ledger))
         if (kind == "paid" and (d / "final.json").exists() and d.name not in closed
                 and _final_status(d) != "INVALID_LEDGER"):
-            return (not nested and _command_name(d.name)), (f"run folder {rel} shows a finished paid run but the spend ledger has no close line for it: the ledger "
+            return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} shows a finished paid run but the spend ledger has no close line for it: the ledger "
                                   f"was cut or replaced. Restore it from its backup or from the run folders' final.json, "
-                                  + (f"or record the folder's spend with --mode adopt-folder --run-id {d.name}" if _command_name(d.name)
+                                  + (f"or record the folder's spend with --mode adopt-folder --run-id {_n(d.name)}" if _command_name(d.name)
                                      else f"or: {_OWNER_FOLDER}"))
         return None
 
@@ -1818,28 +1843,34 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         try:
             subs = sorted(x for x in d.iterdir() if x.is_dir())
         except OSError:
-            subs = []
+            yield (False, rel, d, f"folder {_n(rel)} " + _UNLISTABLE)
+            return
         for x in subs:
             if _holds_run(x):
                 yield (False, f"{rel}/{x.name}", x,
-                       f"run folder {rel} holds a nested folder {x.name}/ with run files in it (a run folder inside a run "
+                       f"run folder {_n(rel)} holds a nested folder {_n(x.name)}/ with run files in it (a run folder inside a run "
                        f"folder): its spend could be hidden, so it is treated as spend; "
                        + (f"move it out to its own folder directly in runs/ (it must stay inside runs/), then record it with "
-                          f"--mode adopt-folder --run-id {x.name}" if _command_name(x.name) else _OWNER_FOLDER))
+                          f"--mode adopt-folder --run-id {_n(x.name)}" if _command_name(x.name) else _OWNER_FOLDER))
 
     seen = {k for k in (_dir_key(root),) if k is not None}               # every folder is visited once: the scan is linear
 
     def walk(base: Path, rel_base: str, depth: int = 0):
         top = not rel_base
-        for d in sorted(base.iterdir()):
+        try:
+            entries = sorted(base.iterdir())
+        except OSError:
+            yield (False, rel_base.rstrip("/") or "runs", base, f"folder {_n(rel_base) or 'runs/'} " + _UNLISTABLE)
+            return
+        for d in entries:
             rel = rel_base + d.name
             link = _link_state(d)
             if link == "loop":
-                yield (False, rel, d, f"run folder {rel} is a symbolic link loop and cannot be judged: treated as spend; the "
+                yield (False, rel, d, f"run folder {_n(rel)} is a symbolic link loop and cannot be judged: treated as spend; the "
                                       f"owner decides what it led to (this gate never advises removing the link or moving it out)")
                 continue
             if link == "gone" or (os.path.islink(d) and not d.exists()):
-                yield (False, rel, d, f"run folder {rel} is a symbolic link whose target is gone and cannot be judged: treated as spend; "
+                yield (False, rel, d, f"run folder {_n(rel)} is a symbolic link whose target is gone and cannot be judged: treated as spend; "
                                       f"restore its target (removing the link would hide whatever it led to)")
                 continue
             if d.is_dir():
@@ -1848,28 +1879,29 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                 key = _dir_key(d)
                 if key is not None:
                     if key in seen:
-                        yield (False, rel, d, f"{rel} in runs/ is a folder already reached by another path (a symbolic link loop, "
+                        yield (False, rel, d, f"{_n(rel)} in runs/ is a folder already reached by another path (a symbolic link loop, "
                                               f"or two links to one folder): it is treated as spend; the owner decides what it "
                                               f"holds (this gate never advises moving it out or removing it)")
                         continue
                     seen.add(key)
                 try:
-                    is_run = any(m in os.listdir(d) for m in RUN_MARKERS)
+                    names = os.listdir(d)
                 except OSError:
-                    is_run = True                        # unreadable: judged (and refused) as a run folder
-                if is_run:
+                    yield (False, rel, d, f"folder {_n(rel)} " + _UNLISTABLE)      # never an empty listing: refused, at any depth
+                    continue
+                if any(m in names for m in RUN_MARKERS):
                     bad = judge(d, rel)
                     if bad:
                         yield bad[0], rel, d, bad[1]
                     yield from nested_runs(d, rel)
                 elif depth >= MAX_WALK_DEPTH:
-                    yield (False, rel, d, f"{rel} in runs/ is nested more than {MAX_WALK_DEPTH} folders deep and cannot be "
+                    yield (False, rel, d, f"{_n(rel)} in runs/ is nested more than {MAX_WALK_DEPTH} folders deep and cannot be "
                                           f"judged: it is treated as spend; the owner decides what it holds (this gate never "
                                           f"advises moving it out or removing it)")
                 else:
                     yield from walk(d, rel + "/", depth + 1)        # a container (an archive folder): its run folders are judged too
             elif not (_ignorable_file(d) or (top and d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))):
-                yield (False, rel, d, f"{rel} in runs/ is not a run folder or a known ledger file (a zip, an archive, a stray "
+                yield (False, rel, d, f"{_n(rel)} in runs/ is not a run folder or a known ledger file (a zip, an archive, a stray "
                                       f"file): it could hide a run's spend, so it is treated as spend; restore it: extract an "
                                       f"archive back into runs/ as its run folder if that folder is not there. It stays "
                                       f"treated as spend even then, until the owner has checked it and decided: this gate never "
@@ -1912,9 +1944,9 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
     gone = ledger_looks_deleted(runs_root, ledger, skip)
     if gone:
         if pinned:
-            return (f"the spend ledger is missing or empty although run {gone} used a paid model and a ledger was pinned. "
+            return (f"the spend ledger is missing or empty although run {_n(gone)} used a paid model and a ledger was pinned. "
                     + _CURE_PINNED)
-        return (f"the spend ledger is missing or empty but run {gone} used a paid model: restore the ledger from its backup "
+        return (f"the spend ledger is missing or empty but run {_n(gone)} used a paid model: restore the ledger from its backup "
                 f"({Path(ledger).name}.bak) or from the run folders' final.json; or, for that folder: "
                 + _remedy(Path(runs_root) / gone, ledger))
     return problem or folders_vs_ledger(runs_root, ledger, skip)
@@ -1973,7 +2005,14 @@ def _c0_status(folder: Path) -> tuple[str, str | None]:
 
 def _folder_status(folder: Path) -> tuple[str, str | None]:
     """("none", None) no prereg.json; ("free", model); ("paid", model); or ("unreadable", None) when the folder or its
-    prereg cannot be read or parsed: that is treated as spend by the orphan checks, never skipped."""
+    prereg cannot be read or parsed: that is treated as spend by the orphan checks, never skipped. A folder that cannot be
+    listed is "unreadable" too (a folder you may enter but not list answers "no such file" to every name)."""
+    try:
+        os.listdir(folder)
+    except FileNotFoundError:
+        pass                                            # no such folder: nothing to judge (the names below say "none")
+    except OSError:
+        return "unreadable", None
     try:
         text = (Path(folder) / "prereg.json").read_text(encoding="utf-8")
     except FileNotFoundError:
