@@ -1465,20 +1465,24 @@ def _blank(path: Path) -> bool:
         return False
 
 
-# EVERY file this trainer writes into a run folder, and what it proves about spend. The evidence rules below read this table (a
-# test walks the source with `ast` and fails when a written name is missing here): "prereg" names the model (judged by
-# `_folder_status`); "log" names the model on every line (`_c0_status`); "money" carries money fields (RUN_FOLDER_MONEY_FIELDS);
-# "spend" is written only after a client exists, so its mere presence is evidence of spend unless a free train.log vouches for
-# it; "inert" proves nothing by itself (it is written before any client exists, or it is the free run's own zero line).
+# EVERY file this trainer writes into a run folder: name -> (kind, post_open). A test walks the source (ast) and fails when a
+# written name is missing here or its `post_open` flag disagrees with where its write site sits relative to `backend.open()`.
+# kind: "prereg" names the model (judged by `_folder_status`); "log" names the model on every line (`_c0_status`); "money"
+# carries money fields (RUN_FOLDER_MONEY_FIELDS) and is judged by `_post_open_records` too; "spend" is a record by its mere
+# presence; "inert" proves nothing (written before any client exists).
+# post_open: written only AFTER backend.open() (a client exists, spend may have happened). Every post_open file is a SPEND
+# RECORD by its presence alone, whatever its content, and is covered only by a paid booking for that run id or by a free
+# train.log that vouches for it (`_post_open_records`); metrics.jsonl lines of kind "prereg" and a final.json that shows no eval
+# point, no step and no spend are the only content proven to come from BEFORE the open (a refused run writes both).
 RUN_FOLDER_WRITES = {
-    "prereg.json": "prereg",           # before any client; its base_model is the claim the log must agree with
-    "train.log": "log",                # every line names `model=`
-    "metrics.jsonl": "money",          # cost lines (usd), eval / eval_selected / train_step lines (spent_usd)
-    "final.json": "money",             # spent_usd
-    "anti_gaming.json": "inert",       # local scoring, written before backend.open()
-    "free_log.jsonl": "inert",         # a free run's own zero close line
-    "bench_step0.json": "spend",       # written after backend.open() and a paid step-0 eval
-    "checkpoint_path.txt": "spend",    # a saved checkpoint
+    "prereg.json": ("prereg", False),         # before any client; its base_model is the claim the log must agree with
+    "train.log": ("log", False),              # every line names `model=`
+    "anti_gaming.json": ("inert", False),     # local scoring, written before backend.open()
+    "metrics.jsonl": ("money", True),         # "prereg" line (before the open); cost / eval / eval_selected / train_step lines (after)
+    "final.json": ("money", True),            # the final report (a run refused before the open writes one too: spent 0, no eval point)
+    "free_log.jsonl": ("spend", True),        # a free run's own zero close line (written at the end of a run)
+    "bench_step0.json": ("spend", True),      # written after backend.open() and a paid step-0 eval
+    "checkpoint_path.txt": ("spend", True),   # a saved checkpoint
 }
 RUN_FOLDER_MONEY_FIELDS = {"metrics.jsonl": ("usd", "spent_usd"), "final.json": ("spent_usd",)}
 RUN_FILE_MAX_BYTES = 64 * 1024 * 1024        # a metrics.jsonl or final.json bigger than this is not read: it counts as spend
@@ -1510,12 +1514,47 @@ def _record_shows_money(rec, fields) -> bool:
     return not isinstance(rec, dict) or any(_money_field(rec.get(f, 0)) for f in fields)
 
 
+def _line_before_the_open(rec) -> bool:
+    """A metrics line the trainer writes BEFORE backend.open(): the prereg line, and nothing else."""
+    return isinstance(rec, dict) and rec.get("kind") == "prereg"
+
+
+def _final_before_the_open(rec) -> bool:
+    """A final.json that a run refused before the open writes: no spend, no eval point, no step (hand-made ones omit the counters)."""
+    return (isinstance(rec, dict) and not _money_field(rec.get("spent_usd", 0))
+            and not _money_field(rec.get("eval_points", 0)) and not _money_field(rec.get("steps", 0)))
+
+
+def _post_open_records(folder: Path) -> list[str]:
+    """The files of a run folder that show the run got past backend.open(), or cannot be shown not to have: every post_open file
+    of RUN_FOLDER_WRITES by its presence, a metrics.jsonl with any line that is not a prereg line (or cannot be read), a
+    final.json that is not the report of a run refused before the open (or cannot be read), and C0's download.json. Whatever
+    prereg.json says, these need a paid booking or a free train.log that vouches for them (`_c0_evidence`)."""
+    f, found = Path(folder), []
+    for n, (_kind, post_open) in RUN_FOLDER_WRITES.items():
+        if not post_open or not os.path.lexists(f / n):
+            continue
+        try:
+            if n == "metrics.jsonl":
+                if all(_line_before_the_open(json.loads(line)) for line in _read_run_file(f / n).splitlines() if line.strip()):
+                    continue
+            elif n == "final.json":
+                if _final_before_the_open(json.loads(_read_run_file(f / n))):
+                    continue
+        except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+            pass                                                                  # unreadable: it cannot be shown to be pre-open
+        found.append(n)
+    if os.path.lexists(f / "download.json"):
+        found.append("download.json")
+    return found
+
+
 def _shows_money(folder: Path, free: bool = False) -> bool:
     """Whether a run folder shows real spend: a spend record (a checkpoint, a step-0 report), a metrics line with a money field
     above zero (cost, eval or train lines), or a final.json above zero. Anything unreadable counts as money. (A free run's
     money fields are all zero, and its records cost nothing: `free`.)"""
     try:
-        if not free and any(os.path.lexists(Path(folder) / n) for n in C1_SPEND_RECORDS):
+        if not free and _post_open_records(folder):
             return True
         mp = Path(folder) / "metrics.jsonl"
         if os.path.lexists(mp):
@@ -2107,7 +2146,7 @@ def _never_spent(folder: Path) -> bool:
     """A run folder that shows no sign of spend: no cost, eval or train line, no money field above zero, no spend record (a
     checkpoint, a step-0 report), and a final.json (if any) reporting zero. Anything unreadable counts as spend."""
     try:
-        if any(os.path.lexists(folder / n) for n in C1_SPEND_RECORDS):
+        if _post_open_records(folder):
             return False
         mp = folder / "metrics.jsonl"
         if os.path.lexists(mp):
@@ -2142,8 +2181,6 @@ KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + ".bak", LEDGER_NAME + ".bak.tmp",
 
 
 LOG_MAX_BYTES = 4 * 1024 * 1024                          # a train.log bigger than this is not read: it is "unreadable"
-C1_SPEND_RECORDS = tuple(n for n, k in RUN_FOLDER_WRITES.items() if k == "spend")        # what THIS trainer leaves after it spent
-CHECKPOINT_FILES = C1_SPEND_RECORDS + ("download.json",)       # a spend record (C0 writes download.json)
 _LOG_MODEL = re.compile(r"\bmodel=[ \t]*([^;\s]*)")           # every line of a C0 or C1 train.log names its model this way
 
 
@@ -2193,8 +2230,8 @@ def _c0_evidence(folder: Path) -> str | None:
     kind = _c0_status(folder)[0]
     if kind in ("paid", "unreadable"):
         return kind
-    if kind != "free" and any(os.path.lexists(Path(folder) / n) for n in CHECKPOINT_FILES):
-        return "unreadable"                                # a checkpoint whose model nothing identifies as free
+    if kind != "free" and _post_open_records(folder):
+        return "unreadable"                                # a post-open record whose model nothing identifies as free
     return None
 
 
@@ -2214,7 +2251,7 @@ def _only_a_never_spent_run(folder: Path, model: str) -> bool:
     that appeared next to it later (a checkpoint, a second model in the log, a tasks.jsonl) is not covered."""
     f = Path(folder)
     try:
-        if os.path.lexists(f / "tasks.jsonl") or any(os.path.lexists(f / n) for n in CHECKPOINT_FILES):
+        if os.path.lexists(f / "tasks.jsonl") or _post_open_records(f):
             return False
         if os.path.lexists(f / "prereg.json"):
             if os.path.islink(f / "prereg.json") or _folder_status(f) != ("paid", model):
@@ -2674,8 +2711,14 @@ def backup_ledger(ledger: Path) -> None:
     if missing:
         raise LedgerRefused(f"{_n(real.name)} lacks {missing} line(s) that {_n(bak.name)} holds: the backup is never shrunk or "
                             f"replaced by a smaller ledger")
-    _write_new_file(tmp, real.read_bytes())
-    os.replace(tmp, bak)
+    try:
+        _write_new_file(tmp, real.read_bytes())
+        os.replace(tmp, bak)
+    except BaseException:
+        with contextlib.suppress(OSError):                         # a failed backup leaves no half-made temp file behind
+            if os.path.lexists(tmp) and stat.S_ISREG(os.lstat(tmp).st_mode):
+                os.unlink(tmp)
+        raise
 
 
 def ledger_run_ids(ledger: Path) -> set:
@@ -3070,6 +3113,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                         state["ledger_partial"] = f"PARTLY DONE: {what}: {_exc_text(exc, 120)}"
                         verdict_code, code = code, EXIT_PARTIAL
                         log.error("%s", state["ledger_partial"])
+                        print(state["ledger_partial"], file=sys.stderr)
                     else:
                         ledger_failed = True
                         state["ledger_failed"], state["status"] = True, "INVALID_LEDGER"
@@ -3267,14 +3311,19 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         print(f"refused: run folder {run_id} already exists", file=sys.stderr)
         return EXIT_REFUSED
     if args.mode in ("bench", "train") and is_paid(args.base_model):
-        lock_file = Path(args.ledger_path).parent / LOCK_NAME
-        had_lock = os.path.lexists(lock_file)
+        lock_file, lock_made = Path(args.ledger_path).parent / LOCK_NAME, False
+        if Path(args.ledger_path).exists() and not pin_path(args.ledger_path).exists():    # the one case where ensure_pin takes the lock
+            try:                                                                          # ours only if THIS open created it (O_EXCL)
+                os.close(os.open(lock_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+                lock_made = True
+            except OSError:
+                pass
         try:
             ensure_pin(args.ledger_path)                           # pin a healthy unpinned ledger: after EVERY refusal above
         except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             with contextlib.suppress(OSError):
                 run_dir.rmdir()                                    # the empty folder this call just made: a refusal leaves nothing
-            if not had_lock:
+            if lock_made:
                 with contextlib.suppress(OSError):
                     os.unlink(lock_file)                           # ... nor the lock file the failed pin step created
             print(f"refused: {_exc_text(exc)}", file=sys.stderr)
