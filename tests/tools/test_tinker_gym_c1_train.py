@@ -4792,7 +4792,7 @@ def _unescaped_interpolations(source: str) -> list:
     return found
 
 
-def test_source_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason():
+def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason():   # (not 'test_source_': the mutant runner runs it)
     source = (GYM / "c1_train.py").read_text()
     assert _unescaped_interpolations(source) == []
     assert all(isinstance(r, str) and len(r) > 12 for r in _ALLOW.values())                      # every entry carries a reason
