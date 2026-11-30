@@ -557,6 +557,24 @@ def test_rl_datum_layout_matches_the_cookbook_loop():
     assert s["tokens"] == [1, 2, 3, 4] and s["target_tokens"] == [2, 3, 4, 5] and s["weights"] == [0.0, 0.0, 2.0, 2.0]
 
 
+import contextlib as _contextlib
+
+
+@_contextlib.contextmanager
+def stubbed_git(M, cfg_path, show=None):
+    """This rig's own config stands in for "the committed c2_config.json", and the working copy of every code file for "HEAD's" (the real
+    checks read git; the real-git tests below build a temporary repository instead)."""
+    names = ("CONFIG_PATH", "committed_config_bytes", "git_show", "git_head", "repo_root")
+    saved = {n: getattr(M, n) for n in names}
+    M.CONFIG_PATH, M.committed_config_bytes = cfg_path, (lambda: cfg_path.read_bytes())
+    M.git_show, M.git_head, M.repo_root = (show or (lambda rel: (GYM / rel).read_bytes())), (lambda: "a" * 40), (lambda: GYM.parents[1])
+    try:
+        yield
+    finally:
+        for n, v in saved.items():
+            setattr(M, n, v)
+
+
 class Rig:
     """A small, fast run configuration over the generated data and a fake client. `M` is the trainer module under test (the
     real one, or a mutant of it)."""
@@ -594,16 +612,9 @@ class Rig:
         argv = ["--data-dir", str(self.data_dir), "--config", str(self.cfg_path), "--out-dir", str(self.tmp / "out")]
         if paid:
             argv += ["--paid", "--run-id", run_id, "--c1-checkpoint", checkpoint]
-        saved = (self.M.CONFIG_PATH, self.M.committed_config_bytes, self.M.git_show, self.M.git_head)
-        # this rig's own config stands in for "the committed c2_config.json", and the working copy of each code file for "HEAD's"
-        # (the real checks read git; the tests below exercise them with edited copies)
-        self.M.CONFIG_PATH, self.M.committed_config_bytes = self.cfg_path, (lambda: self.cfg_path.read_bytes())
-        self.M.git_show, self.M.git_head = (lambda rel: (GYM / rel).read_bytes()), (lambda: "a" * 40)
-        try:
+        with stubbed_git(self.M, self.cfg_path):
             return self.M.main(argv + list(extra), backend=backend, environ=self.env, cwd=self.tmp,
                                runs_dir=(self.tmp / "runs") if runs is Ellipsis else runs)
-        finally:
-            self.M.CONFIG_PATH, self.M.committed_config_bytes, self.M.git_show, self.M.git_head = saved
 
 
 @pytest.fixture()
@@ -911,6 +922,7 @@ def load_mutant(name, edits):
         src = src.replace(old, new)
     mod = _types.ModuleType(f"_gym_c2_mutant_{name}")
     mod.__file__ = str(path)
+    mod.__mutant_source__ = src
     sys.modules[mod.__name__] = mod
     exec(compile(src, str(path), "exec"), mod.__dict__)
     return mod
@@ -1014,6 +1026,12 @@ def tree(root):
     return {k: v for k, v in out.items() if not k.endswith(C1.LOCK_NAME)}        # the guard's own lock file is not a run
 
 
+def raw_tree(root):
+    """Everything under `root`, with NO filter (the lock file included): {relative path: size, or -1 for a folder}."""
+    root = Path(root)
+    return {str(p.relative_to(root)): (p.stat().st_size if p.is_file() else -1) for p in sorted(root.rglob("*"))}
+
+
 def chk_two_paid_runs_then_a_c1_preflight(M, tmp, data_dir):
     rig = Rig(sub(tmp, "s"), data_dir, M=M)
     runs = sub(tmp, "w") / "runs"
@@ -1024,7 +1042,10 @@ def chk_two_paid_runs_then_a_c1_preflight(M, tmp, data_dir):
     assert prereg["config_sha256"] == M.rw.config_sha256(rig.cfg_path) and prereg["heldout_pin"] == rig.cfg["heldout_pin"]
     import hashlib as _h
     assert prereg["code"]["git_head"] == "a" * 40                                # the HEAD and the hash of each code file it ran
-    assert prereg["code"]["sha256"] == {n: _h.sha256((GYM / n).read_bytes()).hexdigest() for n in ("c2_train.py", "c2_reward.py", "c2_tasks.py", "c1_train.py")}
+    code = prereg["code"]
+    for n in ("c2_train.py", "c2_reward.py", "c2_tasks.py", "c1_train.py", "grade.py", "decisions.py", "pit_audit.py", "kalshi_traps.py", "train.py"):
+        assert n in code["files"] and code["sha256"][n] == _h.sha256((GYM / n).read_bytes()).hexdigest(), n   # every module the paid path loaded
+    assert sorted(code["files"]) == sorted(code["sha256"])
     assert C1.ledger_missing_reason(runs, ledger) is None                        # C1's own gate sees a closed, booked folder
     assert rig.main(M.FakeBackend(), paid=True, runs=runs, run_id="c2-test-b") == M.EXIT_OK      # a second run on the same folder
     C1.check_ledger_path(ledger)
@@ -1192,18 +1213,13 @@ def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
     other.write_text(rig.cfg_path.read_text(), encoding="utf-8")                 # same bytes, another path
     argv = ["--data-dir", str(data_dir), "--config", str(other), "--paid", "--run-id", "c2-test-a",
             "--c1-checkpoint", "tinker://fake/weights/c1"]
-    saved = (M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head)
-    M.CONFIG_PATH, M.committed_config_bytes = rig.cfg_path, (lambda: rig.cfg_path.read_bytes())
-    M.git_show, M.git_head = (lambda rel: (GYM / rel).read_bytes()), (lambda: "a" * 40)
-    try:
+    with stubbed_git(M, rig.cfg_path):
         b = M.FakeBackend()
         assert M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED and not b.checkpoint_calls
         M.committed_config_bytes = lambda: rig.cfg_path.read_bytes() + b" "     # the file is not what HEAD holds
         assert rig.M.main(argv[:3] + [str(rig.cfg_path)] + argv[4:], backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED
         M.committed_config_bytes = lambda: None                                  # git cannot say: refused, never assumed
         assert M.main(argv[:3] + [str(rig.cfg_path)] + argv[4:], backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED
-    finally:
-        M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head = saved
     assert not tree(runs.parent)
     off = Rig(sub(tmp, "o"), data_dir, M=M, caps_usd__total=12.5)                # not exactly $13
     b2 = M.FakeBackend()
@@ -1379,50 +1395,58 @@ def chk_c2s_own_money_checks(M, tmp, data_dir):
 
 def chk_call1_holdback_comes_from_the_real_prompt_lengths(M, tmp, data_dir):
     rig = Rig(sub(tmp, "c"), data_dir, M=M)
-    backend = M.FakeBackend(render_len=420)                                      # longer than the old 330-token guess plus slack
+    backend = M.FakeBackend(render_len=420)                                      # every item longer than the old 330-token guess plus slack
     ctx = rig.ctx(backend)
-    meter = ctx.meters["rl"]
-    n = len(ctx.c1_slices[M.c1.SLICE_B])
-    expected = ctx.run_meter.project(prefill=420 * n, sample=n)
-    assert ctx.state["call1_cost"] == pytest.approx(expected) and n >= 20
+    meter, codec = ctx.meters["rl"], backend.codec("m")
+    items = ctx.c1_slices[M.c1.SLICE_B]
+    lens = [len(codec.render(it).tokens) for it in items]                        # a DIFFERENT length for each item
+    n = len(items)
+    assert n >= 20 and len(set(lens)) > 10 and min(lens) > 355
+    expected = ctx.run_meter.project(prefill=sum(lens), sample=n)
+    assert ctx.state["call1_cost"] == pytest.approx(expected)                    # the sum of the real lengths: not item 0's length x n,
+    assert expected != pytest.approx(ctx.run_meter.project(prefill=lens[0] * n, sample=n))           # not a guess per item,
+    other = sum(len(codec.render(it).tokens) for it in ctx.c1_slices[M.c1.SLICE_A])
+    assert other != sum(lens) and ctx.state["call1_cost"] != pytest.approx(ctx.run_meter.project(prefill=other, sample=n))   # not another slice
     before = meter.spent
     M.call1_heldout_ba(ctx, "fake://sampler/x", meter, 0.0)
     charged = meter.spent - before
     assert charged == pytest.approx(expected)                                    # what C1's evaluate_slices charges by
     assert charged <= ctx.state["call1_cost"] + 1e-12 and ctx.state["call1_cost"] > ctx.run_meter.project(prefill=n * 330, sample=n)
-    est = M.estimate(rig.cfg, rig.data, backend.codec("m"), {"tokens": 420 * n, "n": n})
-    est0 = M.estimate(rig.cfg, rig.data, backend.codec("m"), {"tokens": 12 * n, "n": n})
+    ck = rig.cfg["train"]["checkpoint_usd"]
+    assert M.final_eval_cost(ctx, meter) == pytest.approx(                       # and the hold-back that protects every step contains it
+        M._eval_cost(ctx, meter, ctx.heldout) + M._eval_cost(ctx, meter, M.family_items(ctx)) + ctx.state["call1_cost"] + 2 * ck + 0.01)
+    est = M.estimate(rig.cfg, rig.data, codec, {"tokens": sum(lens), "n": n})
+    est0 = M.estimate(rig.cfg, rig.data, codec, {"tokens": 12 * n, "n": n})
     assert est["final_eval_each"] > est0["final_eval_each"]                      # the plan's estimate moves with the real lengths
 
 
 def chk_no_pin_refused_attempt_creates_only_the_pin(M, tmp, data_dir):
+    """What a refused paid attempt leaves behind, from the RAW directory listing (nothing filtered out). C1's `ensure_pin` takes the ledger
+    lock, so even a refusal at the checkpoint preflight creates `runs/spend_ledger.lock`; with no `spend_ledger.pin` it also writes the pin."""
     rig = Rig(sub(tmp, "n"), data_dir, M=M)
-    root = sub(tmp, "w")
-    runs = root / "runs"
-    write_ledger(runs, 1.0, pin=False)
-    pin = C1.pin_path(C1.default_ledger(runs))
-    assert not pin.exists()
-    before = tree(root)
-    soon = M.FakeBackend()
-    soon.checkpoint = {"found": False, "expires_at": None}                       # refused at the checkpoint preflight, after C1's checks
-    assert rig.main(soon, paid=True, runs=runs) == M.EXIT_REFUSED
-    after = tree(root)
-    created = sorted(set(after) - set(before))
-    assert created == [str(pin.relative_to(root))], created                      # exactly C1's pin: no lock, no folder, nothing under runs/
-    assert {k: v for k, v in after.items() if k in before} == before             # and nothing it knew changed
-    assert not (runs / "c2-test-a").exists()
-    # the same install, refused AT the reservation (the id is already in the ledger): C1's pin, and C1's lock file (taken by
-    # reserve_spend), nothing else: no run folder, no prereg, no metrics
-    root2 = sub(tmp, "w2")
-    runs2 = root2 / "runs"
-    write_ledger(runs2, 1.0, run_id="c2-test-a", pin=False)
-    pin2 = C1.pin_path(C1.default_ledger(runs2))
-    before2 = tree(root2)
-    assert rig.main(M.FakeBackend(), paid=True, runs=runs2) == M.EXIT_REFUSED
-    created2 = sorted(set(tree(root2)) - set(before2))
-    assert created2 == sorted([str(pin2.relative_to(root2))]), created2          # (tree() hides the lock: checked on disk below)
-    assert (runs2 / C1.LOCK_NAME).exists() and sorted(p.name for p in runs2.iterdir()) == sorted(
-        [C1.LEDGER_NAME, C1.LEDGER_NAME + ".bak", C1.LOCK_NAME]), sorted(p.name for p in runs2.iterdir())
+    lock_rel = str(Path("runs") / C1.LOCK_NAME)
+
+    def attempt(name, backend, ledger_id="c1-old", pin=False):
+        root = sub(tmp, name)
+        runs = root / "runs"
+        write_ledger(runs, 1.0, run_id=ledger_id, pin=pin)
+        pin_rel = str(C1.pin_path(C1.default_ledger(runs)).relative_to(root))
+        before = raw_tree(root)
+        assert rig.main(backend, paid=True, runs=runs) == M.EXIT_REFUSED
+        after = raw_tree(root)
+        assert {k: v for k, v in after.items() if k in before} == before          # nothing it knew changed
+        assert not (runs / "c2-test-a").exists()                                  # no run folder, no prereg, no metrics
+        return sorted(set(after) - set(before)), pin_rel
+
+    gone = M.FakeBackend()                                                        # refused at the checkpoint preflight
+    gone.checkpoint = {"found": False, "expires_at": None}
+    created, pin_rel = attempt("w", gone)
+    assert created == sorted([pin_rel, lock_rel]), created                        # the pin AND the lock, exactly
+    created, pin_rel = attempt("w2", M.FakeBackend(), ledger_id="c2-test-a")      # refused AT the reservation (the id is in the ledger)
+    assert created == sorted([pin_rel, lock_rel]), created
+    created, _ = attempt("w3", gone, pin=True)                                    # a pinned install: ensure_pin has nothing to do, nothing is created
+    assert created == [], created
+    assert gone.opened is False
 
 
 def chk_a_paid_run_refuses_uncommitted_code(M, tmp, data_dir):
@@ -1430,42 +1454,236 @@ def chk_a_paid_run_refuses_uncommitted_code(M, tmp, data_dir):
     root = sub(tmp, "w")
     runs = root / "runs"
     write_ledger(runs, 1.0)
-    before = tree(root)
-    for name in M.CODE_FILES:
-        saved = M.git_show
-        try:
-            def edited(rel, name=name):
-                data = (GYM / rel).read_bytes()
-                return data + b"\n# an uncommitted edit\n" if rel == name else data
-            b = M.FakeBackend()
-            rig.main  # (the rig installs its own git hooks, so call the module directly with ours)
-            argv = ["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--paid", "--run-id", "c2-test-a",
-                    "--c1-checkpoint", "tinker://fake/weights/c1"]
-            saved_all = (M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head)
-            M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head = rig.cfg_path, (lambda: rig.cfg_path.read_bytes()), edited, (lambda: "a" * 40)
-            try:
-                assert M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED, name
-            finally:
-                M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head = saved_all
-            assert b.checkpoint_calls == [] and not b.opened and tree(root) == before, name
-        finally:
-            M.git_show = saved
+    before = raw_tree(root)
+    argv = ["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--paid", "--run-id", "c2-test-a",
+            "--c1-checkpoint", "tinker://fake/weights/c1"]
+    # every module the paid path loads from the repo is compared with HEAD, not only the four main files
+    for name in (*M.CODE_FILES, "grade.py", "decisions.py", "train.py"):
+        def edited(rel, name=name):
+            data = (GYM / rel).read_bytes()
+            return data + b"\n# an uncommitted edit\n" if rel == name else data
+        b = M.FakeBackend()
+        with stubbed_git(M, rig.cfg_path, show=edited):
+            assert M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED, name
+        assert b.checkpoint_calls == [] and not b.opened and raw_tree(root) == before, name
     nohead = M.FakeBackend()
-    saved_head = M.git_head
-    M.git_head = lambda: None
-    try:
-        saved_all = (M.CONFIG_PATH, M.committed_config_bytes, M.git_show)
-        M.CONFIG_PATH, M.committed_config_bytes, M.git_show = rig.cfg_path, (lambda: rig.cfg_path.read_bytes()), (lambda rel: (GYM / rel).read_bytes())
-        try:
-            assert M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--paid", "--run-id", "c2-test-a",
-                           "--c1-checkpoint", "tinker://fake/weights/c1"], backend=nohead, environ=rig.env, cwd=rig.tmp,
-                          runs_dir=runs) == M.EXIT_REFUSED
-        finally:
-            M.CONFIG_PATH, M.committed_config_bytes, M.git_show = saved_all
-    finally:
-        M.git_head = saved_head
-    assert tree(root) == before
+    with stubbed_git(M, rig.cfg_path):
+        M.git_head = lambda: None
+        assert M.main(argv, backend=nohead, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED
+    assert raw_tree(root) == before
     assert rig.main(M.FakeBackend(), paid=True, runs=runs) == M.EXIT_OK            # the committed code runs
+
+
+# ----- the step requirement, to the nanodollar (the cap is set exactly at the full requirement, and a hair under it)
+
+STEP_OVER = dict(train__checkpoint_usd=0.0137, train__rl_max_steps=4, train__eval_every=2, train__early_stop_patience=99)   # non-round price
+
+
+def _observe_rl(M, tmp, data_dir, cap=None):
+    over = dict(STEP_OVER)
+    if cap is not None:
+        over["caps_usd__rl_arm"] = cap
+    rig = Rig(tmp, data_dir, M=M, **over)
+    backend = M.FakeBackend(skill=0.5)
+    ctx = rig.ctx(backend)
+    res = M.run_rl(ctx, stage1_stub())
+    tr = backend.trainer
+    seen = dict(steps=res["steps"], evals=len(res["dev_history"]), samples=len(backend.sample_calls), stop=res["stop"],
+                sampler_saves=len(tr.sampler_saves), state_saves=len(tr.state_saves), spent=round(ctx.run_meter.spent, 12))
+    return rig, ctx, seen
+
+
+def _full_requirement(tmp, data_dir, k):
+    """What the REAL trainer needs to start step `k` (spent so far + the step's whole projection + the final-eval hold-back), from an
+    uncapped run of the real module."""
+    rig, ctx, _ = _observe_rl(TR, sub(tmp, "tu"), data_dir)
+    t, meter, ck = rig.cfg["train"], ctx.meters["rl"], ctx.run_meter.checkpoint_usd
+    spent_before = run_records(rig.tmp, ctx.run_meter.cap, "rl_step")[k - 1]["spent_usd"]
+    dev_cost = TR._eval_cost(ctx, meter, ctx.dev[:t["dev_n"]])
+    if k == t["rl_max_steps"]:
+        need = ck + dev_cost + ck                                                        # the last point: a sampler save, the dev eval, a state save
+    else:
+        batch = TR._rl_prompts(ctx, k, t["prompts_per_step"])
+        rep_tokens = sum(ctx.codec.replay_datum(i)[1] for i in TR.replay_batch(ctx, k, t["replay_per_step"]))
+        proj = TR.step_projection(meter, [len(ctx.prompt(i)) for i in batch], t["group_size"], t["max_tokens"], rep_tokens, True)
+        need = proj["usd"] + (dev_cost + ck if k % t["eval_every"] == 0 else 0.0)
+    return spent_before + need + TR.final_eval_cost(ctx, meter)
+
+
+def chk_the_step_requirement_is_exact(M, tmp, data_dir):
+    for k, why in ((1, "a plain step: its sampler save is in the projection"), (2, "an eval step: the dev eval of all items and the state save"),
+                   (4, "the last point: two saves and the dev eval")):
+        top = _full_requirement(tmp, data_dir, k)
+        _, _, real_low = _observe_rl(TR, sub(tmp, f"rl{k}"), data_dir, top - 1e-9)
+        _, _, real_high = _observe_rl(TR, sub(tmp, f"rh{k}"), data_dir, top + 1e-9)
+        # the real trainer: a hair under the requirement stops BEFORE the step's first call, exactly at it the step runs
+        assert real_low["steps"] == k and real_low["stop"] == "cost_cap_reached", (k, why, real_low)
+        assert (real_high["steps"], real_high["evals"]) > (real_low["steps"], real_low["evals"]), (k, real_high, real_low)
+        _, _, got_low = _observe_rl(M, sub(tmp, f"ml{k}"), data_dir, top - 1e-9)
+        _, _, got_high = _observe_rl(M, sub(tmp, f"mh{k}"), data_dir, top + 1e-9)
+        assert got_low == real_low and got_high == real_high, (k, why, got_low, real_low)
+
+
+def chk_the_rl_step_charge_holds_back_the_final_eval_money(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "h"), data_dir, M=M)
+    t = rig.cfg["train"]
+
+    def step_with(cap_extra, reserve):
+        r = Rig(sub(tmp, f"h{cap_extra}_{reserve}"), data_dir, M=M)
+        backend = M.FakeBackend()
+        ctx = r.ctx(backend)
+        batch = M._rl_prompts(ctx, 0, t["prompts_per_step"])
+        meter = ctx.meters["rl"]
+        proj = M.step_projection(meter, [len(ctx.prompt(i)) for i in batch], t["group_size"], t["max_tokens"], 0, False)
+        meter.arm.cap = proj["usd"] + cap_extra                                     # room for the step, and `cap_extra` more
+        trainer, smp = backend.trainer_from_state("fake://state/s1", 10), backend.sampler("fake://sampler/s1")
+        try:
+            M.rl_step(ctx, trainer, smp, smp, batch, [], proj, meter, 0, reserve)
+        except M.c1.CostCapReached:
+            return backend, False
+        return backend, True
+    backend, ran = step_with(0.5, 1.0)                                              # 1.0 of final-eval money must stay: the step is refused
+    assert ran is False and backend.sample_calls == []                              # ... before its first call
+    backend, ran = step_with(0.5, 0.0)                                              # with no reserve asked, it runs
+    assert ran is True and backend.sample_calls
+    # and run_rl passes exactly the final-eval hold-back to every step's charge
+    r = Rig(sub(tmp, "spy"), data_dir, M=M, train__rl_max_steps=2, train__eval_every=99)
+    ctx = r.ctx(M.FakeBackend())
+    inner, log = ctx.meters["rl"], []
+
+    class Spy:
+        def __getattr__(self, name):
+            return getattr(inner, name)
+
+        def charge(self, call, **kw):
+            log.append((call, kw.get("reserve_usd")))
+            return inner.charge(call, **kw)
+    ctx.meters["rl"] = Spy()
+    M.run_rl(ctx, stage1_stub())
+    steps = [rv for c, rv in log if c == "rl_step"]
+    assert steps and all(rv == pytest.approx(M.final_eval_cost(ctx, inner)) and rv > 0 for rv in steps)
+
+
+def chk_a_close_line_through_the_top_level_cost_cap_handler(M, tmp, data_dir):
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "t"), data_dir, M=M)
+    runs = sub(tmp, "w") / "runs"
+    write_ledger(runs, 1.0)
+    prior = C1.prior_paid_spend(C1.default_ledger(runs))
+
+    def over_the_cap(ctx, c1_state, arms):                                          # money spent, then a cap hit that no arm caught
+        ctx.meters["stage1"].charge("probe", train=1_000_000)                      # 0.75
+        raise M.c1.CostCapReached("the cap, from outside any arm")
+    saved, out = M.run_all, io.StringIO()
+    M.run_all = over_the_cap
+    try:
+        with contextlib.redirect_stdout(out):
+            code = rig.main(M.FakeBackend(), paid=True, runs=runs)
+    finally:
+        M.run_all = saved
+    assert code == M.EXIT_COST_CAP and "cost cap reached" in out.getvalue()
+    (c,) = closes(runs, "c2-test-a")
+    assert c["exit_code"] == M.EXIT_COST_CAP and c["metered_spent_usd"] == pytest.approx(0.75)
+    assert c["recorded_usd"] == pytest.approx(0.75 + rig.cfg["caps_usd"]["unmetered_reserve"])
+    assert C1.prior_paid_spend(C1.default_ledger(runs)) == pytest.approx(prior + c["recorded_usd"])      # the $13 hold is released
+    final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+    assert final["status"] == "cost cap reached" and final["exit_code"] == M.EXIT_COST_CAP
+    assert "[stopped at a cost cap]" in final["verdict"] and final["spent_usd"] == pytest.approx(0.75)
+
+
+@_contextlib.contextmanager
+def tmp_repo(M, tmp, name="r"):
+    """tmp_repo_module, with sys.modules put back afterwards (the fresh copy registers its siblings under the same module names)."""
+    snapshot = dict(sys.modules)
+    try:
+        yield tmp_repo_module(M, tmp, name)
+    finally:
+        for key in list(sys.modules):
+            if key not in snapshot:
+                del sys.modules[key]
+        sys.modules.update(snapshot)
+
+
+def tmp_repo_module(M, tmp, name="r"):
+    """A temporary REAL git repository holding a copy of tools/tinker_gym (the module under test's own source, mutant edits included),
+    committed, and a fresh copy of c2_train loaded from it: its checks run real `git`, with no stub for git_show or git_head."""
+    import shutil
+    import subprocess
+
+    def git(*args, cwd=None):
+        return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], capture_output=True, text=True, check=True)
+    repo = sub(tmp, name) / "repo"
+    dst = repo / "tools" / "tinker_gym"
+    shutil.copytree(GYM, dst, ignore=shutil.ignore_patterns("__pycache__"))
+    if hasattr(M, "__mutant_source__"):
+        (dst / "c2_train.py").write_text(M.__mutant_source__, encoding="utf-8")
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    spec = importlib.util.spec_from_file_location(f"_gym_c2_tmprepo_{name}", dst / "c2_train.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod, repo, dst, git
+
+
+def chk_provenance_against_a_real_git_repository(M, tmp, data_dir):
+    with tmp_repo(M, tmp) as (mod, repo, dst, git):
+        _provenance_cases(mod, repo, dst, git)
+
+
+def _provenance_cases(mod, repo, dst, git):
+    prov = mod.code_provenance()
+    assert prov["problems"] == [] and prov["git_head"] == git("rev-parse", "HEAD").stdout.strip()
+    assert {"c2_train.py", "c2_reward.py", "c2_tasks.py", "c1_train.py", "grade.py"} <= set(prov["files"])   # the loaded modules, not just four
+    reward = (dst / "c2_reward.py").read_text()
+
+    def problems_about(name):
+        return [x for x in mod.code_provenance()["problems"] if name in x]
+    (dst / "c2_reward.py").write_text(reward + "\n# an uncommitted edit\n")                 # edit the working copy
+    assert problems_about("c2_reward.py")
+    git("add", "c2_reward.py") if False else git("add", "tools/tinker_gym/c2_reward.py")       # staged, still not committed: the index is not HEAD
+    assert problems_about("c2_reward.py")
+    git("checkout", "HEAD", "--", "tools/tinker_gym/c2_reward.py")
+    assert mod.code_provenance()["problems"] == []                                              # restored: clean again
+    grade = (dst / "grade.py").read_text()
+    (dst / "grade.py").write_text(grade + "\n# an uncommitted edit\n")                        # a module the paid path loaded, not a main file
+    assert problems_about("grade.py")
+    git("checkout", "HEAD", "--", "tools/tinker_gym/grade.py")
+    git("rm", "-q", "--cached", "tools/tinker_gym/c1_train.py")                                 # a code file missing from HEAD
+    git("commit", "-qm", "drop c1_train from HEAD")
+    assert problems_about("c1_train.py")
+    git("add", "tools/tinker_gym/c1_train.py")
+    git("commit", "-qm", "put it back")
+    assert mod.code_provenance()["problems"] == []
+    real = dst / "c2_reward.py"
+    elsewhere = repo / "elsewhere_c2_reward.py"
+    elsewhere.write_bytes(real.read_bytes())                                                    # identical bytes behind a symlink
+    real.unlink()
+    os.symlink(elsewhere, real)
+    probs = problems_about("c2_reward.py")
+    assert any("symbolic link" in x for x in probs), probs
+    real.unlink()
+    elsewhere.rename(real)
+    assert mod.code_provenance()["problems"] == []
+
+
+def chk_a_dry_run_deletes_its_own_temp_root(M, tmp, data_dir):
+    import tempfile
+    rig = Rig(sub(tmp, "d"), data_dir, M=M)
+    base = sub(tmp, "t")
+    saved = tempfile.tempdir
+    tempfile.tempdir = str(base)
+    try:
+        code = M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path)], backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=None)
+    finally:
+        tempfile.tempdir = saved
+    assert code == M.EXIT_OK and list(base.iterdir()) == []                                     # nothing left behind
+    keep = sub(tmp, "k") / "out"
+    assert M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", str(keep)], backend=M.FakeBackend(),
+                  environ=rig.env, cwd=rig.tmp, runs_dir=None) == M.EXIT_OK
+    assert (keep / "final.json").exists()                                                       # an explicit --out-dir is the caller's: kept
 
 
 SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
@@ -1485,7 +1703,12 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "close_under_lock": chk_the_close_line_is_written_under_the_ledger_lock, "own_money_checks": chk_c2s_own_money_checks,
                 "call1_holdback_real_lengths": chk_call1_holdback_comes_from_the_real_prompt_lengths,
                 "no_pin_attempt_creates_only_the_pin": chk_no_pin_refused_attempt_creates_only_the_pin,
-                "uncommitted_code_refused": chk_a_paid_run_refuses_uncommitted_code}
+                "uncommitted_code_refused": chk_a_paid_run_refuses_uncommitted_code,
+                "step_requirement_exact": chk_the_step_requirement_is_exact,
+                "rl_step_charge_holds_back_reserve": chk_the_rl_step_charge_holds_back_the_final_eval_money,
+                "close_line_top_level_cost_cap": chk_a_close_line_through_the_top_level_cost_cap_handler,
+                "provenance_real_git": chk_provenance_against_a_real_git_repository,
+                "dry_run_deletes_temp_root": chk_a_dry_run_deletes_its_own_temp_root}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -1530,8 +1753,8 @@ MUTANTS = [
       ("            run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked\n"
        "            run_dir.mkdir(exist_ok=False)\n", "")], ["refused_attempts_leave_nothing"]),
     ("M10_dry_run_reads_the_ledger",
-     [("    backend = backend or FakeBackend(skill=args.skill)\n    out = Path(args.out_dir)",
-       "    c1.prior_paid_spend(c1.default_ledger(c1.RUNS_DIR))\n    backend = backend or FakeBackend(skill=args.skill)\n    out = Path(args.out_dir)")],
+     [("    backend = backend or FakeBackend(skill=args.skill)\n    own = not args.out_dir\n",
+       "    c1.prior_paid_spend(c1.default_ledger(c1.RUNS_DIR))\n    backend = backend or FakeBackend(skill=args.skill)\n    own = not args.out_dir\n")],
      ["dry_run_never_opens_runs"]),
     ("M11_per_item_eval_charge_dropped",
      [('        meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)\n', "        pass\n")],
@@ -1560,16 +1783,16 @@ MUTANTS = [
        '        meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)\n'
        '        pending.append((it, fut))\n')], ["charge_before_call_evaluate"]),
     ("M19_rl_step_charges_after_its_calls",
-     [('    meter.charge("rl_step", prefill=proj["prefill"], sample=proj["sample"], train=proj["train"])\n', ""),
+     [('    meter.charge("rl_step", prefill=proj["prefill"], sample=proj["sample"], train=proj["train"], reserve_usd=reserve)   # the final-eval money held back\n', ""),
       ("    groups = []\n    for it, p, fut in futs:\n",
-       '    meter.charge("rl_step", prefill=proj["prefill"], sample=proj["sample"], train=proj["train"])\n    groups = []\n    for it, p, fut in futs:\n')],
+       '    meter.charge("rl_step", prefill=proj["prefill"], sample=proj["sample"], train=proj["train"], reserve_usd=reserve)\n    groups = []\n    for it, p, fut in futs:\n')],
      ["charge_before_call_rl_step"]),
     ("M20_projection_without_the_sampler_checkpoint",
      [("    usd = meter.project(prefill=prefill, sample=sample, train=train) + (meter.run.checkpoint_usd if checkpoint else 0.0)",
        "    usd = meter.project(prefill=prefill, sample=sample, train=train)")], ["projection_has_checkpoint_and_dev_eval"]),
     ("M21_step_requirement_without_the_dev_eval",
      [('                need = proj["usd"] + ((dev_cost + ck) if at_eval else 0.0)', '                need = proj["usd"]')],
-     ["projection_has_checkpoint_and_dev_eval"]),
+     ["step_requirement_exact"]),
     ("M22_g6_bootstrap_unpaired",
      [('    diffs = [r["reward"] - const["rewards"][r["id"]] for r in rows]',
        '    diffs = [r["reward"] - const["rewards"][rows[(7 * k + 3) % len(rows)]["id"]] for k, r in enumerate(rows)]')],
@@ -1592,13 +1815,50 @@ MUTANTS = [
     ("M30_unknown_checkpoint_expiry_accepted",
      [('        return "the C1 checkpoint reports no expiry time (unknown, not \'never\'): refused until the service says when it expires"',
        "        return None")], ["refused_attempts_leave_nothing"]),
-    ("M31_uncommitted_code_accepted", [('        problems += prov["problems"]\n', "        pass\n")], ["uncommitted_code_refused"]),
+    ("M31_uncommitted_code_accepted", [('        problems += prov["problems"]\n', "        pass\n"), ('            if prov["problems"]:\n', "            if False:\n")],
+     ["uncommitted_code_refused"]),
     ("M32_no_pin_attempt_also_creates_the_run_folder",
      [("            try:                                                    # the reservation: before any client exists\n",
        "            run_dir.parent.mkdir(parents=True, exist_ok=True)\n            run_dir.mkdir(exist_ok=False)\n"
        "            try:                                                    # the reservation: before any client exists\n"),
       ("            run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked\n"
        "            run_dir.mkdir(exist_ok=False)\n", "")], ["no_pin_attempt_creates_only_the_pin"]),
+    ("C1_save_state_cost_left_out_of_the_step_requirement",
+     [('                need = proj["usd"] + ((dev_cost + ck) if at_eval else 0.0)', '                need = proj["usd"] + (dev_cost if at_eval else 0.0)')],
+     ["step_requirement_exact"]),
+    ("C2_projection_called_without_the_sampler_checkpoint",
+     [('proj = step_projection(meter, plens, t["group_size"], t["max_tokens"], rep_tokens, refresh)',
+       'proj = step_projection(meter, plens, t["group_size"], t["max_tokens"], rep_tokens, False)')], ["step_requirement_exact"]),
+    ("C3_last_point_needs_nothing", [("                need = (ck + dev_cost + ck)", "                need = 0.0")], ["step_requirement_exact"]),
+    ("C4_dev_cost_counted_for_one_item", [("    dev_cost = _eval_cost(ctx, meter, dev)\n", "    dev_cost = _eval_cost(ctx, meter, dev[:1])\n")],
+     ["step_requirement_exact"]),
+    ("R1_rl_step_charge_without_the_reserve",
+     [('train=proj["train"], reserve_usd=reserve)   # the final-eval money held back', 'train=proj["train"])')],
+     ["rl_step_charge_holds_back_reserve"]),
+    ("R2_rl_step_called_without_the_reserve",
+     [("rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)", "rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step)")],
+     ["rl_step_charge_holds_back_reserve"]),
+    ("A5a_top_level_cost_cap_ends_as_an_error",
+     [('        state["status"], code = "cost cap reached", EXIT_COST_CAP', '        state["status"], code = "cost cap reached", EXIT_ERROR')], ["close_line_top_level_cost_cap"]),
+    ("A5b_top_level_cost_cap_forgets_its_status",
+     [('        log.warning("cost cap reached: %s", exc)\n        state["status"], code = "cost cap reached", EXIT_COST_CAP',
+       '        log.warning("cost cap reached: %s", exc)\n        code = EXIT_COST_CAP')], ["close_line_top_level_cost_cap"]),
+    ("D1_call1_tokens_are_the_first_items_length_times_n",
+     [('"tokens": sum(len(renders.get(it).tokens) for it in items), "n": len(items)}', '"tokens": len(renders.get(items[0]).tokens) * len(items), "n": len(items)}')],
+     ["call1_holdback_real_lengths"]),
+    ("D3_call1_tokens_from_the_wrong_slice", [("    items = slices[c1.SLICE_B]\n    return {\"slices\": slices", "    items = slices[c1.SLICE_A]\n    return {\"slices\": slices")],
+     ["call1_holdback_real_lengths"]),
+    ("D5_call1_dropped_from_the_final_eval_holdback",
+     [('+ _eval_cost(ctx, meter, family_items(ctx)) + ctx.state["call1_cost"]\n            + 2 * ctx.run_meter.checkpoint_usd + 0.01)',
+       '+ _eval_cost(ctx, meter, family_items(ctx))\n            + 2 * ctx.run_meter.checkpoint_usd + 0.01)')],
+     ["call1_holdback_real_lengths", "step_requirement_exact"]),
+    ("F4_provenance_reads_the_index_not_HEAD", [('f"HEAD:./{rel}"', 'f":./{rel}"')], ["provenance_real_git"]),
+    ("F5_a_file_missing_from_HEAD_is_accepted",
+     [('        if committed is None:\n            problems.append(f"{rel} could not be read from git HEAD (not committed?)")\n        elif committed != work:',
+       '        if committed is None:\n            pass\n        elif committed != work:')], ["provenance_real_git"]),
+    ("G1_a_symlinked_code_file_accepted", [("        if os.path.islink(ap):\n", "        if False:\n")], ["provenance_real_git"]),
+    ("G2_only_the_four_main_files_are_scanned", [("    for mod in list(sys.modules.values()):\n", "    for mod in []:\n")], ["provenance_real_git"]),
+    ("T1_dry_run_leaves_its_temp_root", [("            shutil.rmtree(out, ignore_errors=True)", "            pass")], ["dry_run_deletes_temp_root"]),
 ]
 
 

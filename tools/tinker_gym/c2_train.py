@@ -32,6 +32,7 @@ import logging
 import math
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -137,25 +138,65 @@ def committed_config_bytes() -> bytes | None:
     return git_show(CONFIG_PATH.name)
 
 
-CODE_FILES = ("c2_train.py", "c2_reward.py", "c2_tasks.py", "c1_train.py")
+CODE_FILES = ("c2_train.py", "c2_reward.py", "c2_tasks.py", "c1_train.py")      # always checked, whether or not a scan finds them
+
+
+def repo_root() -> Path | None:
+    """The git repository root of this file's folder (resolved), or None."""
+    try:
+        out = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--show-toplevel"], capture_output=True, timeout=30, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(out.stdout.strip()).resolve() if out.returncode == 0 and out.stdout.strip() else None
+
+
+def _inside(path: str, root: Path) -> bool:
+    return path == str(root) or path.startswith(str(root) + os.sep)
+
+
+def loaded_repo_files(root: Path) -> list[str]:
+    """Every .py file some module in `sys.modules` was loaded from that lies inside the repo (by the path it was loaded from, or by its
+    real path), plus CODE_FILES: the code a paid run is executing. Sorted absolute paths (symlinks not resolved)."""
+    found = {str(HERE / n) for n in CODE_FILES}
+    for mod in list(sys.modules.values()):
+        f = getattr(mod, "__file__", None)
+        if isinstance(f, str) and f.endswith(".py"):
+            ap = os.path.abspath(f)
+            if _inside(ap, root) or _inside(os.path.realpath(f), root):
+                found.add(ap)
+    return sorted(found)
 
 
 def code_provenance() -> dict:
-    """{"git_head", "sha256": {file: hex of the working copy}, "problems": [...]}: the four code files a paid run executes, each
-    compared with HEAD's copy. An uncommitted edit (or no git) is a problem, and a paid run refuses on it."""
+    """{"git_head", "sha256": {path relative to this folder: hex of the working copy}, "problems": [...]}. Covers every module loaded from the
+    repo (grade.py, decisions.py, train.py ... as well as the four main files). Each must equal its copy at HEAD (an uncommitted or staged-only
+    edit, a file missing from HEAD, or no git is a problem) and must not be a symlink; a paid run refuses on any problem."""
     problems, digests = [], {}
     head = git_head()
     if head is None:
         problems.append("the git HEAD could not be read (a paid run needs committed code)")
-    for name in CODE_FILES:
-        work = (HERE / name).read_bytes()
-        digests[name] = hashlib.sha256(work).hexdigest()
-        committed = git_show(name)
+    root = repo_root()
+    if root is None:
+        problems.append("the git repository root could not be read (a paid run needs committed code)")
+        files = [str(HERE / n) for n in CODE_FILES]
+    else:
+        files = loaded_repo_files(root)
+    for ap in files:
+        rel = os.path.relpath(ap, HERE)
+        if os.path.islink(ap):
+            problems.append(f"{rel} is a symbolic link: a paid run executes only real, committed files")
+        try:
+            work = Path(ap).read_bytes()
+        except OSError:
+            problems.append(f"{rel} could not be read")
+            continue
+        digests[rel] = hashlib.sha256(work).hexdigest()
+        committed = git_show(rel)
         if committed is None:
-            problems.append(f"{name} could not be read from git HEAD")
+            problems.append(f"{rel} could not be read from git HEAD (not committed?)")
         elif committed != work:
-            problems.append(f"{name} differs from the committed copy (an uncommitted edit): commit it before a paid run")
-    return {"git_head": head, "sha256": digests, "problems": problems}
+            problems.append(f"{rel} differs from the committed copy (an uncommitted edit): commit it before a paid run")
+    return {"git_head": head, "sha256": digests, "files": sorted(digests), "problems": problems}
 
 
 def paid_config_problems(config_path: str | Path, cfg: dict) -> list[str]:
@@ -460,7 +501,9 @@ class FakeCodec:
 
     def render(self, item: dict):
         labels = [c[0] for c in item["choices"]]
-        return c1.Rendered(tokens=list(range(self.render_len)), choice_pos=8, label_tokens={l: i for i, l in enumerate(labels)}, labels=labels)
+        spread = int(hashlib.sha256(str(item["id"]).encode()).hexdigest()[:4], 16) % 90        # a different length for every item
+        return c1.Rendered(tokens=list(range(self.render_len + spread)), choice_pos=8, label_tokens={l: i for i, l in enumerate(labels)},
+                           labels=labels)
 
     def replay_datum(self, item: dict) -> tuple[dict, int]:
         r = self.render(item)
@@ -939,7 +982,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
             if last:
                 stop = "max_steps"
                 break
-            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step)
+            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)
             steps += 1
     except c1.CostCapReached as exc:
         log.warning("RL arm: cost cap reached: %s", exc)
@@ -949,10 +992,10 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
             "stopper_best_step": stopper.best_step}
 
 
-def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj: dict, meter, step: int) -> dict:
+def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj: dict, meter, step: int, reserve: float = 0.0) -> dict:
     """One GRPO step: the cost was projected and required by the caller; it is charged here (upper bound), then the calls."""
     t = ctx.cfg["train"]
-    meter.charge("rl_step", prefill=proj["prefill"], sample=proj["sample"], train=proj["train"])
+    meter.charge("rl_step", prefill=proj["prefill"], sample=proj["sample"], train=proj["train"], reserve_usd=reserve)   # the final-eval money held back
     stop = getattr(ctx.codec, "stop", None)
     kw = {"stop": stop} if stop is not None else {}
     futs = []
@@ -1171,7 +1214,8 @@ def build_parser() -> argparse.ArgumentParser:
 def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, prov: dict | None = None) -> dict:
     return {"run_id": run_id, "paid": bool(args.paid), "base_model": cfg["train"]["base_model"],   # base_model: what C1's folder gate reads
             "c1_checkpoint": c1_state, "config_sha256": rw.config_sha256(args.config), "heldout_pin": cfg["heldout_pin"],
-            "code": {"git_head": (prov or {}).get("git_head"), "sha256": (prov or {}).get("sha256")}, "arms": args.arms,
+            "code": {"git_head": (prov or {}).get("git_head"), "files": (prov or {}).get("files"), "sha256": (prov or {}).get("sha256")},
+            "arms": args.arms,
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "caps_usd": cfg["caps_usd"],
             "estimate": est, "reward": cfg["reward"], "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -1279,9 +1323,14 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         return _run(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, ledger, prov)
     # a dry run: a fake client, a temporary folder, no ledger, no runs folder, and the network blocked
     backend = backend or FakeBackend(skill=args.skill)
+    own = not args.out_dir
     out = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="c2-dry-"))
-    with c1.network_blocked():
-        return _run(args, cfg, data, backend, args.run_id or "c2-dry", out, "fake://c1-state", arms, None, prov)
+    try:
+        with c1.network_blocked():
+            return _run(args, cfg, data, backend, args.run_id or "c2-dry", out, "fake://c1-state", arms, None, prov)
+    finally:
+        if own:                                                   # a dry run leaves nothing behind unless --out-dir asked for it
+            shutil.rmtree(out, ignore_errors=True)
 
 
 def checkpoint_problem(status: dict, min_hours_left: float, now: datetime | None = None) -> str | None:
@@ -1326,6 +1375,12 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             code = EXIT_REFUSED
             raise _Stop()
         if args.paid:
+            prov = code_provenance()                                # again, now that C1's modules (decisions, pit_audit ...) are loaded
+            if prov["problems"]:
+                state["status"] = "refused: " + "; ".join(prov["problems"])
+                print(state["status"], file=sys.stderr)
+                code = EXIT_REFUSED
+                raise _Stop()
             why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
             if why:                                                 # before the reservation: nothing booked, nothing created
                 state["status"] = f"refused: {why}"

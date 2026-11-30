@@ -245,11 +245,15 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
 - Close line: written on every ending once the money is reserved (error, KeyboardInterrupt, cost cap), under the ledger lock, with the real metered spend plus the unmetered reserve; the $13 hold is
   released. Each call is charged BEFORE it is made (evaluate, rl_step), so a client that fails partway leaves a close line that includes what was already called. A step is projected whole,
   its sampler checkpoint and the dev eval of an eval step included, before it starts.
-- Provenance (paid): `prereg.json` records the git HEAD and the sha256 of c2_train.py, c2_reward.py, c2_tasks.py and c1_train.py. A paid run refuses unless each of those four files equals its
-  copy at HEAD (an uncommitted edit, or no git, is a refusal), and unless c2_config.json equals HEAD's.
-- What a refused paid attempt creates. Nothing under `runs/` for a run: no run folder, no prereg, no metrics. On an install with no `spend_ledger.pin`, C1's own start check pins a healthy
-  unpinned ledger even if the attempt is then refused: that pin (next to `runs/`, not in it) is the only file a refusal at the checkpoint preflight creates; a refusal at the reservation
-  adds C1's `spend_ledger.lock` inside `runs/`. Tested exactly (`no_pin_attempt_creates_only_the_pin`).
+- Provenance (paid): the check covers every module the paid path has loaded from the repo, not a fixed list: each `sys.modules` entry whose `__file__` lies inside the git repository (c2_train, c2_reward,
+  c2_tasks, c1_train, and what they load: grade.py, decisions.py, pit_audit.py, kalshi_traps.py, train.py ...). Each must equal its copy at HEAD (an uncommitted edit, an edit that is only staged, or a
+  file missing from HEAD is a refusal) and must not be a symbolic link (identical bytes behind a link are refused). The scan runs at the start checks and again in `_run`, after C1's lazily loaded modules
+  exist and before the checkpoint preflight and the reservation. `prereg.json` records the git HEAD, the list of files and their sha256. c2_config.json must equal HEAD's too. Tested against a REAL temporary git repository
+  (no stub for git), and with stubs for each of nine files.
+- What a refused paid attempt creates (checked against the raw directory listing, nothing filtered). Never a run folder, a prereg or a metrics file. C1's own start check
+  `ensure_pin` (c1_train.py `ensure_pin`) does the rest: on an install with NO `spend_ledger.pin` it takes the ledger lock and writes the pin, so even a refusal at the checkpoint preflight
+  creates two files, `runs/spend_ledger.lock` and the pin next to `runs/`; a refusal at the reservation (an id already in the ledger) creates the same two. On an install that already has its
+  pin, `ensure_pin` has nothing to do and a refused attempt creates nothing at all. Tested exactly (`no_pin_attempt_creates_only_the_pin`).
 - Order of a paid run: the start checks (environment, committed config, held-out pin, C1's ledger checks, the owner-room refusal, a run-folder-name check that creates nothing), then
   the C1-checkpoint preflight, then `reserve_spend`, and only then the run folder and `prereg.json`. A refused attempt leaves no folder and no file (tested: telemetry,
   expired checkpoint, missing checkpoint, no room, an id already in the ledger). `prereg.json` carries `base_model`, the key C1's folder gate reads; before this fix C2's key was
@@ -258,7 +262,9 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
 - A paid run uses the repo's own `c2_config.json` only: the path must be that file, its bytes must equal `git show HEAD:tools/tinker_gym/c2_config.json`, and `caps_usd.total` must be exactly
   13.0; `prereg.json` records the file's sha256. Any other config is refused. The locked held-out set must hash to `heldout_pin.sha256` in that file, and `c2_tasks.py` refuses to
   overwrite an existing locked set without `--overwrite-locked-heldout`.
-- A dry run never touches the runs folder: no ledger read, no owner-room figure, a temporary output folder. Tested by watching every open, read, stat and listing under a sentinel runs
+- Every step's charge holds back the final-evaluation money (`reserve_usd`, as `evaluate` does), on top of the whole-step requirement checked before it starts; both are tested to the nanodollar (the arm cap set a hair
+  under and exactly at the requirement of a plain step, an eval step and the last point, with a non-round checkpoint price).
+- A dry run deletes its own temporary output folder when it ends (an explicit `--out-dir` is kept). It never touches the runs folder: no ledger read, no owner-room figure, a temporary output folder. Tested by watching every open, read, stat and listing under a sentinel runs
   path (a mutant that reads the ledger is caught).
 - The session is closed with C1's `session_status` (`success`, `errored` or `interrupted`, the values `ServiceClient.close` accepts).
 - The spend paths are mutation-tested (`tests/tools/test_tinker_gym_c2.py`, `test_each_spend_mutant_is_killed`): the trainer's source is edited in memory and the
@@ -268,7 +274,9 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
   the ledger; the per-item evaluation charge dropped; replay tokens dropped from the step projection; the held-out pin, the paid-config check, the session status and the checkpoint
   preflight skipped; a close line written only on a clean ending, outside the ledger lock, or never on an error; evaluate and rl_step charging after their calls; the sampler checkpoint or the
   dev eval left out of the step projection; an unpaired G6 bootstrap; an existing run folder unchecked; the checkpoint-price, unmetered-reserve, hard-cap and owner-$25 checks removed; the Call-1
-  hold-back guessed per item; an unknown checkpoint expiry accepted; uncommitted code accepted. Every one is killed, and every check passes on the real trainer.
+  hold-back guessed per item (first item's length x n, the wrong slice, left out of the final-eval hold-back); an unknown checkpoint expiry accepted; uncommitted, staged-only, missing-from-HEAD or symlinked code accepted;
+  provenance limited to four files; the step requirement missing its state save, its sampler save, its last-point cost or all but one dev item; the step charge without its reserve; a top-level cost-cap stop that
+  ends as an error or forgets its status; a dry run that keeps its temp folder. Every one is killed, and every check passes on the real trainer.
 - Default is a dry run: a fake client (no `tinker` import), the network blocked (`c1_train.network_blocked`), no ledger write. `TINKER_TELEMETRY` must be `0` (C0's preflight),
   the working folder outside any git repository, `TINKER_CREDENTIAL_CMD`, `TINKER_BASE_URL`, `TINKER_API_KEY` unset. It never reads a credential file; the SDK finds its own.
 
