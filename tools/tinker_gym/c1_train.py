@@ -1311,6 +1311,11 @@ class LedgerRefused(ValueError):
     """The owner's total for C1 would be passed (or the ledger cannot be trusted): the run does not start."""
 
 
+class LedgerPartial(LedgerRefused):
+    """A recovery command failed AFTER it had already changed the ledger: the message says exactly what changed. It is
+    never reported as "refused" (a refusal changes nothing)."""
+
+
 LEDGER_NAME = "spend_ledger.jsonl"
 LOCK_NAME = "spend_ledger.lock"            # fixed name, in the ledger's real folder
 FREE_LOG_TEST_HOOK = None                  # test-only: called just before a free run's log is opened
@@ -1340,6 +1345,8 @@ def check_ledger_path(ledger: Path) -> Path:
     p = Path(ledger)
     if os.path.islink(p) or os.path.islink(p.parent):
         raise LedgerRefused(f"{_n(p.name)}: the ledger or its folder is a symbolic link")
+    if p.exists() and not p.is_file():
+        raise LedgerRefused(f"{_n(p.name)}: the ledger path is not a regular file (it is a folder or something else): refused")
     if p.exists() and p.stat().st_nlink > 1:
         raise LedgerRefused(f"{_n(p.name)}: the ledger has more than one hard link")
     pin = p.parent.parent / PIN_NAME
@@ -1774,6 +1781,10 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
     if kind == "unreadable":
         return (f"repair it first (restore its permissions or contents; do not remove it), then record it with "
                 f"--mode adopt-folder --run-id {d.name}")           # d.name matched the run-id pattern (_command_name) above
+    if kind == "paid" and not (d / "prereg.json").is_file():
+        return (f"it is a C0-style folder (a train.log naming a non-free model, no prereg.json), so it cannot be cleared as an "
+                f"orphan: record it with --mode adopt-folder --run-id {d.name}, which books its evidence or, with none, the "
+                f"largest run cap ($25: the owner may prefer to decide what it cost)")   # d.name matched the run-id pattern above
     if kind == "paid" and _never_spent(d):
         if ledger is not None and _pinned_and_healthy(ledger):
             return (f"it stopped before it reserved: clear it with --mode clear-orphan --run-id {d.name}; if it did spend, "
@@ -1853,7 +1864,7 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
             return
         for x in subs:
             if _holds_run(x):
-                yield (False, f"{rel}/{x.name}", x,
+                yield (False, rel + "/" + x.name, x,
                        f"run folder {_n(rel)} holds a nested folder {_n(x.name)}/ with run files in it (a run folder inside a run "
                        f"folder): its spend could be hidden, so it is treated as spend; "
                        + (f"move it out to its own folder directly in runs/ (it must stay inside runs/), then record it with "
@@ -2004,6 +2015,7 @@ def _paid_prereg_model(folder: Path) -> str | None:
 
 
 _C0_LOG = re.compile(r"\brun (\S+); dry_run=(True|False); model=([^;\s]+);")
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,127}")        # what a model id may look like before it is written anywhere
 RUN_MARKERS = ("prereg.json", "prereg.json.cleared", "metrics.jsonl", "final.json", "train.log", "tasks.jsonl",
                "checkpoint_path.txt", "bench_step0.json", "anti_gaming.json", "free_log.jsonl", "samples.jsonl",
                "metrics.json", "download.json")
@@ -2023,7 +2035,7 @@ def _c0_status(folder: Path) -> tuple[str, str | None]:
     except OSError:
         return "unreadable", None
     m = _C0_LOG.search(head)
-    if m is None:
+    if m is None or not _MODEL_ID.fullmatch(m.group(3)):      # a model id with a control character in it is never written down
         return "unreadable", None
     return ("free" if m.group(3) in c0().FREE_MODEL_IDS else "paid"), m.group(3)
 
@@ -2058,13 +2070,13 @@ def _exact_run_folder(runs_root: Path, run_id: str) -> Path:
     try:
         folder = c0().checked_subdir(runs_root, run_id)      # the RESOLVED path: a symlink shows as its target
     except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink ("Symlink loop")
-        raise LedgerRefused(f"run id {run_id!r} cannot be resolved: {type(exc).__name__}")
+        raise LedgerRefused(f"run id {_n(run_id)} cannot be resolved: {type(exc).__name__}")
     # (a symlink always resolves to a folder with another name, so the name test also refuses every symlink;
     #  the listing test refuses a case alias that the file system resolves to the same folder)
     if folder.name != run_id:
-        raise LedgerRefused(f"run folder {run_id!r} is a symbolic link or an alias of {folder.name!r}")
+        raise LedgerRefused(f"run folder {_n(run_id)} is a symbolic link or an alias of {_n(folder.name)}")
     if run_id not in os.listdir(runs_root):
-        raise LedgerRefused(f"run folder {run_id!r} is not listed under exactly that name (a case alias)")
+        raise LedgerRefused(f"run folder {_n(run_id)} is not listed under exactly that name (a case alias)")
     return folder
 
 
@@ -2311,8 +2323,12 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
     `.bak` still in the ledger (a truncated ledger is not healthy). The run must have NO line in the ledger
     (by exact id, by id ignoring case, or by the same folder), its folder must be exactly named `run_id` (not a symlink
     or a case alias), and show no spend; every OTHER paid run folder missing from the ledger must show none either, and
-    an unreadable folder or prereg counts as spend. Then the clearing is LOGGED in the ledger, the prereg is renamed to
-    prereg.json.cleared, and the backup is refreshed (it can only grow). Returns the model id."""
+    an unreadable folder or prereg counts as spend. Everything that can fail (a real prereg.json, no earlier .cleared, a
+    writable folder) is checked BEFORE the ledger is touched; then the clearing is LOGGED in the ledger, the prereg is
+    renamed to prereg.json.cleared, and the backup and the pin are refreshed. If a step after the append fails, the error
+    says exactly what changed (LedgerPartial). Rule for the gate: a folder with a non-free model and NO prereg is never
+    cleared (it has no prereg to rename): the command refuses with nothing changed, and the gate stays closed on that
+    folder until adopt-folder books it. Returns the model id."""
     folder = _exact_run_folder(runs_root, run_id)
     with ledger_lock(ledger):
         problem = pin_problem(ledger)
@@ -2351,10 +2367,33 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
             if okind == "paid" and not _never_spent(other):
                 raise LedgerRefused(f"run {_n(other.name)} used a paid model, shows spend and is not in the ledger: the "
                                     f"ledger looks deleted; nothing is cleared")
+        prereg, cleared = folder / "prereg.json", folder / "prereg.json.cleared"
+        if os.path.islink(prereg) or not prereg.is_file():       # every step that can fail is checked BEFORE the ledger is touched
+            raise LedgerRefused(f"run {run_id} has no prereg.json to clear (a C0-style folder?): nothing was changed; "
+                                f"use --mode adopt-folder --run-id {run_id} if it spent money")   # run_id: validated
+        if os.path.lexists(cleared):
+            raise LedgerRefused(f"run {run_id} already has a prereg.json.cleared: nothing was changed")
+        if not os.access(folder, os.W_OK | os.X_OK):
+            raise LedgerRefused(f"run folder {run_id} is not writable, so its prereg.json cannot be renamed: nothing was changed")
         append_ledger(ledger, {"event": "orphan_cleared", "run_id": run_id, "model": model,
                                "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
-        os.replace(folder / "prereg.json", folder / "prereg.json.cleared")
-        backup_ledger(ledger)
+        try:
+            os.replace(prereg, cleared)
+            err = None
+        except OSError as exc:
+            err = exc
+        try:
+            backup_ledger(ledger)                                # the backup and the pin follow every append, like every writer
+            if pin_path(ledger).exists():
+                update_pin(ledger)
+        except (OSError, ValueError) as exc2:
+            raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): the orphan_cleared line for run {run_id} WAS appended to "
+                                f"the ledger, but refreshing the backup or the pin failed ({type(exc2).__name__}): run "
+                                f"--mode restore-from-pin or restore spend_ledger.jsonl from its backup, or ask the owner")
+        if err is not None:
+            raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): the orphan_cleared line for run {run_id} WAS appended to "
+                                f"the ledger (and the backup and pin refreshed) but renaming its prereg.json failed "
+                                f"({type(err).__name__}): the run is cleared in the ledger and the folder still holds prereg.json")
         return model
 
 
@@ -2655,9 +2694,9 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
         code = EXIT_COST_CAP
     except BaseException as exc:
         last = traceback.extract_tb(exc.__traceback__)[-1] if exc.__traceback__ else None
-        state["status"] = scrub(f"error: {type(exc).__name__}: {str(exc)[:200]}")
-        log.error("run failed: %s at %s", scrub(f"{type(exc).__name__}: {str(exc)[:300]}"),
-                  f"{Path(last.filename).name}:{last.lineno}" if last else "?")
+        state["status"] = _safe_line(scrub(f"error: {type(exc).__name__}: {str(exc)[:200]}"))
+        log.error("run failed: %s at %s", _safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:300]}")),
+                  _safe_line(f"{Path(last.filename).name}:{last.lineno}") if last else "?")
         if isinstance(exc, KeyboardInterrupt):
             interrupted = True
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -2701,10 +2740,10 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                     state["ledger_failed"], state["status"] = True, "INVALID_LEDGER"
                     code = EXIT_ERROR
                     log.error("the spend ledger CLOSE line could not be written: %s",
-                              scrub(f"{type(exc).__name__}: {str(exc)[:120]}"))
+                              _safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:120]}")))
             _finish(run_dir, args, state, points, meter, selected, code)
         except Exception as exc:                       # a failed report is NOT swallowed: non-zero exit, stamped INVALID
-            err = scrub(f"{type(exc).__name__}: {str(exc)[:200]}")
+            err = _safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:200]}"))
             log.error("writing the final report failed: %s", err)
             code = EXIT_ERROR
             try:
@@ -2712,7 +2751,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                                                     "verdict": "INVALID: report write failed", "error": err,
                                                     "spent_usd": meter.spent})
             except Exception as exc2:
-                log.error("the failure stamp could not be written either: %s", scrub(type(exc2).__name__))
+                log.error("the failure stamp could not be written either: %s", _safe_line(scrub(type(exc2).__name__)))
         backend.close(session_status(code, interrupted))
         metrics.close()
         for h in handlers:
@@ -2824,6 +2863,9 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     if args.mode == "clear-orphan":
         try:
             model = clear_orphan_prereg(root, args.ledger_path, args.run_id)
+        except LedgerPartial as exc:
+            print(f"{_safe_line(scrub(exc))}", file=sys.stderr)
+            return EXIT_REFUSED
         except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             print(f"refused: {_safe_line(scrub(exc))}", file=sys.stderr)
             return EXIT_REFUSED

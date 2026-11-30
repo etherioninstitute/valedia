@@ -4492,6 +4492,294 @@ def test_a_working_folder_whose_parent_cannot_be_searched_is_a_clean_refusal_not
     assert code == 0 and backend.opened == 1                                                          # searchable again: it goes ahead
 
 
+def test_a_link_to_a_folder_with_a_command_in_its_name_is_refused_without_the_command_text(tmp_path, capsys):
+    """Repair 19: _exact_run_folder printed the link's target name with repr, which keeps the spaces of a command."""
+    case = tmp_path
+    _healthy(case)
+    runs = case / "runs"
+    evil = runs / "evil --mode adopt-folder --run-id PWNED"
+    evil.mkdir()
+    (runs / "c1-orph").symlink_to(evil)
+    for run in (lambda: _clear(case)[0], lambda: _adopt(case, "c1-orph")):
+        capsys.readouterr()
+        code = run()
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and err.count("\n") == 1, err
+        assert "--mode adopt-folder --run-id PWNED" not in err and "evil\\x20--mode\\x20adopt-folder" in err, err
+    (runs / "c1-orph").unlink()
+    odd = runs / "c1-low"                                                        # the other way: a plain alias keeps its plain name
+    odd.mkdir()
+    (runs / "c1-alias").symlink_to(odd)
+    capsys.readouterr()
+    assert _adopt(case, "c1-alias") == c1.EXIT_REFUSED
+    assert "c1-low" in capsys.readouterr().err
+
+
+def test_a_ledger_path_that_is_a_folder_says_so_and_not_that_it_has_hard_links(tmp_path):
+    ledger = tmp_path / "runs" / "spend_ledger.jsonl"
+    ledger.mkdir(parents=True)                                                     # a folder has st_nlink > 1
+    with pytest.raises(c1.LedgerRefused) as exc:
+        c1.check_ledger_path(ledger)
+    assert "not a regular file" in str(exc.value) and "hard link" not in str(exc.value)
+    ledger.rmdir()
+    ledger.write_text("")
+    other = tmp_path / "runs" / "twin"
+    os.link(ledger, other)                                                         # a real second hard link keeps its own message
+    with pytest.raises(c1.LedgerRefused, match="more than one hard link"):
+        c1.check_ledger_path(ledger)
+
+
+def test_a_c0_log_whose_model_id_has_a_control_character_is_never_written_down(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    for model, expect in (("a/b-1.5:x@y+z", "paid"), ("x\x1b[31mred", "unreadable"), ("é", "unreadable"), ("a\x00b", "unreadable"),
+                          ("-lead", "unreadable"), ("m" * 129, "unreadable"), ("m" * 128, "paid")):
+        d = _c0_folder(runs, "c0-m", model=model)
+        kind, got = c1._folder_status(d)
+        assert kind == expect and (got == model if expect == "paid" else got is None), (model, kind)
+        if expect == "unreadable":
+            ledger = _ledger(tmp_path)
+            ledger.write_text("")
+            assert _adopt(tmp_path, "c0-m") == c1.EXIT_REFUSED and ledger.read_text() == ""      # nothing written, model or not
+        shutil_rm(d)
+    d = _c0_folder(runs, "c0-ok")                                                  # the free model still passes
+    assert c1._folder_status(d) == ("free", FREE)
+
+
+def test_clear_orphan_on_a_c0_style_folder_is_never_advised_changes_nothing_and_leaves_the_gate_closed(tmp_path, capsys):
+    """Repair 19 (2): a train.log naming a non-free model and no prereg.json. The gate used to advise clear-orphan, which
+    appended orphan_cleared, failed to rename the missing prereg.json, and the next paid run passed."""
+    for checkpoint in (False, True):                  # no checkpoint: it looks like an orphan that never spent (the old advice)
+        case = tmp_path / f"cp{int(checkpoint)}"
+        _healthy(case)
+        runs, ledger = case / "runs", _ledger(case)
+        d = _c0_folder(runs, "c0-paid", model=PAID, checkpoint=checkpoint)
+        assert c1._folder_status(d) == ("paid", PAID) and not (d / "prereg.json").exists()
+        assert c1._never_spent(d) is (not checkpoint)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "clear-orphan" not in msg and "--mode adopt-folder --run-id c0-paid" in msg and "C0-style" in msg, msg
+        before = (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes())
+        capsys.readouterr()
+        assert _clear(case, "c0-paid")[0] == c1.EXIT_REFUSED                         # even when asked for
+        err = capsys.readouterr().err
+        assert ("nothing was changed" in err or "not an orphan" in err) and "Errno" not in err and err.startswith("refused:"), err
+        assert (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes()) == before
+        code, backend, _ = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-next")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0                        # the paid gate is still closed
+        assert _adopt(case, "c0-paid") == 0                                           # the named command books it ...
+        assert c1.folders_vs_ledger(runs, ledger) is None and _bak(case).read_bytes() == ledger.read_bytes()   # ... and the gate follows
+
+
+def test_a_clear_orphan_whose_rename_fails_reports_what_changed_and_refreshes_the_backup_and_the_pin(tmp_path, capsys, monkeypatch):
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = _orphan(tmp_path, "c1-orph")
+    n0 = len(lines(ledger))
+    real = os.replace
+
+    def fail_rename(src, dst, *a, **k):
+        if str(src).endswith("prereg.json") and str(dst).endswith("prereg.json.cleared"):
+            raise OSError(5, "I/O error")
+        return real(src, dst, *a, **k)
+    monkeypatch.setattr(c1.os, "replace", fail_rename)
+    capsys.readouterr()
+    assert _clear(tmp_path)[0] == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "PARTLY DONE" in err and "WAS appended" in err and "prereg.json failed" in err and not err.startswith("refused:")
+    assert len(lines(ledger)) == n0 + 1 and lines(ledger)[-1]["event"] == "orphan_cleared"
+    assert _bak(tmp_path).read_bytes() == ledger.read_bytes()                        # the backup follows the append
+    assert c1.pin_problem(ledger) is None and json.loads(c1.pin_path(ledger).read_text())["lines"] == n0 + 1   # so does the pin
+    monkeypatch.undo()
+    # the checks that can fail run BEFORE the append: nothing changes for each of them
+    for label, prep in (("cleared exists", lambda: (d / "prereg.json.cleared").write_text("x")), ("prereg is a link", None)):
+        before = (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes())
+        if prep:
+            prep()
+        else:
+            (d / "prereg.json.cleared").unlink(missing_ok=True)
+            (d / "prereg.json").rename(d / "real-prereg")
+            (d / "prereg.json").symlink_to(d / "real-prereg")
+        d2 = _orphan(tmp_path, "c1-orph2") if label == "cleared exists" else d
+        assert _clear(tmp_path, "c1-orph" if label == "cleared exists" else "c1-orph")[0] == c1.EXIT_REFUSED, label
+        assert (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes()) == before, label
+        if label == "cleared exists":
+            shutil_rm(d2)
+
+
+def test_the_post_open_log_lines_never_carry_a_control_character(tmp_path, monkeypatch):
+    class Boom(FakeBackend):
+        def new_trainer(self, *a, **k):
+            raise RuntimeError("boom\nrecord it with --mode x\x1b[31m")
+    code, _, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "2", *SMALL], backend=Boom(), run_id="c1-b1")
+    log1 = (run_dir / "train.log").read_text()
+    assert code == c1.EXIT_ERROR and "run failed: RuntimeError: boom\\x0arecord it with --mode x\\x1b[31m" in log1
+    assert json.loads((run_dir / "final.json").read_text())["status"].startswith("error: RuntimeError: boom\\x0a")
+    real = c1.append_ledger
+
+    def close_fails(path, rec):
+        if rec["event"] == "close":
+            raise OSError("disk\nfull\x1b")
+        real(path, rec)
+    monkeypatch.setattr(c1, "append_ledger", close_fails)
+    _, _, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-b2")
+    log2 = (run_dir / "train.log").read_text()
+    assert "CLOSE line could not be written: OSError: disk\\x0afull\\x1b" in log2
+    monkeypatch.undo()
+    monkeypatch.setattr(c1, "_finish", lambda *a, **k: (_ for _ in ()).throw(OSError("report\nbroken\x1b")))
+    _, _, run_dir = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-b3")
+    log3 = (run_dir / "train.log").read_text()
+    assert "writing the final report failed: OSError: report\\x0abroken\\x1b" in log3
+    for text in (log1, log2, log3):
+        assert "\x1b" not in text and "record it with --mode x\n" not in text
+        assert all(l[:4] == "2026" or l == "" for l in text.splitlines()), text                    # every line is a log line of its own
+
+
+# ---- the mechanical sweep: every value interpolated into a message is escaped or allowlisted with a reason
+_MSG_CALLS = {"LedgerRefused", "LedgerPartial", "ValueError", "RuntimeError"}      # exceptions whose text reaches a refusal
+_MSG_FUNCS_RETURN = None                                                          # (a return or yield counts as a message anywhere)
+_ESCAPERS = {"_n", "_safe_line"}                                                  # the two escape helpers
+# (outermost function, interpolated expression) -> why it is safe.  A "*" expression allows everything in that function.
+_ALLOW = {
+    ("_adopt_booking", "run_id"): "validated by _exact_run_folder (checked_subdir's run-id pattern) before this is reached",
+    ("clear_orphan_prereg", "run_id"): "validated by _exact_run_folder (checked_subdir's run-id pattern) before this is reached",
+    ("main", "run_id"): "validated by c0().checked_subdir (run-id pattern) a few lines earlier",
+    ("_remedy", "d.name"): "guarded by `not _command_name(d.name): return _OWNER_FOLDER` above: matches the run-id pattern",
+    ("_why_counted", "name"): "`name = _n(Path(folder).name)` is the first statement",
+    ("ledger_missing_reason", "what"): "`what = _why_counted(...)`, which escapes the folder name",
+    ("_only_regular", "what"): "a constant label chosen by check_ledger_path (\"the ledger\", \"the backup\", ...)",
+    ("_read_ledger", "n"): "a line number (int)",
+    ("backup_ledger", "missing"): "a line count (int)",
+    ("pin_problem", "n"): "a line count (int)",
+    ("pin_problem", "len(lines)"): "a line count (int)",
+    ("_exact_run_folder", "type(exc).__name__"): "an exception CLASS name",
+    ("clear_orphan_prereg", "type(err).__name__"): "an exception CLASS name",
+    ("clear_orphan_prereg", "type(exc2).__name__"): "an exception CLASS name",
+    ("main", "type(exc).__name__"): "an exception CLASS name",
+    ("main", "exc"): "exception text of our own code (names inside already escaped); the problems sink applies _safe_line",
+    ("main", "args.cost_cap_usd"): "an argparse-typed number",
+    ("main", "args.unmetered_reserve_usd"): "an argparse-typed number",
+    ("main", "args.max_checkpoints"): "an argparse-typed int",
+    ("main", "need"): "an int computed from the data",
+    ("main", "args.mode"): "an argparse choice (a fixed word)",
+    ("make_run_id", "day"): "digits from strftime",
+    ("make_run_id", "letter"): "a letter a to z from a fixed alphabet",
+    ("run", "lr"): "a learning-rate number",
+    ("_download_selected", "*"): "exception text of the Tinker download (URLs scrubbed) and run ids already validated; no local folder name",
+    ("price_for", "*"): "the sorted list of the price table's model ids (constants)",
+    ("_softmax", "*"): "floating-point numbers only",
+    ("assert_finite", "*"): "tensor and metric names written in the code, and the offending value",
+    ("build_eval_slices", "*"): "dataset family and slice names (constants of the data)",
+    ("checked_adapter", "*"): "keys of the adapter settings dict (constants of C1_ADAPTER)",
+    ("eval_mixed_balanced", "*"): "dataset family names (constants of the data)",
+    ("validate_rendered", "*"): "token counts, positions and label tokens (ints from the renderer)",
+    ("result", "*"): "tensor shapes and token counts (ints)",
+    ("_probs_of", "*"): "dataset item ids and counts (data, never a path)",
+}
+
+
+def _unescaped_interpolations(source: str) -> list:
+    """Every interpolation inside a message-building f-string (an argument of an exception, `problems.append`, a stderr
+    print or a log call, or the value of a return/yield/status assignment) that is neither escaped nor allowlisted.
+    Escaped: a call of `_n` or `_safe_line`, an f-string nested in `_safe_line(...)`, a constant name, a numeric format spec,
+    or `a or 'constant'` of escaped parts. A `!r` conversion is NOT enough (repr keeps the spaces of a command)."""
+    import ast
+    import re as _re
+    tree = ast.parse(source)
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+
+    def outer_function(node):
+        name = "<module>"
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                name = node.name
+        return name
+
+    def call_name(call):
+        f = call.func
+        return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+
+    def is_message(joined):
+        node = joined
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, ast.Call):
+                name = call_name(node)
+                if name in _ESCAPERS:
+                    return False                                     # nested in an escaper: the whole text is escaped
+                if name in _MSG_CALLS:
+                    return True
+                if name == "append" and ast.unparse(node.func.value) == "problems":
+                    return True
+                if name == "print" and any(k.arg == "file" for k in node.keywords):
+                    return True
+                if name in ("error", "warning", "info") and ast.unparse(node.func.value) == "log":
+                    return True
+            if isinstance(node, (ast.Return, ast.Yield)):
+                return True
+            if isinstance(node, ast.Assign) and any("status" in ast.unparse(t) for t in node.targets):
+                return True
+            if isinstance(node, ast.FunctionDef):
+                return False
+        return False
+
+    def escaped(expr):
+        if isinstance(expr, ast.Call) and call_name(expr) in _ESCAPERS:
+            return True
+        if isinstance(expr, ast.Constant):
+            return True
+        if isinstance(expr, ast.Name) and expr.id.isupper():
+            return True
+        if isinstance(expr, ast.BoolOp):
+            return all(escaped(v) for v in expr.values)
+        return False
+
+    found = []
+    for joined in ast.walk(tree):
+        if not isinstance(joined, ast.JoinedStr) or not is_message(joined):
+            continue
+        func = outer_function(joined)
+        for part in joined.values:
+            if not isinstance(part, ast.FormattedValue):
+                continue
+            text = ast.unparse(part.value)
+            spec = "".join(v.value for v in part.format_spec.values if isinstance(v, ast.Constant)) if part.format_spec is not None else ""
+            if escaped(part.value) or (spec and _re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]?", spec)):
+                continue
+            if (func, text) in _ALLOW or (func, "*") in _ALLOW:
+                continue
+            found.append((func, text, part.conversion == 114, joined.lineno))
+    return found
+
+
+def test_source_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason():
+    source = (GYM / "c1_train.py").read_text()
+    assert _unescaped_interpolations(source) == []
+    assert all(isinstance(r, str) and len(r) > 12 for r in _ALLOW.values())                      # every entry carries a reason
+    # two-way 1: the repair-18 bug (a repr'd target name, a raw log line) is flagged
+    old = ('def _exact_run_folder(runs_root, run_id, folder):\n'
+           '    raise LedgerRefused(f"run folder {run_id!r} is a symbolic link or an alias of {folder.name!r}")\n'
+           'def run():\n    log.error("run failed: %s", f"{type(exc).__name__}: {str(exc)}")\n'
+           '    return f"x {other.name} y"\n')
+    flagged = _unescaped_interpolations(old)
+    assert ("_exact_run_folder", "run_id", True, 2) in flagged and ("_exact_run_folder", "folder.name", True, 2) in flagged, flagged
+    assert any(f[1] == "other.name" for f in flagged)
+    # two-way 2: the real source with ONE _n removed (each site in turn) is flagged
+    import re as _re
+    sites = [m for m in _re.finditer(r"_n\(((?:other|d|x|rel|bak|pin|pinned|real|p|i|run_id)[A-Za-z_.\[\]'0-9]*)\)", source)]
+    assert len(sites) >= 20
+    for m in sites:                                                                              # every site, one at a time
+        mutated = source[:m.start()] + m.group(1) + source[m.end():]
+        flagged = _unescaped_interpolations(mutated)
+        assert flagged, (m.group(0), "removing this _n went unnoticed")
+    # two-way 3: the same source with _safe_line removed from the post-open log lines is flagged
+    mutated = source.replace('_safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:300]}"))', 'f"{type(exc).__name__}: {str(exc)[:300]}"')
+    assert mutated != source and _unescaped_interpolations(mutated)
+
+
 def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):
     runs = tmp_path / "runs"
     (runs / "c1-x" / "sub").mkdir(parents=True)
