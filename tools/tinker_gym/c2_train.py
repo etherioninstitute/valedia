@@ -56,6 +56,7 @@ def _load(name: str):
 
 c1 = _load("c1_train")
 rw = _load("c2_reward")
+_n, _safe_line = c1._n, c1._safe_line               # C1's escapers: a name goes through `_n`, a whole message through `_safe_line` at the sink
 
 _TASKS = None
 
@@ -87,16 +88,16 @@ def check_config(cfg: dict) -> None:
     for sec in ("train", "control", "caps_usd", "gates", "price_usd_per_mtok", "token_estimates"):
         for k, v in cfg[sec].items():
             if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(v):
-                raise ValueError(f"config {sec}.{k} is not finite")
+                raise ValueError(f"config {_n(sec)}.{_n(k)} is not finite")
     if t["checkpoint_usd"] < c1.MIN_PAID_CHECKPOINT_USD:
-        raise ValueError(f"checkpoint_usd {t['checkpoint_usd']} is below the guard's minimum {c1.MIN_PAID_CHECKPOINT_USD}")
+        raise ValueError(f"checkpoint_usd {_n(t['checkpoint_usd'])} is below the guard's minimum {c1.MIN_PAID_CHECKPOINT_USD}")
     if caps["unmetered_reserve"] < c1.MIN_PAID_UNMETERED_RESERVE_USD:
         raise ValueError("unmetered_reserve is below the guard's minimum")
     if caps["total"] > c1.HARD_CAP_USD:
-        raise ValueError(f"caps_usd.total {caps['total']} is above the hard cap {c1.HARD_CAP_USD}")
+        raise ValueError(f"caps_usd.total {_n(caps['total'])} is above the hard cap {c1.HARD_CAP_USD}")
     arm_sum = caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"]
     if arm_sum + caps["unmetered_reserve"] > caps["total"] + 1e-9:
-        raise ValueError(f"arm caps {arm_sum:.2f} + unmetered reserve {caps['unmetered_reserve']} exceed the total {caps['total']}")
+        raise ValueError(f"arm caps {arm_sum:.2f} + unmetered reserve {_n(caps['unmetered_reserve'])} exceed the total {_n(caps['total'])}")
     g = cfg["gates"]
     if not (g["bootstrap_resamples"] >= 2000 and 0 < g["bootstrap_ci"] < 1 and g["beats_best_constant_margin"] >= 0
             and g["constant_p_grid"] and all(0 <= x <= 1 for x in g["constant_p_grid"])):
@@ -187,18 +188,18 @@ def code_provenance() -> dict:
     for ap in files:
         rel = os.path.relpath(ap, HERE)
         if os.path.islink(ap):
-            problems.append(f"{rel} is a symbolic link: a paid run executes only real, committed files")
+            problems.append(f"{_n(rel)} is a symbolic link: a paid run executes only real, committed files")
         try:
             work = Path(ap).read_bytes()
         except OSError:
-            problems.append(f"{rel} could not be read")
+            problems.append(f"{_n(rel)} could not be read")
             continue
         digests[rel] = hashlib.sha256(work).hexdigest()
         committed = git_show(rel)
         if committed is None:
-            problems.append(f"{rel} could not be read from git HEAD (not committed?)")
+            problems.append(f"{_n(rel)} could not be read from git HEAD (not committed?)")
         elif committed != work:
-            problems.append(f"{rel} differs from the committed copy (an uncommitted edit): commit it before a paid run")
+            problems.append(f"{_n(rel)} differs from the committed copy (an uncommitted edit): commit it before a paid run")
     return {"git_head": head, "sha256": digests, "files": sorted(digests), "problems": problems}
 
 
@@ -207,7 +208,7 @@ def paid_config_problems(config_path: str | Path, cfg: dict) -> list[str]:
     what HEAD holds, with caps_usd.total exactly PAID_TOTAL_CAP. The file's sha256 goes into prereg.json."""
     problems = []
     if Path(config_path).resolve() != CONFIG_PATH.resolve():
-        problems.append(f"a paid run uses the repo's own {CONFIG_PATH.name}: --config {config_path} is refused")
+        problems.append(f"a paid run uses the repo's own {_n(CONFIG_PATH.name)}: --config {_n(config_path)} is refused")
     else:
         committed = committed_config_bytes()
         if committed is None:
@@ -215,7 +216,7 @@ def paid_config_problems(config_path: str | Path, cfg: dict) -> list[str]:
         elif committed != Path(config_path).read_bytes():
             problems.append("c2_config.json differs from the committed one (commit it, or restore it) before a paid run")
     if cfg["caps_usd"]["total"] != PAID_TOTAL_CAP:
-        problems.append(f"a paid run books exactly ${PAID_TOTAL_CAP:g}: caps_usd.total is {cfg['caps_usd']['total']}")
+        problems.append(f"a paid run books exactly ${PAID_TOTAL_CAP:g}: caps_usd.total is {_n(cfg['caps_usd']['total'])}")
     return problems
 
 
@@ -942,7 +943,7 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
         try:
             meter.charge("stage1_step", train=toks, reserve_usd=final_reserve)
         except c1.CostCapReached as exc:
-            log.warning("stage 1: cost cap reached: %s", exc)
+            log.warning("stage 1: cost cap reached: %s", _safe_line(exc))
             ctx.state["stage1_stop"] = "cost_cap_reached"
             break
         trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"])
@@ -1032,7 +1033,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
             rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)
             steps += 1
     except c1.CostCapReached as exc:
-        log.warning("RL arm: cost cap reached in %s: %s", phase, exc)
+        log.warning("RL arm: cost cap reached in %s: %s", phase, _safe_line(exc))
         stop = "cost_cap_reached"
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
             "stopper_best_step": stopper.best_step, "cap_in": phase if stop == "cost_cap_reached" else None}
@@ -1131,7 +1132,7 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
         meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)
         sampler = trainer.save_sampler("c2-control-sampler")
     except c1.CostCapReached as exc:
-        log.warning("control arm: cost cap reached in %s: %s", phase, exc)
+        log.warning("control arm: cost cap reached in %s: %s", phase, _safe_line(exc))
         return {"steps": steps, "stop": "cost_cap_reached", "best": None, "cap_in": phase}   # at the first sign: nothing more is spent
     return {"steps": steps, "stop": stop, "best": {"step": steps, "sampler": sampler, "state": state}, "cap_in": None}
 
@@ -1179,11 +1180,11 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
             elif arm == "control":
                 r = run_control(ctx, s1)
             else:
-                raise ValueError(f"unknown arm {arm}")
+                raise ValueError(f"unknown arm {_n(arm)}")
             result["arms"][arm] = {**r, "final": None}
             if r["stop"] == "cost_cap_reached":                       # the arm caught its own cap: the run still ends here
                 result["stopped_in"] = r.get("cap_in")
-                raise c1.CostCapReached(f"the {arm} arm hit its cap after {r['steps']} steps: the run ends, no later stage runs")
+                raise c1.CostCapReached(f"the {_n(arm)} arm hit its cap after {r['steps']} steps: the run ends, no later stage runs")
             stage = f"{arm}_final_eval"
             result["arms"][arm]["final"] = final_eval(ctx, arm, r["best"]["sampler"], ctx.meters[arm], ref)
     except c1.CostCapReached:
@@ -1200,7 +1201,7 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
     if pinned_sha is not None:
         got = hashlib.sha256((data_dir / T.HELDOUT_NAME).read_bytes()).hexdigest()
         if got != pinned_sha:
-            raise ValueError(f"the held-out set's hash {got[:12]} is not the pinned {pinned_sha[:12]} in c2_config.json")
+            raise ValueError(f"the held-out set's hash {_n(got[:12])} is not the pinned {_n(pinned_sha[:12])} in c2_config.json")
     manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
     out = {"manifest": manifest, "train": T.load_jsonl(data_dir / "train.jsonl"), "dev": T.load_jsonl(data_dir / "dev.jsonl"),
            "heldout": T.load_jsonl(data_dir / T.HELDOUT_NAME), "replay": T.load_jsonl(data_dir / "replay.jsonl")}
@@ -1212,7 +1213,7 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
     ids_h = {i["template"] for i in out["heldout"]}
     ids_t = {i["template"] for i in out["train"]} | {i["template"] for i in out["dev"]}
     if ids_h & ids_t:
-        raise ValueError(f"train/dev and held-out templates overlap: {sorted(ids_h & ids_t)[:3]}")
+        raise ValueError(f"train/dev and held-out templates overlap: {_n(sorted(ids_h & ids_t)[:3])}")
     if any(i["split"] != "train" or i["family"] != "kalshi_traps" for i in out["replay"]):
         raise ValueError("the replay mix holds a non-train or non-kalshi_traps item (C1's eval split must never be used)")
     return out
@@ -1337,7 +1338,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     try:
         cfg = load_config(args.config)
     except (ValueError, KeyError, OSError) as exc:
-        print(f"refused: {exc}", file=sys.stderr)
+        print(_safe_line(f"refused: {exc}"), file=sys.stderr)
         return EXIT_REFUSED
     arms = tuple(a for a in args.arms.split(",") if a)
     if not arms or set(arms) - {"rl", "control"}:
@@ -1358,7 +1359,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     try:
         data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"])
     except (ValueError, OSError, KeyError) as exc:
-        print(f"refused: {exc}", file=sys.stderr)
+        print(_safe_line(f"refused: {exc}"), file=sys.stderr)
         return EXIT_REFUSED
     root = ledger = run_dir = None
     prov = prov if args.paid else code_provenance()
@@ -1373,7 +1374,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 problems.append(why)
             prior = c1.prior_paid_spend(ledger)
         except (OSError, ValueError, TypeError, OverflowError, c1.LedgerRefused) as exc:
-            problems.append(f"the spend ledger cannot be used: {exc}")
+            problems.append(f"the spend ledger cannot be used: {_safe_line(exc)}")
         else:
             if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:
                 problems.append(f"prior spend ${prior:.4f} + this cap ${cfg['caps_usd']['total']:.2f} is over the owner's "
@@ -1382,12 +1383,12 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             try:                                                 # a name check only: nothing is created before the reservation
                 run_dir = c1.c0().checked_subdir(root, args.run_id)
                 if run_dir.exists():
-                    problems.append(f"run folder {args.run_id} already exists")
+                    problems.append(f"run folder {args.run_id} already exists")      # args.run_id passed c0().checked_subdir (the run-id pattern) just above
             except (ValueError, RuntimeError) as exc:
-                problems.append(str(exc))
+                problems.append(_safe_line(exc))
     if problems:
         for p in problems:
-            print(f"refused: {p}", file=sys.stderr)
+            print(_safe_line(f"refused: {p}"), file=sys.stderr)
         return EXIT_REFUSED
     if args.paid:
         backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
@@ -1412,13 +1413,15 @@ def checkpoint_problem(status: dict, min_hours_left: float, now: datetime | None
     exp = status.get("expires_at")
     if exp is None:                                         # an unknown expiry is not "never": refused
         return "the C1 checkpoint reports no expiry time (unknown, not 'never'): refused until the service says when it expires"
+    if not isinstance(exp, datetime):                       # whatever the service sent, it is data: shown escaped, never as lines of its own
+        return f"the C1 checkpoint's expiry is not a timestamp ({_n(exp)}): refused"
     now = now or datetime.now(timezone.utc)
     if exp.tzinfo is None:
         exp = exp.replace(tzinfo=timezone.utc)
     left = (exp - now).total_seconds() / 3600.0
     if left < min_hours_left:
         return (f"the C1 checkpoint expires in {left:.1f} h, under the {min_hours_left:g} h this run needs "
-                f"(expires_at {exp.isoformat(timespec='minutes')})")
+                f"(expires_at {_n(exp.isoformat(timespec='minutes'))})")
     return None
 
 
@@ -1437,13 +1440,13 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             prov = code_provenance()
             if prov["problems"]:
                 state["status"] = "refused: " + "; ".join(prov["problems"])
-                print(state["status"], file=sys.stderr)
+                print(_safe_line(state["status"]), file=sys.stderr)
                 code = EXIT_REFUSED
                 raise _Stop()
             why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
             if why:                                                 # before the reservation: nothing booked, nothing created
-                state["status"] = f"refused: {why}"
-                print(state["status"], file=sys.stderr)
+                state["status"] = _safe_line(f"refused: {why}")
+                print(_safe_line(state["status"]), file=sys.stderr)
                 code = EXIT_REFUSED
                 raise _Stop()
         codec = backend.codec(model)                                # the tokenizer (bundled, offline: see the plan, section 7)
@@ -1455,22 +1458,22 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                                    "caps_usd": caps, "fits": est["fits"], "run_cap_booked_usd": caps["total"]}}, sort_keys=True))
         if not all(est["fits"].values()):
             state["status"] = f"refused: the estimate does not fit the caps: {est['fits']}"
-            print(state["status"], file=sys.stderr)
+            print(_safe_line(state["status"]), file=sys.stderr)
             code = EXIT_REFUSED
             raise _Stop()
         if args.paid:
             prov = code_provenance()                                # again, now that C1's modules (decisions, pit_audit ...) are loaded
             if prov["problems"]:
                 state["status"] = "refused: " + "; ".join(prov["problems"])
-                print(state["status"], file=sys.stderr)
+                print(_safe_line(state["status"]), file=sys.stderr)
                 code = EXIT_REFUSED
                 raise _Stop()
             try:                                                    # the reservation: before any client exists
                 token = c1.reserve_spend(ledger, run_id, model, caps["total"])
                 reserved = True
             except (c1.LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:
-                state["status"] = c1.scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}")
-                print(state["status"], file=sys.stderr)
+                state["status"] = _safe_line(c1.scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}"))
+                print(_safe_line(state["status"]), file=sys.stderr)
                 code = EXIT_REFUSED
                 raise _Stop()
             run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked
@@ -1493,12 +1496,14 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         pass
     except c1.CostCapReached as exc:
         print("cost cap reached")
-        log.warning("cost cap reached: %s", exc)
+        log.warning("cost cap reached: %s", _safe_line(exc))
         state["status"], code = "cost cap reached", EXIT_COST_CAP
     except BaseException as exc:  # noqa: BLE001
-        state["status"] = c1.scrub(f"error: {type(exc).__name__}: {str(exc)[:200]}")
-        log.error("run failed: %s", c1.scrub(f"{type(exc).__name__}: {str(exc)[:300]}"))
-        traceback.print_exc(file=sys.stderr) if not args.paid else None
+        state["status"] = _safe_line(c1.scrub(f"error: {type(exc).__name__}: {str(exc)[:200]}"))
+        log.error("run failed: %s", _safe_line(c1.scrub(f"{type(exc).__name__}: {str(exc)[:300]}")))
+        if not args.paid:                                       # a dry run's traceback, one escaped line at a time
+            for tb_line in traceback.format_exc().splitlines():
+                print(_safe_line(tb_line), file=sys.stderr)
         if isinstance(exc, KeyboardInterrupt):
             interrupted = True
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -1522,14 +1527,14 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                         c1.update_pin(ledger)
                 except Exception as exc:  # noqa: BLE001
                     state["ledger_failed"], state["status"], code = True, "INVALID_LEDGER", EXIT_ERROR
-                    print("the spend ledger CLOSE line could not be written: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:120]}"),
+                    print(_safe_line("the spend ledger CLOSE line could not be written: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:120]}")),
                           file=sys.stderr)
             if writer is not None:                                   # a refusal before the reservation wrote no folder at all
                 final = _final(run_dir, args, state, result, run_meter, meters, code)
                 print(json.dumps({k: final.get(k) for k in ("status", "paid", "spent_usd", "verdict", "exit_code")}))
         except Exception as exc:  # noqa: BLE001
             code = EXIT_ERROR
-            print("writing the final report failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}"), file=sys.stderr)
+            print(_safe_line("writing the final report failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")), file=sys.stderr)
         try:
             if writer is not None:                                   # a client exists only past the reservation
                 backend.close(c1.session_status(code, interrupted))
