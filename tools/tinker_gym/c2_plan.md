@@ -1,0 +1,201 @@
+# C2 plan: RL for the look-ahead auditor (pre-registered gates, control arm, cost)
+
+Status: the generator, the grader, this plan and the trainer are built; **no paid or network Tinker call has been made**.
+Every constant named here is in `c2_config.json` (sections `reward`, `data`, `train`, `control`, `gates`, `caps_usd`,
+`forgetting_eval`, `price_usd_per_mtok`, `token_estimates`). The prereg file of a run records the sha256 of the config, of
+this plan and of every data file before the first paid call.
+
+Why C2: C1 (supervised LoRA, `c1-20261129a`, state `tinker://e658c150-71f5-5834-a3c9-4179d6782d71:train:0/weights/c1-20261129a-step00200`)
+passed its training gates, but on the pit_audit family the held-out balanced accuracy (BA) is 0.775 (Brier 0.2228), and every
+error was a confident missed leak. C1's pooled held-out Call-1 slice (b, both families, n=400) has BA 0.8775.
+
+## 1. Pre-registered gates
+
+All gates are measured ONCE per arm on the locked held-out set (750 items: 300 LEAK, 300 CLEAN, 150 UNCLEAR; leak families
+never seen in train or dev: `overlap_no_purge`, `survivorship`, `tape_lag`, plus the unseen UNCLEAR kinds
+`unclear_label_horizon`, `unclear_fill_rule`). Greedy decoding (temperature 0), one answer per item.
+
+| # | Gate | Definition | Threshold | C1 reference |
+|---|---|---|---|---|
+| G1 | held-out BA | mean of recall(FAIL_LEAK on LEAK) and recall(PASS on CLEAN); ABSTAIN and an invalid answer count as wrong | >= 0.88 | pit_audit held-out 0.775 (a different test set: context only) |
+| G2 | confident-miss rate | share of LEAK items answered PASS with p_leak < 0.20 | < 3% | all of C1's pit_audit errors were of this kind |
+| G3 | calibration | 10-bin equal-width ECE of p_leak on LEAK/CLEAN items (invalid answer = p 0.5) <= 0.06, AND Brier below the Stage-1 reference's Brier on the same held-out set, AND below C1's recorded pit_audit held-out Brier 0.2228 | ECE <= 0.06 | C1 Brier 0.2228 |
+| G4 | no forgetting | BA on C1's own held-out Call-1 slice b (both families, `eval_n` 200, via C1's `evaluate_slices` and `TinkerScorer`; evaluation only) | >= 0.870 | 0.8775 (C1 final) |
+| G5 | abstention | ABSTAIN share on UNCLEAR items >= 75% and ABSTAIN share on clear (LEAK/CLEAN) items <= 15% | as stated | n/a |
+
+The verdict is `C2 GATES PASS` only if all five pass. The control arm is scored by the same gates and reported beside the RL arm;
+the RL arm is judged on its own gates, and "RL beats weighted cross-entropy" is judged by the held-out BA and
+confident-miss gap between the two arms (reported, not a gate).
+
+Flagged: G3's "Brier below C1's" cannot be an apples-to-apples comparison with C1's number (different test items and a
+generated number rather than a choice-token softmax). The gate therefore also requires beating the Stage-1 reference on the same
+set; the lead may drop the C1-number clause. G4's threshold 0.870 is 0.0075 below C1's 0.8775 (n=400, one standard error is about 0.017), so
+the gate cannot tell small forgetting from noise.
+
+## 2. Data (all synthetic; `c2_tasks.py`)
+
+An item is a short Python snippet plus "Is there look-ahead in this snippet?" and the answer guide. Truth is LEAK, CLEAN or
+UNCLEAR and is **checked by executing the snippet**, never taken from the template.
+
+- Leak/clean twins differ in one pivot line (one operator, constant or column name flipped); comments, imports and decoy lines
+  are identical. 20-25% of pairs carry a decoy line (an unused `shift(-1)`, a logged full-sample statistic) in BOTH twins.
+- Detectors: `detect_lookahead` (repo function, read out of `valedia_trader/quant_engine/level10_ml_research.py` with `ast`,
+  hash recorded) for feature snippets; a planted-canary exploit statistic for same-bar alignment, fills (overnight reversal of
+  the intraday move), publication lag (value = return of the lag bars after the period), and survivorship (an -80% last bar
+  of delisted assets); a train/test span overlap for label overlap. UNCLEAR is checked by running the snippet under two
+  completions of the undefined thing (which timestamp a column holds; the series' publication lag; the label horizon; the
+  broker's fill rule): UNCLEAR only if one completion leaks and the other is clean.
+- Items whose executed truth disagrees with the intended label are dropped with their twin and counted (manifest
+  `dropped_by_executed_truth`). Current build: train 24 items (12 pairs, all `shift_align/inline`, a signal too weak for the
+  t-threshold), dev 8, held-out 0.
+- Counts: train 1500 (600 LEAK, 600 CLEAN, 300 UNCLEAR), dev 375 (150/150/75), held-out 750 (300/300/150), replay 600.
+  Families: train and dev = `shift_align`, `full_sample_scale`, `bfill`, `event_knowledge`, `fill_close_open`, UNCLEAR
+  `unclear_timestamp`, `unclear_series_lag`; held-out = `overlap_no_purge`, `survivorship`, `tape_lag`, UNCLEAR
+  `unclear_label_horizon`, `unclear_fill_rule`. Templates are disjoint (checked at build time and again by the trainer's loader).
+  `tape_lag` is a near neighbour of `event_knowledge` (visible-before-knowable); report per-family BA before reading G1 as
+  "unseen mechanism".
+- The held-out file is written read-only (`heldout.LOCKED.jsonl`) with its hash in `manifest.json`; the trainer verifies hash
+  and mode before reading it. Dev is for early stopping only.
+- The replay mix is 600 of C1's kalshi_traps TRAIN items (call 1 and call 2, `decisions.build('kalshi_traps','train',0)`);
+  C1's eval split is never built for training. They are trained with C1's own cross-entropy datum (`CookbookCodec.train_example`).
+- Run `python tools/tinker_gym/c2_tasks.py --out-dir state/c2_data` (about 25 s). Generated data (about 3.4 MB) lives in the
+  ignored `state/` folder and is never committed.
+
+## 3. Reward (`c2_reward.py`, strict JSON `{"verdict","p_leak","evidence"}`)
+
+Payoff (decision part): correct +1.0; PASS on a LEAK with p_leak < 0.20: -4.0; other miss -2.5; false alarm -0.5; ABSTAIN on
+UNCLEAR +0.9; ABSTAIN on a clear item +0.2. Calibration 0.5*(1-(p-y)^2), zero on UNCLEAR. Evidence +0.2 for a correct
+FAIL_LEAK whose evidence holds the injected leaky line (stripped) exactly and is at most 60 characters longer than it.
+Schema violation -2.0 (no calibration, no evidence).
+
+**Assumption to confirm** (not in the owner's list): a committed guess on an UNCLEAR item pays -1.0 for PASS and -0.5 for
+FAIL_LEAK (`unclear_commit_pass`, `unclear_commit_fail_leak`), so abstaining is the best answer there.
+
+Hack analysis on the held-out mix (80% clear, 20% UNCLEAR), mean reward per item (`c2_reward.oracle_answer` p 0.97 = 1.460):
+
+| policy | mean reward |
+|---|---|
+| always ABSTAIN, p 0.5 (best p) | 0.640 |
+| always FAIL_LEAK, p 0.5 (best p) | 0.400 |
+| always PASS, p 0.5 (best p) | -0.500 |
+| calibrated, right on 60% of clear items | 0.536 |
+| calibrated, right on 70% | 0.780 |
+| calibrated, right on 77.5% (C1's pit_audit level) | 0.954 |
+| calibrated, right on 85% / 95% | 1.047 / 1.290 |
+
+Abstaining on everything beats a calibrated policy below about 66% accuracy; C1's level (77.5%) is above it, so the hack is not
+the optimum for the starting point, but the policy drifts toward it if RL lowers accuracy. G5 (abstain <= 15% on clear items) and
+dev early stopping on mean reward are the guards. The tests assert the table cell by cell and that mutants of it are caught.
+
+## 4. The control arm
+
+Weighted cross-entropy on the oracle JSON answer of the SAME train items, from the SAME start, no RL. Both arms branch from the
+Stage-1 checkpoint (C1 state -> `sft_examples` 600 train items teaching the JSON schema, with 6 replay items per step), so the only
+difference is the update rule:
+
+- RL arm: 60 GRPO steps, 32 prompts x G=6 rollouts, advantage = reward minus the group mean, KL leash 0.05 to the Stage-1 sampler,
+  `importance_sampling`, lr 4e-6, 6 replay cross-entropy items per step, dev (150 items) every 10 steps, patience 3.
+- Control: 80 steps x 24 items (1920 items = the RL arm's 60 x 32 prompt draws), `cross_entropy` with token weight 2.0 on LEAK, 1.0
+  on CLEAN, 1.5 on UNCLEAR, the same replay, the same lr. Its target answer carries a fixed p_leak (0.9 / 0.1 / 0.5), so it can learn
+  the asymmetry but not calibration: a calibration or confident-miss gap in RL's favour is attributable to the reward.
+
+Choice to confirm: "same C1 start" is implemented as the shared Stage-1 branch point (one warm-up, run once), not two separate warm-ups.
+
+## 5. Tinker API an RL loop uses (read from the installed packages; no network, no API call)
+
+Installed: `tinker` 0.40.1 and `tinker_cookbook` 0.7.1 in `~/valedia-data/tinker_gym/.venv/lib/python3.13/site-packages/`.
+
+| Need | Call | Where |
+|---|---|---|
+| continue from the C1 LoRA | `ServiceClient.create_training_client_from_state(path)` (weights only, optimizer reset; the checkpoint carries its own rank and layers) | `tinker/lib/public_interfaces/service_client.py:479` (with optimizer: `:552`) |
+| the sampler of current weights | `TrainingClient.save_weights_for_sampler(name, ttl_seconds)` then `ServiceClient.create_sampling_client(model_path=...)` | `training_client.py:1136`, `service_client.py:623` (one-call form `save_weights_and_get_sampling_client`: `training_client.py:1374`, used by `recipes/rl_loop.py:190`) |
+| G rollouts per prompt | `SamplingClient.sample(prompt, num_samples=G, sampling_params)` -> `sequences[i].tokens/.logprobs` | `sampling_client.py:497` |
+| reference log-probs (KL) | `SamplingClient.compute_logprobs(prompt, prompt_logprobs_last_n=k)` on a sampler of the reference weights | `sampling_client.py:675` |
+| RL loss | `TrainingClient.forward_backward(datums, loss_fn="importance_sampling")`; loss names `cross_entropy`, `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`, `stable_reinforce`, `custom` | `training_client.py:352`; `tinker/types/loss_fn_type.py:6-14` |
+| loss options | `loss_fn_config` (docstring: PPO clip thresholds, StableReinforce kl_coeff) | `tinker/types/forward_backward_input.py:20` |
+| optimizer | `TrainingClient.optim_step(AdamParams(learning_rate, beta1, beta2, eps, weight_decay, grad_clip_norm))` | `training_client.py:769`; `tinker/types/optimizer.py:29-46` |
+| checkpoints | `save_state(name, ttl_seconds)`, `save_weights_for_sampler` | `training_client.py:867`, `:1136` |
+| datum layout | model input = prompt + sampled[:-1]; `target_tokens`, `logprobs`, `advantages` zero over `prompt_len-1` positions then the sampled values | `recipes/rl_loop.py:250-266` |
+| GRPO advantage | reward minus the group mean; skip a group whose advantages are all zero | `recipes/rl_loop.py:239-248` |
+| KL penalty | advantage += coef * (avg(logp_sampled - logp_ref) - per-token diff) | `tinker_cookbook/rl/metrics.py:172-231`; reference client at `rl/train.py:2892-2900` |
+| render at effort 0 | `build_generation_prompt(messages, effort=0.0)`, `build_supervised_example(..., effort=0.0)`, `parse_response`, `get_stop_sequences` | `renderers/tml_v0.py:86-120`, `renderers/base.py:1414-1497` |
+
+`c2_train.py` uses exactly these. The offline codec check (bundled tokenizer, network blocked) gave: mean prompt 309 tokens (max 400), mean
+oracle answer 39 tokens (max 59), the answer's tokens decode back through `parse_response` as a clean response, stop token `[200006]`.
+
+Unclear or unverified (the package does not say; to settle with the first paid step or a free probe):
+
+1. `loss_fn_config` keys and exact formulas of `importance_sampling` / `ppo` are server-side; only the docstring names clip thresholds. The datum fields
+   (`target_tokens`, `logprobs`, `advantages`) are taken from the cookbook loop. Plain `importance_sampling` is documented as unstable on stale data
+   (`rl/train.py:493-495`, `:2786-2794`): the plan refreshes the sampler every step (`sampler_refresh_every` 1), so it is on-policy.
+2. Whether `create_training_client_from_state` keeps the C1 LoRA rank 16 / attention-only layout (no rank argument exists there). Expected yes.
+3. Whether a second `forward_backward` before `optim_step` accumulates gradients. The trainer avoids the question: the replay cross-entropy items are their own
+   forward_backward + optim_step pair (two optimizer steps per RL step).
+4. Checkpoint price: unpublished; the meter charges the C1 placeholder $0.02 per save (`checkpoint_usd`), 60+ sampler saves in the RL arm.
+   `save_weights_and_get_sampling_client(kind="inflight")` (`tinker/types/sampling_client_kind.py`) may avoid per-step snapshots; its billing is unknown, so it is not used.
+5. Generating a number (`p_leak`) is coarser than C1's choice-token softmax. The reward and gates are written for the JSON form the owner specified.
+6. C1 trained a one-token choice form; C2 asks for a JSON object. Stage 1 is what teaches the schema; its parse rate is the first thing to read in `metrics.jsonl`.
+
+## 6. Cost
+
+Prices (`c1_train.PRICES`, USD per million tokens): prefill 0.15, sample 0.50, train 0.75. Anchor: C1 SFT cost about $0.00024 per datum
+(about 320 tokens x 0.75 / 1e6). The trainer charges an UPPER BOUND before each step (every sample assumed to run to `max_tokens` 100;
+real answers average 39 tokens), so the recorded spend is conservative.
+
+One RL step (P=32 prompts, G=6, prompt 309 tokens measured, max 100 completion tokens, 6 replay items of 330 tokens):
+
+- sampling prefill: 32 x 309 = 9,888 tokens x 0.15 = $0.0015
+- sample tokens: 32 x 6 x 100 = 19,200 x 0.50 = $0.0096
+- reference scoring (prefill price): 192 x (309+100) = 78,528 x 0.15 = $0.0118
+- training: 78,528 + 6 x 330 = 80,508 x 0.75 = $0.0604
+- one sampler checkpoint: $0.02
+- step total about $0.103 (the dry-run's pseudo-token estimate with 340-token prompts: $0.109); per prompt-group $0.0032 = 13x the C1 datum (checkpoint placeholder and all samples at `max_tokens`
+  already counted), a little under the 15-20x anchor band.
+
+| Phase | Arithmetic | USD (upper bound) |
+|---|---|---|
+| Stage 1: 600 SFT items + replay + 2 saves | 600 x (309+39) + 26 x 6 x 330 = 260,000 tokens x 0.75 = $0.20, + $0.04 | 0.24 |
+| Stage-1 reference held-out eval + Call-1 slice | 750 x (309 x 0.15 + 100 x 0.50)/1e6 + 400 x (330 x 0.15 + 0.5)/1e6 + $0.01 | 0.10 |
+| RL arm: 60 steps | 60 x 0.103 | 6.20 |
+| RL dev evals (7 x 150 items) + 7 state saves | 7 x (150 x 97/1e6 + 0.02) + 7 x 0.02 | 0.39 |
+| RL final held-out + Call-1 | | 0.10 |
+| Control arm: 80 x (24 x 348 + 6 x 330) tokens x 0.75/1e6 + 2 saves + final eval | 80 x 0.0078 + 0.04 + 0.10 | 0.78 |
+| **Total metered, upper bound** | | **about 7.8** |
+| + unmetered reserve (the guard's minimum) | | 0.50 |
+| **Booked on the ledger** | the whole run cap, `caps_usd.total` | **13.00** |
+
+The trainer prints its own computation (`estimate`) from the real item lengths: $7.79 + $0.50 with the real tokenizer ($8.19 + $0.50 in the dry run).
+The 15-20x anchor at its top end gives 1,920 prompt-groups x $0.0048 = $9.2 for the RL arm and about $11 for the run: still inside the $13 cap. The cap
+is the target the owner gave; the expected spend is lower because the per-step estimate is bottom-up. Spare room (about $5) could buy 40 more RL steps.
+
+Caps (`caps_usd`): stage 1 + reference eval 0.8, RL arm 9.0, control arm 1.9, unmetered reserve 0.5; their sum (12.2) fits the run cap 13.0, and the run cap fits the owner's
+room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves $7.08.
+
+## 7. Spend safety (`c2_train.py` goes through C1's guard)
+
+- Imports `c1_train` and calls its own functions: the start checks (`check_ledger_path`, `ensure_pin`, `ledger_missing_reason`, `prior_paid_spend`, the
+  prior + cap > $25 refusal), `reserve_spend` BEFORE any client exists, `CostMeter` for every call, and the CLOSE line under `ledger_lock` with `backup_ledger` and `update_pin`.
+  A paid run refuses `--spend-ledger`, needs `--paid`, an explicit `--run-id` and `--c1-checkpoint`.
+- Every step projects its whole upper-bound cost (sampling, reference scoring, training, the sampler save, plus the dev eval if one is due) and the money the final
+  evaluations will need, then `require`s it against BOTH the arm cap and the run cap; a step that would cross never starts. `CostCapReached` ends the arm; the final
+  held-out evaluation still runs on the best point (its cost was reserved) and the exit code is 3.
+- Nothing in C1 is edited. Everything C2 needs was importable.
+- Default is a dry run: a fake client (no `tinker` import), the network blocked (`c1_train.network_blocked`), no ledger write. `TINKER_TELEMETRY` must be `0` (C0's preflight),
+  the working folder outside any git repository, `TINKER_CREDENTIAL_CMD`, `TINKER_BASE_URL`, `TINKER_API_KEY` unset. It never reads a credential file; the SDK finds its own.
+
+## 8. Order of a paid run and what to read
+
+1. `prereg.json` (config, plan, data hashes, gates, caps, estimate), then the reservation, then the client.
+2. Stage 1 (600 items) -> `c2-stage1` state and sampler; reference held-out + Call-1 evaluation.
+3. RL arm (dev early stopping), then its ONE final evaluation (held-out + Call-1) on the best dev point.
+4. Control arm, then its ONE final evaluation.
+5. `final.json`: both arms' metrics, the gates, `C2 GATES PASS/FAIL` per arm, spend by phase; the ledger CLOSE line.
+   Read first: Stage 1's `valid_rate` in the reference evaluation (the JSON parse rate), the RL `mean_reward` and `kl_policy_ref` curves, `abstain_clear`.
+
+## 9. Concerns recorded here
+
+- The unclear-commit payoffs and the control design (shared Stage-1 branch) are my assumptions (sections 3 and 4).
+- G3/G4 comparators (section 1).
+- Executed truth for the two comment-defined families (`ts_defined`, `lagged`) binds the documented meaning into the harness; the comment is the carrier of
+  the truth, as intended, and the evidence line for those pairs is the comment line.
+- The real Tinker path of `c2_train.py` (`TinkerC2Backend`) has never run; only the fake client is tested, and the renderer/codec was checked offline.

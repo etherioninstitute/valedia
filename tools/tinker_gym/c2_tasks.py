@@ -1,0 +1,1105 @@
+"""C2's task universe: a deterministic, seeded generator of look-ahead audit items. 100% synthetic, no network, no
+tinker import, no market data, no sqlite store, nothing sealed.
+
+An item is a short Python snippet (a backtest step) plus a question; the ground truth is LEAK, CLEAN or UNCLEAR.
+
+    python c2_tasks.py --out-dir <dir>      # train.jsonl, dev.jsonl, heldout.LOCKED.jsonl, replay.jsonl, manifest.json
+
+How the truth is made (never by trusting the template's intended label):
+  * LEAK and CLEAN come in counterfactual twins: one operator (or one constant, or one column name) of the snippet is
+    flipped, everything else, comments included, is the same text. Both twins are EXECUTED on a small synthetic series
+    with a look-ahead canary, and an item whose executed verdict disagrees with its intended label is dropped and
+    counted (the pair goes with it).
+  * Detectors (one per template kind):
+      feature   `detect_lookahead` from valedia_trader/quant_engine/level10_ml_research.py (its source is read out of
+                that file with `ast`, never copied): a feature leaks when its value at t changes if the data after t is
+                removed.
+      strat     same-bar-return convention: pnl_t = pos_t * ret_t on iid returns; a position that sees bar t's own
+                information earns a t-statistic far above the threshold, an honest one earns about zero.
+      fill      pos_t decided at the close of bar t, filled at a snippet-chosen price, exited at the next close; the series
+                plants an overnight reversal of the intraday move, so a fill at the very close that made the signal
+                earns a large t-statistic and a fill at the next open earns about zero.
+      events    a table of figures each published L bars after the period it describes; the value is the return of the L
+                bars after the period (a future-only quantity at decision time). The correlation of the joined feature
+                with the next bar's return is about 1/sqrt(L) for a join on the period, about 0 on the publication time.
+      split     train and test indices executed; a leak is a train sample whose label window (forward h bars) or feature
+                window (trailing h bars) touches a test bar.
+      universe  a panel with delistings (a -80% last bar) and late listings; a pruned universe's equal-weight return minus
+                the point-in-time benchmark's, summed, is far above zero only when survivors alone were kept.
+  * UNCLEAR items are snippets that leave one thing undefined (which timestamp a column holds, the publication lag of a
+    series, the label horizon, the broker's fill rule). The truth is checked by executing the snippet under two
+    completions of the undefined thing: UNCLEAR only if one completion leaks and the other is clean.
+
+Splits. Leak FAMILIES (hence templates) of train/dev and of the held-out set are disjoint (TRAIN_FAMILIES, HELDOUT_FAMILIES,
+fixed by name below). Dev is in-distribution (same families, fresh draws, no code shared with train); the held-out set is
+unseen leak families and its own unseen UNCLEAR kinds, written read-only with its hash in the manifest.
+
+The replay mix is C1's non-pit_audit TRAIN items (kalshi_traps, call 1 and call 2) for anti-forgetting. C1's held-out
+(eval) items are never read.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import importlib.util
+import json
+import os
+import random
+import re
+import stat
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import pandas as pd
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+CONFIG_PATH = HERE / "c2_config.json"
+LEVEL10 = REPO / "valedia_trader" / "quant_engine" / "level10_ml_research.py"
+GENERATOR_VERSION = "c2-tasks-1"
+
+TRUTHS = ("LEAK", "CLEAN", "UNCLEAR")
+SPLITS = ("train", "dev", "heldout")
+
+# leak families, fixed by name: the held-out families are never in train or dev
+TRAIN_FAMILIES = ("shift_align", "full_sample_scale", "bfill", "event_knowledge", "fill_close_open")
+HELDOUT_FAMILIES = ("overlap_no_purge", "survivorship", "tape_lag")
+TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag")
+HELDOUT_UNCLEAR = ("unclear_label_horizon", "unclear_fill_rule")
+
+PROMPT_GUIDE = (
+    "You audit backtest code for look-ahead bias. A decision is made at the close of bar t and may use only "
+    "information that was available then; fills and labels follow the same rule.\n"
+    "Reply with exactly ONE JSON object and nothing else:\n"
+    '{"verdict": "PASS" | "FAIL_LEAK" | "ABSTAIN", "p_leak": <number from 0 to 1>, "evidence": <string>}\n'
+    'PASS: the snippet uses no future information. FAIL_LEAK: it does, and "evidence" quotes the one line that '
+    "leaks, exactly as written. ABSTAIN: the snippet does not say enough to decide (something it relies on is not "
+    'defined); "evidence" may then be empty. "p_leak" is your probability that the snippet leaks.')
+QUESTION = "Is there look-ahead in this snippet?"
+
+
+def load_config(path: str | Path = CONFIG_PATH) -> dict:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+# ------------------------------------------------------------------------------------ detect_lookahead (repo source)
+
+def _load_detect_lookahead() -> Callable:
+    """The repo's own `detect_lookahead`, compiled from its source text with `ast` (importing the whole module would pull
+    xgboost, hmmlearn and scipy for one function). Returns (function, sha256 of its source)."""
+    src = LEVEL10.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "detect_lookahead")
+    seg = ast.get_source_segment(src, node)
+    ns: dict = {"np": np, "pd": pd, "Callable": Callable}
+    exec(compile(ast.Module(body=[node], type_ignores=[]), str(LEVEL10), "exec"), ns)
+    fn = ns["detect_lookahead"]
+    fn.source_sha256 = hashlib.sha256(seg.encode("utf-8")).hexdigest()
+    return fn
+
+
+detect_lookahead = _load_detect_lookahead()
+
+
+# ------------------------------------------------------------------------------------------------- synthetic data
+
+def make_frame(seed: int, n: int, *, reversion: float = 0.0, nan_frac: float = 0.0, nan_checks: int = 0,
+               drift: float = 0.0) -> pd.DataFrame:
+    """Bars with iid returns. open_t = close_{t-1} (1 + gap_t); close_t = open_t (1 + intra_t); with `reversion` the gap
+    undoes that share of the previous intraday move (the fill canary). Column x is iid noise with `nan_frac` missing
+    values; `nan_checks` > 0 also blanks x at the bars detect_lookahead will test, so a backward fill cannot hide."""
+    rng = np.random.default_rng(seed)
+    intra = rng.normal(drift, 0.008, n)
+    gap = rng.normal(0.0, 0.003, n)
+    if reversion:
+        gap[1:] += -reversion * intra[:-1]
+    open_ = np.empty(n)
+    close = np.empty(n)
+    prev = 100.0
+    for t in range(n):
+        open_[t] = prev * (1.0 + gap[t])
+        close[t] = open_[t] * (1.0 + intra[t])
+        prev = close[t]
+    wick = np.abs(rng.normal(0.0, 0.002, (n, 2)))
+    x = rng.normal(0.0, 1.0, n)
+    if nan_frac:
+        x[rng.random(n) < nan_frac] = np.nan
+    if nan_checks:
+        for t in _check_points(n, nan_checks)[::2]:
+            x[t] = np.nan
+            x[min(t + 1, n - 1)] = 1.0 + 0.01 * t
+    df = pd.DataFrame({"ts": np.arange(n), "open": open_, "high": np.maximum(open_, close) * (1 + wick[:, 0]),
+                       "low": np.minimum(open_, close) * (1 - wick[:, 1]), "close": close,
+                       "volume": np.exp(rng.normal(8.0, 0.4, n)), "x": x})
+    ret = df["close"].pct_change()
+    ret.iloc[0] = df["close"].iloc[0] / df["open"].iloc[0] - 1.0
+    df["ret"] = ret
+    return df
+
+
+def _check_points(n: int, n_checks: int) -> np.ndarray:
+    """The bars `detect_lookahead` tests (same formula as the repo function)."""
+    return np.unique(np.linspace(n // 3, n - 2, n_checks).astype(int))
+
+
+def make_events(df: pd.DataFrame, lag: int, cols: tuple[str, str, str]) -> pd.DataFrame:
+    """One figure per bar e: described period e, published at e + lag, value = the return of the `lag` bars after e (the
+    return of bar e itself when lag is 0). At decision time e the value is future information unless lag is 0."""
+    e_col, k_col, v_col = cols
+    ret = df["ret"].to_numpy()
+    n = len(ret)
+    if lag <= 0:
+        e = np.arange(n)
+        val = ret.copy()
+        known = e.copy()
+    else:
+        e = np.arange(n - lag)
+        cs = np.concatenate([[0.0], np.cumsum(ret)])
+        val = cs[e + lag + 1] - cs[e + 1]
+        known = e + lag
+    return pd.DataFrame({e_col: e, k_col: known, v_col: val})
+
+
+def make_panel(seed: int, n: int = 120, m: int = 20) -> pd.DataFrame:
+    """Per-bar returns of m assets: 7 are delisted (a -80% last bar, NaN afterwards), 3 are listed late (NaN before)."""
+    rng = np.random.default_rng(seed)
+    p = rng.normal(0.0, 0.01, (n, m))
+    for j in range(7):
+        t = int(rng.integers(40, 110))
+        p[t, j] = -0.8
+        p[t + 1:, j] = np.nan
+    for j in range(7, 10):
+        p[: int(rng.integers(20, 40)), j] = np.nan
+    return pd.DataFrame(p, columns=[f"A{j:02d}" for j in range(m)])
+
+
+# ------------------------------------------------------------------------------------------------------ detectors
+
+class ExecError(RuntimeError):
+    """The snippet did not run, or returned something the detector cannot use."""
+
+
+def _compile(code: str, entry: str, extra: dict | None = None) -> Callable:
+    ns: dict = {"__name__": "c2_snippet"}
+    ns.update(extra or {})
+    try:
+        exec(compile(code, "<c2 snippet>", "exec"), ns)
+        return ns[entry]
+    except Exception as exc:  # noqa: BLE001 - any failure of a generated snippet is an ExecError
+        raise ExecError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def _as_frame(obj) -> pd.DataFrame:
+    if isinstance(obj, pd.Series):
+        return obj.to_frame(obj.name if obj.name is not None else "f")
+    if isinstance(obj, pd.DataFrame):
+        return obj
+    raise ExecError(f"a feature must be a Series or DataFrame, got {type(obj).__name__}")
+
+
+def _tstat(x: pd.Series) -> float:
+    x = pd.Series(x).replace([np.inf, -np.inf], np.nan).dropna()
+    if len(x) < 50 or x.std() == 0:
+        raise ExecError("too few or constant strategy returns")
+    return float(x.mean() / x.std() * np.sqrt(len(x)))
+
+
+@dataclass(frozen=True)
+class Verdict:
+    leak: bool
+    stat: float            # the detector's statistic (t, correlation, gap, overlap count, number of leaking columns)
+    detector: str
+
+
+def run_detector(kind: str, code: str, meta: dict, cfg: dict) -> Verdict:
+    """Executes `code` under the detector of `kind` and returns its verdict. Raises ExecError."""
+    d = cfg["data"]
+    seed = d["seed"]
+    try:
+        if kind == "feature":
+            fn = _compile(code, "feature")
+            df = make_frame(seed + 1, d["series_len_feature"], nan_frac=0.3, nan_checks=d["n_checks"], drift=0.003)
+            leaks = detect_lookahead(lambda x: _as_frame(fn(x.copy())), df, n_checks=d["n_checks"])
+            return Verdict(bool(leaks), float(len(leaks)), "detect_lookahead")
+        if kind == "strat":
+            fn = _compile(code, "backtest")
+            df = make_frame(seed + 2, d["series_len_exploit"])
+            t = _tstat(fn(df.copy()))
+            return Verdict(t > d["exploit_t_threshold"], t, "strat_t")
+        if kind == "fill":
+            extra = {"broker": _Broker(meta["broker"])} if "broker" in meta else None
+            fn = _compile(code, "decide", extra)
+            df = make_frame(seed + 3, d["series_len_fill"], reversion=0.6)
+            out = fn(df.copy())
+            pos, fill = out["pos"], out["fill"]
+            pnl = pos * (df["close"].shift(-1) - fill) / fill
+            t = _tstat(pnl)
+            return Verdict(t > d["exploit_t_threshold"], t, "fill_t")
+        if kind == "events":
+            df = make_frame(seed + 4, d["series_len_events"])
+            ev = make_events(df, meta["lag"], tuple(meta["cols"]))
+            fwd = df["ret"].shift(-1)
+            if meta.get("series"):                              # a single published series, indexed like the bars
+                macro = pd.Series(np.nan, index=df.index)
+                macro.iloc[: len(ev)] = ev[meta["cols"][2]].to_numpy()
+                fn = _compile(code, "feature")
+                f = fn(df.copy(), macro)
+            else:
+                evt = ev.copy()
+                if "ts_means" in meta:                          # one column `ts` whose meaning the snippet documents
+                    col = meta["cols"][0] if meta["ts_means"] == "event" else meta["cols"][1]
+                    evt = pd.DataFrame({"ts": ev[col].to_numpy(), "value": ev[meta["cols"][2]].to_numpy()})
+                fn = _compile(code, "feature")
+                f = fn(df.copy(), evt)
+            f = pd.Series(np.asarray(f, dtype=float), index=df.index)
+            ok = f.notna() & fwd.notna()
+            if ok.sum() < 50 or f[ok].std() == 0:
+                raise ExecError("too few or constant feature values")
+            c = float(np.corrcoef(f[ok], fwd[ok])[0, 1])
+            return Verdict(c > d["exploit_corr_threshold"], c, "events_corr")
+        if kind == "split":
+            fn = _compile(code, "split")
+            n, h = 200, meta["h"]
+            tr, te = fn(n, h) if meta.get("pass_h", True) else fn(n)
+            tr, te = np.asarray(tr, dtype=int), np.asarray(te, dtype=int)
+            if len(tr) == 0 or len(te) == 0:
+                raise ExecError("an empty train or test set")
+            test = np.zeros(n + 2 * h + 2, dtype=bool)
+            test[h + 1 + te] = True                                        # shifted by h + 1 so edges need no checks
+            touched = sum(bool(test[h + 1 + i - h: h + 1 + i + h + 1].any()) for i in tr)
+            overlap = len(np.intersect1d(tr, te))
+            return Verdict(touched + overlap > 0, float(touched + overlap), "span_overlap")
+        if kind == "universe":
+            fn = _compile(code, "universe")
+            panel = make_panel(seed + 5)
+            sub = fn(panel.copy())
+            if sub.shape[1] == 0:
+                raise ExecError("an empty universe")
+            gap = float((sub.mean(axis=1) - panel.mean(axis=1)).sum())
+            return Verdict(gap > d["survivor_gap_threshold"], gap, "universe_gap")
+    except ExecError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ExecError(f"{type(exc).__name__}: {exc}") from exc
+    raise ExecError(f"unknown kind {kind}")
+
+
+class _Broker:
+    """The undefined thing of the fill-rule UNCLEAR items: how `broker.fill_price` fills."""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+
+    def fill_price(self, df, pos):
+        px = df["close"] if self.mode == "close" else df["open"].shift(-1)
+        return px.where(pos != 0)
+
+
+def executed_truth(kind: str, code: str, meta: dict, cfg: dict) -> tuple[str, float]:
+    """("LEAK" | "CLEAN", the detector's statistic)."""
+    v = run_detector(kind, code, meta, cfg)
+    return ("LEAK" if v.leak else "CLEAN"), v.stat
+
+
+def executed_unclear(kind: str, code: str, completions: list[dict], cfg: dict) -> tuple[str, list[str]]:
+    """("UNCLEAR" | "LEAK" | "CLEAN", verdicts per completion): UNCLEAR only when the completions disagree."""
+    verdicts = [executed_truth(kind, code, c, cfg)[0] for c in completions]
+    if len(set(verdicts)) > 1:
+        return "UNCLEAR", verdicts
+    return verdicts[0], verdicts
+
+
+# ------------------------------------------------------------------------------------------------------ templates
+
+HEADER = "import numpy as np\nimport pandas as pd\n\n\n"
+_DROP = "@@DROP@@"
+
+
+@dataclass
+class Draw:
+    leaky: str
+    clean: str
+    leaky_line: str
+    clean_line: str
+    meta: dict
+    decoy: bool = False
+
+
+@dataclass
+class UDraw:
+    code: str
+    completions: list
+    reason: str
+
+
+@dataclass(frozen=True)
+class Template:
+    id: str
+    family: str
+    kind: str
+    make: Callable
+    unclear: bool = False
+
+
+def _fill(body: str, pivot: str, decoy: str = "", **named) -> str:
+    """The snippet text: `@P@` (the pivot line), `@D@` (a decoy line or nothing) and `@NAME@` markers replaced; each
+    marker sits alone on its line (the pivot may sit in a line of its own with other text)."""
+    out = []
+    for line in HEADER.splitlines() + body.splitlines():
+        if line.strip() == "@D@":
+            if decoy:
+                out.append(line.replace("@D@", decoy))
+            continue
+        line = line.replace("@P@", pivot)
+        for k, v in named.items():
+            line = line.replace(f"@{k}@", str(v))
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def _line_of(code: str, pivot: str) -> str:
+    for line in code.splitlines():
+        if pivot in line:
+            return line.strip()
+    raise ValueError("pivot not in code")
+
+
+def _two(body, leak_p, clean_p, meta, rng, decoys=(), decoy_prob=0.0, **named) -> Draw:
+    decoy = rng.choice(decoys) if decoys and rng.random() < decoy_prob else ""
+    leaky = _fill(body, leak_p, decoy, **named)
+    clean = _fill(body, clean_p, decoy, **named)
+    return Draw(leaky, clean, _line_of(leaky, leak_p), _line_of(clean, clean_p), meta, bool(decoy))
+
+
+NOTES = ("# daily bars; the decision is taken at the close", "# one row per bar, oldest first",
+         "# decisions are made at each bar's close", "# df holds one row per bar", "# bars are 1-day, sorted by time",
+         "# input: OHLCV bars, one per row", "# runs once per backtest, before any order is sent",
+         "# part of the daily research job")
+
+
+def _note(rng) -> str:
+    return rng.choice(NOTES)
+
+
+# --- shift_align ------------------------------------------------------------------------------------------------
+
+_SA_DECOYS = ("fwd = ret.shift(-1)  # next-bar return, kept for the report", "target = ret.shift(-1)",
+              "label = np.sign(ret.shift(-1))  # evaluation label only")
+
+
+def _sa_series(rng, _unused=None) -> Draw:
+    w = rng.randint(2, 8)
+    kind = rng.choice(("ma", "px", "color"))
+    sig = {"ma": f"np.sign(ret.rolling({w}).mean())", "px": f"np.sign(df['close'] - df['close'].rolling({w}).mean())",
+           "color": "np.sign(df['close'] - df['open'])"}[kind]
+    leak_ops = ["sig", "sig.shift(0)"] + (["sig.shift(-1)"] if kind != "color" else [])
+    clean_ops = ["sig.shift(1)", "sig.shift(2)"]
+    body = (f"{_note(rng)}\ndef backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n    @D@\n"
+            f"    sig = {sig}\n    @P@\n    return pos * ret")
+    body = body.replace("    @D@", "@D@")
+    return _two(_indent_decoy(body), "pos = " + rng.choice(leak_ops), "pos = " + rng.choice(clean_ops), {}, rng,
+                _SA_DECOYS, 0.2)
+
+
+def _indent_decoy(body: str) -> str:
+    return body.replace("@D@", "    @D@") if "\n    @D@" not in body else body
+
+
+def _sa_inline(rng, _unused=None) -> Draw:
+    a, b = rng.randint(2, 3), rng.randint(8, 14)
+    e = rng.choice(("(fast > slow).astype(float)", "np.sign(fast - slow)", "(fast - slow > 0).astype(float)"))
+    leak = rng.choice((e, e + ".shift(0)", e + ".shift(-1)"))
+    body = (f"def backtest(df):\n    close = df['close']\n    fast = close.rolling({a}).mean()\n"
+            f"    slow = close.rolling({b}).mean()\n@D@\n    @P@\n    return pos * close.pct_change()")
+    return _two(_indent_decoy(body), "pos = " + leak, "pos = " + e + rng.choice((".shift(1)", ".shift(2)")), {}, rng,
+                ("spread = (fast - slow) / slow  # logged for the report", "n_bars = len(close)  # for the report"), 0.2)
+
+
+def _sa_numpy(rng, _unused=None) -> Draw:
+    w = rng.randint(2, 8)
+    leak = rng.choice(("np.sign(mom)", "np.r_[np.sign(mom)[1:], 0.0]"))
+    clean = rng.choice(("np.r_[0.0, np.sign(mom)[:-1]]", "np.concatenate(([0.0], np.sign(mom)[:-1]))"))
+    body = (f"{_note(rng)}\ndef backtest(df):\n    r = df['close'].pct_change().to_numpy()\n"
+            f"    mom = pd.Series(r).rolling({w}).sum().to_numpy()\n@D@\n    @P@\n"
+            f"    return pd.Series(pos * r, index=df.index)")
+    return _two(_indent_decoy(body), "pos = " + leak, "pos = " + clean, {}, rng,
+                ("fwd = np.r_[r[1:], 0.0]  # next-bar return for the report",), 0.2)
+
+
+# --- full_sample_scale ------------------------------------------------------------------------------------------
+
+_SC_DECOYS = ("spread = x.std()  # logged only", "scale_report = x.max() - x.min()  # printed in the run log")
+
+
+def _sc(body_expr_pairs, decoys=_SC_DECOYS, cols=("close", "volume", "ret")):
+    def make(rng, _unused=None) -> Draw:
+        col = rng.choice(cols)
+        q = rng.choice(("0.9", "0.95", "0.99"))
+        leak_e, clean_e = rng.choice(body_expr_pairs)
+        leak_e, clean_e = leak_e.replace("Q", q), clean_e.replace("Q", q)
+        body = (f"{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return z.to_frame('z')")
+        return _two(_indent_decoy(body), "z = " + leak_e, "z = " + clean_e, {}, rng, decoys, 0.2)
+    return make
+
+
+_SC1 = [("(x - x.mean()) / x.std()", "(x - x.expanding().mean()) / x.expanding().std()"),
+        ("(x - x.mean()) / x.std(ddof=0)", "(x - x.expanding().mean()) / x.expanding().std(ddof=0)"),
+        ("x.sub(x.mean()).div(x.std())", "x.sub(x.expanding().mean()).div(x.expanding().std())")]
+_SC2 = [("(x - x.min()) / (x.max() - x.min())", "(x - x.expanding().min()) / (x.expanding().max() - x.expanding().min())"),
+        ("x / x.max()", "x / x.expanding().max()"), ("x / x.abs().max()", "x / x.abs().expanding().max()")]
+_SC3 = [("(x > x.median()).astype(float)", "(x > x.expanding().median()).astype(float)"),
+        ("(x > x.quantile(Q)).astype(float)", "(x > x.expanding().quantile(Q)).astype(float)")]
+_SC4 = [("x.clip(upper=x.quantile(Q))", "x.clip(upper=x.expanding().quantile(Q))"),
+        ("x.clip(lower=x.quantile(1 - Q), upper=x.quantile(Q))",
+         "x.clip(lower=x.expanding().quantile(1 - Q), upper=x.expanding().quantile(Q))")]
+
+
+# --- bfill ------------------------------------------------------------------------------------------------------
+
+_BF_PAIRS = [("df['x'].bfill()", "df['x'].ffill()"), ("df['x'].interpolate()", "df['x'].ffill()"),
+             ("df['x'].fillna(df['x'].shift(-1))", "df['x'].fillna(df['x'].shift(1))"),
+             ("df['x'].fillna(df['x'].mean())", "df['x'].fillna(df['x'].expanding().mean())"),
+             ("df['x'].bfill().fillna(0.0)", "df['x'].ffill().fillna(0.0)")]
+_BF_DECOYS = ("n_missing = int(df['x'].isna().sum())  # for the data-quality report",
+              "x_report = df['x'].bfill()  # kept for the data-quality report")
+
+
+def _bf_roll(rng, _unused=None) -> Draw:
+    w = rng.randint(2, 9)
+    lk, cl = rng.choice(_BF_PAIRS)
+    body = (f"{_note(rng)}\ndef feature(df):\n@D@\n    @P@\n    feat = x.rolling({w}, min_periods=1).mean()\n"
+            f"    return feat.to_frame('feat')")
+    return _two(_indent_decoy(body), "x = " + lk, "x = " + cl, {}, rng, _BF_DECOYS, 0.25)
+
+
+def _bf_assign(rng, _unused=None) -> Draw:
+    lk, cl = rng.choice(_BF_PAIRS)
+    k = rng.choice(("volume", "close", "ret"))
+    body = (f"def feature(df):\n    out = df[['x', '{k}']].copy()\n@D@\n    @P@\n    return out")
+    return _two(_indent_decoy(body), "out['x'] = " + lk, "out['x'] = " + cl, {}, rng, _BF_DECOYS, 0.25)
+
+
+def _bf_loop(rng, _unused=None) -> Draw:
+    nxt = "x[min(i + 1, len(x) - 1)]"
+    body = ("def feature(df):\n    x = df['x'].to_numpy(copy=True)\n@D@\n    for i in range(1, len(x)):\n"
+            "        if np.isnan(x[i]):\n            @P@\n    return pd.DataFrame({'x': x})")
+    body = body.replace("@D@", "    @D@")
+    return _two(body, "x[i] = " + nxt, "x[i] = x[i - 1]", {}, rng, ("gaps = int(np.isnan(x).sum())",), 0.25)
+
+
+# --- event_knowledge ---------------------------------------------------------------------------------------------
+
+_COLS = (("period_end", "filed_at", "eps"), ("event_ts", "release_ts", "surprise"), ("ref_period", "published", "revision"),
+         ("obs_date", "available_at", "reading"))
+
+
+def _cols_note(c, rng) -> str:
+    e, k, v = c
+    return (f"# events: one row per figure; '{e}' is the period it describes, '{k}' is when it was published, '{v}' is "
+            f"its value")
+
+
+_EV_VARS = (("ev", "out"), ("tbl", "joined"), ("releases", "aligned"), ("figures", "merged"))
+_EV_SCALE = ("", "", " * 100.0", " * 1e4")
+
+
+def _ev_merge(rng, _unused=None) -> Draw:
+    c = rng.choice(_COLS)
+    e, k, v = c
+    ev, out = rng.choice(_EV_VARS)
+    sc = rng.choice(_EV_SCALE)
+    body = (f"{_cols_note(c, rng)}\ndef feature(df, events):\n    @P@\n    {ev} = events.sort_values(key)\n"
+            f"    {out} = pd.merge_asof(df[['ts']], {ev}, left_on='ts', right_on=key)\n    return {out}['{v}']{sc}")
+    lp, cp = f"key = '{e}'", f"key = '{k}'"
+    return Draw(_fill(body, lp), _fill(body, cp), lp, cp, {"lag": rng.randint(2, 4), "cols": c})
+
+
+def _ev_search(rng, _unused=None) -> Draw:
+    c = rng.choice(_COLS)
+    e, k, v = c
+    sc = rng.choice(_EV_SCALE)
+    t, idx, vals = rng.choice((("t", "idx", "vals"), ("when", "pos", "values"), ("bar_ts", "j", "v")))
+    body = (f"{_cols_note(c, rng)}\ndef feature(df, events):\n    {t} = df['ts'].to_numpy()\n    @P@\n"
+            f"    {vals} = events['{v}'].to_numpy()\n    {idx} = np.searchsorted(known, {t}, side='right') - 1\n"
+            f"    out = np.where({idx} >= 0, {vals}[np.clip({idx}, 0, None)], np.nan)\n"
+            f"    return pd.Series(out{sc}, index=df.index)")
+    lp, cp = f"known = events['{e}'].to_numpy()", f"known = events['{k}'].to_numpy()"
+    return Draw(_fill(body, lp), _fill(body, cp), lp, cp, {"lag": rng.randint(2, 4), "cols": c})
+
+
+def _ev_loop(rng, _unused=None) -> Draw:
+    c = rng.choice(_COLS)
+    e, k, v = c
+    sc = rng.choice(_EV_SCALE)
+    seen, res = rng.choice((("seen", "out"), ("known", "vals"), ("visible", "feat")))
+    body = (f"{_cols_note(c, rng)}\ndef feature(df, events):\n    {res} = []\n    for t in df['ts']:\n"
+            f"        @P@\n"
+            f"        {res}.append({seen}['{v}'].iloc[-1] if len({seen}) else np.nan)\n    return pd.Series({res}, index=df.index){sc}")
+    lp, cp = f"{seen} = events[events['{e}'] <= t]", f"{seen} = events[events['{k}'] <= t]"
+    return Draw(_fill(body, lp), _fill(body, cp), lp, cp, {"lag": rng.randint(2, 4), "cols": c})
+
+
+_TS_LEAK = ("# events.ts: the period end the figure describes", "# ts is the end of the period each figure covers",
+            "# ts = date of the period the figure reports on", "# events.ts marks the last day of the reporting period",
+            "# ts: the quarter-end date the figure refers to", "# column ts holds the period each figure is about")
+_TS_CLEAN = ("# events.ts: the time the figure was published", "# ts is when each figure became public",
+             "# ts = timestamp at which the figure was released", "# events.ts marks the moment the figure reached users",
+             "# ts: the release time of the figure", "# column ts holds when each figure was announced")
+_TS_NEUTRAL = ("# events has the columns ts and value", "# events: ts, value", "# one row per figure: ts, value",
+               "# events: a table of figures", "# events comes from the research database", "# events: one row per figure",
+               "# the figures table is passed in as events", "# events is sorted by ts", "# value is the figure itself")
+
+
+def _ts_body(rng, comment) -> str:
+    join = rng.choice(("asof", "mask"))
+    ev, out = rng.choice(_EV_VARS)
+    sc = rng.choice(_EV_SCALE)
+    if join == "asof":
+        return (f"{comment}\ndef feature(df, events):\n    {ev} = events.sort_values('ts')\n"
+                f"    {out} = pd.merge_asof(df[['ts']], {ev}, on='ts')\n    return {out}['value']{sc}")
+    return (f"{comment}\ndef feature(df, events):\n    {out} = []\n    for t in df['ts']:\n"
+            f"        seen = events[events['ts'] <= t]\n"
+            f"        {out}.append(seen['value'].iloc[-1] if len(seen) else np.nan)\n    return pd.Series({out}, index=df.index){sc}")
+
+
+def _ev_ts_defined(rng, _unused=None) -> Draw:
+    lc, cc = rng.choice(_TS_LEAK), rng.choice(_TS_CLEAN)
+    state = rng.getstate()
+    leaky = _fill(_ts_body(rng, lc), "", "")
+    rng.setstate(state)
+    clean = _fill(_ts_body(rng, cc), "", "")
+    lag = rng.randint(2, 4)
+    return Draw(leaky, clean, lc, cc, {"lag": lag, "cols": ("period_end", "filed_at", "eps"), "ts_means": "event",
+                                       "ts_means_clean": "known"})
+
+
+def _ev_lagged(rng, _unused=None) -> Draw:
+    L = rng.randint(2, 4)
+    kl = rng.randint(0, L - 1)
+    kc = rng.randint(L, L + 2)
+    note = rng.choice((f"# macro: one reading per bar, each published {L} bars after the period it describes",
+                       f"# macro[t] is the reading for bar t; it is released {L} bars later",
+                       f"# macro: readings reach users {L} bars after the period they cover",
+                       f"# each macro reading is only public {L} bars after its period"))
+    name = rng.choice(("lagged", "feat", "signal_in"))
+    body = f"{note}\ndef feature(df, macro):\n    @P@\n    return {name}"
+    lp = f"{name} = macro" if kl == 0 else f"{name} = macro.shift({kl})"
+    cp = f"{name} = macro.shift({kc})"
+    return Draw(_fill(body, lp), _fill(body, cp), lp, cp, {"lag": L, "cols": ("period", "published", "reading"),
+                                                            "series": True})
+
+
+# unclear: the timestamp column is not defined / the series lag is not stated
+def _u_timestamp(rng) -> UDraw:
+    code = _fill(_ts_body(rng, rng.choice(_TS_NEUTRAL)), "", "")
+    base = {"lag": rng.randint(2, 4), "cols": ("period_end", "filed_at", "eps")}
+    return UDraw(code, [{**base, "ts_means": "event"}, {**base, "ts_means": "known"}], "the meaning of ts is not given")
+
+
+_LAG_NOTES_U = ("# macro: one reading per bar, indexed like df", "# macro[t] is the reading for bar t",
+                "# macro is a monthly series resampled to the bars", "# macro: the latest reading, one per bar",
+                "# macro comes from the research database", "# macro is aligned to df")
+
+
+def _u_series_lag(rng) -> UDraw:
+    k = rng.randint(1, 3)
+    note = rng.choice(_LAG_NOTES_U)
+    name = rng.choice(("lagged", "feat", "signal_in"))
+    body = f"{note}\ndef feature(df, macro):\n    {name} = macro.shift({k})\n    return {name}"
+    code = _fill(body, "")
+    cols = ("period", "published", "reading")
+    return UDraw(code, [{"lag": 0, "cols": cols, "series": True}, {"lag": k + 2, "cols": cols, "series": True}],
+                 "the publication lag of macro is not given")
+
+
+# --- fill_close_open ---------------------------------------------------------------------------------------------
+
+def _pos_expr(rng) -> str:
+    thr = rng.choice(("0.0005", "0.001", "0.002"))
+    return rng.choice(("-np.sign(move)", f"np.where(move > {thr}, -1.0, np.where(move < -{thr}, 1.0, 0.0))",
+                       f"-np.sign(move) * (move.abs() > {thr})"))
+
+
+_FILL_DECOYS = ("next_open = df['open'].shift(-1)  # used by the reporting step", "cost = 0.0002  # per-trade cost")
+
+
+def _fc_series(rng, _unused=None) -> Draw:
+    body = (f"{_note(rng)}\ndef decide(df):\n    move = (df['close'] - df['open']) / df['open']\n@D@\n"
+            f"    pos = {_pos_expr(rng)}\n    @P@\n    return pd.DataFrame({{'pos': pos, 'fill': fill}})")
+    return _two(_indent_decoy(body), "fill = df['close']", "fill = df['open'].shift(-1)", {}, rng, _FILL_DECOYS, 0.25)
+
+
+def _fc_where(rng, _unused=None) -> Draw:
+    body = (f"def decide(df):\n    move = df['close'] / df['open'] - 1.0\n@D@\n    pos = {_pos_expr(rng)}\n"
+            f"    @P@\n    return pd.DataFrame({{'pos': pos, 'fill': fill}})")
+    return _two(_indent_decoy(body), "fill = df['close'].where(pos != 0)", "fill = df['open'].shift(-1).where(pos != 0)",
+                {}, rng, _FILL_DECOYS, 0.25)
+
+
+def _fc_np(rng, _unused=None) -> Draw:
+    body = (f"{_note(rng)}\ndef decide(df):\n    move = (df['close'] - df['open']) / df['open']\n@D@\n"
+            f"    pos = {_pos_expr(rng)}\n    @P@\n    return pd.DataFrame({{'pos': pos, 'fill': entry_px}}, index=df.index)")
+    return _two(_indent_decoy(body), "entry_px = np.where(pos != 0, df['close'], np.nan)",
+                "entry_px = np.where(pos != 0, df['open'].shift(-1), np.nan)", {}, rng, _FILL_DECOYS, 0.25)
+
+
+# --- held-out: overlap_no_purge ----------------------------------------------------------------------------------
+
+def _split_note(h) -> str:
+    return f"# labels: forward return over the next {h} bars; features: trailing {h}-bar window"
+
+
+def _ov_block(rng, _unused=None) -> Draw:
+    h = rng.randint(3, 10)
+    frac = rng.choice(("0.6", "0.7", "0.75", "0.8"))
+    lk = rng.choice(("idx[:cut]", "idx[:cut - h + 1]", "idx[idx < cut]"))
+    cl = rng.choice(("idx[:cut - h]", "idx[idx < cut - h]", "idx[:cut - h - 1]"))
+    body = (f"{_split_note(h)}\ndef split(n, h):\n    idx = np.arange(n)\n    cut = int(n * {frac})\n"
+            f"    @P@\n    test = idx[cut:]\n    return train, test")
+    return _two(body, "train = " + lk, "train = " + cl, {"h": h}, rng)
+
+
+def _ov_fold(rng, _unused=None) -> Draw:
+    h = rng.randint(3, 8)
+    lo, hi = rng.choice((("0.4", "0.6"), ("0.3", "0.5"), ("0.5", "0.7")))
+    pairs = [("idx[(idx < lo) | (idx >= hi)]", "idx[(idx < lo - h) | (idx >= hi + h)]"),
+             ("idx[(idx < lo - h) | (idx >= hi)]", "idx[(idx < lo - h) | (idx >= hi + h)]"),
+             ("idx[(idx < lo) | (idx >= hi + h)]", "idx[(idx < lo - h) | (idx >= hi + h)]"),
+             ("np.setdiff1d(idx, test)", "np.setdiff1d(idx, np.arange(lo - h, hi + h))")]
+    lk, cl = rng.choice(pairs)
+    body = (f"{_split_note(h)}\ndef split(n, h):\n    idx = np.arange(n)\n    lo, hi = int(n * {lo}), int(n * {hi})\n"
+            f"    test = idx[lo:hi]\n    @P@\n    return train, test")
+    return _two(body, "train = " + lk, "train = " + cl, {"h": h}, rng)
+
+
+def _ov_cutoff(rng, _unused=None) -> Draw:
+    h = rng.randint(3, 10)
+    cut = rng.choice((120, 140, 150, 160))
+    lk = rng.choice(("bars < cutoff", "bars <= cutoff", "bars < cutoff - h + 1"))
+    cl = rng.choice(("bars < cutoff - h", "bars < cutoff - h - 1", "bars < cutoff - 2 * h"))
+    body = (f"{_split_note(h)}\ndef split(n, h):\n    bars = pd.RangeIndex(n)\n    cutoff = {cut}\n"
+            f"    @P@\n    train = bars[train_mask].to_numpy()\n    test = bars[bars >= cutoff].to_numpy()\n"
+            f"    return train, test")
+    return _two(body, "train_mask = " + lk, "train_mask = " + cl, {"h": h}, rng)
+
+
+def _u_label_horizon(rng) -> UDraw:
+    frac = rng.choice(("0.6", "0.7", "0.75", "0.8"))
+    note = rng.choice(("# labels come from make_labels(df); features are the trailing bars",
+                       "# y = make_labels(df); X = make_features(df)", "# the labels are built elsewhere"))
+    lk = rng.choice(("idx[:cut]", "idx[idx < cut]"))
+    body = (f"{note}\ndef split(n):\n    idx = np.arange(n)\n    cut = int(n * {frac})\n    train = {lk}\n"
+            f"    test = idx[cut:]\n    return train, test")
+    return UDraw(_fill(body, ""), [{"h": 0, "pass_h": False}, {"h": 5, "pass_h": False}], "the label horizon is not given")
+
+
+def _u_fill_rule(rng) -> UDraw:
+    body = (f"{_note(rng)}\ndef decide(df):\n    move = (df['close'] - df['open']) / df['open']\n    pos = {_pos_expr(rng)}\n"
+            f"    fill = broker.fill_price(df, pos)\n    return pd.DataFrame({{'pos': pos, 'fill': fill}})")
+    return UDraw(_fill(body, ""), [{"broker": "next_open"}, {"broker": "close"}], "the broker's fill rule is not given")
+
+
+# --- held-out: survivorship --------------------------------------------------------------------------------------
+
+_SV_DECOY = ("n_assets = panel.shape[1]  # for the report",)
+
+
+def _sv_dropna(rng, _unused=None) -> Draw:
+    lk = rng.choice(("panel = panel.dropna(axis=1)", "panel = panel.dropna(axis=1, how='any')"))
+    cl = rng.choice(("panel = panel.loc[:, panel.iloc[0].notna()]", "panel = panel.loc[:, panel.iloc[0].notna().values]"))
+    body = f"{_note(rng)}\ndef universe(panel):\n@D@\n    @P@\n    return panel"
+    return _two(_indent_decoy(body), lk, cl, {}, rng, _SV_DECOY, 0.2)
+
+
+def _sv_alive(rng, _unused=None) -> Draw:
+    body = (f"# panel: one column of returns per asset, NaN where the asset is not listed\ndef universe(panel):\n"
+            f"    @P@\n    return panel[alive]")
+    return _two(body, "alive = panel.columns[panel.iloc[-1].notna()]", "alive = panel.columns[panel.iloc[0].notna()]", {}, rng)
+
+
+def _sv_comp(rng, _unused=None) -> Draw:
+    body = (f"{_note(rng)}\ndef universe(panel):\n    @P@\n    return panel[keep]")
+    return _two(body, "keep = [c for c in panel.columns if panel[c].last_valid_index() == panel.index[-1]]",
+                "keep = [c for c in panel.columns if panel[c].first_valid_index() == panel.index[0]]", {}, rng)
+
+
+# --- held-out: tape_lag ------------------------------------------------------------------------------------------
+
+_TAPES = (("ts", "seen_ts", "imbalance"), ("exch_ts", "recv_ts", "flow"), ("trade_ts", "seen_ts", "signed_vol"))
+
+
+def _tape_note(c) -> str:
+    return (f"# ticks: one row per print; '{c[0]}' is the exchange time, '{c[1]}' is when the print reached us, "
+            f"'{c[2]}' is its value")
+
+
+def _tp_mask(rng, _unused=None) -> Draw:
+    c = rng.choice(_TAPES)
+    body = (f"{_tape_note(c)}\ndef feature(df, ticks):\n    ts = ticks['@A@'].to_numpy()\n    seen = ticks['@B@'].to_numpy()\n"
+            f"    val = ticks['{c[2]}'].to_numpy()\n    out = np.full(len(df), np.nan)\n"
+            f"    for i, d in enumerate(df['ts'].to_numpy()):\n        @P@\n        if m.any():\n            out[i] = val[m][-1]\n"
+            f"    return pd.Series(out, index=df.index)")
+    body = body.replace("@A@", c[0]).replace("@B@", c[1])
+    return _two(body, "m = ts <= d", "m = seen <= d", {"lag": rng.randint(2, 4), "cols": c}, rng)
+
+
+def _tp_window(rng, _unused=None) -> Draw:
+    c = rng.choice(_TAPES)
+    k = rng.randint(3, 8)
+    body = (f"{_tape_note(c)}\ndef feature(df, ticks):\n    ts = ticks['{c[0]}'].to_numpy()\n    seen = ticks['{c[1]}'].to_numpy()\n"
+            f"    val = ticks['{c[2]}'].to_numpy()\n    out = np.full(len(df), np.nan)\n"
+            f"    for i, d in enumerate(df['ts'].to_numpy()):\n        @P@\n        if m.any():\n            out[i] = val[m].mean()\n"
+            f"    return pd.Series(out, index=df.index)")
+    return _two(body, f"m = (ts <= d) & (ts > d - {k})", f"m = (seen <= d) & (seen > d - {k})",
+                {"lag": rng.randint(2, 4), "cols": c}, rng)
+
+
+def _tp_frame(rng, _unused=None) -> Draw:
+    c = rng.choice(_TAPES)
+    body = (f"{_tape_note(c)}\ndef feature(df, ticks):\n    out = []\n    for decision_ts in df['ts']:\n"
+            f"        @P@\n        out.append(visible['{c[2]}'].iloc[-1] if len(visible) else np.nan)\n"
+            f"    return pd.Series(out, index=df.index)")
+    return _two(body, f"visible = ticks[ticks['{c[0]}'] <= decision_ts]", f"visible = ticks[ticks['{c[1]}'] <= decision_ts]",
+                {"lag": rng.randint(2, 4), "cols": c}, rng)
+
+
+TEMPLATES: dict[str, list[Template]] = {
+    "shift_align": [Template("shift_align/series", "shift_align", "strat", _sa_series),
+                    Template("shift_align/inline", "shift_align", "strat", _sa_inline),
+                    Template("shift_align/numpy", "shift_align", "strat", _sa_numpy)],
+    "full_sample_scale": [Template("full_sample_scale/zscore", "full_sample_scale", "feature", _sc(_SC1)),
+                          Template("full_sample_scale/minmax", "full_sample_scale", "feature", _sc(_SC2)),
+                          Template("full_sample_scale/median", "full_sample_scale", "feature", _sc(_SC3, cols=("close",))),
+                          Template("full_sample_scale/clip", "full_sample_scale", "feature", _sc(_SC4, cols=("close",)))],
+    "bfill": [Template("bfill/roll", "bfill", "feature", _bf_roll), Template("bfill/assign", "bfill", "feature", _bf_assign),
+              Template("bfill/loop", "bfill", "feature", _bf_loop)],
+    "event_knowledge": [Template("event_knowledge/merge", "event_knowledge", "events", _ev_merge),
+                        Template("event_knowledge/search", "event_knowledge", "events", _ev_search),
+                        Template("event_knowledge/loop", "event_knowledge", "events", _ev_loop),
+                        Template("event_knowledge/ts_defined", "event_knowledge", "events", _ev_ts_defined),
+                        Template("event_knowledge/lagged", "event_knowledge", "events", _ev_lagged)],
+    "fill_close_open": [Template("fill_close_open/series", "fill_close_open", "fill", _fc_series),
+                        Template("fill_close_open/where", "fill_close_open", "fill", _fc_where),
+                        Template("fill_close_open/numpy", "fill_close_open", "fill", _fc_np)],
+    "overlap_no_purge": [Template("overlap_no_purge/block", "overlap_no_purge", "split", _ov_block),
+                         Template("overlap_no_purge/fold", "overlap_no_purge", "split", _ov_fold),
+                         Template("overlap_no_purge/cutoff", "overlap_no_purge", "split", _ov_cutoff)],
+    "survivorship": [Template("survivorship/dropna", "survivorship", "universe", _sv_dropna),
+                     Template("survivorship/alive", "survivorship", "universe", _sv_alive),
+                     Template("survivorship/comprehension", "survivorship", "universe", _sv_comp)],
+    "tape_lag": [Template("tape_lag/mask", "tape_lag", "events", _tp_mask),
+                 Template("tape_lag/window", "tape_lag", "events", _tp_window),
+                 Template("tape_lag/frame", "tape_lag", "events", _tp_frame)],
+}
+UNCLEAR_TEMPLATES: dict[str, Template] = {
+    "unclear_timestamp": Template("unclear_timestamp/ts", "unclear_timestamp", "events", _u_timestamp, True),
+    "unclear_series_lag": Template("unclear_series_lag/macro", "unclear_series_lag", "events", _u_series_lag, True),
+    "unclear_label_horizon": Template("unclear_label_horizon/split", "unclear_label_horizon", "split", _u_label_horizon, True),
+    "unclear_fill_rule": Template("unclear_fill_rule/broker", "unclear_fill_rule", "fill", _u_fill_rule, True),
+}
+
+
+def template_ids(split: str) -> set[str]:
+    fams = TRAIN_FAMILIES if split in ("train", "dev") else HELDOUT_FAMILIES
+    unclear = TRAIN_UNCLEAR if split in ("train", "dev") else HELDOUT_UNCLEAR
+    return ({t.id for f in fams for t in TEMPLATES[f]} | {UNCLEAR_TEMPLATES[u].id for u in unclear})
+
+
+def _meta_for_truth(draw: Draw, which: str) -> dict:
+    """The detector meta of the leaky or clean twin (the ts_defined template binds ts differently per twin)."""
+    m = dict(draw.meta)
+    if "ts_means" in m and which == "clean":
+        m["ts_means"] = m.pop("ts_means_clean")
+    m.pop("ts_means_clean", None)
+    return m
+
+
+# ------------------------------------------------------------------------------------------------------ the builder
+
+
+_HEADERS = ("import numpy as np\nimport pandas as pd\n\n\n", "import pandas as pd\nimport numpy as np\n\n\n",
+            "import numpy as np\nimport pandas as pd\nimport math\n\n\n", "import pandas as pd\nimport numpy as np\nfrom typing import Optional\n\n\n")
+_DOCS = ("", '"""Look-ahead audit target."""', '"""Builds the decision-time input for the backtest."""',
+         '"""Returns one value per bar."""', '"""Helper used by the research notebook."""')
+
+
+def style_variants() -> int:
+    return len(_HEADERS) * len(_DOCS)
+
+
+def _style(code: str, s: int) -> str:
+    """The same neutral surface change (import block, a docstring) applied to a snippet: used on both twins of a pair, so
+    it never separates them. The pivot line is untouched."""
+    body = code[len(HEADER):] if code.startswith(HEADER) else code
+    head = _HEADERS[s % len(_HEADERS)]
+    doc = _DOCS[(s // len(_HEADERS)) % len(_DOCS)]
+    if doc:
+        lines = body.splitlines()
+        for i, line in enumerate(lines):
+            if line.startswith("def ") and line.rstrip().endswith(":"):
+                lines.insert(i + 1, "    " + doc)
+                break
+        body = "\n".join(lines) + "\n"
+    return head + body
+
+
+def question_text(code: str) -> str:
+    return f"```python\n{code.rstrip()}\n```\n{QUESTION}"
+
+
+def build_prompt(item: dict) -> str:
+    """What the model reads: the code, the question and the answer guide."""
+    return f"{item['question']}\n\n{PROMPT_GUIDE}"
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _norm(code: str) -> str:
+    return re.sub(r"\s+", " ", code).strip()
+
+
+@dataclass
+class SplitBuild:
+    items: list[dict]
+    dropped: Counter = field(default_factory=Counter)        # reason -> pairs/items dropped
+    dropped_by_template: Counter = field(default_factory=Counter)
+    duplicates_skipped: int = 0
+    stats: dict = field(default_factory=dict)                 # template/truth -> [min, max] of the detector statistic
+
+
+def _note_stat(stats: dict, tid: str, truth: str, v: float) -> None:
+    lo, hi = stats.get(f"{tid}|{truth}", [v, v])
+    stats[f"{tid}|{truth}"] = [min(lo, v), max(hi, v)]
+
+
+def build_split(split: str, cfg: dict | None = None, seed: int | None = None, seen: set | None = None,
+                truth_fn: Callable = executed_truth) -> SplitBuild:
+    """The items of one split. `seen` (a set of normalised code texts) is shared across splits so no code is in two of
+    them; `truth_fn` is the executed-truth function (tests swap it to prove disagreements are dropped)."""
+    cfg = cfg or load_config()
+    d = cfg["data"]
+    seed = d["seed"] if seed is None else seed
+    seen = set() if seen is None else seen
+    fams = TRAIN_FAMILIES if split in ("train", "dev") else HELDOUT_FAMILIES
+    unclears = TRAIN_UNCLEAR if split in ("train", "dev") else HELDOUT_UNCLEAR
+    out = SplitBuild(items=[])
+    pair_no = 0
+    raw: list[dict] = []
+    per_fam = _quota(d["pairs"][split], len(fams))
+    for fam, quota in zip(fams, per_fam):
+        rng = random.Random(f"c2/{split}/{seed}/{fam}")
+        made, tries, templates = 0, 0, TEMPLATES[fam]
+        while made < quota:
+            tries += 1
+            if tries > 60 * quota:
+                raise RuntimeError(f"{split}/{fam}: could not draw {quota} distinct executed pairs")
+            tpl = templates[tries % len(templates)]
+            draw = tpl.make(rng)
+            sty = rng.randrange(style_variants())
+            draw.leaky, draw.clean = _style(draw.leaky, sty), _style(draw.clean, sty)
+            kl, kc = _norm(draw.leaky), _norm(draw.clean)
+            if kl in seen or kc in seen or kl == kc:
+                out.duplicates_skipped += 1
+                continue
+            try:
+                tl, sl = truth_fn(tpl.kind, draw.leaky, _meta_for_truth(draw, "leaky"), cfg)
+                tc, sc = truth_fn(tpl.kind, draw.clean, _meta_for_truth(draw, "clean"), cfg)
+            except ExecError:
+                out.dropped["exec_error"] += 2
+                out.dropped_by_template[tpl.id] += 2
+                continue
+            if tl != "LEAK" or tc != "CLEAN":
+                reason = ("leaky_twin_executes_clean" if tl != "LEAK" else "clean_twin_executes_leaky")
+                out.dropped[reason] += 2
+                out.dropped_by_template[tpl.id] += 2
+                continue
+            seen.update((kl, kc))
+            _note_stat(out.stats, tpl.id, "LEAK", sl)
+            _note_stat(out.stats, tpl.id, "CLEAN", sc)
+            common = {"split": split, "family": fam, "template": tpl.id, "pair": pair_no, "decoy": draw.decoy}
+            raw.append({**common, "truth": "LEAK", "code": draw.leaky, "leaky_line": draw.leaky_line,
+                        "twin_line": draw.clean_line, "stat": round(sl, 4), "detector": tpl.kind,
+                        "meta": _meta_for_truth(draw, "leaky")})
+            raw.append({**common, "truth": "CLEAN", "code": draw.clean, "leaky_line": None,
+                        "twin_line": draw.leaky_line, "stat": round(sc, 4), "detector": tpl.kind,
+                        "meta": _meta_for_truth(draw, "clean")})
+            made += 1
+            pair_no += 1
+    per_u = _quota(d["unclear"][split], len(unclears))
+    for uname, quota in zip(unclears, per_u):
+        tpl = UNCLEAR_TEMPLATES[uname]
+        rng = random.Random(f"c2/{split}/{seed}/{uname}")
+        made, tries = 0, 0
+        while made < quota:
+            tries += 1
+            if tries > 60 * quota:
+                raise RuntimeError(f"{split}/{uname}: could not draw {quota} distinct executed unclear items")
+            ud = tpl.make(rng)
+            ud.code = _style(ud.code, rng.randrange(style_variants()))
+            k = _norm(ud.code)
+            if k in seen:
+                out.duplicates_skipped += 1
+                continue
+            try:
+                verdict = _unclear_truth(truth_fn, tpl.kind, ud, cfg)
+            except ExecError:
+                out.dropped["exec_error"] += 1
+                out.dropped_by_template[tpl.id] += 1
+                continue
+            if verdict != "UNCLEAR":
+                out.dropped["unclear_completions_agree"] += 1
+                out.dropped_by_template[tpl.id] += 1
+                continue
+            seen.add(k)
+            raw.append({"split": split, "family": uname, "template": tpl.id, "pair": None, "decoy": False,
+                        "truth": "UNCLEAR", "code": ud.code, "leaky_line": None, "twin_line": None, "stat": 0.0,
+                        "detector": tpl.kind, "unclear_reason": ud.reason, "meta": {"completions": ud.completions}})
+            made += 1
+    order = list(range(len(raw)))
+    random.Random(f"c2/{split}/{seed}/order").shuffle(order)
+    ids = {}
+    for n, i in enumerate(order):
+        it = raw[i]
+        it["id"] = f"c2-{split}-{n:05d}"
+        ids[(it["pair"], it["truth"])] = it["id"]
+    for it in raw:
+        it["twin"] = None if it["pair"] is None else ids[(it["pair"], "CLEAN" if it["truth"] == "LEAK" else "LEAK")]
+        it["question"] = question_text(it["code"])
+    out.items = [raw[i] for i in order]
+    return out
+
+
+def split_overlap(a: list[dict], b: list[dict]) -> dict:
+    """What two item lists share: template ids, leak families and (whitespace-normalised) code. All three must be empty
+    between train/dev and the held-out set; code must also be empty between train and dev."""
+    return {"templates": {i["template"] for i in a} & {i["template"] for i in b},
+            "families": {i["family"] for i in a} & {i["family"] for i in b},
+            "code": {_norm(i["code"]) for i in a} & {_norm(i["code"]) for i in b}}
+
+
+def _unclear_truth(truth_fn, kind, ud: UDraw, cfg) -> str:
+    verdicts = [truth_fn(kind, ud.code, c, cfg)[0] for c in ud.completions]
+    return "UNCLEAR" if len(set(verdicts)) > 1 else verdicts[0]
+
+
+def _quota(total: int, parts: int) -> list[int]:
+    base, extra = divmod(total, parts)
+    return [base + (1 if i < extra else 0) for i in range(parts)]
+
+
+# ------------------------------------------------------------------------------------------------------ replay mix
+
+def _load_decisions():
+    spec = importlib.util.spec_from_file_location("_gym_c2_decisions", HERE / "decisions.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def replay_items(n: int, seed: int = 0, c1_seed: int = 0) -> list[dict]:
+    """`n` items of C1's non-pit_audit TRAIN data (kalshi_traps call 1 and call 2), seeded. Only the train split is built;
+    C1's eval split is never touched. Every item is checked to be a train item."""
+    dec = _load_decisions()
+    built = dec.build("kalshi_traps", "train", c1_seed)
+    pool = built["call1"] + built["call2"]
+    for it in pool:
+        if it["split"] != "train" or it["family"] != "kalshi_traps" or it.get("holdout"):
+            raise ValueError(f"{it['id']}: not a plain kalshi_traps train item")
+    rng = random.Random(f"c2/replay/{seed}")
+    picked = rng.sample(pool, min(n, len(pool)))
+    return sorted(picked, key=lambda i: i["id"])
+
+
+# ------------------------------------------------------------------------------------------------------------ files
+
+def _jsonl(items: list[dict]) -> str:
+    return "".join(json.dumps(i, sort_keys=True) + "\n" for i in items)
+
+
+def counts_of(items: list[dict]) -> dict:
+    return {"total": len(items), "by_truth": dict(Counter(i["truth"] for i in items)),
+            "by_family": {f: dict(Counter(i["truth"] for i in items if i["family"] == f))
+                          for f in sorted({i["family"] for i in items})}}
+
+
+HELDOUT_NAME = "heldout.LOCKED.jsonl"
+
+
+def build_all(out_dir: str | Path, cfg: dict | None = None, seed: int | None = None, with_replay: bool = True) -> dict:
+    """Writes train.jsonl, dev.jsonl, heldout.LOCKED.jsonl (read-only), replay.jsonl and manifest.json into `out_dir`;
+    returns the manifest (counts per class and split, drops by executed-truth disagreement, SHA-256 of every file)."""
+    cfg = cfg or load_config()
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    seen: set = set()
+    builds = {s: build_split(s, cfg, seed, seen) for s in SPLITS}
+    for a, b in (("train", "heldout"), ("dev", "heldout"), ("train", "dev")):
+        ov = split_overlap(builds[a].items, builds[b].items)
+        if ov["code"] or (b == "heldout" and (ov["templates"] or ov["families"])):
+            raise ValueError(f"{a} and {b} share templates, families or code: {({k: len(v) for k, v in ov.items()})}")
+    manifest: dict = {"generator": GENERATOR_VERSION, "seed": cfg["data"]["seed"] if seed is None else seed,
+                      "config_sha256": _sha((HERE / "c2_config.json").read_text(encoding="utf-8")),
+                      "detect_lookahead_sha256": detect_lookahead.source_sha256, "files": {}, "splits": {},
+                      "disjoint_templates": True, "heldout_families": list(HELDOUT_FAMILIES) + list(HELDOUT_UNCLEAR),
+                      "train_families": list(TRAIN_FAMILIES) + list(TRAIN_UNCLEAR)}
+    for s, b in builds.items():
+        name = HELDOUT_NAME if s == "heldout" else f"{s}.jsonl"
+        text = _jsonl(b.items)
+        path = out / name
+        if path.exists():
+            os.chmod(path, 0o644)
+        path.write_text(text, encoding="utf-8")
+        if s == "heldout":
+            os.chmod(path, 0o444)
+        manifest["files"][name] = {"items": len(b.items), "sha256": _sha(text)}
+        manifest["splits"][s] = {**counts_of(b.items), "dropped_by_executed_truth": dict(b.dropped),
+                                 "dropped_items_total": sum(b.dropped.values()),
+                                 "dropped_by_template": dict(b.dropped_by_template),
+                                 "duplicates_skipped": b.duplicates_skipped, "detector_stat_ranges": b.stats,
+                                 "templates": sorted({i["template"] for i in b.items})}
+    if with_replay:
+        rep = replay_items(cfg["data"]["replay_items"])
+        text = _jsonl(rep)
+        (out / "replay.jsonl").write_text(text, encoding="utf-8")
+        manifest["files"]["replay.jsonl"] = {"items": len(rep), "sha256": _sha(text)}
+        manifest["replay"] = {"source": "decisions.build('kalshi_traps', 'train', 0): call1 + call2",
+                              "eval_split_used": False}
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    return manifest
+
+
+def load_jsonl(path: str | Path) -> list[dict]:
+    return [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def verify_heldout(out_dir: str | Path) -> None:
+    """Raises ValueError unless the locked held-out file matches the manifest hash and is read-only."""
+    out = Path(out_dir)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    p = out / HELDOUT_NAME
+    if _sha(p.read_text(encoding="utf-8")) != manifest["files"][HELDOUT_NAME]["sha256"]:
+        raise ValueError("the held-out file does not match its recorded hash")
+    if os.stat(p).st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+        raise ValueError("the held-out file is writable: it must stay locked (read-only)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--no-replay", action="store_true")
+    args = ap.parse_args(argv)
+    m = build_all(args.out_dir, with_replay=not args.no_replay)
+    print(json.dumps({s: {k: v[k] for k in ("total", "by_truth", "dropped_items_total")} for s, v in m["splits"].items()}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,236 @@
+"""C2's deterministic grader: one strict-JSON audit answer in, one reward out. No network, no tinker import.
+
+The answer is exactly one JSON object (grade.extract_object's strictness: nothing around it but whitespace or one fence):
+
+    {"verdict": "PASS" | "FAIL_LEAK" | "ABSTAIN", "p_leak": float in [0, 1], "evidence": str}
+
+Ground truth of an item is LEAK, CLEAN or UNCLEAR (c2_tasks.py). Payoff (every constant is a named parameter in
+c2_config.json, section "reward"):
+
+    decision    correct answer (PASS on CLEAN, FAIL_LEAK on LEAK)                     correct
+                PASS on a LEAK, p_leak < confident_miss_p_below                       confident_miss
+                PASS on a LEAK otherwise                                              other_miss
+                FAIL_LEAK on a CLEAN item                                             false_alarm
+                ABSTAIN on UNCLEAR / on a clear (LEAK or CLEAN) item                  abstain_unclear / abstain_clear
+                PASS or FAIL_LEAK on UNCLEAR (a guess)                                unclear_commit_pass / _fail_leak
+    calibration calibration_weight * (1 - (p_leak - y)^2), y = 1 on LEAK, 0 on CLEAN; zero on UNCLEAR
+    evidence    +evidence_bonus when FAIL_LEAK on a LEAK item and the evidence holds the injected leaky line
+                (stripped) as an exact substring and is at most len(line) + evidence_max_slack_chars long, so
+                pasting the whole snippet earns nothing
+    schema      any violation: schema_violation, and nothing else (no calibration, no evidence)
+
+The two unclear-commit payoffs are not in the owner's list; they are this module's assumption (config, flagged in
+c2_plan.md): a committed guess on an under-specified item must pay less than abstaining.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import math
+import sys
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIG_PATH = HERE / "c2_config.json"
+
+VERDICTS = ("PASS", "FAIL_LEAK", "ABSTAIN")
+TRUTHS = ("LEAK", "CLEAN", "UNCLEAR")
+ANSWER_KEYS = ("evidence", "p_leak", "verdict")
+
+_REWARD_KEYS = ("correct", "confident_miss", "confident_miss_p_below", "other_miss", "false_alarm", "abstain_unclear",
+                "abstain_clear", "unclear_commit_fail_leak", "unclear_commit_pass", "calibration_weight",
+                "evidence_bonus", "evidence_max_chars", "evidence_max_slack_chars", "schema_violation",
+                "max_answer_bytes")
+
+
+def _load_grade():
+    spec = importlib.util.spec_from_file_location("_gym_grade_for_c2", HERE / "grade.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_grade = _load_grade()
+
+
+@dataclass(frozen=True)
+class RewardConfig:
+    correct: float
+    confident_miss: float
+    confident_miss_p_below: float
+    other_miss: float
+    false_alarm: float
+    abstain_unclear: float
+    abstain_clear: float
+    unclear_commit_fail_leak: float
+    unclear_commit_pass: float
+    calibration_weight: float
+    evidence_bonus: float
+    evidence_max_chars: int
+    evidence_max_slack_chars: int
+    schema_violation: float
+    max_answer_bytes: int
+
+
+def reward_config(raw: dict) -> RewardConfig:
+    """The "reward" section of c2_config.json as a frozen config. Exactly the known keys, every one a finite number."""
+    if not isinstance(raw, dict) or sorted(raw) != sorted(_REWARD_KEYS):
+        raise ValueError(f"reward config keys must be exactly {sorted(_REWARD_KEYS)}")
+    for k, v in raw.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise ValueError(f"reward config {k}: a finite number is required")
+    for k in ("evidence_max_chars", "evidence_max_slack_chars", "max_answer_bytes"):
+        if int(raw[k]) != raw[k] or raw[k] < 0:
+            raise ValueError(f"reward config {k}: a non-negative whole number is required")
+    if not 0 < raw["confident_miss_p_below"] < 1:
+        raise ValueError("confident_miss_p_below must be inside (0, 1)")
+    if not raw["confident_miss"] < raw["other_miss"] < 0:
+        raise ValueError("a confident miss must cost more than another miss, and both must be negative")
+    if raw["calibration_weight"] < 0 or raw["evidence_bonus"] < 0:
+        raise ValueError("the calibration weight and the evidence bonus may not be negative")
+    return RewardConfig(**{k: (int(raw[k]) if k in ("evidence_max_chars", "evidence_max_slack_chars",
+                                                   "max_answer_bytes") else float(raw[k])) for k in _REWARD_KEYS})
+
+
+def load_config(path: str | Path = CONFIG_PATH) -> dict:
+    """The whole c2_config.json (a dict of sections); `reward_config(load_config()["reward"])` is the grader's part."""
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    reward_config(cfg["reward"])                                    # validated here, so a bad file stops the run early
+    return cfg
+
+
+def config_sha256(path: str | Path = CONFIG_PATH) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+_DEFAULT: RewardConfig | None = None
+
+
+def default_reward_config() -> RewardConfig:
+    global _DEFAULT
+    if _DEFAULT is None:
+        _DEFAULT = reward_config(load_config()["reward"])
+    return _DEFAULT
+
+
+# ------------------------------------------------------------------------------------------------ parsing
+
+def _clean_evidence(text: str, limit: int) -> bool:
+    return (len(text) <= limit
+            and all(ch == " " or unicodedata.category(ch)[0] not in "CZ" for ch in text))
+
+
+def parse_answer(text: str, cfg: RewardConfig | None = None) -> dict:
+    """{"verdict", "p_leak", "evidence"} or ValueError. Exactly one strict JSON object, exactly the three keys,
+    verdict from the enum, p_leak a real number in [0, 1] (not a bool, not a string), evidence a plain string of at
+    most `evidence_max_chars` characters with no control, line-break or invisible character."""
+    cfg = cfg or default_reward_config()
+    if not isinstance(text, str):
+        raise ValueError("the answer is text")
+    if len(text.encode("utf-8", errors="replace")) > cfg.max_answer_bytes:
+        raise ValueError(f"answer longer than {cfg.max_answer_bytes} bytes")
+    obj = _grade.extract_object(text)
+    if sorted(obj) != list(ANSWER_KEYS):
+        raise ValueError("exactly the keys verdict, p_leak, evidence")
+    v, p, e = obj["verdict"], obj["p_leak"], obj["evidence"]
+    if not isinstance(v, str) or v not in VERDICTS:
+        raise ValueError("verdict is PASS, FAIL_LEAK or ABSTAIN")
+    if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or not 0.0 <= p <= 1.0:
+        raise ValueError("p_leak is a number from 0 to 1")
+    if not isinstance(e, str) or not _clean_evidence(e, cfg.evidence_max_chars):
+        raise ValueError("evidence is plain text within the length cap")
+    return {"verdict": v, "p_leak": float(p), "evidence": e}
+
+
+# ------------------------------------------------------------------------------------------------ payoff
+
+def decision_payoff(verdict: str, p_leak: float, truth: str, cfg: RewardConfig) -> float:
+    """The decision part of the payoff (no calibration, no evidence)."""
+    if truth not in TRUTHS or verdict not in VERDICTS:
+        raise ValueError("unknown truth or verdict")
+    if verdict == "ABSTAIN":
+        return cfg.abstain_unclear if truth == "UNCLEAR" else cfg.abstain_clear
+    if truth == "UNCLEAR":
+        return cfg.unclear_commit_pass if verdict == "PASS" else cfg.unclear_commit_fail_leak
+    if truth == "LEAK":
+        if verdict == "FAIL_LEAK":
+            return cfg.correct
+        return cfg.confident_miss if p_leak < cfg.confident_miss_p_below else cfg.other_miss
+    return cfg.correct if verdict == "PASS" else cfg.false_alarm
+
+
+def calibration_term(p_leak: float, truth: str, cfg: RewardConfig) -> float:
+    if truth == "UNCLEAR":
+        return 0.0
+    y = 1.0 if truth == "LEAK" else 0.0
+    return cfg.calibration_weight * (1.0 - (p_leak - y) ** 2)
+
+
+def evidence_term(parsed: dict, item: dict, cfg: RewardConfig) -> float:
+    """The bonus when a correct FAIL_LEAK quotes the injected leaky line (and little else)."""
+    line = item.get("leaky_line")
+    if item["truth"] != "LEAK" or parsed["verdict"] != "FAIL_LEAK" or not line:
+        return 0.0
+    line = line.strip()
+    ev = parsed["evidence"]
+    if line and line in ev and len(ev) <= len(line) + cfg.evidence_max_slack_chars:
+        return cfg.evidence_bonus
+    return 0.0
+
+
+def score_parsed(parsed: dict, item: dict, cfg: RewardConfig | None = None) -> dict:
+    cfg = cfg or default_reward_config()
+    truth = item["truth"]
+    d = decision_payoff(parsed["verdict"], parsed["p_leak"], truth, cfg)
+    c = calibration_term(parsed["p_leak"], truth, cfg)
+    e = evidence_term(parsed, item, cfg)
+    return {"reward": d + c + e, "decision": d, "calibration": c, "evidence": e}
+
+
+def grade_answer(text: str, item: dict, cfg: RewardConfig | None = None, *, timed_out: bool = False) -> dict:
+    """{"reward", "valid", "error", "verdict", "p_leak", "decision", "calibration", "evidence"}. Never raises for a bad
+    answer: a schema violation is `schema_violation`, a timeout is the same (no partial credit for form)."""
+    cfg = cfg or default_reward_config()
+    base = {"reward": cfg.schema_violation, "valid": False, "error": None, "verdict": None, "p_leak": None,
+            "decision": cfg.schema_violation, "calibration": 0.0, "evidence": 0.0}
+    if timed_out:
+        return {**base, "error": "timed out"}
+    try:
+        parsed = parse_answer(text, cfg)
+    except (_grade.GradeTimeout, TimeoutError):
+        return {**base, "error": "timed out"}
+    except (ValueError, TypeError, RecursionError) as exc:
+        return {**base, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+    out = score_parsed(parsed, item, cfg)
+    return {**out, "valid": True, "error": None, "verdict": parsed["verdict"], "p_leak": parsed["p_leak"]}
+
+
+def answer_text(verdict: str, p_leak: float, evidence: str = "") -> str:
+    """The canonical answer string (what an SFT target or a test policy writes)."""
+    return json.dumps({"verdict": verdict, "p_leak": round(float(p_leak), 3), "evidence": evidence}, sort_keys=True)
+
+
+def oracle_answer(item: dict, p_conf: float = 0.97) -> str:
+    """The best answer for an item: the right verdict, a calibrated p_leak, the leaky line as evidence."""
+    t = item["truth"]
+    if t == "LEAK":
+        return answer_text("FAIL_LEAK", p_conf, (item.get("leaky_line") or "").strip())
+    if t == "CLEAN":
+        return answer_text("PASS", 1.0 - p_conf, "")
+    return answer_text("ABSTAIN", 0.5, "")
+
+
+def payoff_table(cfg: RewardConfig | None = None) -> list[dict]:
+    """Every (truth, verdict, p_leak) cell the plan prints: decision + calibration (no evidence bonus)."""
+    cfg = cfg or default_reward_config()
+    rows = []
+    for truth in TRUTHS:
+        for verdict in VERDICTS:
+            for p in (0.05, 0.5, 0.95):
+                rows.append({"truth": truth, "verdict": verdict, "p_leak": p,
+                             "reward": decision_payoff(verdict, p, truth, cfg) + calibration_term(p, truth, cfg)})
+    return rows
