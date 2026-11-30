@@ -249,7 +249,7 @@ def check_step_metrics(out: dict) -> None:
         except (TypeError, ValueError):
             continue
         if not math.isfinite(x):
-            raise TrainingDiverged(f"training metric {k!r} is {x}")
+            raise TrainingDiverged(f"training metric {_n(k)} is {x}")
 
 
 # --------------------------------------------------------------------------------------------- arguments
@@ -1514,7 +1514,7 @@ def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None)
         if not d.is_dir():                          # a symlinked folder is followed (stat only): its target is judged
             continue
         kind, _model = _folder_status(d)
-        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):
+        if kind in ("paid", "unreadable") or _c0_evidence(d) is not None or _shows_money(d, free=kind == "free"):
             return d.name
     return None
 
@@ -1789,6 +1789,13 @@ def _pinned_and_healthy(ledger: Path) -> bool:
         return False
 
 
+def _c0_words(folder: Path) -> str:
+    """What the C0 evidence in a folder is, said truthfully: a paid model, or a log that cannot be read."""
+    if _c0_evidence(folder) == "paid":
+        return "C0-style evidence of a paid model (a train.log and tasks.jsonl)"
+    return "C0-style files (tasks.jsonl and a train.log) whose train.log cannot be read or understood, so it may hide a paid run"
+
+
 def _remedy(d: Path, ledger: Path | None = None) -> str:
     """The command that actually clears a folder the ledger has no line for. Never clear-orphan unless the ledger is
     healthy and pinned (otherwise a cut reservation looks like an orphan): then adopt-folder, which books the run cap."""
@@ -1807,8 +1814,8 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
     if kind == "paid" and os.path.islink(d / "prereg.json"):
         return (f"its prereg.json is a symbolic link, so it cannot be cleared as an orphan: record it with --mode adopt-folder "
                 f"--run-id {d.name}, which books its evidence or its run cap (the owner may prefer to decide)")    # d.name: pattern ok
-    if kind == "paid" and _c0_status(d)[0] in ("paid", "unreadable") and (d / "prereg.json").is_file():
-        return (f"it holds C0-style evidence of a paid model (a train.log and tasks.jsonl) next to its prereg.json, so it cannot "
+    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and (d / "prereg.json").is_file():
+        return (f"it holds {_c0_words(d)} next to its prereg.json, so it cannot "
                 f"be cleared as an orphan: record it with --mode adopt-folder --run-id {d.name}, which books its evidence or its "
                 f"run cap")                                                                  # d.name matched the run-id pattern above
     if kind == "paid" and not (d / "prereg.json").is_file():
@@ -1878,11 +1885,11 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         kind, _model = _folder_status(d)
         if kind == "unreadable":
             return False, f"run folder {_n(rel)} (or its prereg or log) cannot be read or understood: treated as spend; repair it (do not remove it: that would hide its spend)"
-        shows = kind == "paid" or (kind in ("none", "free") and _shows_money(d, free=kind == "free"))
+        c0_paid = _c0_evidence(d) is not None        # C0 evidence of a paid model, whatever prereg.json says: only a booking covers it
+        shows = kind == "paid" or c0_paid or (kind in ("none", "free") and _shows_money(d, free=kind == "free"))
         if not shows:
             return None
         nested = "/" in rel
-        c0_paid = _c0_status(d)[0] in ("paid", "unreadable")      # a train.log naming a paid model: only a booking covers it
         if d.name not in (booked if c0_paid else ids):
             return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} shows a paid run or real spend but the spend ledger has no line for it: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
@@ -2088,6 +2095,14 @@ def _c0_status(folder: Path) -> tuple[str, str | None]:
     return ("free" if m.group(3) in c0().FREE_MODEL_IDS else "paid"), m.group(3)
 
 
+def _c0_evidence(folder: Path) -> str | None:
+    """"paid" when a C0 train.log (with its tasks.jsonl) names a model that is not on the free allowlist, "unreadable" when
+    that log cannot be read or understood, else None. Whatever the folder's prereg.json says (a free one can be planted),
+    this evidence needs a BOOKING."""
+    kind = _c0_status(folder)[0]
+    return kind if kind in ("paid", "unreadable") else None
+
+
 def _folder_status(folder: Path) -> tuple[str, str | None]:
     """("none", None) no prereg.json; ("free", model); ("paid", model); or ("unreadable", None) when the folder or its
     prereg cannot be read or parsed: that is treated as spend by the orphan checks, never skipped. A folder that cannot be
@@ -2101,6 +2116,8 @@ def _folder_status(folder: Path) -> tuple[str, str | None]:
     try:
         text = (Path(folder) / "prereg.json").read_text(encoding="utf-8")
     except FileNotFoundError:
+        if os.path.islink(Path(folder) / "prereg.json"):      # a dangling prereg.json link: whatever it hid cannot be judged
+            return "unreadable", None
         return _c0_status(folder)
     except OSError:
         return "unreadable", None
@@ -2223,7 +2240,7 @@ def close_evidence(folder: Path, kind: str) -> dict | None:
         if unmetered is None:
             unmetered = MIN_PAID_UNMETERED_RESERVE_USD if (kind == "paid" or metered > 0) else 0.0
         recorded = close_recorded_usd(metered, unmetered)
-        counted = kind == "paid" or (kind in ("none", "free") and _shows_money(f, free=kind == "free"))
+        counted = kind == "paid" or _c0_evidence(f) is not None or (kind in ("none", "free") and _shows_money(f, free=kind == "free"))
         if counted and not complete:
             limit = cap if cap is not None else HARD_CAP_USD
             if limit > recorded:
@@ -2276,8 +2293,25 @@ def adopt_folder(runs_root: Path, ledger: Path, run_id: str) -> float:
 
 
 def _adopt_booking(runs_root: Path, ledger: Path, folder: Path, run_id: str, move_pin: bool = True) -> float:
-    """The booking of `adopt_folder`, under the ledger lock and after the pin check (`restore_from_pin` calls it while
-    the pin still holds the old state, and moves the pin itself at the end)."""
+    """The booking of `adopt_folder`, under the ledger lock and after the pin check: `_adopt_plan` decides everything and
+    changes nothing, then the close line is appended and the backup and the pin follow. A failure after the append is a
+    LedgerPartial that says so (never a refusal: the ledger changed)."""
+    rec = _adopt_plan(runs_root, ledger, folder, run_id)
+    append_ledger(ledger, rec)
+    try:
+        backup_ledger(ledger)
+        if move_pin and pin_path(ledger).exists():
+            update_pin(ledger)
+    except (OSError, ValueError) as exc:
+        raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): the close line for run {run_id} WAS appended to the ledger "
+                            f"(${rec['recorded_usd']:.6f}), which is complete, but refreshing the backup or the pin failed "
+                            f"({_exc_text(exc)}). Nothing needs restoring: the next paid run or recorded folder refreshes them; "
+                            f"if it keeps failing, check the disk and ask the owner")   # run_id: validated by _exact_run_folder
+    return rec["recorded_usd"]
+
+
+def _adopt_plan(runs_root: Path, ledger: Path, folder: Path, run_id: str) -> dict:
+    """Every check of an adoption and the line it would append (no write). Raises LedgerRefused: nothing was changed."""
     if True:
         bak = Path(ledger).with_name(Path(ledger).name + ".bak")
         if _blank(ledger) and not _blank(bak):
@@ -2306,11 +2340,7 @@ def _adopt_booking(runs_root: Path, ledger: Path, folder: Path, run_id: str, mov
             rec["token"] = reserves[-1]["token"]
         rec.update({"metered_spent_usd": max(amount - ev["unmetered"], 0.0), "unmetered_reserve_usd": ev["unmetered"],
                     "recorded_usd": amount})
-        append_ledger(ledger, rec)
-        backup_ledger(ledger)
-        if move_pin and pin_path(ledger).exists():
-            update_pin(ledger)
-        return amount
+        return rec
 
 
 def restore_from_pin(runs_root: Path, ledger: Path) -> dict:
@@ -2349,20 +2379,32 @@ def restore_from_pin(runs_root: Path, ledger: Path) -> dict:
             before = prior_paid_spend(ledger)
         except (OSError, ValueError, TypeError, RecursionError):
             raise LedgerRefused(f"the spend ledger cannot be read: {_OWNER_CURE}")
-        todo = [(rel, d) for adoptable, rel, d, _m in _scan_folders(runs_root, ledger) if adoptable]
-        adopted = []
-        for rel, d in todo:
-            adopted.append((rel, _adopt_booking(runs_root, ledger, _exact_run_folder(runs_root, rel), rel, move_pin=False)))
-        total = prior_paid_spend(ledger)
-        topped = 0.0
-        if total < pinned_usd:
-            topped = pinned_usd - total
-            append_ledger(ledger, {"event": "close", "run_id": f"pin-restore-{uuid.uuid4().hex[:8]}", "model": PAID_MODEL,
-                                   "metered_spent_usd": topped, "unmetered_reserve_usd": 0.0, "recorded_usd": topped,
-                                   "adopted": True, "mode": "restore-from-pin", "status": "restored",
-                                   "token": uuid.uuid4().hex, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
-            backup_ledger(ledger)
-        write_pin(ledger, update=True)
+        todo = [rel for adoptable, rel, _d, _m in _scan_folders(runs_root, ledger) if adoptable]
+        plans = [(rel, _adopt_plan(runs_root, ledger, _exact_run_folder(runs_root, rel), rel)) for rel in todo]   # ALL checks first:
+        # a folder that cannot be booked (a NaN cost, an unreadable prereg) refuses here, before the first line is appended
+        adopted, topped, written = [], 0.0, []
+        try:
+            for rel, rec in plans:
+                append_ledger(ledger, rec)
+                written.append(rel)
+                backup_ledger(ledger)
+                adopted.append((rel, rec["recorded_usd"]))
+            total = prior_paid_spend(ledger)
+            if total < pinned_usd:
+                topped = pinned_usd - total
+                append_ledger(ledger, {"event": "close", "run_id": f"pin-restore-{uuid.uuid4().hex[:8]}", "model": PAID_MODEL,
+                                       "metered_spent_usd": topped, "unmetered_reserve_usd": 0.0, "recorded_usd": topped,
+                                       "adopted": True, "mode": "restore-from-pin", "status": "restored",
+                                       "token": uuid.uuid4().hex, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                written.append("top-up")
+                backup_ledger(ledger)
+            write_pin(ledger, update=True)
+        except (OSError, ValueError) as exc:
+            if not written:
+                raise
+            raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): appended {', '.join(_n(w) for w in written)} to the ledger "
+                                f"before a step failed ({_exc_text(exc)}); the pin was NOT moved, so --mode restore-from-pin can be "
+                                f"run again, and it books only what is still missing")
         return {"adopted": adopted, "topped_up": topped, "total": prior_paid_spend(ledger), "pin_usd": pinned_usd,
                 "before": before, "left": folders_vs_ledger(runs_root, ledger)}
 
@@ -2395,6 +2437,7 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
                                 "adopt-folder --run-id " + run_id + ", which books the run's whole cap (it can only add)")   # run_id: validated
         recs = _read_ledger(ledger) if Path(ledger).exists() else []       # (the checks above make it a superset of .bak)
         ids = {r["run_id"] for r in recs if r["run_id"]}
+        booked_ids = {r["run_id"] for r in recs if r["run_id"] and r["event"] != "orphan_cleared"}     # a clearing books nothing
         for i in ids:
             if same_run(runs_root, i, run_id):
                 raise LedgerRefused(f"run {run_id} is, or is the same folder as, run {_n(i)} in the ledger (an open reservation, "
@@ -2410,6 +2453,9 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
             if not _isdir_or_unknown(other):                        # (symlinked folders are followed, like the gate)
                 continue
             okind, _m = _folder_status(other)
+            if _c0_evidence(other) is not None and other.name not in booked_ids:
+                raise LedgerRefused(f"run folder {_n(other.name)} holds C0-style evidence that is not booked in the ledger: treated "
+                                    f"as spend; nothing is cleared")
             if okind == "unreadable":
                 raise LedgerRefused(f"run folder {_n(other.name)} cannot be read or listed (an unreadable prereg or folder): treated as spend; nothing is cleared")
             if okind in ("none", "free") and _shows_money(other, free=okind == "free"):
@@ -2418,8 +2464,8 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
                 raise LedgerRefused(f"run {_n(other.name)} used a paid model, shows spend and is not in the ledger: the "
                                     f"ledger looks deleted; nothing is cleared")
         prereg, cleared = folder / "prereg.json", folder / "prereg.json.cleared"
-        if _c0_status(folder)[0] in ("paid", "unreadable"):     # C0-style evidence of a paid model: a clearing would hide it
-            raise LedgerRefused(f"run {run_id} holds C0-style evidence of a paid model (a train.log and tasks.jsonl), whether or "
+        if _c0_evidence(folder) is not None:     # C0-style evidence of a paid model, or unreadable: a clearing would hide it
+            raise LedgerRefused(f"run {run_id} holds {_c0_words(folder)}, whether or "
                                 f"not it has a prereg.json: nothing was changed; use --mode adopt-folder --run-id {run_id}")   # run_id: validated
         if os.path.islink(prereg):                                # every step that can fail is checked BEFORE the ledger is touched
             raise LedgerRefused(f"run {run_id} has a prereg.json that is a symbolic link, so it cannot be renamed: nothing was "
@@ -2443,9 +2489,14 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
             if pin_path(ledger).exists():
                 update_pin(ledger)
         except (OSError, ValueError) as exc2:
+            also = ""
+            if err is not None:                                      # the rename failed as well: say so
+                also = (f" ALSO the rename of prereg.json to prereg.json.cleared could not be done ({_exc_text(err)}); observed now: "
+                        f"prereg.json {'present' if os.path.lexists(prereg) else 'absent'}, "
+                        f"prereg.json.cleared {'present' if os.path.lexists(cleared) else 'absent'}.")
             raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): the orphan_cleared line for run {run_id} WAS appended to "
                                 f"the ledger, which is complete, but refreshing the backup or the pin failed "
-                                f"({_exc_text(exc2)}). Nothing needs restoring (the ledger holds every line): the next paid run or "
+                                f"({_exc_text(exc2)}).{also} Nothing needs restoring (the ledger holds every line): the next paid run or "
                                 f"recorded folder refreshes them; if it keeps failing, check the disk and ask the owner")
         if err is not None:
             seen_now = (f"observed now: prereg.json {'present' if os.path.lexists(prereg) else 'absent'}, "
@@ -2552,8 +2603,13 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
         append_ledger(ledger, {"event": "reserve", "run_id": run_id, "model": model, "reserved_usd": cap_usd,
                                "status": "open", "token": token,
                                "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
-        backup_ledger(ledger)
-        update_pin(ledger)                                   # the pin is a high-water mark: it moves after the write
+        try:
+            backup_ledger(ledger)
+            update_pin(ledger)                               # the pin is a high-water mark: it moves after the write
+        except (OSError, ValueError) as exc:
+            raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): the reservation for run {_n(run_id)} WAS appended to the "
+                                f"ledger (it counts its whole cap) but refreshing the backup or the pin failed ({_exc_text(exc)}); "
+                                f"the run did not start")
         return token
 
 
@@ -2667,7 +2723,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
             except (LedgerRefused, OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
                 state["status"] = f"refused: spend ledger: {_exc_text(exc, 160)}"
                 log.error("%s", state["status"])
-                code = EXIT_REFUSED
+                code = EXIT_PARTIAL if isinstance(exc, LedgerPartial) else EXIT_REFUSED
                 raise _Early()
         backend.open()
         step0 = eval_point(0, backend.base_scorer(args.base_model), None, None, slices, final_reserve, "eval")
@@ -2933,6 +2989,9 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     if args.mode == "restore-from-pin":
         try:
             out = restore_from_pin(root, args.ledger_path)
+        except LedgerPartial as exc:
+            print(f"{_exc_text(exc)}", file=sys.stderr)
+            return EXIT_PARTIAL
         except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             print(f"refused: {_exc_text(exc)}", file=sys.stderr)
             return EXIT_REFUSED
@@ -2941,12 +3000,16 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         print(f"restored from the pin: topped up ${out['topped_up']:.6f}; the ledger now holds ${out['total']:.6f} "
               f"(pin ${out['pin_usd']:.6f}); pinned again")
         if out["left"]:
-            print(f"refused: the folder gate is still closed: {_safe_line(scrub(out['left']))}", file=sys.stderr)
-            return EXIT_REFUSED
+            print(f"PARTLY DONE (not a refusal of nothing): the ledger was changed and the pin moved as printed above, but the "
+                  f"folder gate is still closed: {_safe_line(scrub(out['left']))}", file=sys.stderr)
+            return EXIT_PARTIAL
         return EXIT_OK
     if args.mode == "adopt-folder":
         try:
             amount = adopt_folder(root, args.ledger_path, args.run_id)
+        except LedgerPartial as exc:
+            print(f"{_exc_text(exc)}", file=sys.stderr)
+            return EXIT_PARTIAL
         except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             print(f"refused: {_exc_text(exc)}", file=sys.stderr)
             return EXIT_REFUSED

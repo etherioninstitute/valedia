@@ -3826,9 +3826,9 @@ def test_restore_from_pin_runs_under_the_lock_and_says_when_the_folder_gate_stay
             return _real(*a, **k)
         monkeypatch.setattr(c1, name, spy)
     capsys.readouterr()
-    assert _restore(tmp_path) == c1.EXIT_REFUSED
+    assert _restore(tmp_path) == c1.EXIT_PARTIAL                                      # it changed the ledger and the pin: not "refused"
     err = capsys.readouterr().err
-    assert "the folder gate is still closed" in err and "Move it back into runs/" in err
+    assert "PARTLY DONE" in err and "the folder gate is still closed" in err and "Move it back into runs/" in err
     assert held and all(held), held
 
 
@@ -3845,7 +3845,7 @@ def test_a_failure_between_the_adoptions_and_the_top_up_leaves_the_pin_alone_so_
             raise OSError("disk full")
         real(path, rec)
     monkeypatch.setattr(c1, "append_ledger", fail_on_topup)
-    assert _restore(tmp_path) == c1.EXIT_REFUSED
+    assert _restore(tmp_path) == c1.EXIT_PARTIAL                                      # a close line was appended before the failure
     assert c1.pin_path(ledger).read_bytes() == pin_before                                       # the high-water mark was not moved
     assert c1.pin_problem(ledger) is not None
     monkeypatch.setattr(c1, "append_ledger", real)
@@ -4428,7 +4428,7 @@ def test_clear_orphan_refusals_escape_the_name_of_another_folder_and_every_sink_
     _bak(case).unlink()
     monkeypatch.setattr(c1, "folders_vs_ledger", lambda *a, **k: "still\nclosed: record it with --mode z")
     capsys.readouterr()
-    assert _restore(case) == c1.EXIT_REFUSED
+    assert _restore(case) == c1.EXIT_PARTIAL
     err = capsys.readouterr().err
     assert err.count("\n") == 1 and "still\\x0aclosed" in err
     monkeypatch.undo()
@@ -4673,308 +4673,330 @@ def test_the_post_open_log_lines_never_carry_a_control_character(tmp_path, monke
         assert all(l[:4] == "2026" or l == "" for l in text.splitlines()), text                    # every line is a log line of its own
 
 
-# ---- the mechanical sweep: every value that reaches a message is escaped or allowlisted with a reason
-_MSG_CALLS = {"LedgerRefused", "LedgerPartial", "ValueError", "RuntimeError", "ArgumentTypeError"}   # exception text reaches a refusal
-_ESCAPERS = {"_n", "_safe_line", "_exc_text"}                                      # the escape helpers
-# (outermost function, interpolated expression) -> why it is safe.  A "*" expression allows everything in that function.
-_ALLOW = {
-    ("_adopt_booking", "run_id"): "validated by _exact_run_folder (checked_subdir's run-id pattern) before this is reached",
-    ("clear_orphan_prereg", "run_id"): "validated by _exact_run_folder (checked_subdir's run-id pattern) before this is reached",
-    ("main", "run_id"): "validated by c0().checked_subdir (run-id pattern) a few lines earlier",
-    ("_remedy", "d.name"): "guarded by `not _command_name(d.name): return _OWNER_FOLDER` above: matches the run-id pattern",
-    ("_why_counted", "name"): "`name = _n(Path(folder).name)` is the first statement",
-    ("ledger_missing_reason", "what"): "`what = _why_counted(...)`, which escapes the folder name",
-    ("_only_regular", "what"): "a constant label chosen by check_ledger_path (\"the ledger\", \"the backup\", ...)",
-    ("_read_ledger", "n"): "a line number (int)",
-    ("backup_ledger", "missing"): "a line count (int)",
-    ("pin_problem", "n"): "a line count (int)",
-    ("pin_problem", "len(lines)"): "a line count (int)",
-    ("_exact_run_folder", "type(exc).__name__"): "an exception CLASS name",
-    ("clear_orphan_prereg", "type(err).__name__"): "an exception CLASS name",
-    ("clear_orphan_prereg", "type(exc2).__name__"): "an exception CLASS name",
-    ("clear_orphan_prereg", "seen_now"): "`seen_now` is built from the constant words present/absent in the lines above it",
-    ("main", "args.cost_cap_usd"): "an argparse-typed number",
-    ("main", "args.unmetered_reserve_usd"): "an argparse-typed number",
-    ("main", "args.max_checkpoints"): "an argparse-typed int",
-    ("main", "need"): "an int computed from the data",
-    ("main", "args.mode"): "an argparse choice (a fixed word)",
-    ("make_run_id", "day"): "digits from strftime",
-    ("make_run_id", "letter"): "a letter a to z from a fixed alphabet",
-    ("run", "lr"): "a learning-rate number",
-    ("main", "args.run_id"): "printed only after _exact_run_folder validated it against the run-id pattern",
-    ("main", "rid"): "an adoptable top-level folder that passed _command_name (the run-id pattern)",
-    ("main", "other or 'none'"): "the operator's own TINKER_ environment variable NAMES (parked by the lead: operator input)",
-    ("run", "a['balanced_accuracy']"): "a float metric",
-    ("run", "a['nll']"): "a float metric",
-    ("run", "kind"): "a fixed word chosen in the code (eval or eval_selected)",
-    ("run", "meter.spent"): "a float amount",
-    ("run", "prereg_sha"): "a hex digest",
-    ("run", "run_dir.name"): "the run id, validated by checked_subdir in main",
-    ("run", "state['status']"): "built only from escaped parts (_exc_text, constants)",
-    ("run", "args.base_model"): "a PRICES key (validated by _model_type)",
-    ("run", "args.mode"): "an argparse choice (a fixed word)",
-    ("run", "args.cost_cap_usd"): "an argparse-typed number",
-    ("run", "args.unmetered_reserve_usd"): "an argparse-typed number",
-    ("run", "args.cost_cap_usd - args.unmetered_reserve_usd"): "arithmetic on two argparse-typed numbers",
-    ("run", "anti['failures'][:5]"): "failure strings the anti-gaming check builds from dataset family/label names (constants of the data)",
-    ("_finish", "{k: final.get(k) for k in ('status', 'stop_reason', 'steps', 'spent_usd', 'verdict')}"): "selected final fields: numbers and the status/verdict strings, built from escaped parts",
-    ("_exc_text", "type(exc).__name__"): "an exception CLASS name",
-    ("close", "type(exc).__name__"): "an exception CLASS name",
-    ("export_urls", "type(exc).__name__"): "an exception CLASS name",
-    ("_cap_type", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
-    ("_frac", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
-    ("_lr_type", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
-    ("_pos_int", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
-    ("_usd", "text"): "`text!r`: the operator's own command-line value echoed by argparse (parked by the lead as operator input)",
-    ("run_dry", "rep['tokens']"): "a count or a fixed word from the dry-run report",
-    ("run_dry", "rep['train_datums']"): "a count from the dry-run report",
-    ("run_dry", "rep['train_datums_by_family']"): "counts keyed by the dataset family constants",
-    ("run_dry", "rep['steps_per_epoch']"): "a count from the dry-run report",
-    ("run_dry", "rep['eval_items_per_pass']"): "a count from the dry-run report",
-    ("run_dry", "args.batch_size"): "an argparse-typed int",
-    ("run_dry", "args.eval_n"): "an argparse-typed int",
-    ("run_dry", "args.checkpoint_usd"): "an argparse-typed number",
-    ("run_dry", "args.max_checkpoints"): "an argparse-typed int",
-    ("run_dry", "', '.join((f'{k}={len(v)}' for k, v in slices.items()))"): "slice names (constants of the data) and their counts",
-    ("run_dry", "lr if lr is not None else 'unavailable offline'"): "a float or a fixed phrase",
-    ("run_dry", "projected_checkpoints(rep['train_datums'], args)"): "an int computed from numbers",
-    ("run_dry", "model"): "a PRICES key (the price-table model ids)",
-    ("_model_type", "str(exc)"): "price_for's own text, which echoes the operator's own --base-model (argparse echo: parked by the lead)",
-    ("_model_type", "exc"): "the same price_for exception: the operator's own --base-model echoed by argparse (parked by the lead)",
-    ("price_for", "model"): "`model!r` of the operator's own --base-model or a PRICES key, via _model_type/checked_adapter: parked operator input",
-    ("price_for", "sorted(PRICES)"): "the sorted list of the price table's model ids (constants of this file)",
-    ("_softmax", "k"): "`k!r`: a label letter taken from the dataset's own choice letters (A, B, C...), never a path or a name from disk",
-    ("_softmax", "v"): "`v`: the offending log-probability, a float",
-    ("assert_finite", "*"): "tensor and metric names written in the code, and the offending value",
-    ("build_eval_slices", "*"): "dataset family and slice names (constants of the data)",
-    ("checked_adapter", "*"): "keys of the adapter settings dict (constants of C1_ADAPTER) and the operator's --base-model repr",
-    ("eval_mixed_balanced", "*"): "dataset family names (constants of the data)",
-    ("validate_rendered", "*"): "token counts, positions and label tokens (ints from the renderer)",
-    ("result", "*"): "tensor shapes and token counts (ints)",
-    ("_probs_of", "*"): "dataset item ids and counts (data, never a path)",
-}
-_EXC_NAMES = {"exc", "exc2", "err", "e", "error"}
+# ---- the mechanical sweep: the shared guard (tests/tools/_message_guard.py) with C1's allowlist
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _message_guard as _mg
 
 
-def _unescaped_interpolations(source: str) -> list:
-    """Every value that reaches a message without being escaped or allowlisted. A message is: an argument of an exception, of
-    `problems.append`, of `print` (stdout too), of a log call; a return or yield value; a `status` assignment; and anything
-    built in a local variable first (`msg = f"..."` then `raise X(msg)`), followed through simple assignments of the same
-    function. Shapes: f-strings, `+` concatenation, `%` formatting and `.format(...)`. Escaped: a call of `_n`, `_safe_line` or
-    `_exc_text`, a constant name, a numeric format spec. `!r` is NOT enough (repr keeps spaces). A bare exception (`exc`, `err`,
-    `str(exc)[:200]`, ...) is rejected wherever it is interpolated, even inside `_safe_line`: use `_exc_text`."""
-    import ast
-    import re as _re
-    tree = ast.parse(source)
-    parents = {}
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            parents[child] = node
+def _entries(*groups):
+    out = {}
+    for func, exprs, reason in groups:
+        for e in exprs:
+            out[(func, e)] = reason
+    return out
 
-    def outer_function(node):
-        name = "<module>"
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                name = node.name
-        return name
 
-    def call_name(call):
-        f = call.func
-        return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
-
-    assigns = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and getattr(node, "value", None) is not None:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for tg in targets:
-                if isinstance(tg, ast.Name):
-                    assigns.setdefault((outer_function(node), tg.id), []).append(node.value)
-
-    def assigned_escaped(func, name):
-        vals = assigns.get((func, name))
-        return bool(vals) and all(isinstance(v, ast.Call) and call_name(v) in _ESCAPERS for v in vals)
-
-    def is_exc_expr(expr):
-        if isinstance(expr, ast.Name) and assigned_escaped(outer_function(expr), expr.id):
-            return False                                         # `err = _exc_text(exc, 200)`: the name holds escaped text
-        text = ast.unparse(expr)
-        return bool(_re.fullmatch(r"(?:(?:str|repr)\()?(?:%s)\)?(?:\[[^\]]*\])?" % "|".join(_EXC_NAMES), text))
-
-    def escaped(expr):
-        if isinstance(expr, ast.Call) and call_name(expr) in _ESCAPERS:
-            return True
-        if isinstance(expr, ast.Constant):
-            return True
-        if isinstance(expr, ast.Name) and expr.id.isupper():
-            return True
-        if isinstance(expr, ast.BoolOp):
-            return all(escaped(v) for v in expr.values)
-        return False
-
-    def stringy(expr, func, seen=()):
-        """Is this expression a message being built (an f-string, string `+`/`%`, `.format`, or a variable holding one)?"""
-        if isinstance(expr, ast.JoinedStr):
-            return True
-        if isinstance(expr, ast.Constant):
-            return isinstance(expr.value, str)
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
-            return stringy(expr.left, func, seen) or (isinstance(expr.op, ast.Add) and stringy(expr.right, func, seen))
-        if isinstance(expr, ast.Call):
-            return call_name(expr) == "format" and isinstance(expr.func, ast.Attribute)
-        if isinstance(expr, ast.IfExp):
-            return stringy(expr.body, func, seen) or stringy(expr.orelse, func, seen)
-        if isinstance(expr, ast.Name) and (func, expr.id) in assigns and expr.id not in seen:
-            return any(stringy(v, func, seen + (expr.id,)) for v in assigns[(func, expr.id)])
-        return False
-
-    found = []
-
-    def leaf(func, expr, spec, line):
-        text = ast.unparse(expr)
-        if is_exc_expr(expr):
-            if (func, text) not in _ALLOW:
-                found.append((func, text, "bare exception text", line))
-            return
-        if escaped(expr) or (spec and _re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]?", spec)):
-            return
-        if (func, text) in _ALLOW or (func, "*") in _ALLOW:
-            return
-        found.append((func, text, "unescaped", line))
-
-    def expand(func, expr, line, seen=()):
-        if isinstance(expr, ast.Constant):
-            return
-        if isinstance(expr, ast.JoinedStr):
-            for part in expr.values:
-                if isinstance(part, ast.FormattedValue):
-                    spec = "".join(v.value for v in part.format_spec.values if isinstance(v, ast.Constant)) if part.format_spec is not None else ""
-                    inner = part.value
-                    if isinstance(inner, (ast.JoinedStr, ast.BinOp)) or (isinstance(inner, ast.Name) and (func, inner.id) in assigns
-                                                                          and inner.id not in seen and not is_exc_expr(inner)
-                                                                          and (func, inner.id) not in _ALLOW):
-                        expand(func, inner, line, seen)
-                    else:
-                        leaf(func, inner, spec, expr.lineno)
-            return
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-            expand(func, expr.left, line, seen)
-            expand(func, expr.right, line, seen)
-            return
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
-            expand(func, expr.left, line, seen)
-            for el in (expr.right.elts if isinstance(expr.right, ast.Tuple) else [expr.right]):
-                expand_value(func, el, line, seen)
-            return
-        if isinstance(expr, ast.Call):
-            if call_name(expr) in _ESCAPERS:
-                return
-            if call_name(expr) == "format" and isinstance(expr.func, ast.Attribute):
-                expand(func, expr.func.value, line, seen)
-                for a in list(expr.args) + [k.value for k in expr.keywords]:
-                    expand_value(func, a, line, seen)
-                return
-            if call_name(expr) in ("scrub", "str"):
-                for a in expr.args:
-                    expand(func, a, line, seen)
-                return
-            return                                       # a call of our own builders: their own messages are checked where built
-        if isinstance(expr, ast.IfExp):
-            expand(func, expr.body, line, seen)
-            expand(func, expr.orelse, line, seen)
-            return
-        if isinstance(expr, ast.Name):
-            if (func, expr.id) in assigns and expr.id not in seen and not is_exc_expr(expr):
-                for v in assigns[(func, expr.id)]:
-                    expand(func, v, line, seen + (expr.id,))
-                return
-            leaf(func, expr, "", getattr(expr, "lineno", line))
-            return
-        if isinstance(expr, (ast.Tuple, ast.List)):
-            for el in expr.elts:
-                expand(func, el, line, seen)
-            return
-        leaf(func, expr, "", getattr(expr, "lineno", line))
-
-    def expand_value(func, expr, line, seen):
-        """An argument that is substituted into a template: a string-building expression is expanded, anything else is a leaf."""
-        if isinstance(expr, (ast.JoinedStr, ast.BinOp)) or (isinstance(expr, ast.Name) and (func, expr.id) in assigns and not is_exc_expr(expr)):
-            expand(func, expr, line, seen)
-        else:
-            leaf(func, expr, "", getattr(expr, "lineno", line))
-
-    for node in ast.walk(tree):
-        func = outer_function(node)
-        roots = []
-        if isinstance(node, ast.Call):
-            name = call_name(node)
-            if name in _MSG_CALLS or name == "print" or (name == "append" and ast.unparse(node.func.value) == "problems") \
-                    or (name in ("error", "warning", "info") and isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) == "log"):
-                roots = list(node.args) + [k.value for k in node.keywords if k.arg != "file"]
-        elif isinstance(node, (ast.Return, ast.Yield)) and node.value is not None:
-            roots = [node.value.elts[-1]] if isinstance(node.value, ast.Tuple) else [node.value]     # the MESSAGE is the last field
-            roots = [r for r in roots if stringy(r, func)]
-        elif isinstance(node, ast.Assign) and any("status" in ast.unparse(t) for t in node.targets):
-            roots = [node.value] if stringy(node.value, func) else []
-        for r in roots:
-            expand(func, r, getattr(node, "lineno", 0))
-    # a bare exception is also rejected inside an escaper's argument (the old `_safe_line(scrub(f"{str(exc)}"))` shape)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FormattedValue) and is_exc_expr(node.value) and (outer_function(node), ast.unparse(node.value)) not in _ALLOW:
-            found.append((outer_function(node), ast.unparse(node.value), "bare exception text", getattr(node.value, "lineno", 0)))
-    return sorted(set(found))
+_RUN_ID_OK = "validated against the run-id pattern (checked_subdir / _command_name) before this is reached"
+_OPERATOR = "the operator's own command-line value echoed by argparse (parked by the lead as operator input)"
+_NUM = "an argparse-typed number or a count"
+_ALLOW_PAIRS = _entries(
+    ("_adopt_booking", ["run_id"], _RUN_ID_OK), ("_adopt_plan", ["run_id"], _RUN_ID_OK), ("clear_orphan_prereg", ["run_id"], _RUN_ID_OK),
+    ("main", ["args.run_id", "rid", "args.run_id or make_run_id(root, taken=ledger_run_ids(args.ledger_path))"], _RUN_ID_OK),
+    ("_remedy", ["d.name"], "guarded by `not _command_name(d.name): return _OWNER_FOLDER` above: matches the run-id pattern"),
+    ("_only_regular", ["what"], "a constant label chosen by check_ledger_path"),
+    ("backup_ledger", ["_lines_missing(bak, real)"], "a line count (int)"),
+    ("_read_ledger", ["n"], "a line number (int)"), ("pin_problem", ["n"], "a line count (int)"),
+    ("_exact_run_folder", ["type(exc).__name__"], "an exception CLASS name"), ("close", ["type(exc).__name__"], "an exception CLASS name"),
+    ("export_urls", ["type(exc).__name__"], "an exception CLASS name"),
+    ("run", ["_safe_line(scrub(type(exc2).__name__))"], "a CLASS name through the control-character guard"),
+    ("_exc_text", ["*"], "the escape helper itself: it builds its text from _n and _safe_line"),
+    ("_safe_line", ["*"], "the control-character guard itself"),
+    ("main", ["_safe_line(p)"], "`problems` entries are built from escaped parts; _safe_line is the last guard"),
+    ("main", ["_safe_line(scrub(out['left']))"], "out['left'] is folders_vs_ledger's text (built from escaped names), guarded once more"),
+    ("main", ["args.cost_cap_usd", "args.unmetered_reserve_usd", "args.max_checkpoints", "projected_checkpoints(len(train_items_of(data)), args)"], _NUM),
+    ("main", ["args.mode"], "an argparse choice (a fixed word)"),
+    ("main", ["other or 'none'"], "the operator's own TINKER_ environment variable NAMES (parked by the lead: operator input)"),
+    ("main", ["clear_orphan_prereg(root, args.ledger_path, args.run_id)"], "the model id of a clearing, validated by _folder_status against PRICES"),
+    ("make_run_id", ["(now or datetime.now()).strftime('%Y%m%d')", "letter"], "digits from strftime and a letter a to z"),
+    ("run", ["_safe_line(f'{Path(last.filename).name}:{last.lineno}') if last else '?'"], "a source file name and a line number, through the control-character guard"),
+    ("run", ["a['balanced_accuracy']", "a['nll']", "meter.spent", "args.cost_cap_usd", "args.unmetered_reserve_usd"], "float metrics or amounts"),
+    ("run", ["kind"], "a fixed word chosen in the code (eval or eval_selected)"), ("run", ["prereg_sha"], "a hex digest"),
+    ("run", ["run_dir.name"], "the run id, validated by checked_subdir in main"), ("run", ["args.base_model", "args.mode"], "a PRICES key / an argparse choice"),
+    ("run", ["state['status']"], "built only from escaped parts (_exc_text, constants)"),
+    ("run", ["anti['failures'][:5]"], "failure strings built from dataset family and label names (constants of the data)"),
+    ("run", ["args.lr if args.lr is not None else backend.default_lr(args.base_model) if args.mode == 'train' else None"], "a learning-rate number"),
+    ("_finish", ["{k: final.get(k) for k in ('status', 'stop_reason', 'steps', 'spent_usd', 'verdict')}"], "selected final fields: numbers and the status/verdict strings, built from escaped parts"),
+    ("_model_type", ["str(exc)"], "price_for's own text, echoing the operator's own --base-model (parked by the lead)"),
+    ("price_for", ["model"], "`model!r`: the operator's own --base-model or a PRICES key (parked: operator input)"),
+    ("_cap_type", ["text"], _OPERATOR), ("_frac", ["text"], _OPERATOR), ("_lr_type", ["text"], _OPERATOR),
+    ("_pos_int", ["text"], _OPERATOR), ("_usd", ["text"], _OPERATOR),
+    ("_softmax", ["k"], "`k!r`: a choice letter (A, B, C...) from the dataset's own choice letters, never a path or a name from disk"),
+    ("_softmax", ["v"], "the offending log-probability (a float)"),
+    ("_spend", ["call"], "a fixed call label written in the code (e.g. 'eval', 'train')"),
+    ("charge_checkpoint", ["call", "self.checkpoints", "self.max_checkpoints"], "a fixed label and two ints"),
+    ("assert_finite", ["*"], "the tensor or metric NAME written in the code and the offending value"),
+    ("build_eval_slices", ["*"], "dataset family and slice names (constants of the data)"),
+    ("check_leakage", ["*"], "dataset item ids, families, splits and answer letters (data of the dataset, never a path)"),
+    ("checked_adapter", ["key", "kw.get('base_model')", "kw.get(key)", "want", "model", "sorted(set(kw) - set(C1_ADAPTER) - {'base_model'})"],
+     "keys of the adapter settings (constants of C1_ADAPTER), the lora_kwargs values the server returns (numbers and the base model id) and the operator's --base-model repr"),
+    ("eval_mixed_balanced", ["fam.name"], "dataset family names (constants of the data)"),
+    ("validate_rendered", ["r.choice_pos", "r.labels", "sorted(r.label_tokens)"], "token positions (ints) and the choice LETTERS (A, B, C...) from the renderer"),
+    ("result", ["k", "tuple(zero.shape)"], "a choice letter and a tensor shape (ints)"),
+    ("_probs_of", ["[l for l in labels if l not in result]", "item['id']"], "choice letters and dataset item ids (data, never a path)"),
+    ("run_dry", ["args.batch_size", "args.eval_n", "args.checkpoint_usd", "args.max_checkpoints", "rep['tokens']", "rep['train_datums']",
+                 "rep['train_datums_by_family']", "rep['steps_per_epoch']", "rep['eval_items_per_pass']", "model",
+                 "projected_checkpoints(rep['train_datums'], args)", "lr if lr is not None else 'unavailable offline'",
+                 "(f'{k}={len(v)}' for k, v in slices.items())", "json.dumps(rep, sort_keys=True)"],
+     "numbers and fixed words of the dry-run report, the dataset slice names and a PRICES key"),
+)
+_ALLOW = {"pairs": _ALLOW_PAIRS,
+          "safe_calls": {"pin_problem": "returns text built from escaped parts", "ledger_missing_reason": "returns text built from escaped parts", "_remedy": "returns text built from escaped parts",
+                         "_why_counted": "returns text built from escaped parts", "_c0_words": "returns constant sentences"},
+          "escapers": {"_n", "_exc_text"}, "guards": {"_safe_line", "scrub"}, "exc_names": {"exc", "exc2", "err", "e", "error"}}
 
 
 def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason():   # (not 'test_source_': the mutant runner runs it)
     source = (GYM / "c1_train.py").read_text()
-    assert _unescaped_interpolations(source) == []
-    assert all(isinstance(r, str) and len(r) >= 12 for r in _ALLOW.values())                      # every entry carries a reason
-    assert ("main", "exc") not in _ALLOW and ("main", "str(exc)") not in _ALLOW                   # no blanket pass for exception text
-    # two-way 1: every message shape the guard knows is flagged when it carries a raw name or exception
-    shapes = {
-        "repr (repair 18)": 'def f(run_id, folder):\n    raise LedgerRefused(f"run folder {run_id!r} is an alias of {folder.name!r}")\n',
-        "f-string in a return": 'def f(other):\n    return f"x {other.name} y"\n',
-        "stdout print of a raw exception (run_dry)": 'def f(exc):\n    why = f"{type(exc).__name__}: {str(exc)[:120]}"\n    print(f"[{why}]")\n',
-        "concatenation": 'def f(d):\n    raise LedgerRefused("run " + d.name + " is bad")\n',
-        "% formatting": 'def f(d):\n    problems.append("run %s is bad" % d.name)\n',
-        "% formatting with a tuple": 'def f(d, n):\n    print("run %s of %d" % (d.name, n))\n',
-        ".format": 'def f(d):\n    raise LedgerRefused("run {} is bad".format(d.name))\n',
-        ".format with a keyword": 'def f(d):\n    print("run {x} is bad".format(x=d.name))\n',
-        "built in a variable, raised later": 'def f(d):\n    msg = f"run {d.name} is bad"\n    raise LedgerRefused(msg)\n',
-        "built in a variable by concatenation, printed": 'def f(d):\n    msg = "run "\n    msg += d.name\n    print(msg, file=sys.stderr)\n',
-        "bare exception in an f-string": 'def f(exc):\n    problems.append(f"it failed: {exc}")\n',
-        "str(exc) inside _safe_line": 'def f(exc):\n    print(_safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:200]}")))\n',
-        "err in a log call": 'def f(err):\n    log.error("failed: %s", err)\n',
-        "a raw name through a ternary": 'def f(d, ok):\n    return f"x {d.name}" if ok else "y"\n',
-    }
-    for label, code in shapes.items():
-        assert _unescaped_interpolations(code), (label, "this shape was not flagged")
-    # ... and the escaped versions of the same shapes pass
-    clean = {
-        "_n in an f-string": 'def f(d):\n    raise LedgerRefused(f"run {_n(d.name)} is bad")\n',
-        "_n in a concatenation": 'def f(d):\n    raise LedgerRefused("run " + _n(d.name) + " is bad")\n',
-        "_n in % formatting": 'def f(d):\n    problems.append("run %s is bad" % _n(d.name))\n',
-        "_n in .format": 'def f(d):\n    print("run {} is bad".format(_n(d.name)))\n',
-        "_exc_text via a variable": 'def f(exc):\n    why = _exc_text(exc, 120)\n    print(f"[{why}]")\n',
-        "a message variable made of escaped parts": 'def f(d):\n    msg = f"run {_n(d.name)} is bad"\n    raise LedgerRefused(msg)\n',
-    }
-    for label, code in clean.items():
-        assert _unescaped_interpolations(code) == [], (label, _unescaped_interpolations(code))
-    # two-way 2: the real source with ONE _n removed (each site in turn) is flagged
+    used = set()
+    assert _mg.unescaped_interpolations(source, _ALLOW, used) == []
+    assert all(isinstance(r, str) and len(r) >= 12 for r in list(_ALLOW["pairs"].values()) + list(_ALLOW["safe_calls"].values()))
+    assert ("main", "exc") not in _ALLOW["pairs"] and ("main", "str(exc)") not in _ALLOW["pairs"]
+    assert _mg.stale_entries(_ALLOW, used) == [], "allowlist entries that match no live site"      # every entry is live
+
+
+_MISSED_SHAPES = {
+    "repr (repair 18)": 'def f(run_id, folder):\n    raise LedgerRefused(f"run folder {run_id!r} is an alias of {folder.name!r}")\n',
+    "f-string in a return": 'def f(other):\n    return f"x {other.name} y"\n',
+    "stdout print of a raw exception (run_dry)": 'def f(exc):\n    why = f"{type(exc).__name__}: {str(exc)[:120]}"\n    print(f"[{why}]")\n',
+    "concatenation": 'def f(d):\n    raise LedgerRefused("run " + d.name + " is bad")\n',
+    "% formatting": 'def f(d):\n    problems.append("run %s is bad" % d.name)\n',
+    "% formatting with a tuple": 'def f(d, n):\n    print("run %s of %d" % (d.name, n))\n',
+    ".format": 'def f(d):\n    raise LedgerRefused("run {} is bad".format(d.name))\n',
+    ".format with a keyword": 'def f(d):\n    print("run {x} is bad".format(x=d.name))\n',
+    "built in a variable, raised later": 'def f(d):\n    msg = f"run {d.name} is bad"\n    raise LedgerRefused(msg)\n',
+    "built in a variable by concatenation, printed": 'def f(d):\n    msg = "run "\n    msg += d.name\n    print(msg, file=sys.stderr)\n',
+    "bare exception in an f-string": 'def f(exc):\n    problems.append(f"it failed: {exc}")\n',
+    "a raw name through a ternary": 'def f(d, ok):\n    return f"x {d.name}" if ok else "y"\n',
+    # --- the shapes the old guard let through (repair 22 F2)
+    "_safe_line(str(exc))": 'def f(exc):\n    print(_safe_line(str(exc)))\n',
+    "_safe_line(exc)": 'def f(exc):\n    raise LedgerRefused(_safe_line(exc))\n',
+    "_safe_line(scrub(str(exc)))": 'def f(exc):\n    log.error("%s", _safe_line(scrub(str(exc))))\n',
+    "_safe_line(scrub(f-string with str(exc)))": 'def f(exc):\n    print(_safe_line(scrub(f"{type(exc).__name__}: {str(exc)[:200]}")))\n',
+    "raise X(repr(exc))": 'def f(exc):\n    raise LedgerRefused(repr(exc))\n',
+    "print(repr(exc))": 'def f(exc):\n    print(repr(exc))\n',
+    "concatenation with repr(exc)": 'def f(exc):\n    raise LedgerRefused("x " + repr(exc))\n',
+    "log.error with repr(err)": 'def f(err):\n    log.error("%s", repr(err))\n',
+    "join of unescaped names": 'def f(names):\n    raise LedgerRefused("x " + ", ".join(names))\n',
+    "log.debug": 'def f(d):\n    log.debug(f"{d.name}")\n',
+    "log.exception": 'def f(d):\n    log.exception(f"{d.name}")\n',
+    "logging.error": 'def f(d):\n    logging.error("x %s", d.name)\n',
+    "sys.stderr.write": 'def f(d):\n    sys.stderr.write(f"{d.name}\\n")\n',
+    "custom exception CostCapReached": 'def f(d):\n    raise CostCapReached(f"{d.name}")\n',
+    "custom exception LeakageError": 'def f(d):\n    raise LeakageError("x " + d.name)\n',
+    "custom exception TrainingDiverged with !r": 'def f(k, x):\n    raise TrainingDiverged(f"training metric {k!r} is {x}")\n',
+    "a helper that raises its parameter": 'def helper(msg):\n    raise LedgerRefused(msg)\ndef f(d):\n    helper(f"{d.name}")\n',
+    "a name derived by a method, then interpolated": 'def f(d):\n    x = d.name.strip()\n    raise LedgerRefused(f"{x}")\n',
+    "_safe_line(d.name): spaces survive": 'def f(d):\n    raise LedgerRefused(f"run {_safe_line(d.name)}")\n',
+    "_safe_line of a bare name in a call": 'def f(d):\n    print(_safe_line(d.name))\n',
+}
+_CLEAN_SHAPES = {
+    "_n in an f-string": 'def f(d):\n    raise LedgerRefused(f"run {_n(d.name)} is bad")\n',
+    "_n in a concatenation": 'def f(d):\n    raise LedgerRefused("run " + _n(d.name) + " is bad")\n',
+    "_n in % formatting": 'def f(d):\n    problems.append("run %s is bad" % _n(d.name))\n',
+    "_n in .format": 'def f(d):\n    print("run {} is bad".format(_n(d.name)))\n',
+    "_exc_text via a variable": 'def f(exc):\n    why = _exc_text(exc, 120)\n    print(f"[{why}]")\n',
+    "a message variable made of escaped parts": 'def f(d):\n    msg = f"run {_n(d.name)} is bad"\n    raise LedgerRefused(msg)\n',
+    "join of escaped names": 'def f(names):\n    raise LedgerRefused("x " + ", ".join(_n(n) for n in names))\n',
+    "_safe_line around an escaped value": 'def f(exc):\n    print(_safe_line(_exc_text(exc)))\n',
+    "numbers with a spec": 'def f(x):\n    raise LedgerRefused(f"amount {x:.4f}")\n',
+    "constants": 'def f():\n    raise LedgerRefused("x " + OWNER_TEXT)\n',
+    "len() of a list": 'def f(xs):\n    raise LedgerRefused(f"{len(xs)} items")\n',
+}
+
+
+def test_the_message_guard_flags_every_missed_shape_and_passes_the_escaped_ones():
+    for label, code in _MISSED_SHAPES.items():
+        assert _mg.unescaped_interpolations(code, {"pairs": {}, "safe_calls": {}}), (label, "this shape was not flagged")
+    for label, code in _CLEAN_SHAPES.items():
+        assert _mg.unescaped_interpolations(code, {"pairs": {}, "safe_calls": {}}) == [], (label, _mg.unescaped_interpolations(code, {"pairs": {}, "safe_calls": {}}))
+    # an allowlist entry silences exactly its own site
+    assert _mg.unescaped_interpolations(_MISSED_SHAPES["f-string in a return"], {"pairs": {("f", "other.name"): "a test reason"}}) == []
+    assert _mg.stale_entries({"pairs": {("f", "other.name"): "x" * 14}}, set()) == [("f", "other.name")]
+
+
+def test_the_message_guard_flags_each_real_site_reverted_to_a_raw_shape():
+    source = (GYM / "c1_train.py").read_text()
     import re as _re
     sites = [m for m in _re.finditer(r"_n\(((?:other|d|x|rel|bak|pin|pinned|real|p|i|run_id)[A-Za-z_.\[\]'0-9]*)\)", source)]
     assert len(sites) >= 20
-    for m in sites[::3]:                                                                         # every third site (all of them were checked by hand)
+    for m in sites[::3]:                                                                         # every third site (all were checked by hand)
         mutated = source[:m.start()] + m.group(1) + source[m.end():]
-        assert _unescaped_interpolations(mutated), (m.group(0), "removing this _n went unnoticed")
-    # two-way 3: each `_exc_text(...)` site reverted to a raw exception shape is flagged
+        assert _mg.unescaped_interpolations(mutated, _ALLOW), (m.group(0), "removing this _n went unnoticed")
     sites = [m for m in _re.finditer(r"_exc_text\((exc2?|err)(?:, \d+)?\)", source)]
     assert len(sites) >= 12, len(sites)
     for m in sites[::3]:
         mutated = source[:m.start()] + f'f"{{{m.group(1)}}}"' + source[m.end():]
-        assert _unescaped_interpolations(mutated), (m.group(0), "reverting this _exc_text went unnoticed")
+        assert _mg.unescaped_interpolations(mutated, _ALLOW), (m.group(0), "reverting this _exc_text went unnoticed")
     mutated = source.replace("why = _exc_text(exc, 120)", 'why = f"{type(exc).__name__}: {str(exc)[:120]}"')
-    assert mutated != source and _unescaped_interpolations(mutated)                                 # run_dry's old stdout shape
+    assert mutated != source and _mg.unescaped_interpolations(mutated, _ALLOW)                    # run_dry's old stdout shape
+    mutated = source.replace('raise TrainingDiverged(f"training metric {_n(k)} is {x}")', 'raise TrainingDiverged(f"training metric {k!r} is {x}")')
+    assert mutated != source and _mg.unescaped_interpolations(mutated, _ALLOW)                    # the live !r the verifier found
+
+
+def _plant_free_prereg(folder):
+    (folder / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+
+
+def test_a_planted_free_prereg_never_hides_c0_evidence_of_a_paid_or_unreadable_run(tmp_path, capsys):
+    """Repair 22 F4: a hand-placed FREE prereg.json over a real C0 paid folder (with a checkpoint) let the paid backend open."""
+    for label, kw in (("paid model", dict(model=PAID)), ("unreadable train.log", dict(log_ok=False))):
+        case = tmp_path / label.replace(" ", "_")
+        _healthy(case)
+        runs, ledger = case / "runs", _ledger(case)
+        d = _c0_folder(runs, "c0-plant", **kw)
+        before_plant = c1.folders_vs_ledger(runs, ledger)
+        assert before_plant and "c0-plant" in before_plant, (label, before_plant)                  # refused without the plant ...
+        _plant_free_prereg(d)
+        assert c1._folder_status(d) == ("free", FREE) and c1._c0_evidence(d) == ("paid" if "model" in kw else "unreadable")
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "c0-plant" in msg and "--mode adopt-folder --run-id c0-plant" in msg and "clear-orphan" not in msg, (label, msg)   # ... and with it
+        capsys.readouterr()
+        code, backend, _ = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-next")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, (label, code)                      # the paid backend does not open
+        assert c1.ledger_looks_deleted(runs, ledger) is None                                         # (the ledger is not blank)
+        before = (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes())
+        assert _clear(case, "c0-plant")[0] == c1.EXIT_REFUSED                                        # a free prereg is not clearable
+        assert (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes()) == before
+        assert _adopt(case, "c0-plant") == 0                                                         # adopt books it (its cap: no evidence) ...
+        rec = lines(ledger)[-1]
+        assert rec["run_id"] == "c0-plant" and rec["model"] == PAID and rec["recorded_usd"] == c1.HARD_CAP_USD, (label, rec)
+        assert c1.folders_vs_ledger(runs, ledger) is None                                            # ... and the gate follows
+    # a blank ledger sees the plant too (ledger_looks_deleted)
+    case = tmp_path / "blank"
+    runs = case / "runs"
+    _plant_free_prereg(_c0_folder(runs, "c0-plant", model=PAID))
+    assert c1.ledger_looks_deleted(runs, _ledger(case)) == "c0-plant"
+    # the other way: a genuinely free C0 folder with a free prereg stays free
+    case = tmp_path / "free"
+    _healthy(case)
+    _plant_free_prereg(_c0_folder(case / "runs", "c0-fine"))
+    assert c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
+
+
+def test_an_unreadable_c0_log_is_unreadable_evidence_everywhere_and_is_named_so(tmp_path, capsys):
+    """Repair 22 F1/F5: a paid prereg + tasks.jsonl + a train.log that cannot be parsed."""
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = _orphan(tmp_path, "c1-hyb")
+    (d / "tasks.jsonl").write_text("{}\n")
+    (d / "train.log").write_text("garbage, not a C0 first line\n")
+    assert c1._folder_status(d) == ("paid", PAID) and c1._c0_status(d) == ("unreadable", None) and c1._c0_evidence(d) == "unreadable"
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "clear-orphan" not in msg and "--mode adopt-folder --run-id c1-hyb" in msg, msg           # the gate advises adopt, not clear
+    assert "cannot be read or understood" in msg and "evidence of a paid model" not in msg, msg              # F5: the true words
+    before = (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes())
+    capsys.readouterr()
+    assert _clear(tmp_path, "c1-hyb")[0] == c1.EXIT_REFUSED                                                   # clear-orphan refuses ...
+    err = capsys.readouterr().err
+    assert "cannot be read or understood" in err and "evidence of a paid model" not in err and "nothing was changed" in err, err
+    assert (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes()) == before and (d / "prereg.json").exists()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-next")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    # a LEGACY orphan_cleared line does not cover it either
+    case = tmp_path / "legacy"
+    _healthy(case)
+    runs2, ledger2 = case / "runs", _ledger(case)
+    d2 = _orphan(case, "c1-leg")
+    (d2 / "tasks.jsonl").write_text("{}\n")
+    (d2 / "train.log").write_text("garbage\n")
+    (d2 / "prereg.json").rename(d2 / "prereg.json.cleared")
+    with open(ledger2, "a") as fh:
+        fh.write(json.dumps({"event": "orphan_cleared", "run_id": "c1-leg", "model": PAID}) + "\n")
+    _bak(case).write_bytes(ledger2.read_bytes())
+    c1.write_pin(ledger2, update=True)
+    msg = c1.folders_vs_ledger(runs2, ledger2)
+    assert msg and "c1-leg" in msg, msg                                                                      # still refused
+    # the clear-orphan other-folder loop and the blank-ledger text
+    case = tmp_path / "other"
+    _healthy(case)
+    _orphan(case, "c1-target")
+    o = _c0_folder(case / "runs", "c0-other", log_ok=False)
+    assert _clear(case, "c1-target")[0] == c1.EXIT_REFUSED and (case / "runs" / "c1-target" / "prereg.json").exists()
+    case = tmp_path / "blank2"
+    _plant_free_prereg(_c0_folder(case / "runs", "c0-x", log_ok=False))
+    reason = c1.ledger_missing_reason(case / "runs", _ledger(case))
+    assert reason and "c0-x" in reason and "cannot be read or understood" in reason, reason
+
+
+def test_a_dangling_prereg_link_in_a_folder_with_no_spend_is_unreadable_and_counted(tmp_path):
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = runs / "c1-dang"
+    d.mkdir()
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
+    (d / "prereg.json").symlink_to(d / "nowhere.json")
+    assert c1._folder_status(d) == ("unreadable", None)
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c1-dang" in msg and "cannot be read or understood" in msg, msg
+    (d / "prereg.json").unlink()                                                                              # the way back: no link, no spend
+    assert c1.folders_vs_ledger(runs, ledger) is None
+
+
+def test_restore_from_pin_validates_every_folder_before_the_first_line_and_a_partial_has_its_own_exit_code(tmp_path, capsys):
+    """Repair 22 F3: folder A booked, then folder B (a NaN cost) refused: exit 2 said 'nothing changed' after two lines."""
+    runs, ledger, pin_usd = _pinned_live(tmp_path)
+    for name, cost in (("c1-20261130b", "1.5"), ("c1-20261130c", "NaN")):
+        d = runs / name
+        d.mkdir()
+        (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+        (d / "metrics.jsonl").write_text('{"kind": "cost", "usd": %s}\n' % cost)
+    ledger.write_text("")
+    _bak(tmp_path).unlink()
+    pin_before = c1.pin_path(ledger).read_bytes()
+    capsys.readouterr()
+    assert _restore(tmp_path) == c1.EXIT_REFUSED                                                               # a TRUE refusal ...
+    err = capsys.readouterr().err
+    assert err.startswith("refused:") and "c1-20261130c" in err
+    assert ledger.read_text() == "" and not _bak(tmp_path).exists() and c1.pin_path(ledger).read_bytes() == pin_before   # ... nothing changed
+    shutil_rm(runs / "c1-20261130c")                                                                           # the way back: all valid, all booked
+    assert _restore(tmp_path) == 0                                                                             # everything bookable: all booked, exit 0
+    assert any(r["run_id"] == "c1-20261130b" for r in lines(ledger)) and c1.prior_paid_spend(ledger) >= pin_usd - 1e-9
+    assert c1.pin_problem(ledger) is None and c1.ledger_missing_reason(runs, ledger) is None
+
+
+def test_every_mode_that_writes_then_fails_reports_partly_done_with_exit_4(tmp_path, capsys, monkeypatch):
+    """The exit-code contract: 2 means nothing was changed. adopt-folder and a reservation append first and refresh the backup
+    and pin after: a failure there is PARTLY DONE (exit 4), never 'refused'."""
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = runs / "c1-spent"
+    d.mkdir()
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.0}) + "\n")
+    (d / "final.json").write_text(json.dumps({"spent_usd": 1.0, "unmetered_reserve_usd": 0.5}))
+    n0 = len(lines(ledger))
+    monkeypatch.setattr(c1, "backup_ledger", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    capsys.readouterr()
+    assert _adopt(tmp_path, "c1-spent") == c1.EXIT_PARTIAL
+    err = capsys.readouterr().err
+    assert "PARTLY DONE" in err and "WAS appended" in err and "Nothing needs restoring" in err and not err.startswith("refused:"), err
+    assert len(lines(ledger)) == n0 + 1 and lines(ledger)[-1]["run_id"] == "c1-spent"
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL], run_id="c1-after")
+    assert code == c1.EXIT_PARTIAL and backend.opened == 0                                                   # the reservation line WAS appended
+    assert lines(ledger)[-1]["event"] == "reserve" and lines(ledger)[-1]["run_id"] == "c1-after"
+    monkeypatch.undo()
+    # a refusal that changed nothing keeps exit 2: adopting it twice
+    capsys.readouterr()
+    assert _adopt(tmp_path, "c1-spent") == c1.EXIT_REFUSED and capsys.readouterr().err.startswith("refused:")
+
+
+def test_the_clear_orphan_message_names_the_rename_when_the_backup_refresh_fails_too(tmp_path, capsys, monkeypatch):
+    _healthy(tmp_path)
+    _orphan(tmp_path, "c1-orph")
+    real = os.replace
+
+    def fail_rename(src, dst, *a, **k):
+        if str(src).endswith("prereg.json") and str(dst).endswith("prereg.json.cleared"):
+            raise OSError(5, "I/O error")
+        return real(src, dst, *a, **k)
+    monkeypatch.setattr(c1.os, "replace", fail_rename)
+    monkeypatch.setattr(c1, "backup_ledger", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device")))
+    capsys.readouterr()
+    assert _clear(tmp_path)[0] == c1.EXIT_PARTIAL
+    err = capsys.readouterr().err
+    assert "WAS appended" in err and "No space left on device" in err
+    assert "ALSO the rename of prereg.json to prereg.json.cleared could not be done" in err and "observed now: prereg.json present" in err, err
 
 
 def test_exc_text_gives_one_escaped_line_for_every_kind_of_exception():
@@ -5449,7 +5471,7 @@ def test_refusal_messages_never_name_an_action_that_drops_spend_and_each_named_c
             first = min(where, key=where.get)                               # the first action the message names is the one to take
             if first == "--mode restore-from-pin":
                 code = c1.main(["--mode", "restore-from-pin"], backend=FakeBackend(), environ=ENV, cwd=case, runs_dir=runs, git=GIT)
-                assert code in (0, c1.EXIT_REFUSED), (name, msg)
+                assert code in (0, c1.EXIT_REFUSED, c1.EXIT_PARTIAL), (name, msg)
             elif first == "--mode":
                 code = c1.main(["--mode", m.group(1), "--run-id", m.group(2)], backend=FakeBackend(), environ=ENV, cwd=case,
                                runs_dir=runs, git=GIT)

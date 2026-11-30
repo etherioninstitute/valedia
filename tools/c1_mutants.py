@@ -6,9 +6,11 @@
 
 For each mutant the runner copies the gym folder and the test files to a fresh folder under $TMPDIR (test-slot sets it),
 applies the edit(s), and runs pytest on the copy. A mutant is KILLED when pytest exits 1 and at least one failing test is
-a BEHAVIOUR test. Tests whose name starts with `test_source_` read the driver's own source text; they are DESELECTED in
-every run, so a mutant can never be "killed" only because the text of the file changed. It also deselects the one test
-that needs the real repository checkout (`other_start_refusals_come_from_the_c0_preflight`). The baseline (no edit) must
+a BEHAVIOUR test. Tests whose name starts with `test_source_` read the driver's own source text and are DESELECTED in
+every run. The message guard (`test_every_message_interpolation_*`, built on tests/tools/_message_guard.py) is NOT
+deselected: it reads the text of the mutated source, so a mutant that puts a raw name or exception back into a message IS
+killed by the text alone (that is its job). The runner also deselects the one test that needs the real repository checkout
+(`other_start_refusals_come_from_the_c0_preflight`). The baseline (no edit) must
 pass first, or nothing is reported. A mutant marked `equiv` is semantically equivalent (another guard makes the same
 refusal, or the line is a race-only hardening) and is reported but not counted in the total.
 
@@ -28,7 +30,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 GYM = REPO / "tools" / "tinker_gym"
-TESTS = (REPO / "tests" / "tools" / "test_tinker_gym_c1_train.py", REPO / "tests" / "tools" / "test_tinker_gym.py")
+TESTS = (REPO / "tests" / "tools" / "test_tinker_gym_c1_train.py", REPO / "tests" / "tools" / "test_tinker_gym.py",
+         REPO / "tests" / "tools" / "_message_guard.py")
 DESELECT_K = "not test_source_ and not other_start_refusals_come_from_the_c0_preflight"
 DEFAULT_PYTHON = "/Volumes/NIMROD_SSD/Qwen-Weight-Space/valedia-trader/.venv/bin/python"
 
@@ -82,10 +85,10 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
                                  "        why")], ""),
     ("reserve_prepin_unhealthy", C, [("        if (not pin_path(ledger).exists() and ledger_healthy(ledger)\n                and folders_vs_ledger(Path(ledger).parent, ledger, run_id) is None):\n            write_pin(ledger)\n        why",
                                       "        if (not pin_path(ledger).exists()\n                and folders_vs_ledger(Path(ledger).parent, ledger, run_id) is None):\n            write_pin(ledger)\n        why")], ""),
-    ("reserve_no_backup", C, [("        backup_ledger(ledger)\n        update_pin(ledger)                                   #",
-                               "        update_pin(ledger)                                   #")], ""),
-    ("reserve_pin_not_updated", C, [("        update_pin(ledger)                                   # the pin is a high-water mark",
-                                     "        pass                                   # the pin is a high-water mark")], ""),
+    ("reserve_no_backup", C, [("            backup_ledger(ledger)\n            update_pin(ledger)                               #",
+                               "            update_pin(ledger)                               #")], ""),
+    ("reserve_pin_not_updated", C, [("            update_pin(ledger)                               # the pin is a high-water mark",
+                                     "            pass                               # the pin is a high-water mark")], ""),
     ("close_not_under_lock", C, [("                        with ledger_lock(ledger):                          # closes are written under the same lock",
                                   "                        if True:                          # closes are written under the same lock")], ""),
     ("close_no_backup", C, [("                            append_ledger(ledger, rec)\n                            backup_ledger(ledger)\n",
@@ -180,7 +183,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     # ---- the run folders vouch for the ledger on every paid gate (repair 10)
     ("folders_close_check_removed", C, [("        if (kind == \"paid\" and (d / \"final.json\").exists() and d.name not in closed\n                and _final_status(d) != \"INVALID_LEDGER\"):", "        if False:")], ""),
     ("folders_invalid_ledger_exemption_removed", C, [("and _final_status(d) != \"INVALID_LEDGER\"):", "and True):")], ""),
-    ("folders_money_ignored", C, [("        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))", "        shows = kind == \"paid\"")], ""),
+    ("folders_money_ignored", C, [("        shows = kind == \"paid\" or c0_paid or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))", "        shows = kind == \"paid\" or c0_paid")], ""),
     ("folders_skip_ignored", C, [("                if d.name == skip and top and _fresh_own(d):\n                    continue", "                if False:\n                    continue")], ""),
     ("gate_folder_check_removed", C, [("        return folders_vs_ledger(runs_root, ledger, skip)         # the folders vouch", "        return None         # the folders vouch")], ""),
     ("ensure_pin_ignores_folders", C, [("                or folders_vs_ledger(Path(ledger).parent, ledger) is not None):", "                or False):")], ""),
@@ -206,8 +209,8 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("folders_strays_ignored", C, [("            elif not (_ignorable_file(d) or (top and d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))):", "            elif False:")], ""),
     ("folders_lock_not_known", C, [("KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\", LOCK_NAME)", "KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\")")], ""),
     ("folders_live_symlinks_skipped", C, [("            if is_folder:\n                if d.name == skip and top and _fresh_own(d):", "            if os.path.islink(d):\n                continue\n            if is_folder:\n                if d.name == skip and top and _fresh_own(d):")], ""),
-    ("folders_free_money_ignored", C, [("        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))\n        if not shows:", "        shows = kind == \"paid\" or (kind in (\"none\",) and _shows_money(d, free=kind == \"free\"))\n        if not shows:")], ""),
-    ("folders_none_checkpoint_ignored", C, [("        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))\n        if not shows:", "        shows = kind == \"paid\" or (kind in (\"none\", \"free\") and _shows_money(d, free=True))\n        if not shows:")], ""),
+    ("folders_free_money_ignored", C, [("        shows = kind == \"paid\" or c0_paid or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))\n        if not shows:", "        shows = kind == \"paid\" or c0_paid or (kind in (\"none\",) and _shows_money(d, free=kind == \"free\"))\n        if not shows:")], ""),
+    ("folders_none_checkpoint_ignored", C, [("        shows = kind == \"paid\" or c0_paid or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))\n        if not shows:", "        shows = kind == \"paid\" or c0_paid or (kind in (\"none\", \"free\") and _shows_money(d, free=True))\n        if not shows:")], ""),
     ("final_status_fails_open", C, [("    except (OSError, ValueError, AttributeError, RecursionError):\n        return None\n\n\ndef _sits_inside", "    except (OSError, ValueError, AttributeError, RecursionError):\n        return \"INVALID_LEDGER\"\n\n\ndef _sits_inside")], ""),
     ("skip_hides_any_folder", C, [("                if d.name == skip and top and _fresh_own(d):", "                if d.name == skip and top:")], ""),
     ("lld_skip_hides_any_folder", C, [("        if d.name == skip and d.is_dir() and _fresh_own(d):", "        if d.name == skip:")], ""),
@@ -224,7 +227,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("ce_hard_cap_fallback_zero", C, [("            limit = cap if cap is not None else HARD_CAP_USD", "            limit = cap if cap is not None else 0.0")], ""),
     ("ce_log_cap_ignored", C, [("        if cap is None:\n            cap = log_cap", "        pass")], ""),
     ("ce_log_reserve_ignored", C, [("        if unmetered is None:\n            unmetered = log_reserve", "        pass")], ""),
-    ("ce_counted_paid_only", C, [('        counted = kind == "paid" or (kind in ("none", "free") and _shows_money(f, free=kind == "free"))', '        counted = kind == "paid"')], ""),
+    ("ce_counted_paid_only", C, [('        counted = kind == "paid" or _c0_evidence(f) is not None or (kind in ("none", "free") and _shows_money(f, free=kind == "free"))', '        counted = kind == "paid"')], ""),
     ("ce_complete_never", C, [("            complete = True", "            pass")], ""),
     ("ce_zero_final_complete_only_if_spent", C, [("            complete = True", "            complete = final_spent > 0")], ""),
     ("ce_num_no_abs", C, [("    return abs(float(v)) if (not isinstance(v, bool)", "    return float(v) if (not isinstance(v, bool)")], ""),
@@ -276,8 +279,8 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("folders_unreadable_ignored", C, [("        if kind == \"unreadable\":\n            return False, f\"run folder {_n(rel)} (or its prereg or log)", "        if False:\n            return False, f\"run folder {_n(rel)} (or its prereg or log)")], ""),
     ("folders_dangling_ignored", C, [("            if link == \"gone\" or (os.path.islink(d) and not d.exists()):\n                yield (False, rel, d, f\"run folder {_n(rel)} is a symbolic link whose", "            if False:\n                yield (False, rel, d, f\"run folder {_n(rel)} is a symbolic link whose")], ""),
     ("folders_not_recursive", C, [("                    yield from walk(d, rel + \"/\", depth + 1)        # a container", "                    pass        # a container")], ""),
-    ("adopt_no_backup", C, [("        append_ledger(ledger, rec)\n        backup_ledger(ledger)\n        if move_pin and", "        append_ledger(ledger, rec)\n        if move_pin and")], ""),
-    ("adopt_pin_not_updated", C, [("        if move_pin and pin_path(ledger).exists():\n            update_pin(ledger)\n        return amount", "        return amount")], ""),
+    ("adopt_no_backup", C, [("    append_ledger(ledger, rec)\n    try:\n        backup_ledger(ledger)\n        if move_pin and", "    append_ledger(ledger, rec)\n    try:\n        if move_pin and")], ""),
+    ("adopt_pin_not_updated", C, [("        if move_pin and pin_path(ledger).exists():\n            update_pin(ledger)\n    except (OSError, ValueError) as exc:", "        pass\n    except (OSError, ValueError) as exc:")], ""),
     ("adopt_not_under_lock", C, _ad("    with ledger_lock(ledger):", "    if True:"), ""),
     ("ad_no_pin_check", C, _ad("problem = pin_problem(ledger)", "problem = None"), ""),
     ("co_not_under_lock", C, _co("    with ledger_lock(ledger):\n        problem", "    if True:\n        problem"), ""),
@@ -291,12 +294,12 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("remedy_names_clear_orphan_on_a_damaged_ledger", C, [("        if ledger is not None and _pinned_and_healthy(ledger):", "        if True:")], ""),
     ("remedy_unpinned_text_without_the_cap", C, [("which books its whole run cap (it can only add)\")\n    return f\"record it with", "which adds (it can only add)\")\n    return f\"record it with")], ""),
     # ---- F1: restore-from-pin
-    ("rf_no_topup", C, [("        if total < pinned_usd:\n            topped", "        if False:\n            topped")], ""),
+    ("rf_no_topup", C, [("            if total < pinned_usd:\n                topped", "            if False:\n                topped")], ""),
     ("rf_topup_the_whole_pin", C, [("            topped = pinned_usd - total\n", "            topped = pinned_usd\n")], ""),
-    ("rf_adoptions_skipped", C, [("        todo = [(rel, d) for adoptable, rel, d, _m in _scan_folders(runs_root, ledger) if adoptable]", "        todo = []")], ""),
-    ("rf_pin_not_moved", C, [("        write_pin(ledger, update=True)\n        return {\"adopted\"", "        return {\"adopted\"")], ""),
-    ("rf_pin_moved_early", C, [("rel, move_pin=False)", "rel, move_pin=True)")], ""),
-    ("rf_no_backup_refresh", C, [("            backup_ledger(ledger)\n        write_pin(ledger, update=True)", "        write_pin(ledger, update=True)")], ""),
+    ("rf_adoptions_skipped", C, [("        todo = [rel for adoptable, rel, _d, _m in _scan_folders(runs_root, ledger) if adoptable]", "        todo = []")], ""),
+    ("rf_pin_not_moved", C, [("            write_pin(ledger, update=True)\n        except (OSError, ValueError) as exc:\n            if not written:", "            pass\n        except (OSError, ValueError) as exc:\n            if not written:")], ""),
+    ("rf_pin_moved_early", C, [("                written.append(rel)\n                backup_ledger(ledger)", "                written.append(rel)\n                backup_ledger(ledger)\n                write_pin(ledger, update=True)")], ""),
+    ("rf_no_backup_refresh", C, [("                written.append(\"top-up\")\n                backup_ledger(ledger)", "                written.append(\"top-up\")")], ""),
     ("rf_bak_check_removed", C, [("        if (_blank(ledger) and not _blank(bak)) or (not _blank(ledger) and _lines_missing(bak, ledger)):", "        if False:")], ""),
     ("rf_matching_pin_allowed", C, [("        if pin_problem(ledger) is None:\n            raise LedgerRefused(\"the ledger matches its pin", "        if False:\n            raise LedgerRefused(\"the ledger matches its pin")], ""),
     ("rf_no_pin_allowed", C, [("        if not pin.exists():\n            raise LedgerRefused(\"there is no pin to restore from", "        if False:\n            raise LedgerRefused(\"there is no pin to restore from")], ""),
@@ -306,7 +309,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("rf_other_ledger_pin_ok", C, [("        if not same_path(rec[\"ledger\"], ledger):\n            raise LedgerRefused(f\"the spend ledger is pinned to", "        if False:\n            raise LedgerRefused(f\"the spend ledger is pinned to")], ""),
     ("rf_not_under_lock", C, [("    with ledger_lock(ledger):\n        pin = pin_path(ledger)\n        if not pin.exists():", "    if True:\n        pin = pin_path(ledger)\n        if not pin.exists():")], ""),
     ("rf_mode_unwired", C, [('choices=("dry", "bench", "train", "clear-orphan", "adopt-folder", "restore-from-pin")', 'choices=("dry", "bench", "train", "clear-orphan", "adopt-folder")')], ""),
-    ("rf_left_not_reported", C, [("        if out[\"left\"]:\n            print(f\"refused: the folder gate", "        if False:\n            print(f\"refused: the folder gate")], ""),
+    ("rf_left_not_reported", C, [("        if out[\"left\"]:\n            print(f\"PARTLY DONE", "        if False:\n            print(f\"PARTLY DONE")], ""),
     ("cure_pinned_no_restore_command", C, [("or run --mode restore-from-pin, \"\n                \"which only adds", "or run --mode restore-from-pin-not, \"\n                \"which only adds")], ""),
     ("cure_pinned_no_owner", C, [("If neither fits, ask the owner.\")", "If neither fits, try again.\")")], ""),
     ("pin_oldformat_no_owner", C, [("against it: {_OWNER_CURE}\")", "against it\")")], ""),
@@ -407,7 +410,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("clear_orphan_rename_failure_swallowed", C, [("        if err is not None:\n            seen_now", "        if False:\n            seen_now")], ""),
     ("clear_orphan_no_backup_refresh", C, [("            backup_ledger(ledger)                                # the backup and the pin follow every append, like every writer\n", "            pass\n")], ""),
     ("clear_orphan_no_pin_refresh", C, [("            if pin_path(ledger).exists():\n                update_pin(ledger)\n        except (OSError, ValueError) as exc2:", "            pass\n        except (OSError, ValueError) as exc2:")], ""),
-    ("clear_orphan_partial_called_refused", C, [('            print(f"{_exc_text(exc)}", file=sys.stderr)\n            return EXIT_PARTIAL', '            print(f"refused: {_exc_text(exc)}", file=sys.stderr)\n            return EXIT_PARTIAL')], ""),
+    ("clear_orphan_partial_called_refused", C, [("            model = clear_orphan_prereg(root, args.ledger_path, args.run_id)\n        except LedgerPartial as exc:\n            print(f\"{_exc_text(exc)}\"", "            model = clear_orphan_prereg(root, args.ledger_path, args.run_id)\n        except LedgerPartial as exc:\n            print(f\"refused: {_exc_text(exc)}\"")], ""),
     ("remedy_advises_clear_for_c0_style", C, [('    if kind == "paid" and not (d / "prereg.json").is_file():\n        return (f"it is a C0-style folder', '    if False:\n        return (f"it is a C0-style folder')], ""),
     # ---- repair 20
     ("exc_text_oserror_filename_raw", C, [("            parts.append(_n(exc.filename))", "            parts.append(str(exc.filename))")], ""),
@@ -422,8 +425,8 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("holds_run_uses_plain_is_dir", C, [("for n in names if _isdir_or_unknown(x / n))", "for n in names if (x / n).is_dir())")], ""),
     ("walk_isdir_error_uncaught", C, [("            try:\n                is_folder = d.is_dir()\n            except OSError:", "            try:\n                is_folder = d.is_dir()\n            except ZeroDivisionError:")], ""),
     ("nested_runs_uses_plain_is_dir", C, [("            subs = sorted(x for x in d.iterdir() if _isdir_or_unknown(x))", "            subs = sorted(x for x in d.iterdir() if x.is_dir())")], ""),
-    ("clear_c0_paid_evidence_allowed", C, [('        if _c0_status(folder)[0] in ("paid", "unreadable"):     # C0-style evidence of a paid model', "        if False:     # C0-style evidence of a paid model")], ""),
-    ("remedy_hybrid_advises_clear", C, [('    if kind == "paid" and _c0_status(d)[0] in ("paid", "unreadable") and (d / "prereg.json").is_file():', "    if False:")], ""),
+    ("clear_c0_paid_evidence_allowed", C, [('        if _c0_evidence(folder) is not None:     # C0-style evidence', "        if False:     # C0-style evidence")], ""),
+    ("remedy_hybrid_advises_clear", C, [('    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and (d / "prereg.json").is_file():', "    if False:")], ""),
     ("judge_clearing_covers_c0_evidence", C, [("        if d.name not in (booked if c0_paid else ids):", "        if d.name not in ids:")], ""),
     ("booked_counts_clearings", C, [('booked = {r["run_id"] for r in recs if r["run_id"] and r["event"] != "orphan_cleared"}', 'booked = {r["run_id"] for r in recs if r["run_id"]}')], ""),
     ("adopt_refuses_after_a_clearing", C, [('r["run_id"] and r["event"] != "orphan_cleared" and same_run(runs_root, r["run_id"], run_id)', 'r["run_id"] and same_run(runs_root, r["run_id"], run_id)')], ""),
@@ -431,10 +434,10 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("clear_symlink_prereg_allowed", C, [("        if os.path.islink(prereg):                                # every step that can fail", "        if False:                                # every step that can fail")], ""),
     ("clear_symlink_message_says_missing", C, [("has a prereg.json that is a symbolic link, so it cannot be renamed", "has no prereg.json to clear, so it cannot be renamed")], ""),
     ("dry_run_codec_exception_raw", C, [("            why = _exc_text(exc, 120)", 'why = f"{type(exc).__name__}: {str(exc)[:120]}"'.join(["            ", ""]))], ""),
-    ("partial_state_prereg_not_observed", C, [("prereg.json {'present' if os.path.lexists(prereg) else 'absent'}", "prereg.json {'absent'}")], ""),
-    ("partial_state_cleared_not_observed", C, [("prereg.json.cleared {'present' if os.path.lexists(cleared) else 'absent'}", "prereg.json.cleared {'absent'}")], ""),
+    ("partial_state_prereg_not_observed", C, [("observed now: prereg.json {'present' if os.path.lexists(prereg) else 'absent'}", "observed now: prereg.json {'absent'}")], ""),
+    ("partial_state_cleared_not_observed", C, [("f\"prereg.json.cleared {'present' if os.path.lexists(cleared) else 'absent'}\")\n            raise LedgerPartial(", "f\"prereg.json.cleared {'absent'}\")\n            raise LedgerPartial(")], ""),
     ("partial_rename_failure_says_still_holds", C, [("could not be done ({_exc_text(err)}); {seen_now}", "failed: the folder still holds prereg.json")], ""),
-    ("partial_exit_is_refused", C, [("            print(f\"{_exc_text(exc)}\", file=sys.stderr)\n            return EXIT_PARTIAL", "            print(f\"{_exc_text(exc)}\", file=sys.stderr)\n            return EXIT_REFUSED")], ""),
+    ("partial_exit_is_refused", C, [("            model = clear_orphan_prereg(root, args.ledger_path, args.run_id)\n        except LedgerPartial as exc:\n            print(f\"{_exc_text(exc)}\", file=sys.stderr)\n            return EXIT_PARTIAL", "            model = clear_orphan_prereg(root, args.ledger_path, args.run_id)\n        except LedgerPartial as exc:\n            print(f\"{_exc_text(exc)}\", file=sys.stderr)\n            return EXIT_REFUSED")], ""),
     ("partial_exit_value", C, [("EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP, EXIT_PARTIAL = 0, 1, 2, 3, 4", "EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP, EXIT_PARTIAL = 0, 1, 2, 3, 2")], ""),
     ("partial_exit_not_in_help", C, [('"4 partly done (clear-orphan changed the ledger and then failed: read its message)")', '"")')], ""),
     ("partial_exit_not_in_docstring", C, [("3 cost cap reached (final state written); 4 partly done (a", "3 cost cap reached (final state written); 4 xx (a")], ""),
@@ -444,13 +447,34 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("log_close_failure_exception_raw", C, [("                              _exc_text(exc, 120))", '                              f"{type(exc).__name__}: {str(exc)[:120]}")')], ""),
     ("log_cost_cap_exception_raw", C, [('\n        log.warning("cost cap reached: %s", _exc_text(exc))', '\n        log.warning("cost cap reached: %s", exc)')], ""),
     ("log_report_failure_exception_raw", C, [("            err = _exc_text(exc, 200)", '            err = f"{type(exc).__name__}: {str(exc)[:200]}"')], ""),
+    # ---- repair 22
+    ("judge_c0_evidence_ignored_when_prereg_says_free", C, [('shows = kind == "paid" or c0_paid or (kind in ("none", "free") and', 'shows = kind == "paid" or (kind in ("none", "free") and')], ""),
+    ("close_evidence_c0_not_counted", C, [('counted = kind == "paid" or _c0_evidence(f) is not None or (kind in', 'counted = kind == "paid" or (kind in')], ""),
+    ("ledger_looks_deleted_c0_ignored", C, [('if kind in ("paid", "unreadable") or _c0_evidence(d) is not None or _shows_money(d, free=kind == "free"):', 'if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):')], ""),
+    ("clear_other_folder_c0_ignored", C, [("            if _c0_evidence(other) is not None and other.name not in booked_ids:", "            if False:")], ""),
+    ("clear_other_folder_c0_cleared_counts", C, [("other.name not in booked_ids:", "other.name not in ids:")], ""),
+    ("c0_evidence_unreadable_dropped", C, [('    return kind if kind in ("paid", "unreadable") else None', '    return kind if kind == "paid" else None')], ""),
+    ("judge_c0_paid_only", C, [("c0_paid = _c0_evidence(d) is not None        #", 'c0_paid = _c0_evidence(d) == "paid"        #')], ""),
+    ("clear_c0_paid_only", C, [("        if _c0_evidence(folder) is not None:     # C0-style evidence", '        if _c0_evidence(folder) == "paid":     # C0-style evidence')], ""),
+    ("remedy_hybrid_paid_only", C, [('    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and (d / "prereg.json").is_file():', '    if kind in ("paid", "free", "none") and _c0_evidence(d) == "paid" and (d / "prereg.json").is_file():')], ""),
+    ("remedy_hybrid_paid_prereg_only", C, [('    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and', '    if kind == "paid" and _c0_evidence(d) is not None and')], ""),
+    ("c0_words_always_paid", C, [('    if _c0_evidence(folder) == "paid":\n        return "C0-style evidence of a paid model', '    if True:\n        return "C0-style evidence of a paid model')], ""),
+    ("c0_words_never_paid", C, [('    if _c0_evidence(folder) == "paid":\n        return "C0-style evidence of a paid model', '    if False:\n        return "C0-style evidence of a paid model')], ""),
+    ("dangling_prereg_link_is_none", C, [("        if os.path.islink(Path(folder) / \"prereg.json\"):      # a dangling prereg.json link", "        if False:      # a dangling prereg.json link")], ""),
+    ("restore_gate_left_exit_refused", C, [("                  f\"folder gate is still closed: {_safe_line(scrub(out['left']))}\", file=sys.stderr)\n            return EXIT_PARTIAL", "                  f\"folder gate is still closed: {_safe_line(scrub(out['left']))}\", file=sys.stderr)\n            return EXIT_REFUSED")], ""),
+    ("restore_partial_exit_refused", C, [("            out = restore_from_pin(root, args.ledger_path)\n        except LedgerPartial as exc:\n            print(f\"{_exc_text(exc)}\", file=sys.stderr)\n            return EXIT_PARTIAL", "            out = restore_from_pin(root, args.ledger_path)\n        except LedgerPartial as exc:\n            print(f\"{_exc_text(exc)}\", file=sys.stderr)\n            return EXIT_REFUSED")], ""),
+    ("adopt_partial_exit_refused", C, [("            amount = adopt_folder(root, args.ledger_path, args.run_id)\n        except LedgerPartial as exc:\n            print(f\"{_exc_text(exc)}\", file=sys.stderr)\n            return EXIT_PARTIAL", "            amount = adopt_folder(root, args.ledger_path, args.run_id)\n        except LedgerPartial as exc:\n            print(f\"{_exc_text(exc)}\", file=sys.stderr)\n            return EXIT_REFUSED")], ""),
+    ("run_partial_exit_refused", C, [("code = EXIT_PARTIAL if isinstance(exc, LedgerPartial) else EXIT_REFUSED", "code = EXIT_REFUSED")], ""),
+    ("adopt_partial_wrapper_removed", C, [("    except (OSError, ValueError) as exc:\n        raise LedgerPartial(f\"PARTLY DONE (not a refusal of nothing): the close line for run", "    except ZeroDivisionError as exc:\n        raise LedgerPartial(f\"PARTLY DONE (not a refusal of nothing): the close line for run")], ""),
+    ("reserve_partial_wrapper_removed", C, [("        except (OSError, ValueError) as exc:\n            raise LedgerPartial(f\"PARTLY DONE (not a refusal of nothing): the reservation for run", "        except ZeroDivisionError as exc:\n            raise LedgerPartial(f\"PARTLY DONE (not a refusal of nothing): the reservation for run")], ""),
+    ("restore_partial_always_raw", C, [("            if not written:\n                raise\n", "            if True:\n                raise\n")], ""),
+    ("restore_partial_pin_moved_anyway", C, [("the pin was NOT moved, so --mode restore-from-pin can be \"", "the pin was moved, so --mode restore-from-pin can be \"")], ""),
+    ("clear_rename_and_backup_failure_hides_rename", C, [("            if err is not None:                                      # the rename failed as well: say so", "            if False:                                      # the rename failed as well: say so")], ""),
+    ("training_diverged_key_repr", C, [('raise TrainingDiverged(f"training metric {_n(k)} is {x}")', 'raise TrainingDiverged(f"training metric {k!r} is {x}")')], ""),
     # ---- the deleted-ledger rule
-    ("lld_unreadable_ignored", C, [('        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):',
-                                    '        if kind == "paid" or _shows_money(d, free=kind == "free"):')], ""),
-    ("lld_money_ignored", C, [('        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):',
-                               '        if kind in ("paid", "unreadable"):')], ""),
-    ("lld_paid_ignored", C, [('        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):',
-                              '        if kind == "unreadable" or _shows_money(d, free=kind == "free"):')], ""),
+    ("lld_unreadable_ignored", C, [('        if kind in ("paid", "unreadable") or _c0_evidence(d) is not None or _shows_money(d, free=kind == "free"):', '        if kind == "paid" or _c0_evidence(d) is not None or _shows_money(d, free=kind == "free"):')], ""),
+    ("lld_money_ignored", C, [('        if kind in ("paid", "unreadable") or _c0_evidence(d) is not None or _shows_money(d, free=kind == "free"):', '        if kind in ("paid", "unreadable") or _c0_evidence(d) is not None:')], ""),
+    ("lld_paid_ignored", C, [('        if kind in ("paid", "unreadable") or _c0_evidence(d) is not None or _shows_money(d, free=kind == "free"):', '        if kind == "unreadable" or _c0_evidence(d) is not None or _shows_money(d, free=kind == "free"):')], ""),
     ("lld_skips_symlinked_folders", C, [("        if not d.is_dir():                          # a symlinked folder is followed",
                                          "        if os.path.islink(d) or not d.is_dir():                          # a symlinked folder is followed")], ""),
     ("lld_own_folder_not_skipped", C, [("        if d.name == skip and d.is_dir() and _fresh_own(d):\n            continue\n        if os.path.islink(d) and not d.exists():    # a symlink", "        if os.path.islink(d) and not d.exists():    # a symlink")], ""),
