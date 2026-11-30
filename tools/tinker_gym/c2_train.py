@@ -69,7 +69,7 @@ def tasks():
     return _TASKS
 
 
-EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP = c1.EXIT_OK, c1.EXIT_ERROR, c1.EXIT_REFUSED, c1.EXIT_COST_CAP
+EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP, EXIT_PARTIAL = c1.EXIT_OK, c1.EXIT_ERROR, c1.EXIT_REFUSED, c1.EXIT_COST_CAP, c1.EXIT_PARTIAL
 CONFIG_PATH = HERE / "c2_config.json"
 _SCHEMA_PATH = HERE / "c2_config.json"                 # the committed file the types are read from (never swapped, unlike CONFIG_PATH in tests)
 PLAN_PATH = HERE / "c2_plan.md"
@@ -1602,9 +1602,10 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 token = c1.reserve_spend(ledger, run_id, model, caps["total"])
                 reserved = True
             except (c1.LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:
-                state["status"] = f"refused: spend ledger: {_exc_text(exc, 160)}"
+                partial = isinstance(exc, c1.LedgerPartial)             # the reservation WAS appended (only the backup or the pin failed): not a refusal
+                state["status"] = _exc_text(exc) if partial else f"refused: spend ledger: {_exc_text(exc, 160)}"
                 print(_safe_line(state["status"]), file=sys.stderr)
-                code = EXIT_REFUSED
+                code = EXIT_PARTIAL if partial else EXIT_REFUSED
                 raise _Stop()
             run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked
             run_dir.mkdir(exist_ok=False)
@@ -1643,6 +1644,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     finally:
         try:
             if reserved:                                             # the CLOSE line: actual spend + the unmetered reserve
+                appended = False
                 try:
                     unmetered = caps["unmetered_reserve"]
                     rec = {"event": "close", "run_id": run_id, "model": model, "token": token, "mode": "c2",
@@ -1654,12 +1656,19 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                            "status": "closed"}
                     with c1.ledger_lock(ledger):
                         c1.append_ledger(ledger, rec)
+                        appended = True
                         c1.backup_ledger(ledger)
                         c1.update_pin(ledger)
                 except Exception as exc:  # noqa: BLE001
-                    state["ledger_failed"], state["status"], code = True, "INVALID_LEDGER", EXIT_ERROR
-                    print(_safe_line("the spend ledger CLOSE line could not be written: " + _exc_text(exc, 120)),
-                          file=sys.stderr)
+                    if appended:                                    # the ledger is complete; only its backup or pin was not refreshed: PARTLY DONE, exit 4, the run's own result stands
+                        state["ledger_partial"] = True
+                        print(_safe_line("PARTLY DONE (not a refusal of nothing): the close line WAS appended to the ledger, which is complete, but refreshing "
+                                         "the backup or the pin failed (" + _exc_text(exc, 120) + "); nothing needs restoring: the next paid run refreshes them"),
+                              file=sys.stderr)
+                    else:
+                        state["ledger_failed"], state["status"], code = True, "INVALID_LEDGER", EXIT_ERROR
+                        print(_safe_line("the spend ledger CLOSE line could not be written: " + _exc_text(exc, 120)),
+                              file=sys.stderr)
             if writer is not None:                                   # a refusal before the reservation wrote no folder at all
                 final = _final(run_dir, args, state, result, run_meter, meters, code)
                 print(json.dumps({k: final.get(k) for k in ("status", "paid", "spent_usd", "verdict", "exit_code")}))
@@ -1675,7 +1684,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         finally:
             if writer is not None:
                 writer.close()
-    return code
+    return EXIT_PARTIAL if state.get("ledger_partial") else code
 
 
 class _Stop(Exception):

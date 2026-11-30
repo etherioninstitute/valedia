@@ -2269,6 +2269,68 @@ def chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps(M, tmp=None, dat
         assert broken_cases > 100
 
 
+def chk_a_partial_ledger_write_exits_4_with_one_escaped_line(M, tmp, data_dir):
+    """C1's ledger now says when it changed something and then failed (`LedgerPartial`, exit 4: PARTLY DONE, not a refusal). C2 books and closes through
+    the same functions, so it must say the same: (1) the reservation appended but its backup or pin refresh failed: exit 4, one escaped line, the reservation
+    stays in the ledger (it counts its whole cap), no folder, no client; (2) the close line appended but its backup or pin refresh failed: the ledger is
+    complete, the run's own result stands (final.json keeps its verdict and exit code, `ledger_partial` is set), the client is closed with the run's status,
+    one escaped line, exit 4."""
+    import contextlib
+    import io
+    boom_text = "a b\nrm -rf /tmp/x\x1b[31m"
+    rig = Rig(sub(tmp, "pl"), data_dir, M=M)
+    # (1) the reservation: update_pin fails after the reserve line is appended
+    real_update = M.c1.update_pin
+
+    def failing_pin(ledger):
+        raise ValueError(boom_text)
+    runs = sub(tmp, "pl1") / "runs"
+    write_ledger(runs, 1.0)
+    prior = C1.prior_paid_spend(C1.default_ledger(runs))
+    M.c1.update_pin = failing_pin
+    try:
+        backend = M.FakeBackend()
+        code, err = _stderr_of(lambda: _main_must_return(rig, backend, paid=True, runs=runs))
+    finally:
+        M.c1.update_pin = real_update
+    lines = [l for l in err.splitlines() if l.strip()]
+    assert code == M.EXIT_PARTIAL, (code, err[:300])
+    assert len(lines) == 1 and lines[0].startswith("PARTLY DONE (not a refusal of nothing): the reservation for run c2-test-a WAS appended"), lines
+    assert all(c.isprintable() for c in lines[0]) and "a b" not in lines[0] and "\x1b" not in lines[0] and "rm -rf" not in lines[0]
+    assert backend.opened is False and [c for c in backend.call_log if c[0] != "checkpoint_status"] == [] and not (runs / "c2-test-a").exists()   # (the read-only preflight was made, nothing else)
+    led = C1.default_ledger(runs).read_text()
+    assert '"run_id": "c2-test-a"' in led and '"event": "reserve"' in led and '"event": "close"' not in led.split('"c2-test-a"', 1)[1]
+    assert C1.prior_paid_spend(C1.default_ledger(runs)) == pytest.approx(prior + rig.cfg["caps_usd"]["total"])         # the whole cap is counted
+    # (2) the close: the second backup (the close line's) fails after the close line is appended
+    real_backup = M.c1.backup_ledger
+    calls = []
+
+    def backup_fails_on_close(ledger):
+        calls.append(1)
+        if len(calls) >= 2:
+            raise ValueError(boom_text)
+        return real_backup(ledger)
+    runs2 = sub(tmp, "pl2") / "runs"
+    write_ledger(runs2, 1.0)
+    statuses = []
+    orig_close = M.FakeBackend.close
+    M.FakeBackend.close = lambda self, status: (statuses.append(status), orig_close(self, status))[1]
+    M.c1.backup_ledger = backup_fails_on_close
+    try:
+        code2, err2 = _stderr_of(lambda: _main_must_return(rig, M.FakeBackend(), paid=True, runs=runs2))
+    finally:
+        M.c1.backup_ledger = real_backup
+        M.FakeBackend.close = orig_close
+    lines2 = [l for l in err2.splitlines() if l.strip()]
+    assert code2 == M.EXIT_PARTIAL and len(lines2) == 1 and lines2[0].startswith("PARTLY DONE (not a refusal of nothing): the close line WAS appended"), (code2, err2[:300])
+    assert all(c.isprintable() for c in lines2[0]) and "a b" not in lines2[0] and "rm -rf" not in lines2[0]
+    (c,) = closes(runs2, "c2-test-a")
+    assert c["exit_code"] == M.EXIT_OK and statuses == ["success"]
+    final = json.loads((runs2 / "c2-test-a" / "final.json").read_text())
+    assert final["ledger_partial"] is True and final["exit_code"] == M.EXIT_OK and final["verdict"].startswith("RL ") and "INVALID" not in final["verdict"]
+    assert not final.get("ledger_failed") and final["status"] == "done"
+
+
 def _main_must_return(rig, backend, **kw):
     """rig.main(...), where an exception that escapes main is a test failure (an AssertionError), not a crash of the checker."""
     try:
@@ -2489,7 +2551,7 @@ def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
 
 def chk_the_exception_text_guard_holds_on_this_source(M, tmp, data_dir):
     source = getattr(M, "__mutant_source__", None) or (GYM / "c2_train.py").read_text(encoding="utf-8")
-    assert _c2_unescaped_interpolations(source) == [] and _c2_stderr_prints_not_through_safe_line(source) == []
+    assert _c2_unescaped_interpolations(source) == [] and _c2_stderr_prints_not_through_safe_line(source) == [] and _c2_supplement(source) == []
 
 
 # ---- the money held back for the final evaluation: every charge says how much, and the table below is the plan's (and the code's)
@@ -2788,6 +2850,7 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "exc_text_guard": chk_the_exception_text_guard_holds_on_this_source,
                 "config_and_data_shapes": chk_a_config_or_data_file_of_the_wrong_shape_is_one_refusal,
                 "run_cap_implied_by_arm_caps": chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps,
+                "partial_ledger_write_exits_4": chk_a_partial_ledger_write_exits_4_with_one_escaped_line,
                 "config_minima": chk_a_config_value_below_its_minimum_is_one_refusal,
                 "item_fields_checked": lambda M, tmp, data_dir: chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call(M, tmp, data_dir),
                 "failing_close_keeps_exit_code": chk_a_failing_client_close_is_recorded_and_keeps_the_exit_code,
@@ -2886,9 +2949,9 @@ MUTANTS = [
      ["g6_bootstrap_paired"]),
     ("M23_existing_run_folder_unchecked", [("                if run_dir.exists():", "                if False:")], ["existing_run_folder_refused"]),
     ("M24_close_line_outside_the_ledger_lock",
-     [("                    with c1.ledger_lock(ledger):\n                        c1.append_ledger(ledger, rec)\n"
+     [("                    with c1.ledger_lock(ledger):\n                        c1.append_ledger(ledger, rec)\n                        appended = True\n"
        "                        c1.backup_ledger(ledger)\n                        c1.update_pin(ledger)\n",
-       "                    c1.append_ledger(ledger, rec)\n                    c1.backup_ledger(ledger)\n                    c1.update_pin(ledger)\n")],
+       "                    c1.append_ledger(ledger, rec)\n                    appended = True\n                    c1.backup_ledger(ledger)\n                    c1.update_pin(ledger)\n")],
      ["close_under_lock"]),
     ("M25_checkpoint_price_minimum_unchecked", [('    if t["checkpoint_usd"] < c1.MIN_PAID_CHECKPOINT_USD:', "    if False:")], ["own_money_checks"]),
     ("M26_unmetered_reserve_minimum_unchecked",
@@ -3053,8 +3116,8 @@ MUTANTS = [
      [('                problems.append(_exc_text(exc))',
        '                problems.append(_safe_line(exc))')], ["exc_text_everywhere", "exc_text_guard"]),
     ('E9_reservation_refusal_raw',
-     [('state["status"] = f"refused: spend ledger: {_exc_text(exc, 160)}"',
-       'state["status"] = _safe_line(c1.scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}"))')], ["exc_text_everywhere", "exc_text_guard"]),
+     [('else f"refused: spend ledger: {_exc_text(exc, 160)}"',
+       'else _safe_line(c1.scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}"))')], ["exc_text_everywhere", "exc_text_guard"]),
     ('E10_run_failed_status_raw',
      [('state["status"] = f"error: {_exc_text(exc, 200)}"',
        'state["status"] = _safe_line(c1.scrub(f"error: {type(exc).__name__}: {str(exc)[:200]}"))')], ["exc_text_everywhere", "exc_text_guard"]),
@@ -3104,6 +3167,15 @@ MUTANTS = [
      ["run_cap_implied_by_arm_caps"]),
     ("N11_arm_cap_dropped_from_the_requirement", [('        for m, name in ((self.arm, "arm"), (self.run, "run")):\n', '        for m, name in ((self.run, "run"),):\n')],
      ["run_cap_implied_by_arm_caps"]),
+    ('L1_a_partial_reservation_is_reported_as_a_refusal',
+     [('                code = EXIT_PARTIAL if partial else EXIT_REFUSED\n',
+       '                code = EXIT_REFUSED\n')], ["partial_ledger_write_exits_4"]),
+    ('L2_a_partial_close_keeps_the_runs_exit_code',
+     [('    return EXIT_PARTIAL if state.get("ledger_partial") else code\n',
+       '    return code\n')], ["partial_ledger_write_exits_4"]),
+    ('L3_a_partial_close_is_treated_as_a_failed_close',
+     [('                        appended = True\n',
+       '                        pass\n')], ["partial_ledger_write_exits_4"]),
     ("X1_dev_eval_cap_swallowed",
      [('                res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n',
        '                try:\n                    res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n'
@@ -3855,252 +3927,56 @@ def test_the_plans_anchor_caps_sum_ledger_and_step_room_figures_are_the_codes():
     assert f"${C1.OWNER_C1_CAP_USD - 5.9168:.2f} remain" not in text and "their sum (12.0)" not in text
 
 
-# ============================================== the mechanical sweep: every interpolation in a message is escaped or allowlisted with a reason
-_C2_MSG_CALLS = {"ValueError", "RuntimeError", "CostCapReached", "LedgerRefused", "LedgerPartial", "ArgumentTypeError"}   # exception text reaches a refusal
-_C2_ESCAPERS = {"_n", "_safe_line", "_exc_text"}                                            # C1's three escape helpers (imported, not copied)
-_C2_EXC_NAMES = {"exc", "exc2", "err", "e", "ex", "error"}                                    # names a caught exception goes by (and every `except ... as NAME` of the source)
+# ============================================== the mechanical sweep: C1's shared guard (tests/tools/_message_guard.py) with C2's allowlist
+import sys as _sys
+_sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _message_guard as _mg
+
 # (outermost function, interpolated expression) -> why it is safe.  A "*" expression allows everything in that function.
-_C2_ALLOW = {
+_C2_PAIRS = {
     ("_run", "frame.lineno"): "a traceback frame's line number (an int); the frame's file and function names go through `_n`",
     ("_run", "state['status']"): "built only from escaped parts (_exc_text, _n, constants) at each of its assignments, which are guarded where made",
-    ("_text_problem", "k"): "the loop variable over the literal key-name tuples its two callers pass",
-    ("check_config", "key"): "the loop variable over the literal _CONFIG_MINIMA table (a section and key name of this file)",
-    ("check_config", "sec_name"): "the loop variable over the literal _CONFIG_MINIMA table (a section and key name of this file)",
-    ("main", "p"): "an entry of `problems`: each is a constant or escaped where appended, and `problems.append` is itself a guarded sink",
-    ("_leaf_problem", "bad"): "the text `_leaf_problem` returns for an item of a list: its own fixed words (a number, a string, a list ...)",
     ("_run", "est['fits']"): "a dict of booleans computed by estimate()",
+    ("_run", "prov['problems']"): "the provenance problem strings: code_provenance builds each from constants and `_n` of every file name",
+    ("_text_problem", "k"): "the loop variable over the literal key-name tuples its two callers pass",
     ("check_config", "c1.HARD_CAP_USD"): "a constant of C1 (a number)",
     ("check_config", "c1.MIN_PAID_CHECKPOINT_USD"): "a constant of C1's price table (a number)",
+    ("check_config", "key"): "the loop variable over the literal _CONFIG_MINIMA table (a section and key name of this file)",
+    ("check_config", "sec_name"): "the loop variable over the literal _CONFIG_MINIMA table (a section and key name of this file)",
     ("close", "type(exc).__name__"): "an exception CLASS name",
-    ("load_config", "len(problems) - 6"): "a count of problems found (an int)",
+    ("load_config", "problems[:6]"): "the problem strings `config_type_problems` builds from the committed file's own key names and type names",
     ("load_data", "n"): "the counter of an enumerate over the items (an int)",
-    ("load_data", "why"): "the text `_audit_item_problem` or `_replay_item_problem` returns: fixed words, their own literal key names, or `_exc_text` of C1's validator error",
     ("load_data", "name"): "the loop variable over the literal tuples ('train', 'dev', 'replay') and ('train', 'dev', 'heldout')",
     ("main", "args.run_id"): "validated by c0().checked_subdir (the run-id pattern) a few lines before it is printed",
-    ("main", "why"): "the text of C1's `ledger_missing_reason`, which escapes every folder name it names (`_n` inside C1)",
     ("main", "c1._OWNER_DECIDES"): "C1's own constant sentence",
+    ("main", "p"): "an entry of `problems`: each is a constant or escaped where appended, and `problems.append` is itself a guarded sink",
     ("require", "name"): "the loop variable over the literal pair ('arm', 'run')",
     ("run_all", "r['steps']"): "a step counter (an int) returned by run_rl or run_control",
-    ("run_stage1", "steps"): "a loop counter (an int)",
     ("run_stage1", "-(-len(items) // t['sft_batch'])"): "an int computed from the item count and the batch size",
+    ("run_stage1", "steps"): "a loop counter (an int)",
     ("save_sampler", "name"): "the fake trainer's own checkpoint name (c2-stage1, c2-rl-stepNNNN ...), chosen by the run code, used only as a fake path",
     ("save_state", "name"): "the fake trainer's own checkpoint name (c2-stage1, c2-rl-stepNNNN ...), chosen by the run code, used only as a fake path",
 }
+_C2_SAFE_CALLS = {
+    "_audit_item_problem": "returns fixed words and its own literal key names",
+    "_replay_item_problem": "returns fixed words and its own literal key names",
+    "checkpoint_problem": "returns text built from constants, numbers and `_n` of everything the service sent",
+    "_leaf_problem": "returns fixed words (a number, a string, a list ...)",
+    "ledger_missing_reason": "C1's function: returns text built from escaped parts",
+    "dumps": "json.dumps escapes every control character of every string, so its output is one line; what it is given here is numbers, validated names and constants",
+}
 
 
-def _c2_unescaped_interpolations(source: str, allow: dict | None = None) -> list:
-    """Every value that reaches a message without being escaped or allowlisted. A message is: an argument of an exception, of
-    `problems.append`, of `print` (stdout too), of a log call; a return or yield value; a `status` assignment; and anything
-    built in a local variable first (`msg = f"..."` then `raise X(msg)`), followed through simple assignments of the same
-    function. Shapes: f-strings, `+` concatenation, `%` formatting and `.format(...)`. Escaped: a call of `_n`, `_safe_line` or
-    `_exc_text`, a constant name, a numeric format spec. `!r` is NOT enough (repr keeps spaces). A bare exception (`exc`, `err`,
-    `str(exc)[:200]`, ...) is rejected wherever it is interpolated, even inside `_safe_line`: use `_exc_text`."""
+def _c2_allow(source: str, pairs: dict | None = None, safe_calls: dict | None = None) -> dict:
+    """C2's allowlist for the shared guard; the names a caught exception goes by are the defaults plus every `except ... as NAME` of the source."""
     import ast
-    import re as _re
-    ALLOW = _C2_ALLOW if allow is None else allow
-    tree = ast.parse(source)
-    parents = {}
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            parents[child] = node
+    names = {"exc", "exc2", "err", "e", "ex", "error"} | {h.name for h in ast.walk(ast.parse(source)) if isinstance(h, ast.ExceptHandler) and h.name}
+    return {"pairs": _C2_PAIRS if pairs is None else pairs, "safe_calls": _C2_SAFE_CALLS if safe_calls is None else safe_calls,
+            "escapers": {"_n", "_exc_text"}, "guards": {"_safe_line", "scrub"}, "exc_names": names}
 
-    def outer_function(node):
-        name = "<module>"
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                name = node.name
-        return name
 
-    def call_name(call):
-        f = call.func
-        return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
-
-    assigns = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and getattr(node, "value", None) is not None:
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for tg in targets:
-                if isinstance(tg, ast.Name):
-                    assigns.setdefault((outer_function(node), tg.id), []).append(node.value)
-
-    exc_names = set(_C2_EXC_NAMES) | {h.name for h in ast.walk(tree) if isinstance(h, ast.ExceptHandler) and h.name}
-    raw_exc_re = _re.compile(r"(?:(?:str|repr)\()?(?:%s)\)?(?:\[[^\]]*\])?" % "|".join(sorted(exc_names)))
-    tainted = set()                                                   # (function, name) assigned from text that carries a raw exception, whatever its case
-
-    def assigned_escaped(func, name):
-        vals = assigns.get((func, name))
-        return bool(vals) and all(isinstance(v, ast.Call) and call_name(v) in _C2_ESCAPERS - {"_safe_line"} for v in vals)
-
-    def carries(expr, func):
-        """Does this expression put a raw exception (or a name already holding one) into text? `_n(...)` and `_exc_text(...)` end the search."""
-        if isinstance(expr, ast.Call) and call_name(expr) in ("_n", "_exc_text", "type", "isinstance"):
-            return False
-        if isinstance(expr, ast.Attribute) and expr.attr == "__name__":
-            return False
-        if isinstance(expr, ast.Name):
-            return expr.id in exc_names or (func, expr.id) in tainted
-        if isinstance(expr, (ast.Call, ast.Subscript)) and raw_exc_re.fullmatch(ast.unparse(expr)):
-            return True
-        return any(carries(c, func) for c in ast.iter_child_nodes(expr))
-
-    changed = True
-    while changed:                                                    # to a fixed point: `a = str(exc)`, `b = a + "x"`, `c = f"{b}"`
-        changed = False
-        for (func, name), vals in assigns.items():
-            if (func, name) not in tainted and name not in exc_names and any(carries(v, func) for v in vals):
-                tainted.add((func, name))
-                changed = True
-
-    def is_tainted_name(expr):
-        return isinstance(expr, ast.Name) and (outer_function(expr), expr.id) in tainted and not assigned_escaped(outer_function(expr), expr.id)
-
-    def is_exc_expr(expr):
-        if isinstance(expr, ast.Name) and assigned_escaped(outer_function(expr), expr.id):
-            return False                                         # `err = _exc_text(exc, 200)`: the name holds escaped text
-        if is_tainted_name(expr):
-            return True                                          # `MSG = str(exc)`, `why = f"{exc}"`: a name holding raw exception text
-        return bool(raw_exc_re.fullmatch(ast.unparse(expr)))
-
-    def escaped(expr):
-        if isinstance(expr, ast.Call) and call_name(expr) in _C2_ESCAPERS:
-            return True
-        if isinstance(expr, ast.Constant):
-            return True
-        if isinstance(expr, ast.Name) and expr.id.isupper() and not is_tainted_name(expr):
-            return True
-        if isinstance(expr, ast.BoolOp):
-            return all(escaped(v) for v in expr.values)
-        return False
-
-    def stringy(expr, func, seen=()):
-        """Is this expression a message being built (an f-string, string `+`/`%`, `.format`, or a variable holding one)?"""
-        if isinstance(expr, ast.JoinedStr):
-            return True
-        if isinstance(expr, ast.Constant):
-            return isinstance(expr.value, str)
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
-            return stringy(expr.left, func, seen) or (isinstance(expr.op, ast.Add) and stringy(expr.right, func, seen))
-        if isinstance(expr, ast.Call):
-            return call_name(expr) == "format" and isinstance(expr.func, ast.Attribute)
-        if isinstance(expr, ast.IfExp):
-            return stringy(expr.body, func, seen) or stringy(expr.orelse, func, seen)
-        if isinstance(expr, ast.Name) and (func, expr.id) in assigns and expr.id not in seen:
-            return any(stringy(v, func, seen + (expr.id,)) for v in assigns[(func, expr.id)])
-        return False
-
-    found = []
-
-    def leaf(func, expr, spec, line):
-        text = ast.unparse(expr)
-        if is_exc_expr(expr):
-            if is_tainted_name(expr) or (func, text) not in ALLOW:                   # no allowlist entry excuses a name that holds exception text
-                found.append((func, text, "bare exception text", line))
-            return
-        if escaped(expr) or (spec and _re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]", spec)):      # a numeric TYPE is required: `.200` is a string precision
-            return
-        if (func, text) in ALLOW or (func, "*") in ALLOW:
-            return
-        found.append((func, text, "unescaped", line))
-
-    def expand(func, expr, line, seen=()):
-        if isinstance(expr, ast.Constant):
-            return
-        if isinstance(expr, ast.JoinedStr):
-            for part in expr.values:
-                if isinstance(part, ast.FormattedValue):
-                    spec = "".join(v.value for v in part.format_spec.values if isinstance(v, ast.Constant)) if part.format_spec is not None else ""
-                    inner = part.value
-                    numeric = bool(spec) and bool(_re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]", spec)) and not is_exc_expr(part.value)   # `{left:.1f}`: a number, whatever it was computed from
-                    if not numeric and (isinstance(inner, (ast.JoinedStr, ast.BinOp)) or (isinstance(inner, ast.Name) and (func, inner.id) in assigns
-                                                                                         and inner.id not in seen and not is_exc_expr(inner)
-                                                                                         and (func, inner.id) not in ALLOW)):
-                        expand(func, inner, line, seen)
-                    else:
-                        leaf(func, inner, spec, expr.lineno)
-            return
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
-            expand(func, expr.left, line, seen)
-            expand(func, expr.right, line, seen)
-            return
-        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
-            expand(func, expr.left, line, seen)
-            for el in (expr.right.elts if isinstance(expr.right, ast.Tuple) else [expr.right]):
-                expand_value(func, el, line, seen)
-            return
-        if isinstance(expr, ast.Call):
-            if call_name(expr) == "_safe_line":                      # it escapes control characters only (a space, a `-rf` stay): what is put into it is judged
-                for a in expr.args:
-                    expand(func, a, line, seen)
-                return
-            if call_name(expr) in _C2_ESCAPERS:
-                return
-            if call_name(expr) == "format" and isinstance(expr.func, ast.Attribute):
-                expand(func, expr.func.value, line, seen)
-                for a in list(expr.args) + [k.value for k in expr.keywords]:
-                    expand_value(func, a, line, seen)
-                return
-            if call_name(expr) in ("scrub", "str"):
-                for a in expr.args:
-                    expand(func, a, line, seen)
-                return
-            return                                       # a call of our own builders: their own messages are checked where built
-        if isinstance(expr, ast.IfExp):
-            expand(func, expr.body, line, seen)
-            expand(func, expr.orelse, line, seen)
-            return
-        if isinstance(expr, ast.Name):
-            # followed through its assignments only where it holds a message being built (or escaped text): a name bound to anything else
-            # (`exp = status.get(...)`, a computed number) is itself the value that reaches the message, and is judged as such
-            if ((func, expr.id) in assigns and expr.id not in seen and not is_exc_expr(expr)
-                    and (assigned_escaped(func, expr.id) or any(stringy(v, func, seen + (expr.id,)) for v in assigns[(func, expr.id)]))):
-                for v in assigns[(func, expr.id)]:
-                    expand(func, v, line, seen + (expr.id,))
-                return
-            leaf(func, expr, "", getattr(expr, "lineno", line))
-            return
-        if isinstance(expr, (ast.Tuple, ast.List)):
-            for el in expr.elts:
-                expand(func, el, line, seen)
-            return
-        leaf(func, expr, "", getattr(expr, "lineno", line))
-
-    def expand_value(func, expr, line, seen):
-        """An argument that is substituted into a template: a string-building expression is expanded, anything else is a leaf."""
-        if isinstance(expr, (ast.JoinedStr, ast.BinOp)) or (isinstance(expr, ast.Name) and (func, expr.id) in assigns and not is_exc_expr(expr)):
-            expand(func, expr, line, seen)
-        else:
-            leaf(func, expr, "", getattr(expr, "lineno", line))
-
-    for node in ast.walk(tree):
-        func = outer_function(node)
-        roots = []
-        if isinstance(node, ast.Call):
-            name = call_name(node)
-            if name in _C2_MSG_CALLS or name == "print" or (name == "append" and ast.unparse(node.func.value) == "problems") \
-                    or (name in ("error", "warning", "info") and isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) == "log"):
-                roots = list(node.args) + [k.value for k in node.keywords if k.arg != "file"]
-        elif isinstance(node, (ast.Return, ast.Yield)) and node.value is not None:
-            roots = [node.value.elts[-1]] if isinstance(node.value, ast.Tuple) else [node.value]     # the MESSAGE is the last field
-            roots = [r for r in roots if stringy(r, func)]
-        elif isinstance(node, ast.Assign) and any("status" in ast.unparse(t) for t in node.targets):
-            roots = [node.value] if stringy(node.value, func) else []
-        for r in roots:
-            expand(func, r, getattr(node, "lineno", 0))
-    # a bare exception is also rejected wherever it is put into text, even inside an escaper's argument (`_safe_line(f"{exc}")`,
-    # `_safe_line("x: " + str(exc))`, `"%s" % exc`, `.format(exc)`, a log or print argument): use `_exc_text`
-    sinks = _C2_MSG_CALLS | {"print", "append", "warning", "error", "info", "format", "_safe_line", "_n", "scrub"}
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.Name, ast.Call, ast.Subscript)) or not is_exc_expr(node):
-            continue
-        up = parents.get(node)
-        if isinstance(up, ast.Subscript) and up.value is node:
-            continue                                                             # `str(exc)[:200]`: the whole slice is judged, not its parts
-        if (isinstance(up, (ast.FormattedValue, ast.Tuple)) or (isinstance(up, ast.BinOp) and isinstance(up.op, (ast.Add, ast.Mod)))
-                or (isinstance(up, ast.Call) and call_name(up) in sinks and node in up.args)):
-            if (outer_function(node), ast.unparse(node)) not in ALLOW:
-                found.append((outer_function(node), ast.unparse(node), "bare exception text", getattr(node, "lineno", 0)))
-    return sorted(set(found))
+def _c2_unescaped_interpolations(source: str, pairs: dict | None = None, used: set | None = None) -> list:
+    return _mg.unescaped_interpolations(source, _c2_allow(source, pairs), used)
 
 
 def _c2_stderr_prints_not_through_safe_line(source: str) -> list:
@@ -4145,16 +4021,53 @@ def _c2_escape_sites(source: str):
     return out
 
 
+_SHARED_GUARD_MISSES = {
+    "an UPPERCASE name holding str(exc)": "shared guard: an UPPERCASE name is always treated as a constant, even one assigned from str(exc)",
+    "a string precision spec is not numeric": "shared guard: a format spec like `.200` (no type letter) is accepted as numeric, but it is a string precision",
+}
+_SHARED_GUARD_MISSES_ALLOWLISTED = "shared guard: a name in the allowlist is safe wherever it appears, even where it was just assigned from str(exc)"
+
+
+def _c2_supplement(source: str) -> list:
+    """What C2 checks on top of the shared guard (tests/tools/_message_guard.py), for the three shapes it does not see (reported to C1): a name
+    assigned from raw exception text (any case, allowlisted or not), and a string-precision format spec (`{t:.200}`: digits and dots, no type letter)."""
+    import ast
+    import re as _re
+    tree = ast.parse(source)
+    names = {"exc", "exc2", "err", "e", "ex", "error"} | {h.name for h in ast.walk(tree) if isinstance(h, ast.ExceptHandler) and h.name}
+    raw = _re.compile(r"(?:(?:str|repr)\()?(?:%s)\)?(?:\[[^\]]*\])?" % "|".join(sorted(names)))
+    parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+    def carries(expr):
+        if isinstance(expr, ast.Call) and getattr(expr.func, "id", getattr(expr.func, "attr", None)) in ("_n", "_exc_text", "type", "isinstance"):
+            return False
+        if isinstance(expr, ast.Attribute) and expr.attr == "__name__":
+            return False
+        if isinstance(expr, ast.Name):
+            return expr.id in names
+        if isinstance(expr, (ast.Call, ast.Subscript)) and raw.fullmatch(ast.unparse(expr)):
+            return True
+        return any(carries(c) for c in ast.iter_child_nodes(expr))
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) for t in node.targets) and carries(node.value):
+            out.append(("assigned from raw exception text", ast.unparse(node)[:80], node.lineno))
+        if isinstance(node, ast.FormattedValue) and node.format_spec is not None and not isinstance(node.value, ast.Constant):
+            spec = "".join(v.value for v in node.format_spec.values if isinstance(v, ast.Constant))
+            if spec and _re.fullmatch(r"[0-9.,]+", spec):
+                out.append(("a string precision spec", ast.unparse(node)[:80], node.lineno))
+    return out
+
+
 def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_c2():       # (not 'test_source_': a mutant runner may deselect that)
     import re as _re
     source = (GYM / "c2_train.py").read_text(encoding="utf-8")
-    assert _c2_unescaped_interpolations(source) == []
+    used = set()
+    assert _c2_unescaped_interpolations(source, None, used) == []
     assert _c2_stderr_prints_not_through_safe_line(source) == []
-    assert all(isinstance(r, str) and len(r) > 12 for r in _C2_ALLOW.values())                      # every allowlist entry carries a reason
-    assert not any(t in ("exc", "err", "str(exc)", "repr(exc)", "e") for _, t in _C2_ALLOW)         # no blanket pass for exception text
-    # no dead entries: every allowlisted (function, expression) is really an unescaped interpolation in the source
-    raw = {(f, t) for f, t, _, _ in _c2_unescaped_interpolations(source, {})}
-    assert set(_C2_ALLOW) <= raw, sorted(set(_C2_ALLOW) - raw)
+    assert all(isinstance(r, str) and len(r) > 12 for r in list(_C2_PAIRS.values()) + list(_C2_SAFE_CALLS.values()))           # every entry carries a reason
+    assert not any(t in ("exc", "err", "str(exc)", "repr(exc)", "e", "ex") for _, t in _C2_PAIRS)                              # no blanket pass for exception text
+    assert _mg.stale_entries(_c2_allow(source), used) == [], "allowlist entries that match no live site"                       # every entry is live
     # two-way 1: every message shape the guard knows is flagged when it carries a raw name or a bare exception
     shapes = {
         "f-string with a raw name": 'def f(rel):\n    raise ValueError(f"{rel} differs")\n',
@@ -4188,12 +4101,18 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
         "a disk-derived name inside _safe_line": 'def f(p):\n    print(_safe_line(f"refused: {p.name}"), file=sys.stderr)\n',
         "a disk-derived name in a concatenation inside _safe_line": 'def f(p):\n    print(_safe_line("refused: " + p.name), file=sys.stderr)\n',
     }
-    for label, code in shapes.items():
-        assert _c2_unescaped_interpolations(code, {}), (label, "this shape was not flagged")
-    # a name the allowlist excuses (`why` in main, `name` in load_data) is still flagged where it holds exception text
-    for func, name in (("main", "why"), ("load_data", "name"), ("_run", "state"), ("check_config", "key")):
+    shared_missed = {label for label, code in shapes.items() if not _c2_unescaped_interpolations(code, {})}
+    assert shared_missed == set(_SHARED_GUARD_MISSES), sorted(shared_missed ^ set(_SHARED_GUARD_MISSES))      # exactly the known holes (a fixed hole must be removed from the list)
+    for label, code in shapes.items():                                                                      # every shape is flagged by the shared guard, or by C2's supplement
+        assert _c2_unescaped_interpolations(code, {}) or _c2_supplement(code), (label, "this shape was not flagged")
+    # a name the allowlist excuses (`name` in load_data, `p` in main, ...) is still flagged where it holds exception text
+    shared_blind = 0
+    for func, name in (("main", "why"), ("load_data", "name"), ("_run", "state"), ("check_config", "key"), ("main", "p"), ("require", "name")):
         code = f'def {func}(exc):\n    {name} = str(exc)\n    problems.append({name})\n'
-        assert _c2_unescaped_interpolations(code), (func, name, "an allowlisted name holding exception text was not flagged")
+        shared_blind += not _c2_unescaped_interpolations(code)
+        assert _c2_unescaped_interpolations(code) or _c2_supplement(code), (func, name, "an allowlisted name holding exception text was not flagged")
+    assert shared_blind >= 1                                                                                # (the shared guard's third known hole; drop the supplement's duty when it is fixed)
+    assert _c2_supplement(source) == []                                                                     # and the real source has none of the three
     assert _c2_stderr_prints_not_through_safe_line('def f(s):\n    print(s, file=sys.stderr)\n    print("x", file=sys.stderr)\n') == [2, 3]
     # ... and the escaped versions of the same shapes pass
     clean = {
@@ -4210,7 +4129,7 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
         "a message variable made of escaped parts": 'def f(d):\n    msg = f"run {_n(d.name)} is bad"\n    raise ValueError(msg)\n',
     }
     for label, code in clean.items():
-        assert _c2_unescaped_interpolations(code, {}) == [], (label, _c2_unescaped_interpolations(code, {}))
+        assert _c2_unescaped_interpolations(code, {}) == [] and _c2_supplement(code) == [], (label, _c2_unescaped_interpolations(code, {}), _c2_supplement(code))
     # two-way 2: the real source with ONE _n or _safe_line removed (each site in turn) is flagged by one of the two checks
     sites = _c2_escape_sites(source)
     assert len(sites) >= 25
