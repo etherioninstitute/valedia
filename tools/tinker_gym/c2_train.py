@@ -135,6 +135,12 @@ def load_config(path: str | Path = CONFIG_PATH) -> dict:
     return cfg
 
 
+_CONFIG_MINIMA = (("train", "eval_every", 1), ("train", "sampler_refresh_every", 1), ("train", "max_tokens", 1), ("train", "rl_max_steps", 1),
+                  ("train", "prompts_per_step", 1), ("train", "sft_examples", 1), ("train", "sft_batch", 1), ("train", "dev_n", 1),
+                  ("train", "early_stop_patience", 1), ("train", "replay_per_step", 0), ("train", "state_ttl_hours", 1),
+                  ("control", "steps", 1), ("control", "batch", 1))
+
+
 def check_config(cfg: dict) -> None:
     """Refuses a config whose caps do not fit, whose numbers are not finite, or that lowers a C1 guard minimum."""
     t, caps, ctl = cfg["train"], cfg["caps_usd"], cfg["control"]
@@ -142,6 +148,9 @@ def check_config(cfg: dict) -> None:
         for k, v in cfg[sec].items():
             if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(v):
                 raise ValueError(f"config {_n(sec)}.{_n(k)} is not finite")
+    for sec_name, key, lowest in _CONFIG_MINIMA:                       # a zero or negative here divides by zero, loops forever or makes no run at all
+        if cfg[sec_name][key] < lowest:
+            raise ValueError(f"config {sec_name}.{key} must be at least {lowest:g}")
     if t["checkpoint_usd"] < c1.MIN_PAID_CHECKPOINT_USD:
         raise ValueError(f"checkpoint_usd {_n(t['checkpoint_usd'])} is below the guard's minimum {c1.MIN_PAID_CHECKPOINT_USD}")
     if caps["unmetered_reserve"] < c1.MIN_PAID_UNMETERED_RESERVE_USD:
@@ -1022,6 +1031,16 @@ def _rl_prompts(ctx: Ctx, step: int, k: int) -> list[dict]:
     return batch
 
 
+def is_eval_step(t: dict, step: int) -> bool:
+    """Whether the RL loop evaluates on the dev set at `step`: every `eval_every` steps, and at the last point (step == rl_max_steps)."""
+    return step % t["eval_every"] == 0 or step == t["rl_max_steps"]
+
+
+def dev_eval_steps(t: dict) -> list[int]:
+    """The steps (0 .. rl_max_steps) at which the RL loop runs a dev evaluation: the one schedule `run_rl` and `estimate` share."""
+    return [step for step in range(t["rl_max_steps"] + 1) if is_eval_step(t, step)]
+
+
 def run_rl(ctx: Ctx, stage1: dict) -> dict:
     """Stage 2: GRPO from the Stage-1 state, KL leash to the Stage-1 sampler, dev early stopping."""
     t = ctx.cfg["train"]
@@ -1040,7 +1059,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
         for step in range(t["rl_max_steps"] + 1):
             phase = "step_requirement"
             last = step == t["rl_max_steps"]
-            at_eval = step % t["eval_every"] == 0 or last
+            at_eval = is_eval_step(t, step)
             refresh = sampler is None or at_eval or step % t["sampler_refresh_every"] == 0
             proj = None
             if not last:
@@ -1248,26 +1267,44 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
 
 # ------------------------------------------------------------------------------------------------ data, plan, main
 
+def _text_problem(item: dict, keys: tuple[str, ...]) -> str | None:
+    for k in keys:
+        v = item.get(k)
+        if not isinstance(v, str) or not v.strip():
+            return f"{k} must be non-empty text"
+    return None
+
+
 def _audit_item_problem(item: dict) -> str | None:
-    """Why an audit item (train, dev or held-out) cannot be used, or None: the keys and kinds the trainer reads."""
-    for k in ("id", "split", "template", "family", "truth", "question"):
-        if not isinstance(item.get(k), str):
-            return f"{k} must be text"
-    if item["truth"] not in ("LEAK", "CLEAN", "UNCLEAR"):
+    """Why an audit item (train, dev or held-out) cannot be used, or None: every field the prompt, the grader and the evaluation read has the
+    kind they rely on (c2_reward reads `truth` and `leaky_line` (`.strip()`), c2_tasks.build_prompt reads `question`, the run reads
+    `id`, `split`, `template` and `family`)."""
+    why = _text_problem(item, ("id", "split", "template", "family", "question"))
+    if why:
+        return why
+    truth, line = item.get("truth"), item.get("leaky_line")
+    if not isinstance(truth, str) or truth not in rw.TRUTHS:
         return "truth must be LEAK, CLEAN or UNCLEAR"
+    if line is not None and not isinstance(line, str):
+        return "leaky_line must be text or null"
+    if truth == "LEAK" and not (line and line.strip()):
+        return "a LEAK item needs a non-empty leaky_line"
     return None
 
 
 def _replay_item_problem(item: dict) -> str | None:
-    """Why a replay item (C1's train mix) cannot be used, or None."""
-    for k in ("id", "split", "family", "question", "answer"):
-        if not isinstance(item.get(k), str):
-            return f"{k} must be text"
+    """Why a replay item (C1's train mix) cannot be used, or None: the kinds C1's decision codec relies on (`decisions.validate_item`: 2 to 26
+    choices with distinct text labels and text descriptions, an answer among the labels, a non-empty question)."""
+    why = _text_problem(item, ("id", "split", "family", "question", "answer"))
+    if why:
+        return why
     ch = item.get("choices")
-    if not (isinstance(ch, list) and ch and all(isinstance(c, list) and c and isinstance(c[0], str) for c in ch)):
-        return "choices must be a list of [label, text] pairs"
-    if item["answer"] not in [c[0] for c in ch]:
-        return "answer must be one of the choice labels"
+    if not (isinstance(ch, list) and all(isinstance(c, (list, tuple)) and len(c) == 2 and isinstance(c[0], str) and isinstance(c[1], str) for c in ch)):
+        return "choices must be a list of [label, description] text pairs"
+    try:
+        c1.dec().validate_item(item)
+    except (ValueError, KeyError, TypeError, IndexError):
+        return "C1's decision check (decisions.validate_item) refuses it"
     return None
 
 
@@ -1285,6 +1322,10 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
     for name in ("train", "dev", "replay"):
         if hashlib.sha256((data_dir / (f"{name}.jsonl")).read_bytes()).hexdigest() != manifest["files"][f"{name}.jsonl"]["sha256"]:
             raise ValueError(f"{name}.jsonl does not match the manifest")
+    for name in ("train", "dev", "heldout", "replay"):
+        if not out[name]:
+            raise ValueError(f"{name} has no items")
+    ids = [i["id"] for name in ("train", "dev", "heldout") for i in out[name] if isinstance(i, dict) and isinstance(i.get("id"), str)]
     for name in ("train", "dev", "heldout"):
         for n, item in enumerate(out[name], 1):
             why = _audit_item_problem(item)
@@ -1294,6 +1335,8 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
         why = _replay_item_problem(item)
         if why:
             raise ValueError(f"replay item {n}: {why}")
+    if len(set(ids)) != len(ids):
+        raise ValueError("an item id appears in more than one place (the paired evaluation needs unique ids)")
     if any(i["split"] != "heldout" for i in out["heldout"]) or any(i["split"] != "train" for i in out["train"]):
         raise ValueError("an item sits in the wrong split file")
     ids_h = {i["template"] for i in out["heldout"]}
@@ -1333,7 +1376,7 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
                             "reference_scoring": price(prefill=seqs * (mean_prompt + mt)),
                             "training": price(train=seqs * (mean_prompt + mt) + t["replay_per_step"] * rep_len), "checkpoint": ck}
     dev_eval = price(prefill=t["dev_n"] * mean_prompt, sample=t["dev_n"] * mt)
-    n_dev = t["rl_max_steps"] // t["eval_every"] + 1
+    n_dev = len(dev_eval_steps(t))
     out["n_dev_evals"] = n_dev
     out["rl_dev_evals"] = n_dev * (dev_eval + ck)
     held = price(prefill=len(data["heldout"]) * mean_prompt, sample=len(data["heldout"]) * mt)
@@ -1588,9 +1631,10 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     except BaseException as exc:  # noqa: BLE001
         state["status"] = f"error: {_exc_text(exc, 200)}"
         log.error("run failed: %s", _exc_text(exc, 300))
-        if not args.paid:                                       # a dry run's traceback, one escaped line at a time
-            for tb_line in traceback.format_exc().splitlines():
-                print(_safe_line(tb_line), file=sys.stderr)
+        if not args.paid:                                       # a dry run's traceback: the frames (escaped names and line numbers), then the exception through `_exc_text`
+            for frame in traceback.extract_tb(exc.__traceback__):
+                print(_safe_line(f"  at {_n(frame.filename)}:{frame.lineno} in {_n(frame.name)}"), file=sys.stderr)
+            print(_safe_line(_exc_text(exc, 300)), file=sys.stderr)
         if isinstance(exc, KeyboardInterrupt):
             interrupted = True
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):

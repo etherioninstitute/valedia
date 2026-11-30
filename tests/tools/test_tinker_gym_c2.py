@@ -612,7 +612,7 @@ class Rig:
         argv = ["--data-dir", str(data_dir or self.data_dir), "--config", str(config or self.cfg_path), "--out-dir", str(self.tmp / "out")]
         if paid:
             argv += ["--paid", "--run-id", run_id, "--c1-checkpoint", checkpoint]
-        with stubbed_git(self.M, self.cfg_path):
+        with stubbed_git(self.M, Path(config) if config else self.cfg_path):                    # (the config in use stands in for "the committed one")
             return self.M.main(argv + list(extra), backend=backend, environ=self.env, cwd=self.tmp,
                                runs_dir=(self.tmp / "runs") if runs is Ellipsis else runs)
 
@@ -2047,6 +2047,228 @@ DATA_SHAPES = ("train line is a list", "dev line is a string", "held-out line is
                "manifest is a list", "manifest is a string", "manifest files is a list", "manifest entry is a list", "manifest sha256 is a number")
 
 
+DROP = object()                                                  # "the key is missing"
+
+
+def _data_with_item_field(data_dir, tmp, tag, filename, key, value, truth=None, empty=False):
+    """A copy of the data folder in which the first item of `filename` (the first with this truth, if given) has `key` set to `value` (or removed:
+    DROP), or the whole file is emptied; the manifest hash follows the file, and the held-out pin if that file is the held-out one."""
+    import shutil
+    out = Path(tmp) / f"data_{tag}"
+    shutil.copytree(data_dir, out)
+    man = json.loads((out / "manifest.json").read_text())
+    path = out / filename
+    path.chmod(0o644)
+    lines = [l for l in path.read_text().splitlines() if l.strip()]
+    if empty:
+        lines = []
+    else:
+        i = next(n for n, l in enumerate(lines) if truth is None or json.loads(l)["truth"] == truth)
+        rec = json.loads(lines[i])
+        if value is DROP:
+            rec.pop(key, None)
+        else:
+            rec[key] = value(rec) if callable(value) else value                         # (a function of the item: a value wrong in a way its other fields make hard to see)
+        lines[i] = json.dumps(rec)
+    path.write_text("".join(l + "\n" for l in lines))
+    sha = T._sha(path.read_text(encoding="utf-8")) if filename == T.HELDOUT_NAME else hashlib.sha256(path.read_bytes()).hexdigest()
+    man["files"][filename]["sha256"] = sha
+    (out / "manifest.json").write_text(json.dumps(man))
+    if filename == T.HELDOUT_NAME:
+        path.chmod(0o444)
+    return out, (sha if filename == T.HELDOUT_NAME else None)
+
+
+_BAD_TEXT = (5, None, "", ["a"], {"a": 1}, True)
+# every field the prompt, the grader, the codec and the evaluation read, with values of the wrong kind for it (and the truth of the item it is set on)
+AUDIT_FIELD_CASES = {
+    "id": (None, _BAD_TEXT + (DROP,)), "split": (None, _BAD_TEXT + (DROP,)), "template": (None, _BAD_TEXT + (DROP,)), "family": (None, _BAD_TEXT + (DROP,)),
+    "question": (None, _BAD_TEXT + (" ", DROP)), "truth": (None, (5, None, "maybe", "leak", ["LEAK"], DROP)),
+    "leaky_line": ("LEAK", (5, ["x"], {"a": 1}, True, "", "   ", None, DROP)),            # a LEAK item's evidence line: the grader calls `.strip()` on it
+}
+REPLAY_FIELD_CASES = {
+    "id": _BAD_TEXT + (DROP,), "split": _BAD_TEXT + (DROP,), "family": _BAD_TEXT + (DROP,), "question": _BAD_TEXT + (" ", DROP), "answer": _BAD_TEXT + ("no-such-label", DROP),
+    "choices": ("abc", 5, None, [], [["A"]], [["A", "x"]], [["A", "x"], ["A", "y"]], [["A", 5], ["B", "y"]], [[5, "x"], ["B", "y"]], [["A", "x", "z"], ["B", "y"]],
+                [["", "x"], ["B", "y"]], [[f"L{n}", "d"] for n in range(27)],
+                lambda r: [c + ["z"] for c in r["choices"]], lambda r: [[c[0]] for c in r["choices"]], lambda r: [{"label": c[0]} for c in r["choices"]],
+                lambda r: [[c[0], 5] for c in r["choices"]], DROP),
+}
+# keys the code reads off an item that are not item fields to validate (with the reason)
+NOT_ITEM_FIELDS: dict = {}                                       # (none: every key the trainer reads off an item is an item field with a case above)
+
+
+def _item_keys_read():
+    """Every string key read off an item (a variable named i, it or item) in c2_reward, c2_train and c2_tasks.build_prompt, by AST."""
+    import ast
+    keys = set()
+    for path, only in ((GYM / "c2_reward.py", None), (GYM / "c2_train.py", None), (GYM / "c2_tasks.py", "build_prompt")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        nodes = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == only] if only else [tree]
+        for root in nodes:
+            for n in ast.walk(root):
+                if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id in ("i", "it", "item") \
+                        and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str):
+                    keys.add(n.slice.value)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get" and isinstance(n.func.value, ast.Name) \
+                        and n.func.value.id in ("i", "it", "item", "row") and n.args and isinstance(n.args[0], ast.Constant):
+                    keys.add(n.args[0].value)
+    return keys
+
+
+def chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call(M, tmp, data_dir):
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "fld"), data_dir, M=M)
+    good = rig.cfg
+
+    def run(bad_dir, pin, paid):
+        cfg = copy.deepcopy(good)
+        if pin:
+            cfg["heldout_pin"]["sha256"] = pin
+        path = bad_dir / "cfg.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        runs = sub(tmp, f"fw{n_run[0]}") / "runs"
+        write_ledger(runs, 1.0)
+        before = raw_tree(runs.parent)
+        backend = M.FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=paid, runs=runs, config=path, data_dir=bad_dir)
+        _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None)
+    n_run = [0]
+    for filename in ("train.jsonl", "dev.jsonl", T.HELDOUT_NAME):
+        for key, (truth, wrongs) in AUDIT_FIELD_CASES.items():
+            for k, wrong in enumerate(wrongs):
+                n_run[0] += 1
+                bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", filename, key, wrong, truth)
+                run(bad_dir, pin, paid=k == 0)                                       # dry for every wrong value, paid for the first of each field
+                shutil_rmtree(bad_dir)
+    for key, wrongs in REPLAY_FIELD_CASES.items():
+        for k, wrong in enumerate(wrongs):
+            n_run[0] += 1
+            bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", "replay.jsonl", key, wrong)
+            run(bad_dir, pin, paid=k == 0)
+            shutil_rmtree(bad_dir)
+    for filename in ("train.jsonl", "dev.jsonl", T.HELDOUT_NAME, "replay.jsonl"):             # an empty split divides by zero later: refused now
+        n_run[0] += 1
+        bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", filename, "id", "x", empty=True)
+        run(bad_dir, pin, paid=True)
+        shutil_rmtree(bad_dir)
+    first_train_id = json.loads(next(l for l in (Path(data_dir) / "train.jsonl").read_text().splitlines() if l.strip()))["id"]
+    n_run[0] += 1
+    bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", "dev.jsonl", "id", first_train_id)       # one id in two places
+    run(bad_dir, pin, paid=True)
+    shutil_rmtree(bad_dir)
+    ok = M.FakeBackend()                                                                       # two-way: the untouched data runs
+    assert _main_must_return(rig, ok, config=rig.cfg_path) == M.EXIT_OK
+
+
+def shutil_rmtree(path):
+    import shutil
+    for p in Path(path).rglob("*"):
+        if p.is_file():
+            p.chmod(0o644)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def test_every_item_field_the_code_reads_has_a_wrong_kind_case_and_every_case_is_refused(tmp_path, built):
+    read = _item_keys_read()
+    covered = set(AUDIT_FIELD_CASES) | set(REPLAY_FIELD_CASES) | set(NOT_ITEM_FIELDS)
+    assert read <= covered, sorted(read - covered)                                             # a field the code starts reading must get a case
+    assert {"truth", "leaky_line", "question", "id", "family", "split", "template", "choices", "answer"} <= read
+    assert all(len(r) > 12 for r in NOT_ITEM_FIELDS.values())
+    chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call(TR, tmp_path, built[0])
+
+
+def chk_a_config_value_below_its_minimum_is_one_refusal(M, tmp, data_dir):
+    """eval_every 0 divides by zero in the loop, max_tokens below 1 makes empty answers, control.steps 0 makes no control arm: each of them (and the
+    other counts the run divides by or loops over) is refused by `check_config` as exit 2 with one line, dry and paid, before anything is reserved."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "min"), data_dir, M=M)
+    n = 0
+    for sec, key, lowest in M._CONFIG_MINIMA:
+        for value in (lowest - 1, lowest - 1000, -7):
+            cfg = copy.deepcopy(rig.cfg)
+            cfg[sec][key] = value
+            path = sub(tmp, "min") / f"c{n}.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            for paid in (False, True):
+                n += 1
+                runs = sub(tmp, f"mw{n}") / "runs"
+                write_ledger(runs, 1.0)
+                before = raw_tree(runs.parent)
+                backend = M.FakeBackend()
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = _main_must_return(rig, backend, paid=paid, runs=runs, config=path)
+                _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None, f"{sec}.{key}")
+    assert {(a, b) for a, b, _ in M._CONFIG_MINIMA} >= {("train", "eval_every"), ("train", "max_tokens"), ("control", "steps"), ("control", "batch")}
+    for sec, key, lowest in M._CONFIG_MINIMA:                                                  # two-way: exactly the minimum is never what is refused
+        edge = copy.deepcopy(rig.cfg)
+        edge[sec][key] = lowest
+        try:
+            M.check_config(edge)
+        except ValueError as exc:
+            assert "must be at least" not in str(exc) or f"{sec}.{key} " not in str(exc), (sec, key, str(exc))                      # (another rule may refuse the combination, never the minimum itself)
+
+
+def chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps(M, tmp=None, data_dir=None):
+    """`GuardedMeter.require` checks the arm cap and the run cap. Under `check_config` (the arm caps plus the unmetered reserve fit the total, so
+    the run cap is at least the sum of the arm caps) the run check can never be the one that trips: every charge goes to exactly one arm, so the run
+    meter's spend is the sum of the arms' spends, and an arm that passes its own cap leaves the sum under the sum of the caps. A mutant that drops
+    the run check is therefore equivalent (N10); one that drops the ARM check is not (N11). Shown on sampled states, the outcomes of the module under
+    test and of the real trainer must agree wherever the caps obey `check_config`'s inequality by at least its own 1e-9 tolerance; and the check is
+    shown to be needed when that inequality is broken (outcomes then differ)."""
+    import random
+    price = C1.price_for(C1.PAID_MODEL)
+    rng = random.Random(10)
+
+    def outcome(mod, ck, caps, run_cap, spents, j, x, reserve):
+        run = mod.c1.CostMeter(mod.c1.price_for(mod.c1.PAID_MODEL), run_cap, checkpoint_usd=ck)
+        arms = [mod.c1.CostMeter(mod.c1.price_for(mod.c1.PAID_MODEL), cap, checkpoint_usd=ck) for cap in caps]
+        for a, sp in zip(arms, spents):
+            a.spent = sp
+        run.spent = sum(spents)
+        try:
+            mod.GuardedMeter(run, arms[j]).require(x, reserve)
+            return True
+        except mod.c1.CostCapReached:
+            return False
+    differ_valid = differ_broken = 0
+    for n in range(6000):
+        caps = [rng.choice((0.8, 9.0, 1.9, rng.uniform(0.01, 3))) for _ in range(3)]
+        unmetered = rng.choice((0.25, 0.5, 0.9))
+        slack = rng.choice((1e-9, 1e-6, 0.01, 0.8, rng.uniform(1e-6, 1.0)))
+        run_cap = sum(caps) + slack                                                       # run cap = total - unmetered >= the sum of the arm caps
+        j = rng.randrange(3)
+        spents = [rng.uniform(0, caps[i]) if i < j else (rng.uniform(0, caps[i]) if i == j else 0.0) for i in range(3)]
+        if rng.random() < 0.3:
+            spents[j] = max(0.0, caps[j] - rng.choice((0.0, 1e-12, 1e-6, 0.01)))          # near the arm's own cap
+        if rng.random() < 0.3:
+            for i in range(j):
+                spents[i] = caps[i]                                                       # the earlier arms spent their whole caps
+        x, reserve = rng.choice((0.0, 0.001, rng.uniform(0, 0.5))), rng.uniform(0, 0.6)
+        got = outcome(M, 0.02, caps, run_cap, spents, j, x, reserve)
+        want = outcome(TR, 0.02, caps, run_cap, spents, j, x, reserve)
+        differ_valid += got != want
+        if n % 3 == 0:                                                                    # the invariant broken: the run cap below the arm caps' sum
+            broken = sum(caps) * rng.uniform(0.3, 0.9)
+            differ_broken += outcome(M, 0.02, caps, broken, spents, j, x, reserve) != outcome(TR, 0.02, caps, broken, spents, j, x, reserve)
+    assert differ_valid == 0, differ_valid
+    if M is TR:
+        arm_only = lambda caps, spents, j, x, reserve: spents[j] + x + reserve <= caps[j]
+        broken_cases = 0
+        for n in range(3000):                                                             # with the invariant broken the arm-only rule really does differ from the real one
+            caps = [rng.uniform(0.5, 3) for _ in range(3)]
+            run_cap = sum(caps) * 0.5
+            spents = [rng.uniform(0, c) for c in caps]
+            j = rng.randrange(3)
+            x, reserve = rng.uniform(0, 0.5), rng.uniform(0, 0.5)
+            broken_cases += arm_only(caps, spents, j, x, reserve) != outcome(TR, 0.02, caps, run_cap, spents, j, x, reserve)
+        assert broken_cases > 100
+
+
 def _main_must_return(rig, backend, **kw):
     """rig.main(...), where an exception that escapes main is a test failure (an AssertionError), not a crash of the checker."""
     try:
@@ -2188,6 +2410,9 @@ def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
         code, err = _stderr_of(lambda: rig.main(Evil()))
     assert code == M.EXIT_ERROR
     assert logs.records.count("run failed: " + want(300)) == 1, logs.records
+    lines = err.splitlines()                                                                       # the dry run's traceback: frames, then ONE exception line
+    assert "SECRET" not in err and "a b" not in err and "\x1b" not in err and not any(l.startswith("rm") for l in lines), err[:600]
+    assert lines and all(l.startswith("  at ") for l in lines[:-1]) and lines[-1] == want(300) and len(lines) >= 2, lines[-3:]
     runs = sub(tmp, "ex") / "runs"
     write_ledger(runs, 1.0)
     with _Logs(M) as logs:
@@ -2251,7 +2476,7 @@ def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
         r1 = Rig(sub(tmp, "c1"), data_dir, M=M, caps_usd__stage1_sft=0.03)
         try:
             M.run_stage1(r1.ctx(M.FakeBackend()), "fake://c1")
-        except C1.CostCapReached:
+        except M.c1.CostCapReached:     # the class of the module under test: a mutant loads its own C1
             pass
         rl_run(M, sub(tmp, "c2"), data_dir, caps_usd__rl_arm=0.2)
         r3 = Rig(sub(tmp, "c3"), data_dir, M=M, caps_usd__control_arm=0.03)
@@ -2562,8 +2787,11 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "exc_text_everywhere": chk_every_exception_text_goes_through_exc_text,
                 "exc_text_guard": chk_the_exception_text_guard_holds_on_this_source,
                 "config_and_data_shapes": chk_a_config_or_data_file_of_the_wrong_shape_is_one_refusal,
+                "run_cap_implied_by_arm_caps": chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps,
+                "config_minima": chk_a_config_value_below_its_minimum_is_one_refusal,
+                "item_fields_checked": lambda M, tmp, data_dir: chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call(M, tmp, data_dir),
                 "failing_close_keeps_exit_code": chk_a_failing_client_close_is_recorded_and_keeps_the_exit_code,
-                "dev_and_saves_follow_n_dev": lambda M, tmp, data_dir: chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M),   # (defined further down)
+                "dev_and_saves_follow_n_dev": lambda M, tmp, data_dir: chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M, tmp, data_dir),   # (defined further down)
                 "reserve_arguments": chk_every_reserve_argument_is_the_final_eval_money,
                 "dev_eval_holds_back_final_eval_money": chk_the_dev_eval_holds_back_the_final_eval_money,
                 "control_sampler_save_boundary": chk_the_control_sampler_save_trips_at_the_exact_boundary,
@@ -2842,6 +3070,40 @@ MUTANTS = [
     ('E14_client_close_failure_raw',
      [('"closing the client failed: " + _exc_text(exc, 200)',
        '"closing the client failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('U1_leaky_line_kind_not_checked',
+     [('    if line is not None and not isinstance(line, str):\n',
+       '    if False:\n')], ['item_fields_checked']),
+    ('U2_leak_without_a_line_accepted',
+     [('    if truth == "LEAK" and not (line and line.strip()):\n',
+       '    if False:\n')], ['item_fields_checked']),
+    ('U3_empty_splits_accepted',
+     [('        if not out[name]:\n',
+       '        if False:\n')], ['item_fields_checked']),
+    ('U4_replay_decision_codec_check_skipped',
+     [('        c1.dec().validate_item(item)\n',
+       '        pass\n')], ['item_fields_checked']),
+    ('U5_replay_choice_kinds_not_checked',
+     [('    if not (isinstance(ch, list) and all(',
+       '    if False and not (isinstance(ch, list) and all(')], ['item_fields_checked']),
+    ('U6_text_fields_not_checked',
+     [('        if not isinstance(v, str) or not v.strip():\n',
+       '        if False:\n')], ['item_fields_checked']),
+    ('U7_duplicate_ids_accepted',
+     [('    if len(set(ids)) != len(ids):\n',
+       '    if False:\n')], ['item_fields_checked']),
+    ('U8_truth_not_checked',
+     [('    if not isinstance(truth, str) or truth not in rw.TRUTHS:\n',
+       '    if False:\n')], ['item_fields_checked']),
+    ('B1_config_minima_not_checked',
+     [('        if cfg[sec_name][key] < lowest:\n',
+       '        if False:\n')], ['config_minima']),
+    ("T1_the_dry_traceback_is_printed_line_by_line",
+     [('            for frame in traceback.extract_tb(exc.__traceback__):\n                print(_safe_line(f"  at {_n(frame.filename)}:{frame.lineno} in {_n(frame.name)}"), file=sys.stderr)\n            print(_safe_line(_exc_text(exc, 300)), file=sys.stderr)\n',
+       '            for tb_line in traceback.format_exc().splitlines():\n                print(_safe_line(tb_line), file=sys.stderr)\n')], ["exc_text_everywhere", "exc_text_guard"]),
+    ("N10_run_cap_dropped_from_the_requirement_EQUIVALENT", [('        for m, name in ((self.arm, "arm"), (self.run, "run")):\n', '        for m, name in ((self.arm, "arm"),):\n')],
+     ["run_cap_implied_by_arm_caps"]),
+    ("N11_arm_cap_dropped_from_the_requirement", [('        for m, name in ((self.arm, "arm"), (self.run, "run")):\n', '        for m, name in ((self.run, "run"),):\n')],
+     ["run_cap_implied_by_arm_caps"]),
     ("X1_dev_eval_cap_swallowed",
      [('                res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n',
        '                try:\n                    res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n'
@@ -2897,6 +3159,18 @@ def test_each_spend_mutant_is_killed(mutant, tmp_path, built):
             continue
         with pytest.raises((AssertionError, M.c1.CostCapReached)):
             SPEND_CHECKS[k](M, sub(tmp_path, k), built[0])
+
+
+NOOP_MUTANT = [('log = logging.getLogger("tinker_gym.c2")\n', 'log = logging.getLogger("tinker_gym.c2")\n_NOOP = None                                          # (an edit that changes nothing)\n')]
+
+
+@pytest.mark.parametrize("check", sorted(SPEND_CHECKS))
+def test_a_no_op_mutant_survives_every_spend_check(check, tmp_path, built):
+    """The mutant loader gives a mutant its own copy of C1 (its own CostCapReached class, its own meters): a check that only passes against the real
+    module, or that catches the class of the module in the test, would "kill" even this mutant. Every check must pass against a mutant that changes nothing."""
+    M = load_mutant("noop", NOOP_MUTANT)
+    assert M.c1 is not C1 and M.c1.CostCapReached is not C1.CostCapReached and M.__mutant_source__ != (GYM / "c2_train.py").read_text(encoding="utf-8")
+    SPEND_CHECKS[check](M, sub(tmp_path, check), built[0])
 
 
 def test_the_mutant_loader_applies_exactly_one_edit_and_refuses_a_stale_one():
@@ -3266,6 +3540,122 @@ def expected_arithmetic(cfg, mean, call1_tokens, call1_n, n_heldout, n_family, n
     }
 
 
+PLAN_INPUTS = {"mean_prompt": 309.355, "call1_tokens": 117861, "call1_items": 400}          # measured offline with the real tokenizer (the plan's own inputs)
+PLAN_STRUCTURAL = {                                       # text of the tables that is not a number of the model, each with its reason
+    "1e6": "the unit: prices are per million tokens",
+    "e-6": "the unit of a per-item cost written as a multiple of 1e-6 dollars",
+    "tinker/types/sample_response.py:46-50": "a source citation (checked by the citations test)",
+    "15-20x": "the owner's cost-model anchor band, quoted; the computed multiple must stay under its lower edge (asserted below)",
+    "Call-1": "the name of C1's first call, a word of the table",
+    "Stage-1": "the name of the first stage, a word of the table",
+    "Stage 1": "the name of the first stage, a word of the table",
+    "C1": "the name of the other experiment, a word of the table",
+}
+PLAN_EXEMPT_NUMBERS = {                                   # numbers allowed in the tables without being computed from the config or the code, each with its reason
+    "309.355": "the mean prompt length measured offline with the real tokenizer: an input of `estimate`, passed as mean_prompt_tokens",
+    "117,861": "C1's Call-1 slice, measured offline with the real tokenizer: an input of `estimate` (build_c1_call1)",
+    "400": "the number of items in C1's Call-1 slice, measured offline: an input of `estimate`",
+}
+ANCHOR_BAND_LOWER = 15
+
+
+def expected_plan_rows(cfg):
+    """Every row of the plan's two cost tables as (label, arithmetic, usd), built from the config, the code's own `estimate` and the measured inputs.
+    Every number is put into the text through N(), which records it: the test then requires every number found in the plan's tables to be one of
+    those, or an explicit exemption."""
+    seen = set()
+
+    def N(v, spec=""):
+        text = format(v, spec)
+        seen.add(text)
+        return text
+    t, c, p, tk, caps = cfg["train"], cfg["control"], cfg["price_usd_per_mtok"], cfg["token_estimates"], cfg["caps_usd"]
+    mean, c1t, c1n = PLAN_INPUTS["mean_prompt"], PLAN_INPUTS["call1_tokens"], PLAN_INPUTS["call1_items"]
+    e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": c1t, "n": c1n}, mean_prompt_tokens=mean)
+    P, G, mt, rep_n, rep, ck = t["prompts_per_step"], t["group_size"], t["max_tokens"], t["replay_per_step"], tk["replay"], t["checkpoint_usd"]
+    seqs = P * G
+    ref = seqs * (mean + mt)
+    sft = t["sft_examples"] * (mean + tk["completion"]) + (t["sft_examples"] // t["sft_batch"] + 1) * rep_n * rep
+    ctl = c["batch"] * (mean + tk["completion"]) + rep_n * rep
+    per_item = mean * p["prefill"] + mt * p["sample"]
+    n_dev = e["n_dev_evals"]
+    n_held, n_fam = len(_stub_data(cfg)["heldout"]), len(_family_stub(cfg))
+    parts = e["rl_step_parts"]
+    anchor = 320 * p["train"] / 1e6                           # C1's SFT datum: about 320 tokens at the train price
+    held = e["final_eval_each"] - n_held * 0   # (kept for symmetry)
+    slack = e["final_eval_each"] - (n_held * per_item + n_fam * per_item) / 1e6 - (c1t * p["prefill"] + c1n * p["sample"]) / 1e6
+    f4 = lambda v: N(v, ".4f")
+    rows = [
+        ("sampling prefill", f"{N(P)} prompts x {N(mean, 'g')} = {N(P * mean, ',.0f')} tokens x {N(p['prefill'], '.2f')}/1e6 (once per prompt)", f4(parts["sampling_prefill"])),
+        ("sampling cache hits", (f"{N(P)} x {N(G - 1)} other samples x {N(mean, 'g')} = {N(P * (G - 1) * mean, ',.0f')} tokens x {N(p['cached'], '.3f')}/1e6 "
+                                 f"(billed as prefix-cache hits: tinker/types/sample_response.py:46-50)"), f4(parts["sampling_cached_prefill"])),
+        ("sample tokens", f"{N(P)} x {N(G)} x {N(mt)} = {N(seqs * mt, ',')} x {N(p['sample'], '.2f')}/1e6", f4(parts["sample"])),
+        ("reference scoring", f"{N(seqs)} x ({N(mean, 'g')} + {N(mt)}) = {N(ref, ',.0f')} tokens x {N(p['prefill'], '.2f')}/1e6", f4(parts["reference_scoring"])),
+        ("training", f"({N(ref, ',.0f')} + {N(rep_n)} x {N(rep)}) = {N(ref + rep_n * rep, ',.0f')} tokens x {N(p['train'], '.2f')}/1e6", f4(parts["training"])),
+        ("sampler checkpoint", "the placeholder price", f4(parts["checkpoint"])),
+        ("step total", "the sum", f4(e["rl_per_step"])),
+        ("per prompt-group", f"step total / {N(P)}", f4(e["rl_per_step"] / P)),
+        ("multiple of the C1 datum", f"per prompt-group / ${N(anchor, '.5f')} (a little under the 15-20x anchor band)", N(e["rl_per_step"] / P / anchor, ".1f")),
+        ("Stage 1", (f"{N(t['sft_examples'])} x ({N(mean, 'g')} + {N(tk['completion'])}) + {N(t['sft_examples'] // t['sft_batch'] + 1)} x {N(rep_n)} x {N(rep)} = "
+                     f"{N(sft, ',.0f')} tokens x {N(p['train'], '.2f')}/1e6, + {N(2)} saves {N(2 * ck, 'g')}"), f4(e["stage1"])),
+        ("Final evaluation (each)", (f"{N(n_held)} held-out + {N(n_fam)} dev event_knowledge items at ({N(mean, 'g')} x {N(p['prefill'], '.2f')} + {N(mt)} x {N(p['sample'], '.2f')})/1e6 each, "
+                                     f"+ Call-1: {N(c1t, ',')} x {N(p['prefill'], '.2f')}/1e6 + {N(c1n)} x {N(p['sample'], '.2f')}/1e6, + {N(slack, '.2f')}"), f4(e["final_eval_each"])),
+        ("Stage-1 reference evaluation", "one final evaluation", f4(e["final_eval_each"])),
+        (f"RL arm: {N(t['rl_max_steps'])} steps", f"{N(t['rl_max_steps'])} x step total", f4(e["rl_steps_total"])),
+        ("RL dev evals + saves", f"{N(n_dev)} x ({N(t['dev_n'])} x {N(per_item, '.3f')}e-6 + {N(ck, 'g')}) + {N(n_dev)} state saves x {N(ck, 'g')}", f4(e["rl_dev_and_saves"])),
+        ("RL final evaluation", "one final evaluation", f4(e["final_eval_each"])),
+        ("RL arm total", "steps + dev + final", f4(e["rl_arm"])),
+        (f"Control arm: {N(c['steps'])} steps", (f"{N(c['steps'])} x ({N(c['batch'])} x ({N(mean, 'g')} + {N(tk['completion'])}) + {N(rep_n)} x {N(rep)}) = "
+                                                f"{N(ctl, ',.1f')} tokens x {N(p['train'], '.2f')}/1e6 each"), f4(e["control_steps_total"])),
+        ("Control saves", f"{N(2)} x {N(ck, 'g')}", f4(e["control_saves"])),
+        ("Control final evaluation", "one final evaluation", f4(e["final_eval_each"])),
+        ("Control arm total", "steps + saves + final", f4(e["control_arm"])),
+        ("Total metered, upper bound", "Stage 1 + reference evaluation + RL arm + control arm", f4(e["total_upper_bound"])),
+        ("Unmetered reserve", f"booked {N(caps['unmetered_reserve'], '.2f')} (the guard's minimum is {N(C1.MIN_PAID_UNMETERED_RESERVE_USD, '.2f')})", f4(caps["unmetered_reserve"])),
+        ("Total with the reserve", "", f4(e["total_with_unmetered_reserve"])),
+        ("Booked on the ledger", "the whole run cap, `caps_usd.total`", f4(caps["total"])),
+    ]
+    assert e["rl_per_step"] / P / anchor < ANCHOR_BAND_LOWER                                  # "a little under the 15-20x anchor band"
+    return rows, seen
+
+
+def _plan_cost_tables(text):
+    a, b = text.index("## 6. Cost"), text.index("## 7. Spend safety")
+    out = []
+    for line in text[a:b].splitlines():
+        if line.startswith("|") and not line.startswith("|---") and not line.startswith("| One RL step") and not line.startswith("| Phase |"):
+            cells = [c.strip().replace("*", "") for c in line.strip().strip("|").split("|")]
+            out.append(tuple(cells))
+    return out
+
+
+def test_every_number_in_the_plans_cost_tables_is_bound_to_the_code_or_exempt_with_a_reason():
+    import re
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    rows, bound = expected_plan_rows(cfg)
+    got = _plan_cost_tables(text)
+    assert got == [tuple(r) for r in rows], [(g, r) for g, r in zip(got, rows) if g != tuple(r)][:3]
+    # the mechanical part: every number found in the plan's table cells is one the generator took from the config or the code, or an exemption
+    assert all(len(v) > 12 for v in {**PLAN_EXEMPT_NUMBERS, **PLAN_STRUCTURAL}.values())
+    for cells in got:
+        for cell in cells:
+            stripped = cell
+            for lit in sorted(PLAN_STRUCTURAL, key=len, reverse=True):
+                stripped = stripped.replace(lit, " ")
+            for num in re.findall(r"\d[\d,]*(?:\.\d+)?", stripped):
+                assert num in bound or num.rstrip(",") in bound or num in PLAN_EXEMPT_NUMBERS, (cells[0], num)
+    # no dead exemption: each one really occurs in the tables
+    flat = " ".join(" ".join(c) for c in got)
+    assert all(n in flat for n in PLAN_EXEMPT_NUMBERS) and all(l in flat for l in PLAN_STRUCTURAL)
+    # two-way: a typed-in digit that the code does not produce is caught by both halves
+    for old, new in (("60 x step total", "61 x step total"), ("step total / 32", "step total / 33"), ("$0.00024", "$0.00025"), ("booked 0.50", "booked 0.51"),
+                     ("minimum is 0.25", "minimum is 0.26"), ("= 264,093 tokens", "= 264,094 tokens")):
+        assert old in text and _plan_cost_tables(text.replace(old, new)) != [tuple(r) for r in rows], old
+    stray = _plan_cost_tables(text.replace("| step total | the sum |", "| step total | the sum of 9999 |"))
+    assert any("9999" in re.findall(r"\d+", c) and "9999" not in bound and "9999" not in PLAN_EXEMPT_NUMBERS for row in stray for c in row)
+
+
 def test_the_plans_arithmetic_column_is_the_codes():
     cfg = full_cfg()
     text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
@@ -3286,22 +3676,30 @@ def _family_stub(cfg):
 
 
 def chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M, tmp=None, data_dir=None):
-    """`rl_dev_and_saves` was `rl_dev_evals + 7 * ck`: right only when 7 dev evaluations happen. It is the dev evaluations plus one state save for
-    each of them, whatever rl_max_steps and eval_every are."""
-    for steps, every in ((60, 10), (40, 8), (12, 5), (30, 30)):
+    """`rl_dev_and_saves` was `rl_dev_evals + 7 * ck`, then `steps // every + 1` evaluations: right only when eval_every divides rl_max_steps. The dev
+    evaluations are the steps 0 .. rl_max_steps with `step % eval_every == 0`, plus the last point; the estimate counts them with the same helper the
+    loop uses, and (when a data folder is given) a real RL run makes exactly that many."""
+    for steps, every, want in ((60, 10, 7), (40, 8, 6), (12, 5, 4), (7, 3, 4), (30, 30, 2), (5, 7, 2), (1, 1, 2)):
         cfg = full_cfg()
         cfg["train"].update({"rl_max_steps": steps, "eval_every": every})
-        n = steps // every + 1
+        n = len([k for k in range(steps + 1) if k % every == 0 or k == steps])             # (spelled out here, independently of the code's helper)
+        assert n == want
         e = M.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)
         ck = cfg["train"]["checkpoint_usd"]
-        assert e["n_dev_evals"] == n
+        assert e["n_dev_evals"] == n and M.dev_eval_steps(cfg["train"]) == [k for k in range(steps + 1) if k % every == 0 or k == steps]
         assert e["rl_dev_and_saves"] == pytest.approx(e["rl_dev_evals"] + n * ck, abs=1e-12)
         assert e["rl_arm"] == pytest.approx(e["rl_steps_total"] + e["rl_dev_and_saves"] + e["final_eval_each"], abs=1e-12)
-    assert {steps // every + 1 for steps, every in ((60, 10), (40, 8), (12, 5), (30, 30))} != {7}              # at least one config where n != 7
+    if data_dir is not None:                                                                   # the real loop evaluates at exactly those steps
+        for steps, every in ((7, 3), (6, 4), (4, 5)):
+            rig = Rig(sub(tmp, f"sched{steps}_{every}"), data_dir, M=M, train__rl_max_steps=steps, train__eval_every=every, train__early_stop_patience=99,
+                      train__checkpoint_usd=0.02)
+            res = M.run_rl(rig.ctx(M.FakeBackend(skill=0.5)), stage1_stub())
+            assert [h["step"] for h in res["dev_history"]] == M.dev_eval_steps(rig.cfg["train"]) and res["stop"] == "max_steps"
+    assert {s // e + 1 for s, e in ((60, 10), (12, 5), (7, 3))} != {s // e + 1 + (s % e != 0) for s, e in ((60, 10), (12, 5), (7, 3))}   # the old count was wrong for 12/5 and 7/3
 
 
-def test_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations():
-    chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(TR)
+def test_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(tmp_path, built):
+    chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(TR, tmp_path, built[0])
 
 
 def test_the_plans_reserve_table_is_the_codes():
@@ -3460,11 +3858,15 @@ def test_the_plans_anchor_caps_sum_ledger_and_step_room_figures_are_the_codes():
 # ============================================== the mechanical sweep: every interpolation in a message is escaped or allowlisted with a reason
 _C2_MSG_CALLS = {"ValueError", "RuntimeError", "CostCapReached", "LedgerRefused", "LedgerPartial", "ArgumentTypeError"}   # exception text reaches a refusal
 _C2_ESCAPERS = {"_n", "_safe_line", "_exc_text"}                                            # C1's three escape helpers (imported, not copied)
-_C2_EXC_NAMES = {"exc", "exc2", "err", "e", "error"}                                          # names a caught exception goes by
+_C2_EXC_NAMES = {"exc", "exc2", "err", "e", "ex", "error"}                                    # names a caught exception goes by (and every `except ... as NAME` of the source)
 # (outermost function, interpolated expression) -> why it is safe.  A "*" expression allows everything in that function.
 _C2_ALLOW = {
-    ("_audit_item_problem", "k"): "the loop variable over the literal tuple of key names ('id', 'split', 'template', 'family', 'truth', 'question')",
-    ("_replay_item_problem", "k"): "the loop variable over the literal tuple of key names ('id', 'split', 'family', 'question', 'answer')",
+    ("_run", "frame.lineno"): "a traceback frame's line number (an int); the frame's file and function names go through `_n`",
+    ("_run", "state['status']"): "built only from escaped parts (_exc_text, _n, constants) at each of its assignments, which are guarded where made",
+    ("_text_problem", "k"): "the loop variable over the literal key-name tuples its two callers pass",
+    ("check_config", "key"): "the loop variable over the literal _CONFIG_MINIMA table (a section and key name of this file)",
+    ("check_config", "sec_name"): "the loop variable over the literal _CONFIG_MINIMA table (a section and key name of this file)",
+    ("main", "p"): "an entry of `problems`: each is a constant or escaped where appended, and `problems.append` is itself a guarded sink",
     ("_leaf_problem", "bad"): "the text `_leaf_problem` returns for an item of a list: its own fixed words (a number, a string, a list ...)",
     ("_run", "est['fits']"): "a dict of booleans computed by estimate()",
     ("check_config", "c1.HARD_CAP_USD"): "a constant of C1 (a number)",
@@ -3472,7 +3874,7 @@ _C2_ALLOW = {
     ("close", "type(exc).__name__"): "an exception CLASS name",
     ("load_config", "len(problems) - 6"): "a count of problems found (an int)",
     ("load_data", "n"): "the counter of an enumerate over the items (an int)",
-    ("load_data", "why"): "the text `_audit_item_problem` or `_replay_item_problem` returns: fixed words and their own literal key names",
+    ("load_data", "why"): "the text `_audit_item_problem` or `_replay_item_problem` returns: fixed words, their own literal key names, or `_exc_text` of C1's validator error",
     ("load_data", "name"): "the loop variable over the literal tuples ('train', 'dev', 'replay') and ('train', 'dev', 'heldout')",
     ("main", "args.run_id"): "validated by c0().checked_subdir (the run-id pattern) a few lines before it is printed",
     ("main", "why"): "the text of C1's `ledger_missing_reason`, which escapes every folder name it names (`_n` inside C1)",
@@ -3522,22 +3924,50 @@ def _c2_unescaped_interpolations(source: str, allow: dict | None = None) -> list
                 if isinstance(tg, ast.Name):
                     assigns.setdefault((outer_function(node), tg.id), []).append(node.value)
 
+    exc_names = set(_C2_EXC_NAMES) | {h.name for h in ast.walk(tree) if isinstance(h, ast.ExceptHandler) and h.name}
+    raw_exc_re = _re.compile(r"(?:(?:str|repr)\()?(?:%s)\)?(?:\[[^\]]*\])?" % "|".join(sorted(exc_names)))
+    tainted = set()                                                   # (function, name) assigned from text that carries a raw exception, whatever its case
+
     def assigned_escaped(func, name):
         vals = assigns.get((func, name))
-        return bool(vals) and all(isinstance(v, ast.Call) and call_name(v) in _C2_ESCAPERS for v in vals)
+        return bool(vals) and all(isinstance(v, ast.Call) and call_name(v) in _C2_ESCAPERS - {"_safe_line"} for v in vals)
+
+    def carries(expr, func):
+        """Does this expression put a raw exception (or a name already holding one) into text? `_n(...)` and `_exc_text(...)` end the search."""
+        if isinstance(expr, ast.Call) and call_name(expr) in ("_n", "_exc_text", "type", "isinstance"):
+            return False
+        if isinstance(expr, ast.Attribute) and expr.attr == "__name__":
+            return False
+        if isinstance(expr, ast.Name):
+            return expr.id in exc_names or (func, expr.id) in tainted
+        if isinstance(expr, (ast.Call, ast.Subscript)) and raw_exc_re.fullmatch(ast.unparse(expr)):
+            return True
+        return any(carries(c, func) for c in ast.iter_child_nodes(expr))
+
+    changed = True
+    while changed:                                                    # to a fixed point: `a = str(exc)`, `b = a + "x"`, `c = f"{b}"`
+        changed = False
+        for (func, name), vals in assigns.items():
+            if (func, name) not in tainted and name not in exc_names and any(carries(v, func) for v in vals):
+                tainted.add((func, name))
+                changed = True
+
+    def is_tainted_name(expr):
+        return isinstance(expr, ast.Name) and (outer_function(expr), expr.id) in tainted and not assigned_escaped(outer_function(expr), expr.id)
 
     def is_exc_expr(expr):
         if isinstance(expr, ast.Name) and assigned_escaped(outer_function(expr), expr.id):
             return False                                         # `err = _exc_text(exc, 200)`: the name holds escaped text
-        text = ast.unparse(expr)
-        return bool(_re.fullmatch(r"(?:(?:str|repr)\()?(?:%s)\)?(?:\[[^\]]*\])?" % "|".join(_C2_EXC_NAMES), text))
+        if is_tainted_name(expr):
+            return True                                          # `MSG = str(exc)`, `why = f"{exc}"`: a name holding raw exception text
+        return bool(raw_exc_re.fullmatch(ast.unparse(expr)))
 
     def escaped(expr):
         if isinstance(expr, ast.Call) and call_name(expr) in _C2_ESCAPERS:
             return True
         if isinstance(expr, ast.Constant):
             return True
-        if isinstance(expr, ast.Name) and expr.id.isupper():
+        if isinstance(expr, ast.Name) and expr.id.isupper() and not is_tainted_name(expr):
             return True
         if isinstance(expr, ast.BoolOp):
             return all(escaped(v) for v in expr.values)
@@ -3564,10 +3994,10 @@ def _c2_unescaped_interpolations(source: str, allow: dict | None = None) -> list
     def leaf(func, expr, spec, line):
         text = ast.unparse(expr)
         if is_exc_expr(expr):
-            if (func, text) not in ALLOW:
+            if is_tainted_name(expr) or (func, text) not in ALLOW:                   # no allowlist entry excuses a name that holds exception text
                 found.append((func, text, "bare exception text", line))
             return
-        if escaped(expr) or (spec and _re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]?", spec)):
+        if escaped(expr) or (spec and _re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]", spec)):      # a numeric TYPE is required: `.200` is a string precision
             return
         if (func, text) in ALLOW or (func, "*") in ALLOW:
             return
@@ -3581,7 +4011,7 @@ def _c2_unescaped_interpolations(source: str, allow: dict | None = None) -> list
                 if isinstance(part, ast.FormattedValue):
                     spec = "".join(v.value for v in part.format_spec.values if isinstance(v, ast.Constant)) if part.format_spec is not None else ""
                     inner = part.value
-                    numeric = bool(spec) and bool(_re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]?", spec))        # `{left:.1f}`: a number, whatever it was computed from
+                    numeric = bool(spec) and bool(_re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]", spec)) and not is_exc_expr(part.value)   # `{left:.1f}`: a number, whatever it was computed from
                     if not numeric and (isinstance(inner, (ast.JoinedStr, ast.BinOp)) or (isinstance(inner, ast.Name) and (func, inner.id) in assigns
                                                                                          and inner.id not in seen and not is_exc_expr(inner)
                                                                                          and (func, inner.id) not in ALLOW)):
@@ -3599,6 +4029,10 @@ def _c2_unescaped_interpolations(source: str, allow: dict | None = None) -> list
                 expand_value(func, el, line, seen)
             return
         if isinstance(expr, ast.Call):
+            if call_name(expr) == "_safe_line":                      # it escapes control characters only (a space, a `-rf` stay): what is put into it is judged
+                for a in expr.args:
+                    expand(func, a, line, seen)
+                return
             if call_name(expr) in _C2_ESCAPERS:
                 return
             if call_name(expr) == "format" and isinstance(expr.func, ast.Attribute):
@@ -3745,9 +4179,21 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
         "repr(exc)": 'def f(exc):\n    print(f"x {repr(exc)}")\n',
         "err in a log call": 'def f(err):\n    log.error("failed: %s", err)\n',
         "a CostCapReached message": 'def f(d):\n    raise c1.CostCapReached(f"over {d.name}")\n',
+        "an UPPERCASE name holding str(exc)": 'def f(exc):\n    MSG = str(exc)\n    raise ValueError(MSG)\n',
+        "a name holding f-string text of an exception": 'def f(exc):\n    why = f"bad: {exc}"\n    problems.append(why)\n',
+        "a string precision spec is not numeric": 'def f(exc):\n    t = str(exc)\n    print(f"{t:.200}")\n',
+        "exception text carried through two names": 'def f(exc):\n    a = str(exc)\n    b = "x " + a\n    raise ValueError(f"{b}")\n',
+        "an exception named ex": 'def f(ex):\n    problems.append(f"x {ex}")\n',
+        "an exception bound by except under another name": 'def f():\n    try:\n        g()\n    except OSError as boom:\n        problems.append(f"x {boom}")\n',
+        "a disk-derived name inside _safe_line": 'def f(p):\n    print(_safe_line(f"refused: {p.name}"), file=sys.stderr)\n',
+        "a disk-derived name in a concatenation inside _safe_line": 'def f(p):\n    print(_safe_line("refused: " + p.name), file=sys.stderr)\n',
     }
     for label, code in shapes.items():
         assert _c2_unescaped_interpolations(code, {}), (label, "this shape was not flagged")
+    # a name the allowlist excuses (`why` in main, `name` in load_data) is still flagged where it holds exception text
+    for func, name in (("main", "why"), ("load_data", "name"), ("_run", "state"), ("check_config", "key")):
+        code = f'def {func}(exc):\n    {name} = str(exc)\n    problems.append({name})\n'
+        assert _c2_unescaped_interpolations(code), (func, name, "an allowlisted name holding exception text was not flagged")
     assert _c2_stderr_prints_not_through_safe_line('def f(s):\n    print(s, file=sys.stderr)\n    print("x", file=sys.stderr)\n') == [2, 3]
     # ... and the escaped versions of the same shapes pass
     clean = {
@@ -3757,6 +4203,9 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
         "_n in .format": 'def f(d):\n    print("run {} is bad".format(_n(d.name)))\n',
         "_exc_text via a variable": 'def f(exc):\n    why = _exc_text(exc, 120)\n    print(f"[{why}]")\n',
         "_exc_text in an f-string": 'def f(exc):\n    problems.append(f"it failed: {_exc_text(exc)}")\n',
+        "a numeric format spec": 'def f(x):\n    print(f"cost {x:.4f} and {x:,d}")\n',
+        "an UPPERCASE constant": 'def f():\n    print(f"cap {HARD_CAP}")\n',
+        "an except name that holds only escaped text": 'def f():\n    try:\n        g()\n    except OSError as boom:\n        why = _exc_text(boom)\n        problems.append(f"x {why}")\n',
         "_exc_text in a log call": 'def f(exc):\n    log.warning("failed: %s", _exc_text(exc, 200))\n',
         "a message variable made of escaped parts": 'def f(d):\n    msg = f"run {_n(d.name)} is bad"\n    raise ValueError(msg)\n',
     }
