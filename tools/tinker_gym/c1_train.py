@@ -2552,7 +2552,7 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
             if okind == "paid" and not _never_spent(other):
                 raise LedgerRefused(f"run {_n(other.name)} used a paid model, shows spend and is not in the ledger: the "
                                     f"ledger looks deleted; nothing is cleared")
-        for _adoptable, rel, _d, why_other in _scan_folders(runs_root, ledger, skip=run_id):    # whatever would close the GATE
+        for _adoptable, rel, _d, why_other in _scan_folders(runs_root, ledger):    # whatever would close the GATE (the target's own insides too)
             if rel != run_id and ("/" in rel or not _adoptable_orphan(_d)):   # (another plain TOP-LEVEL orphan beside it does not block; loops, dangling links, unlistable or nested folders, strays...)
                 raise LedgerRefused(f"the gate is closed on another entry, so nothing is cleared: {why_other}")
         prereg, cleared = folder / "prereg.json", folder / "prereg.json.cleared"

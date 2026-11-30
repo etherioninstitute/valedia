@@ -6190,3 +6190,214 @@ def test_real_codec_scorer_and_datum_in_the_gym_venv(tmp_path, data):
         pytest.skip("tinker / cookbook not importable in the gym venv: " + r.stderr[-200:])
     assert r.returncode == 0, r.stderr[-1500:]
     assert r.stdout.strip().endswith("ok")
+
+
+# ---- Repair 25: tests for the survivors of the full mutant run on 706ac1a ----
+
+def test_a_folder_with_only_a_download_record_is_c0_evidence_that_needs_a_booking(tmp_path):
+    """Survivor c0_evidence_download_record_ignored: download.json alone (no checkpoint_path.txt, no log) is a checkpoint record."""
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = runs / "c0-dl"
+    d.mkdir()
+    (d / "download.json").write_text("{}")
+    assert c1._c0_evidence(d) == "unreadable"
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c0-dl" in msg and "cannot be read or understood or tied to a free model" in msg, msg
+    backend = FakeBackend()
+    backend.run_dir = runs / "c1-b"
+    code = c1.main(["--mode", "bench", "--run-id", "c1-b", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL],
+                   backend=backend, environ=ENV, cwd=tmp_path, runs_dir=runs, git=GIT)
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                                  # the paid backend never opens
+    (d / "train.log").write_text(_c0_line(FREE))                                             # a free log vouches for the record: the way back
+    assert c1._c0_evidence(d) is None and c1.folders_vs_ledger(runs, ledger) is None
+
+
+def test_a_checkpoint_only_folder_closes_the_gate_and_cannot_be_cleared_past(tmp_path, capsys):
+    """Pins the behaviour behind the equivalent survivors folders_none_checkpoint_ignored and money_checkpoint_ignored: a folder
+    with only checkpoint_path.txt is closed by the C0 evidence rule, in the gate, the clear loop and the never-spent test."""
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = runs / "c1-ck"
+    d.mkdir()
+    (d / "checkpoint_path.txt").write_text("tinker://x\n")
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c1-ck" in msg and "cannot be read or understood or tied to a free model" in msg, msg
+    orph = _orphan(tmp_path, "c1-target")
+    capsys.readouterr()
+    assert _clear(tmp_path, "c1-target")[0] == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "c1-ck" in err and "C0-style evidence that is not booked" in err and "nothing is cleared" in err, err
+    assert (orph / "prereg.json").exists()
+    (orph / "checkpoint_path.txt").write_text("tinker://y\n")                               # a checkpoint next to the target itself
+    assert c1._only_a_never_spent_run(orph, PAID) is False and c1._never_spent(orph) is False
+
+
+def test_a_planted_free_prereg_over_c0_paid_evidence_gets_the_next_to_its_prereg_remedy(tmp_path):
+    """Survivor remedy_hybrid_paid_prereg_only: the hybrid remedy covers a FREE (planted) prereg too, not only a paid one."""
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = _c0_folder(runs, "c0-hy", model=PAID)
+    _plant_free_prereg(d)
+    assert c1._folder_status(d)[0] == "free"
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "next to its prereg.json, so it cannot be cleared as an orphan" in msg, msg
+    assert "adopt-folder --run-id c0-hy" in msg and "clear-orphan" not in msg, msg
+
+
+def test_a_train_log_that_is_not_a_plain_file_is_unreadable_and_is_never_opened(tmp_path):
+    """Survivor c0_status_not_a_file_ok: a FIFO named train.log must be judged unreadable from its type alone. The writer thread
+    would hand a free model line to anyone who opened it, so the old code (which opened it) would call the folder free."""
+    import threading
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = runs / "c0-fifo"
+    d.mkdir()
+    (d / "tasks.jsonl").write_text("{}\n")
+    os.mkfifo(d / "train.log")
+
+    def feeder():
+        with open(d / "train.log", "w") as fh:                                              # blocks until somebody opens the read end
+            fh.write(_c0_line(FREE))
+    t = threading.Thread(target=feeder, daemon=True)
+    t.start()
+    try:
+        assert c1._c0_status(d) == ("unreadable", None)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "c0-fifo" in msg, msg
+    finally:
+        fd = os.open(d / "train.log", os.O_RDONLY | os.O_NONBLOCK)                           # release the feeder if nothing opened it
+        t.join(10)
+        os.read(fd, 4096)
+        os.close(fd)
+    assert not t.is_alive()
+
+
+def test_a_free_model_that_only_the_price_table_knows_is_free_in_a_c0_log(tmp_path, monkeypatch):
+    """Survivor free_ids_c0_only: the free list is C0's allowlist PLUS every free row of the price table. (Today the two are the
+    same set, so the table gets a second free row here.)"""
+    monkeypatch.setitem(c1.PRICES, "acme/free-extra", c1.Price(prefill=0.0, cached=0.0, sample=0.0, train=0.0))
+    assert "acme/free-extra" not in c1.c0().FREE_MODEL_IDS and not c1.is_paid("acme/free-extra")
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = _c0_folder(runs, "c0-fx", model="acme/free-extra")
+    assert c1._c0_status(d) == ("free", "acme/free-extra") and c1._c0_evidence(d) is None
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    (d / "train.log").write_text(_c0_line("acme/unknown-paid"))                              # a model nobody lists is not free
+    assert c1._c0_status(d)[0] == "paid" and c1.folders_vs_ledger(runs, ledger)
+
+
+def test_a_nested_run_folder_inside_the_clear_target_closes_clear_orphan_at_any_depth(tmp_path, capsys):
+    """Survivor clear_scan_skips_nested_below_target, and the real gap behind it: a FRESH orphan (nothing but its prereg) was skipped
+    whole by the gate scan, so a run folder nested inside it let the clearing go ahead and left the gate closed on the next
+    command. clear-orphan refuses whenever the gate would, for what sits inside the target too, at any depth, with nothing written."""
+    def fresh(orph):
+        pass
+
+    def finished(orph):                                                       # not "fresh own" any more: a final.json (spent 0)
+        (orph / "final.json").write_text(json.dumps({"status": "refused: spend ledger: killed", "spent_usd": 0.0}))
+
+    def paid_inner(inner):
+        (inner / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+
+    def deep_inner(inner):                                                    # the run files are two folders further down
+        (inner / "a" / "b").mkdir(parents=True)
+        (inner / "a" / "b" / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 3.0}) + "\n")
+
+    def hostile_inner(inner):                                                 # a name with control characters: escaped in the message
+        paid_inner(inner)
+    layouts = (("fresh orphan, paid prereg nested", fresh, "inner", paid_inner),
+               ("finished orphan, paid prereg nested", finished, "inner", paid_inner),
+               ("fresh orphan, cost line three folders down", fresh, "inner", deep_inner),
+               ("fresh orphan, nested folder with an odd name", fresh, "in ner;x", hostile_inner))
+    for n, (label, shape, name, make_inner) in enumerate(layouts):
+        case = tmp_path / f"n{n}"
+        _healthy(case)
+        orph = _orphan(case, "c1-target")
+        shape(orph)
+        inner = orph / name
+        inner.mkdir()
+        make_inner(inner)
+        ledger = _ledger(case)
+        before = (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes())
+        capsys.readouterr()
+        assert _clear(case, "c1-target")[0] == c1.EXIT_REFUSED, label
+        err = capsys.readouterr().err
+        assert "the gate is closed on another entry" in err and "nested folder" in err and "nothing is cleared" in err, (label, err)
+        assert "in ner;x" not in err and "\n" not in err.rstrip("\n"), (label, err)                   # escaped, one line
+        assert (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes()) == before, label
+        assert (orph / "prereg.json").exists() and not (orph / "prereg.json.cleared").exists(), label
+        assert c1.folders_vs_ledger(case / "runs", ledger), label                                     # the gate agrees: it is closed
+        shutil_rm(inner)                                                                              # the way back
+        assert _clear(case, "c1-target")[0] == 0 and c1.folders_vs_ledger(case / "runs", ledger) is None, label
+
+
+def test_the_clear_orphan_loop_names_each_other_folder_problem_before_the_gate_scan_does(tmp_path, capsys):
+    """Survivors co_other_paid_folder_ignored, co_other_money_ignored, co_unreadable_other_ignored. The loop and the gate scan both
+    refuse, so only the loop's own wording tells them apart: each layout must be refused by the loop's check, with nothing changed."""
+    def paid_spent(runs):
+        d = runs / "c1-spent"
+        d.mkdir()
+        (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.0}) + "\n")
+        return d
+
+    def none_money(runs):
+        d = runs / "c1-money"
+        d.mkdir()
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.0}) + "\n")
+        return d
+
+    def free_money(runs):
+        d = runs / "c1-fmoney"
+        d.mkdir()
+        (d / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.0}) + "\n")
+        return d
+
+    def garbled(runs):
+        d = runs / "c1-garbled"
+        d.mkdir()
+        (d / "prereg.json").write_text("{not json")
+        return d
+    cases = (("a paid folder with spend, not in the ledger", paid_spent, "used a paid model, shows spend and is not in the ledger"),
+             ("a folder without a prereg that shows real spend", none_money, "shows real spend and is not in the ledger"),
+             ("a free-prereg folder that shows real spend", free_money, "shows real spend and is not in the ledger"),
+             ("a folder whose prereg cannot be parsed", garbled, "cannot be read or listed (an unreadable prereg or folder)"))
+    for n, (label, make, want) in enumerate(cases):
+        case = tmp_path / f"l{n}"
+        _healthy(case)
+        orph = _orphan(case, "c1-target")
+        other = make(case / "runs")
+        ledger = _ledger(case)
+        before = (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes())
+        capsys.readouterr()
+        assert _clear(case, "c1-target")[0] == c1.EXIT_REFUSED, label
+        err = capsys.readouterr().err
+        assert want in err and other.name in err and "nothing is cleared" in err, (label, err)
+        assert "the gate is closed on another entry" not in err, (label, err)                # the LOOP refused, not the later scan
+        assert (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes()) == before and (orph / "prereg.json").exists(), label
+
+
+def test_a_reservation_that_is_partly_done_says_so_in_the_run_status_and_log_not_refused(tmp_path, monkeypatch, capsys):
+    """Survivor partial_reservation_status_says_refused: when the reservation's append landed but could not be taken back, the run's
+    final.json status and train.log say 'partly done', never 'refused' (the exception text alone says PARTLY DONE in capitals)."""
+    _healthy(tmp_path)
+    monkeypatch.setattr(c1, "APPEND_TEST_HOOK", _hook_failing("fsync"))
+    monkeypatch.setattr(c1.os, "truncate", lambda *a, **k: (_ for _ in ()).throw(OSError(5, "cannot truncate (injected)")))
+    code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL], run_id="c1-after")
+    monkeypatch.undo()
+    capsys.readouterr()
+    assert code == c1.EXIT_PARTIAL and backend.opened == 0
+    status = json.loads((run_dir / "final.json").read_text())["status"]
+    assert status.startswith("partly done: spend ledger: ") and "refused" not in status.split("PARTLY DONE")[0], status
+    log = (run_dir / "train.log").read_text()
+    assert "partly done: spend ledger: " in log and "refused: spend ledger" not in log, log
+    # and a plain refusal (the bytes were taken back) still says refused
+    case = tmp_path / "plain"
+    _healthy(case)
+    monkeypatch.setattr(c1, "APPEND_TEST_HOOK", _hook_failing("fsync"))
+    code, backend, run_dir = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL], run_id="c1-after")
+    monkeypatch.undo()
+    assert code == c1.EXIT_REFUSED
+    assert json.loads((run_dir / "final.json").read_text())["status"].startswith("refused: spend ledger: ")
