@@ -40,9 +40,9 @@ EQ = "equiv"
 _CO_HEAD = ("    with ledger_lock(ledger):\n        problem = pin_problem(ledger)\n        if problem:\n            raise LedgerRefused(problem)\n"
             "        bak = Path(ledger).with_name(Path(ledger).name + \".bak\")\n"
             "        if _blank(ledger) and not _blank(bak):\n"
-            "            raise LedgerRefused(f\"the ledger is missing or empty but {bak.name} holds records: restore from .bak\")\n"
+            "            raise LedgerRefused(f\"the ledger is missing or empty but {_n(bak.name)} holds records: restore from .bak\")\n"
             "        if not _blank(ledger) and _lines_missing(bak, ledger):\n"
-            "            raise LedgerRefused(f\"the ledger lacks lines that {bak.name} holds: restore from .bak\")\n"
+            "            raise LedgerRefused(f\"the ledger lacks lines that {_n(bak.name)} holds: restore from .bak\")\n"
             "        if not _pinned_and_healthy(ledger):\n")
 
 
@@ -112,8 +112,8 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("nonstring_model_allowed", C, [("            if not isinstance(model, str) or not model or not (run_id is None or isinstance(run_id, str)):",
                                      "            if False:")], ""),
     ("token_type_unchecked", C, [("            if token is not None and (not isinstance(token, str) or not token):", "            if False:")], ""),
-    ("recursion_in_ledger_read", C, [("        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):\n            raise ValueError(f\"{Path(path).name} line",
-                                      "        except (ValueError, KeyError, TypeError, AttributeError):\n            raise ValueError(f\"{Path(path).name} line")], ""),
+    ("recursion_in_ledger_read", C, [("        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):\n            raise ValueError(f\"{_n(Path(path).name)} line",
+                                      "        except (ValueError, KeyError, TypeError, AttributeError):\n            raise ValueError(f\"{_n(Path(path).name)} line")], ""),
     # ---- main-level gate
     ("paid_spend_ledger_allowed", C, [("        if args.spend_ledger:                                                # one ledger, always",
                                        "        if False:                                                # one ledger, always")], ""),
@@ -143,10 +143,10 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     # ---- files the guard writes: regular files only, exclusive opens
     ("files_regular_check_removed", C, [("        _only_regular(q, what)\n    return Path(os.path.realpath(p))", "        pass\n    return Path(os.path.realpath(p))")], ""),
     ("only_regular_catch_all", C, [("    except FileNotFoundError:\n        return\n    if not stat.S_ISREG(mode):", "    except OSError:\n        return\n    if not stat.S_ISREG(mode):")], ""),
-    ("symlink_ledger_allowed", C, [("    if os.path.islink(p) or os.path.islink(p.parent):\n        raise LedgerRefused(f\"{p.name}: the ledger or its folder is a symbolic link\")",
-                                    "    if False:\n        raise LedgerRefused(f\"{p.name}: the ledger or its folder is a symbolic link\")")], ""),
+    ("symlink_ledger_allowed", C, [("    if os.path.islink(p) or os.path.islink(p.parent):\n        raise LedgerRefused(f\"{_n(p.name)}: the ledger or its folder is a symbolic link\")",
+                                    "    if False:\n        raise LedgerRefused(f\"{_n(p.name)}: the ledger or its folder is a symbolic link\")")], ""),
     ("hardlink_check_removed", C, [("p.stat().st_nlink > 1", "p.stat().st_nlink > 99")], ""),
-    ("write_new_guard_removed", C, [("        if not stat.S_ISREG(os.lstat(path).st_mode):\n            raise LedgerRefused(f\"{Path(path).name} is not a regular file: refused\")\n        os.unlink(path)",
+    ("write_new_guard_removed", C, [("        if not stat.S_ISREG(os.lstat(path).st_mode):\n            raise LedgerRefused(f\"{_n(Path(path).name)} is not a regular file: refused\")\n        os.unlink(path)",
                                      "        os.unlink(path)")], ""),
     ("write_new_no_excl", C, [("os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW", "os.O_WRONLY | os.O_CREAT | os.O_TRUNC")], ""),
     ("write_new_no_nofollow", C, [("os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW", "os.O_WRONLY | os.O_CREAT | os.O_EXCL")],
@@ -154,7 +154,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("backup_plain_open", C, [("    _write_new_file(tmp, real.read_bytes())\n    os.replace(tmp, bak)",
                                "    open(tmp, \"wb\").write(real.read_bytes())\n    os.replace(tmp, bak)")], ""),
     ("pin_plain_open", C, [("    _write_new_file(tmp, (json.dumps({\"version\": PIN_VERSION,", "    open(tmp, \"wb\").write((json.dumps({\"version\": PIN_VERSION,")], ""),
-    ("backup_shrink_allowed", C, [("    if missing:\n        raise LedgerRefused(f\"{real.name} lacks", "    if False:\n        raise LedgerRefused(f\"{real.name} lacks")], ""),
+    ("backup_shrink_allowed", C, [("    if missing:\n        raise LedgerRefused(f\"{_n(real.name)} lacks", "    if False:\n        raise LedgerRefused(f\"{_n(real.name)} lacks")], ""),
     ("backup_not_atomic", C, [("    os.replace(tmp, bak)", "    bak.write_bytes(tmp.read_bytes())")], ""),
     ("lines_missing_as_set", C, [("return sum((want - have).values())", "return len(set(want) - set(have))")], ""),
     # ---- pin: place, high-water mark, health
@@ -175,8 +175,8 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("healthy_ignores_unreadable", C, [("        _read_ledger(Path(ledger))\n        return not", "        return not")], ""),
     ("healthy_ignores_blank", C, [("        if _blank(ledger):\n            return False\n        _read_ledger", "        _read_ledger")], ""),
     ("gate_superset_removed", C, [("        if _lines_missing(bak, ledger):                 # a truncated", "        if False:                 # a truncated")], ""),
-    ("gate_bak_blank_ledger_ignored", C, [("    if not _blank(bak):\n        return f\"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak\"",
-                                           "    if False:\n        return f\"the spend ledger is missing or empty but {bak.name} holds records: restore from .bak\"")], ""),
+    ("gate_bak_blank_ledger_ignored", C, [("    if not _blank(bak):\n        return f\"the spend ledger is missing or empty but {_n(bak.name)} holds records: restore from .bak\"",
+                                           "    if False:\n        return f\"the spend ledger is missing or empty but {_n(bak.name)} holds records: restore from .bak\"")], ""),
     # ---- the run folders vouch for the ledger on every paid gate (repair 10)
     ("folders_close_check_removed", C, [("        if (kind == \"paid\" and (d / \"final.json\").exists() and d.name not in closed\n                and _final_status(d) != \"INVALID_LEDGER\"):", "        if False:")], ""),
     ("folders_invalid_ledger_exemption_removed", C, [("and _final_status(d) != \"INVALID_LEDGER\"):", "and True):")], ""),
@@ -200,7 +200,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("adopt_token_dropped", C, [("            rec[\"token\"] = reserves[-1][\"token\"]", "            pass")], ""),
     ("adopt_lowers_a_reservation", C, [("            amount = max(amount, reserves[-1][\"amount\"])               # never lower than what was reserved", "            pass")], ""),
     ("adopt_unfinished_reservation_allowed", C, [("and kind == \"paid\" and (folder / \"final.json\").exists()):", "and kind == \"paid\"):")], ""),
-    ("adopt_blank_ledger_with_bak_ok", C, [("        if _blank(ledger) and not _blank(bak):\n            raise LedgerRefused(f\"the ledger is missing or empty but {bak.name} holds records: restore from .bak\")\n        if not _blank(ledger) and _lines_missing(bak, ledger):\n            raise LedgerRefused(f\"the ledger lacks lines that {bak.name} holds: restore from .bak\")\n        recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine",
+    ("adopt_blank_ledger_with_bak_ok", C, [("        if _blank(ledger) and not _blank(bak):\n            raise LedgerRefused(f\"the ledger is missing or empty but {_n(bak.name)} holds records: restore from .bak\")\n        if not _blank(ledger) and _lines_missing(bak, ledger):\n            raise LedgerRefused(f\"the ledger lacks lines that {_n(bak.name)} holds: restore from .bak\")\n        recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine",
                                             "        recs = _read_ledger(ledger) if Path(ledger).exists() else []\n        mine")], ""),
     ("remedy_names_the_wrong_command", C, [("--mode adopt-folder --run-id {d.name} (its spend is taken", "--mode clear-orphan --run-id {d.name} (its spend is taken")], ""),
     ("folders_strays_ignored", C, [("            elif not (_ignorable_file(d) or (top and d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))):", "            elif False:")], ""),
@@ -270,8 +270,8 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("magic_tar_offset_wrong", C, [("head[257:262] == b\"ustar\"", "head[256:261] == b\"ustar\"")], ""),
     ("known_ds_store_back", C, [("KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\", LOCK_NAME)", "KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\", LOCK_NAME, \".DS_Store\")")], ""),
     # ---- repair 14 (re-expressed after the scan became a generator and adopt was split)
-    ("pin_recursion_uncaught", C, [("    except (OSError, ValueError, KeyError, TypeError, RecursionError):\n        return f\"{pin.name} cannot be read: {_OWNER_CURE}\"\n    if not same_path",
-                                    "    except (OSError, ValueError, KeyError, TypeError):\n        return f\"{pin.name} cannot be read: {_OWNER_CURE}\"\n    if not same_path")], ""),
+    ("pin_recursion_uncaught", C, [("    except (OSError, ValueError, KeyError, TypeError, RecursionError):\n        return f\"{_n(pin.name)} cannot be read: {_OWNER_CURE}\"\n    if not same_path",
+                                    "    except (OSError, ValueError, KeyError, TypeError):\n        return f\"{_n(pin.name)} cannot be read: {_OWNER_CURE}\"\n    if not same_path")], ""),
     ("folders_not_in_ids_ignored", C, [("        if d.name not in ids:\n            return (not nested and", "        if False:\n            return (not nested and")], ""),
     ("folders_unreadable_ignored", C, [("        if kind == \"unreadable\":\n            return False, f\"run folder {_n(rel)} (or its prereg or log)", "        if False:\n            return False, f\"run folder {_n(rel)} (or its prereg or log)")], ""),
     ("folders_dangling_ignored", C, [("            if link == \"gone\" or (os.path.islink(d) and not d.exists()):\n                yield (False, rel, d, f\"run folder {_n(rel)} is a symbolic link whose", "            if False:\n                yield (False, rel, d, f\"run folder {_n(rel)} is a symbolic link whose")], ""),
@@ -342,7 +342,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("walk_depth_off_by_one", C, [("                elif depth >= MAX_WALK_DEPTH:", "                elif depth > MAX_WALK_DEPTH:")], ""),
     ("walk_depth_message_names_a_move", C, [("(this gate never \"\n                                          f\"advises moving it out or removing it)\")", "(move it out)\")")], ""),
     ("gate_recursion_uncaught", C, [("            except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:\n                problems.append(f\"the spend ledger cannot be used", "            except (OSError, ValueError, TypeError, OverflowError) as exc:\n                problems.append(f\"the spend ledger cannot be used")], ""),
-    ("reservation_recursion_uncaught", C, [("            except (LedgerRefused, OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:\n                state[\"status\"] = scrub(f\"refused: spend ledger", "            except (LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:\n                state[\"status\"] = scrub(f\"refused: spend ledger")], ""),
+    ("reservation_recursion_uncaught", C, [("            except (LedgerRefused, OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:\n                state[\"status\"] = _safe_line(scrub(f\"refused: spend ledger", "            except (LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:\n                state[\"status\"] = _safe_line(scrub(f\"refused: spend ledger")], ""),
     # ---- repair 16
     ("command_name_accepts_dash", C, [('    return bool(c0()._RUN_ID.fullmatch(name)) and not name.startswith("-")', "    return bool(c0()._RUN_ID.fullmatch(name))")], ""),
     ("nested_move_advice_for_non_command_names", C, [('(f"Move it back into runs/ first, then " if nested and _command_name(d.name) else "")', '(f"Move it back into runs/ first, then " if nested else "")')], ""),
@@ -372,8 +372,25 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("message_name_not_escaped_in_stray", C, [("f\"{_n(rel)} in runs/ is not a run folder or a known ledger file", "f\"{rel} in runs/ is not a run folder or a known ledger file")], ""),
     ("message_name_not_escaped_for_dangling", C, [("f\"run folder {_n(rel)} is a symbolic link whose target is gone", "f\"run folder {rel} is a symbolic link whose target is gone")], ""),
     ("message_name_not_escaped_for_nested", C, [("f\"run folder {_n(rel)} holds a nested folder {_n(x.name)}/", "f\"run folder {rel} holds a nested folder {x.name}/")], ""),
-    ("message_name_not_escaped_in_gone", C, [("f\"the spend ledger is missing or empty but run {_n(gone)} used a paid model", "f\"the spend ledger is missing or empty but run {gone} used a paid model")], ""),
     ("owner_folder_text_without_the_dash", C, [("no leading dot and no leading dash, ", "no leading dot, ")], ""),
+    # ---- repair 18: every name that reaches a message is escaped
+    ("co_other_unreadable_name_raw", C, [("run folder {_n(other.name)} cannot be read or listed", "run folder {other.name} cannot be read or listed")], ""),
+    ("co_other_spend_name_raw", C, [("run folder {_n(other.name)} shows real spend", "run folder {other.name} shows real spend")], ""),
+    ("co_other_paid_name_raw", C, [("run {_n(other.name)} used a paid model, shows spend", "run {other.name} used a paid model, shows spend")], ""),
+    ("co_other_names_all_raw", C, [("run folder {_n(other.name)} cannot be read or listed", "run folder {other.name} cannot be read or listed"),
+                                   ("run folder {_n(other.name)} shows real spend", "run folder {other.name} shows real spend"),
+                                   ("run {_n(other.name)} used a paid model, shows spend", "run {other.name} used a paid model, shows spend")], ""),
+    ("safe_line_keeps_control_characters", C, [('    return "".join(c if c.isprintable() else (f"\\\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\\\u{ord(c):04x}") for c in str(text))', '    return str(text)')], ""),
+    ("safe_line_not_used_for_problems", C, [('print(f"refused: {_safe_line(p)}", file=sys.stderr)', 'print(f"refused: {p}", file=sys.stderr)')], ""),
+    ("safe_line_not_used_for_left", C, [("{_safe_line(scrub(out['left']))}", "{scrub(out['left'])}")], ""),
+    ("pin_path_text_raw", C, [("the spend ledger is pinned to {_n(pinned)}, not {_n(ledger)}:", "the spend ledger is pinned to {pinned}, not {ledger}:")], ""),
+    ("restore_pin_path_text_raw", C, [("the spend ledger is pinned to {_n(rec['ledger'])}, not {_n(ledger)}: put it back", "the spend ledger is pinned to {rec['ledger']}, not {ledger}: put it back")], ""),
+    ("why_counted_unlistable_says_paid", C, [("    except OSError:\n        return f\"run folder {name} cannot be listed, so it is treated as spend\"", "    except OSError:\n        pass")], ""),
+    ("why_counted_dangling_says_paid", C, [("    if _link_state(Path(folder)) is not None:\n        return f\"run folder {name} is a symbolic link that cannot be followed, so it is treated as spend\"", "    if False:\n        return f\"run folder {name} is a symbolic link that cannot be followed, so it is treated as spend\"")], ""),
+    ("why_counted_unreadable_says_paid", C, [("    if kind == \"unreadable\":\n        return f\"run folder {name} (or its prereg or log) cannot be read or understood, so it is treated as spend\"", "    if False:\n        return f\"run folder {name} (or its prereg or log) cannot be read or understood, so it is treated as spend\"")], ""),
+    ("why_counted_name_raw", C, [("    name = _n(Path(folder).name)\n    if _link_state", "    name = Path(folder).name\n    if _link_state")], ""),
+    ("preflight_oserror_uncaught", C, [("    except OSError as exc:                 # e.g. a parent folder of the working folder cannot be searched", "    except ZeroDivisionError as exc:                 # e.g. a parent folder of the working folder cannot be searched")], ""),
+    ("ledger_missing_reason_gone_name_raw", C, [("        what = _why_counted(Path(runs_root) / gone)", "        what = f\"run {gone} used a paid model\"")], ""),
     # ---- the deleted-ledger rule
     ("lld_unreadable_ignored", C, [('        if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):',
                                     '        if kind == "paid" or _shows_money(d, free=kind == "free"):')], ""),

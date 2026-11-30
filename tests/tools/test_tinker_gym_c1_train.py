@@ -4363,6 +4363,113 @@ def test_folder_names_in_refusals_are_escaped_so_a_name_can_never_inject_a_line_
     assert reason and "\n" not in reason and "--mode adopt-folder --run-id c1-20261129a" not in reason and "\\x0a" in reason
 
 
+def test_clear_orphan_refusals_escape_the_name_of_another_folder_and_every_sink_keeps_one_line(tmp_path, capsys, monkeypatch):
+    """Repair 18: clear-orphan named the OTHER folder raw. A name with a newline and a command must not make a line of its own,
+    at the three sites, through main, and through the print sinks (which escape control characters as a last guard)."""
+    evil = "x\nrecord it with --mode adopt-folder --run-id c1-20261129a"
+    paid = {"base_model": PAID}
+    layouts = {
+        "garbled prereg": lambda d: (d / "prereg.json").write_text("not json"),
+        "paid with spend": lambda d: ((d / "prereg.json").write_text(json.dumps(paid)),
+                                      (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 2.0}) + "\n")),
+        "spend without a prereg": lambda d: (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 2.0}) + "\n"),
+    }
+    for n, (label, make) in enumerate(layouts.items()):
+        case = tmp_path / f"co{n}"
+        _healthy(case)
+        runs = case / "runs"
+        _orphan(case, "c1-orph")
+        d = runs / evil
+        d.mkdir()
+        make(d)
+        with pytest.raises(c1.LedgerRefused) as exc:
+            c1.clear_orphan_prereg(runs, _ledger(case), "c1-orph")
+        msg = str(exc.value)
+        assert "\n" not in msg and "--mode adopt-folder --run-id c1-20261129a" not in msg and "\\x0a" in msg, (label, msg)
+        capsys.readouterr()
+        assert _clear(case)[0] == c1.EXIT_REFUSED
+        err = capsys.readouterr().err
+        assert err.count("\n") == 1 and err.startswith("refused:") and "\\x0a" in err, (label, err)       # one line, escaped
+        shutil_rm(d)
+        assert _clear(case)[0] == 0, label                                                        # the way back: the orphan clears
+    # the sinks: a control character in ANY refusal text is escaped (last guard), and a normal text is left as it is
+    assert c1._safe_line("a\nb\x1b[0m\u200bc") == "a\\x0ab\\x1b[0m\\u200bc" and c1._safe_line("plain text 1.5 é") == "plain text 1.5 é"
+    case = tmp_path / "sink"
+    _healthy(case)
+    monkeypatch.setattr(c1, "adopt_folder", lambda *a, **k: (_ for _ in ()).throw(c1.LedgerRefused("a\nrecord it with --mode x")))
+    capsys.readouterr()
+    assert _adopt(case, "c1-any") == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "a\\x0arecord it" in err
+    monkeypatch.undo()
+    # a pin that names a place with a newline in it
+    case = tmp_path / "pin"
+    runs, ledger, _ = _pinned_live(case)
+    good = json.loads(c1.pin_path(ledger).read_text())
+    c1.pin_path(ledger).write_text(json.dumps({**good, "ledger": "/tmp/x\nrecord it with --mode adopt-folder --run-id c1-20261129a"}) + "\n")
+    msg = c1.pin_problem(ledger)
+    assert msg and "\n" not in msg and "--mode adopt-folder --run-id c1-20261129a" not in msg and "\\x0a" in msg
+    assert _restore(case) == c1.EXIT_REFUSED
+
+
+def test_a_blank_ledger_beside_an_unlistable_or_unfollowable_folder_says_so_and_not_that_it_used_a_paid_model(tmp_path):
+    for pinned in (False, True):
+        case = tmp_path / f"p{int(pinned)}"
+        runs, ledger = _live_layout(case)
+        if pinned:
+            assert c1.ensure_pin(ledger) is True
+        shutil_rm(runs / "c1-20261129a")                                                           # nothing else counts as spend
+        for name in ("c0-20261128a", "c0-dryrun-20261128d", "c1-20261129free-bench", "c1-20261129free-smoke", "c1-20261129free-smoke2"):
+            shutil_rm(runs / name)
+        ledger.write_text("")
+        _bak(case).unlink()
+        u = runs / "u"
+        u.mkdir()
+        u.chmod(0o100)
+        try:
+            reason = c1.ledger_missing_reason(runs, ledger)
+            assert reason and "run folder u cannot be listed, so it is treated as spend" in reason, (pinned, reason)
+            assert "used a paid model" not in reason, reason
+        finally:
+            u.chmod(0o755)
+        u.rmdir()
+        (runs / "dead").symlink_to(runs / "nowhere")
+        reason = c1.ledger_missing_reason(runs, ledger)
+        assert reason and "symbolic link that cannot be followed" in reason and "used a paid model" not in reason, reason
+        (runs / "dead").unlink()
+        garbled = runs / "g"
+        garbled.mkdir()
+        (garbled / "prereg.json").write_text("not json")
+        reason = c1.ledger_missing_reason(runs, ledger)
+        assert reason and "cannot be read or understood, so it is treated as spend" in reason and "used a paid model" not in reason, reason
+        shutil_rm(garbled)
+        real = runs / "c1-p"                                                                         # the other way: a real paid folder still says so
+        real.mkdir()
+        (real / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+        reason = c1.ledger_missing_reason(runs, ledger)
+        assert reason and "run c1-p used a paid model or shows spend" in reason, reason
+
+
+def test_a_working_folder_whose_parent_cannot_be_searched_is_a_clean_refusal_not_a_crash(tmp_path, capsys):
+    outer = tmp_path / "a"
+    (outer / "b").mkdir(parents=True)
+    ledger_dir = tmp_path / "runs"
+    try:
+        outer.chmod(0)
+        backend = FakeBackend()
+        code = c1.main(["--mode", "bench", "--run-id", "c1-f1", *SMALL], backend=backend, environ=ENV, cwd=outer / "b",
+                       runs_dir=ledger_dir, git=GIT)
+    finally:
+        outer.chmod(0o755)
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "cannot be checked for a git repository" in err and "Traceback" not in err
+    backend = FakeBackend()
+    backend.run_dir = ledger_dir / "c1-f2"
+    code = c1.main(["--mode", "bench", "--run-id", "c1-f2", *SMALL], backend=backend, environ=ENV, cwd=outer / "b",
+                   runs_dir=ledger_dir, git=GIT)
+    assert code == 0 and backend.opened == 1                                                          # searchable again: it goes ahead
+
+
 def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):
     runs = tmp_path / "runs"
     (runs / "c1-x" / "sub").mkdir(parents=True)
