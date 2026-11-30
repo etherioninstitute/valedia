@@ -4590,20 +4590,50 @@ def test_a_clear_orphan_whose_rename_fails_reports_what_changed_and_refreshes_th
     assert _bak(tmp_path).read_bytes() == ledger.read_bytes()                        # the backup follows the append
     assert c1.pin_problem(ledger) is None and json.loads(c1.pin_path(ledger).read_text())["lines"] == n0 + 1   # so does the pin
     monkeypatch.undo()
-    # the checks that can fail run BEFORE the append: nothing changes for each of them
-    for label, prep in (("cleared exists", lambda: (d / "prereg.json.cleared").write_text("x")), ("prereg is a link", None)):
-        before = (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes())
-        if prep:
-            prep()
-        else:
-            (d / "prereg.json.cleared").unlink(missing_ok=True)
-            (d / "prereg.json").rename(d / "real-prereg")
-            (d / "prereg.json").symlink_to(d / "real-prereg")
-        d2 = _orphan(tmp_path, "c1-orph2") if label == "cleared exists" else d
-        assert _clear(tmp_path, "c1-orph" if label == "cleared exists" else "c1-orph")[0] == c1.EXIT_REFUSED, label
-        assert (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes()) == before, label
-        if label == "cleared exists":
-            shutil_rm(d2)
+    # the checks that can fail run BEFORE the append: nothing changes for each of them (a fresh orphan for each)
+    def state():
+        return (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes())
+    o1 = _orphan(tmp_path, "c1-o1")
+    (o1 / "prereg.json.cleared").write_text("an earlier clearing")
+    o2 = _orphan(tmp_path, "c1-o2")
+    (o2 / "prereg.json").rename(o2 / "real-prereg")
+    (o2 / "prereg.json").symlink_to(o2 / "real-prereg")
+    o3 = _orphan(tmp_path, "c1-o3")
+    for rid, want in (("c1-o1", "already has a prereg.json.cleared"), ("c1-o2", "has no prereg.json to clear")):
+        before = state()
+        capsys.readouterr()
+        assert _clear(tmp_path, rid)[0] == c1.EXIT_REFUSED
+        err = capsys.readouterr().err
+        assert want in err and "nothing was changed" in err and state() == before, (rid, err)
+    o3.chmod(0o500)                                                                  # not writable: the rename could not succeed
+    try:
+        before = state()
+        capsys.readouterr()
+        assert _clear(tmp_path, "c1-o3")[0] == c1.EXIT_REFUSED
+        err = capsys.readouterr().err
+        assert "not writable" in err and "nothing was changed" in err and state() == before, err
+    finally:
+        o3.chmod(0o755)
+    assert _clear(tmp_path, "c1-o3")[0] == 0                                        # the way back: writable again, it clears
+
+
+def test_the_run_folder_checks_name_the_plain_id_exactly_once_without_quotes(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    (runs / "c1-low").mkdir(parents=True)
+    (runs / "c1-alias").symlink_to(runs / "c1-low")
+    with pytest.raises(c1.LedgerRefused) as exc:
+        c1._exact_run_folder(runs, "c1-alias")
+    assert str(exc.value) == "run folder c1-alias is a symbolic link or an alias of c1-low"
+    monkeypatch.setattr(c1.os, "listdir", lambda p: [])                              # the listing does not show the exact name
+    with pytest.raises(c1.LedgerRefused) as exc:
+        c1._exact_run_folder(runs, "c1-low")
+    assert str(exc.value) == "run folder c1-low is not listed under exactly that name (a case alias)"
+    monkeypatch.undo()
+    real = c1.c0()
+    monkeypatch.setattr(real, "checked_subdir", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Symlink loop")))
+    with pytest.raises(c1.LedgerRefused) as exc:
+        c1._exact_run_folder(runs, "c1-loop")
+    assert str(exc.value) == "run id c1-loop cannot be resolved: RuntimeError"
 
 
 def test_the_post_open_log_lines_never_carry_a_control_character(tmp_path, monkeypatch):
@@ -4629,7 +4659,14 @@ def test_the_post_open_log_lines_never_carry_a_control_character(tmp_path, monke
     _, _, run_dir = go(tmp_path, ["--mode", "bench", *SMALL], run_id="c1-b3")
     log3 = (run_dir / "train.log").read_text()
     assert "writing the final report failed: OSError: report\\x0abroken\\x1b" in log3
-    for text in (log1, log2, log3):
+    import types
+    monkeypatch.undo()
+    monkeypatch.setattr(c1.traceback, "extract_tb", lambda tb: [types.SimpleNamespace(filename="/x/a\nb\x1b.py", lineno=7)])
+    _, _, run_dir = go(tmp_path, ["--mode", "train", "--max-steps", "2", *SMALL], backend=Boom(), run_id="c1-b4")
+    log4 = (run_dir / "train.log").read_text()
+    assert "run failed:" in log4 and " at a\\x0ab\\x1b.py:7" in log4, log4                         # the code file name is escaped too
+    monkeypatch.undo()
+    for text in (log1, log2, log3, log4):
         assert "\x1b" not in text and "record it with --mode x\n" not in text
         assert all(l[:4] == "2026" or l == "" for l in text.splitlines()), text                    # every line is a log line of its own
 
