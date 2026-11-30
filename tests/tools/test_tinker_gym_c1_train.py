@@ -4409,7 +4409,29 @@ def test_clear_orphan_refusals_escape_the_name_of_another_folder_and_every_sink_
     c1.pin_path(ledger).write_text(json.dumps({**good, "ledger": "/tmp/x\nrecord it with --mode adopt-folder --run-id c1-20261129a"}) + "\n")
     msg = c1.pin_problem(ledger)
     assert msg and "\n" not in msg and "--mode adopt-folder --run-id c1-20261129a" not in msg and "\\x0a" in msg
+    capsys.readouterr()
     assert _restore(case) == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "--mode adopt-folder --run-id c1-20261129a" not in err and "\\x0a" in err   # the restore refusal too
+    # the start gate: a problem text with a raw control character in it (an exception message) is one line
+    case = tmp_path / "gate"
+    monkeypatch.setattr(c1, "ensure_pin", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad\nrecord it with --mode y")))
+    capsys.readouterr()
+    code, backend, _ = go(case, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-g1")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and err.count("\n") == 1 and "bad\\x0arecord it" in err
+    monkeypatch.undo()
+    # restore-from-pin's "gate still closed" line is one line as well
+    case = tmp_path / "left"
+    runs, ledger, _ = _pinned_live(case)
+    ledger.write_text("")
+    _bak(case).unlink()
+    monkeypatch.setattr(c1, "folders_vs_ledger", lambda *a, **k: "still\nclosed: record it with --mode z")
+    capsys.readouterr()
+    assert _restore(case) == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "still\\x0aclosed" in err
+    monkeypatch.undo()
 
 
 def test_a_blank_ledger_beside_an_unlistable_or_unfollowable_folder_says_so_and_not_that_it_used_a_paid_model(tmp_path):
