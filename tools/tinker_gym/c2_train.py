@@ -56,7 +56,7 @@ def _load(name: str):
 
 c1 = _load("c1_train")
 rw = _load("c2_reward")
-_n, _safe_line = c1._n, c1._safe_line               # C1's escapers: a name goes through `_n`, a whole message through `_safe_line` at the sink
+_n, _safe_line, _exc_text = c1._n, c1._safe_line, c1._exc_text               # C1's escapers: a name goes through `_n`, a whole message through `_safe_line` at the sink
 
 _TASKS = None
 
@@ -996,7 +996,7 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
         try:
             meter.charge("stage1_step", train=toks, reserve_usd=final_reserve)
         except c1.CostCapReached as exc:
-            log.warning("stage 1: cost cap reached: %s", _safe_line(exc))
+            log.warning("stage 1: cost cap reached: %s", _exc_text(exc))
             ctx.state["stage1_stop"] = "cost_cap_reached"
             break
         trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"])
@@ -1086,7 +1086,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
             rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)
             steps += 1
     except c1.CostCapReached as exc:
-        log.warning("RL arm: cost cap reached in %s: %s", phase, _safe_line(exc))
+        log.warning("RL arm: cost cap reached in %s: %s", phase, _exc_text(exc))
         stop = "cost_cap_reached"
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
             "stopper_best_step": stopper.best_step, "cap_in": phase if stop == "cost_cap_reached" else None}
@@ -1185,7 +1185,7 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
         meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)
         sampler = trainer.save_sampler("c2-control-sampler")
     except c1.CostCapReached as exc:
-        log.warning("control arm: cost cap reached in %s: %s", phase, _safe_line(exc))
+        log.warning("control arm: cost cap reached in %s: %s", phase, _exc_text(exc))
         return {"steps": steps, "stop": "cost_cap_reached", "best": None, "cap_in": phase}   # at the first sign: nothing more is spent
     return {"steps": steps, "stop": stop, "best": {"step": steps, "sampler": sampler, "state": state}, "cap_in": None}
 
@@ -1425,7 +1425,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     try:
         cfg = load_config(args.config)
     except (ValueError, KeyError, OSError) as exc:
-        print(_safe_line(f"refused: {exc}"), file=sys.stderr)
+        print(_safe_line(f"refused: {_exc_text(exc)}"), file=sys.stderr)
         return EXIT_REFUSED
     arms = tuple(a for a in args.arms.split(",") if a)
     if not arms or set(arms) - {"rl", "control"}:
@@ -1446,7 +1446,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     try:
         data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"])
     except (ValueError, OSError, KeyError) as exc:
-        print(_safe_line(f"refused: {exc}"), file=sys.stderr)
+        print(_safe_line(f"refused: {_exc_text(exc)}"), file=sys.stderr)
         return EXIT_REFUSED
     root = ledger = run_dir = None
     prov = prov if args.paid else code_provenance()
@@ -1461,7 +1461,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 problems.append(why)
             prior = c1.prior_paid_spend(ledger)
         except (OSError, ValueError, TypeError, OverflowError, c1.LedgerRefused) as exc:
-            problems.append(f"the spend ledger cannot be used: {_safe_line(exc)}")
+            problems.append(f"the spend ledger cannot be used: {_exc_text(exc)}")
         else:
             if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:
                 problems.append(f"prior spend ${prior:.4f} + this cap ${cfg['caps_usd']['total']:.2f} is over the owner's "
@@ -1472,7 +1472,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 if run_dir.exists():
                     problems.append(f"run folder {args.run_id} already exists")      # args.run_id passed c0().checked_subdir (the run-id pattern) just above
             except (ValueError, RuntimeError) as exc:
-                problems.append(_safe_line(exc))
+                problems.append(_exc_text(exc))
     if problems:
         for p in problems:
             print(_safe_line(f"refused: {p}"), file=sys.stderr)
@@ -1559,7 +1559,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 token = c1.reserve_spend(ledger, run_id, model, caps["total"])
                 reserved = True
             except (c1.LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:
-                state["status"] = _safe_line(c1.scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}"))
+                state["status"] = f"refused: spend ledger: {_exc_text(exc, 160)}"
                 print(_safe_line(state["status"]), file=sys.stderr)
                 code = EXIT_REFUSED
                 raise _Stop()
@@ -1583,11 +1583,11 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         pass
     except c1.CostCapReached as exc:
         print("cost cap reached")
-        log.warning("cost cap reached: %s", _safe_line(exc))
+        log.warning("cost cap reached: %s", _exc_text(exc))
         state["status"], code = "cost cap reached", EXIT_COST_CAP
     except BaseException as exc:  # noqa: BLE001
-        state["status"] = _safe_line(c1.scrub(f"error: {type(exc).__name__}: {str(exc)[:200]}"))
-        log.error("run failed: %s", _safe_line(c1.scrub(f"{type(exc).__name__}: {str(exc)[:300]}")))
+        state["status"] = f"error: {_exc_text(exc, 200)}"
+        log.error("run failed: %s", _exc_text(exc, 300))
         if not args.paid:                                       # a dry run's traceback, one escaped line at a time
             for tb_line in traceback.format_exc().splitlines():
                 print(_safe_line(tb_line), file=sys.stderr)
@@ -1614,20 +1614,20 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                         c1.update_pin(ledger)
                 except Exception as exc:  # noqa: BLE001
                     state["ledger_failed"], state["status"], code = True, "INVALID_LEDGER", EXIT_ERROR
-                    print(_safe_line("the spend ledger CLOSE line could not be written: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:120]}")),
+                    print(_safe_line("the spend ledger CLOSE line could not be written: " + _exc_text(exc, 120)),
                           file=sys.stderr)
             if writer is not None:                                   # a refusal before the reservation wrote no folder at all
                 final = _final(run_dir, args, state, result, run_meter, meters, code)
                 print(json.dumps({k: final.get(k) for k in ("status", "paid", "spent_usd", "verdict", "exit_code")}))
         except Exception as exc:  # noqa: BLE001
             code = EXIT_ERROR
-            print(_safe_line("writing the final report failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")), file=sys.stderr)
+            print(_safe_line("writing the final report failed: " + _exc_text(exc, 200)), file=sys.stderr)
         try:
             if writer is not None:                                   # a client exists only past the reservation
                 try:
                     backend.close(c1.session_status(code, interrupted))
                 except Exception as exc:  # noqa: BLE001           # a close that fails is recorded; it never replaces the run's own ending
-                    print(_safe_line("closing the client failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")), file=sys.stderr)
+                    print(_safe_line("closing the client failed: " + _exc_text(exc, 200)), file=sys.stderr)
         finally:
             if writer is not None:
                 writer.close()

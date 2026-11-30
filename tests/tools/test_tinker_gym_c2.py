@@ -2133,6 +2133,140 @@ def chk_a_failing_client_close_is_recorded_and_keeps_the_exit_code(M, tmp, data_
         M.FakeBackend.close = orig
 
 
+# ---- every exception text goes through C1's `_exc_text` (type, then the escaped text; an OSError's file name escaped): log lines, final.json status, stderr
+
+EVIL = "a b\nrm -rf /tmp/x\x1b[31m https://x.example/p?sig=SECRET"
+
+
+class _Logs:
+    def __init__(self, M):
+        import logging
+        self.records, self.logger = [], logging.getLogger(M.log.name)
+        outer = self
+
+        class H(logging.Handler):
+            def emit(self, record):
+                outer.records.append(record.getMessage())
+        self.h = H(level=logging.WARNING)
+
+    def __enter__(self):
+        self.logger.addHandler(self.h)
+        return self
+
+    def __exit__(self, *exc):
+        self.logger.removeHandler(self.h)
+
+
+def _stderr_of(fn):
+    import contextlib
+    import io
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+        res = fn()
+    return res, err.getvalue()
+
+
+def _one_line(err, prefix):
+    lines = [l for l in err.splitlines() if l.strip()]
+    hit = [l for l in lines if l.startswith(prefix)]
+    assert len(hit) == 1 and all(c.isprintable() for c in hit[0]), (prefix, err[:400])
+    assert "SECRET" not in hit[0] and "a b" not in hit[0] and "\x1b" not in hit[0], hit[0]                    # no raw space, no raw escape code, no signed URL
+    return hit[0]
+
+
+def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
+    import contextlib
+    exc = lambda: ValueError(EVIL)
+    want = lambda limit=None: C1._exc_text(exc(), limit)
+    assert " " not in want().split(": ", 1)[1] and "\n" not in want() and "SECRET" not in want()
+    rig = Rig(sub(tmp, "ex"), data_dir, M=M)
+    # the run-failed status, log line and stderr line (a backend whose open() fails with hostile text), dry and paid
+    class Evil(M.FakeBackend):
+        def open(self):
+            raise ValueError(EVIL)
+    with _Logs(M) as logs:
+        code, err = _stderr_of(lambda: rig.main(Evil()))
+    assert code == M.EXIT_ERROR
+    assert logs.records.count("run failed: " + want(300)) == 1, logs.records
+    runs = sub(tmp, "ex") / "runs"
+    write_ledger(runs, 1.0)
+    with _Logs(M) as logs:
+        code, err = _stderr_of(lambda: rig.main(Evil(), paid=True, runs=runs))
+    assert code == M.EXIT_ERROR and "run failed: " + want(300) in logs.records
+    final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+    assert final["status"] == "error: " + want(200)
+    # a config or data path with a space and a newline: the OSError's own file name, escaped
+    for kind in ("config", "data"):
+        bad = str(rig.tmp / "no such\nfile")
+        try:
+            open(bad + "/manifest.json" if kind == "data" else bad)                                        # (what the loader tries first)
+        except OSError as e:
+            expect = C1._exc_text(e)
+        code, err = _stderr_of(lambda: M.main(["--data-dir", bad if kind == "data" else str(rig.data_dir), "--config", bad if kind == "config" else str(rig.cfg_path)],
+                                              backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=None))
+        assert code == M.EXIT_REFUSED
+        line = [l for l in err.splitlines() if l.startswith("refused: ")]
+        assert len(line) == 1 and line[0].endswith(expect) and "no such" not in line[0] and "\n" not in line[0], (kind, err)
+    # the ledger's own errors (patched to raise hostile text): the pre-run check, the run-id check, the reservation, the close line
+    def paid(tag, **patches):
+        runs = sub(tmp, tag) / "runs"
+        write_ledger(runs, 1.0)
+        saved = {k: getattr(owner, k) for k, (owner, _) in patches.items()}
+        for k, (owner, f) in patches.items():
+            setattr(owner, k, f)
+        try:
+            return _stderr_of(lambda: rig.main(M.FakeBackend(), paid=True, runs=runs))
+        finally:
+            for k, (owner, _) in patches.items():
+                setattr(owner, k, saved[k])
+    def boom(*a, **k):
+        raise ValueError(EVIL)
+    code, err = paid("pin", ensure_pin=(M.c1, boom))
+    assert code == M.EXIT_REFUSED and _one_line(err, "refused: the spend ledger cannot be used: ").endswith(want())
+    c0 = M.c1.c0()
+    code, err = paid("sub", checked_subdir=(c0, boom))
+    assert code == M.EXIT_REFUSED and _one_line(err, "refused: ").endswith(want())
+    code, err = paid("res", reserve_spend=(M.c1, boom))
+    assert code == M.EXIT_REFUSED and _one_line(err, "refused: spend ledger: ").endswith(want(160))
+    real_append = M.c1.append_ledger
+    def append_close_fails(ledger, rec):
+        if rec.get("event") == "close":
+            raise ValueError(EVIL)
+        return real_append(ledger, rec)
+    code, err = paid("closeline", append_ledger=(M.c1, append_close_fails))
+    assert code == M.EXIT_ERROR and _one_line(err, "the spend ledger CLOSE line could not be written: ").endswith(want(120))
+    code, err = paid("final", _final=(M, boom))
+    assert code == M.EXIT_ERROR and _one_line(err, "writing the final report failed: ").endswith(want(200))
+    # a client whose close() fails
+    orig = M.FakeBackend.close
+    M.FakeBackend.close = lambda self, status: (_ for _ in ()).throw(ValueError(EVIL))
+    try:
+        code, err = _stderr_of(lambda: rig.main(M.FakeBackend()))
+    finally:
+        M.FakeBackend.close = orig
+    assert code == M.EXIT_OK and _one_line(err, "closing the client failed: ").endswith(want(200))
+    # every cost-cap log line (Stage 1, the RL arm, the control arm, the top-level handler) carries the cap text escaped: no raw space in it
+    import re
+    with _Logs(M) as logs:
+        r1 = Rig(sub(tmp, "c1"), data_dir, M=M, caps_usd__stage1_sft=0.03)
+        try:
+            M.run_stage1(r1.ctx(M.FakeBackend()), "fake://c1")
+        except C1.CostCapReached:
+            pass
+        rl_run(M, sub(tmp, "c2"), data_dir, caps_usd__rl_arm=0.2)
+        r3 = Rig(sub(tmp, "c3"), data_dir, M=M, caps_usd__control_arm=0.03)
+        M.run_control(r3.ctx(M.FakeBackend()), stage1_stub())
+        _capped_paid_run(M, tmp, data_dir, "capx", inflate=10, caps_usd__rl_arm=0.43)
+    caps = [r for r in logs.records if "cost cap reached" in r]
+    assert len(caps) >= 4 and {c.split(":")[0] for c in caps} >= {"stage 1", "RL arm", "control arm", "cost cap reached"}, caps
+    assert all(re.search(r"cost cap reached(?: in \w+)?: CostCapReached: \S+$", c) for c in caps), caps
+
+
+def chk_the_exception_text_guard_holds_on_this_source(M, tmp, data_dir):
+    source = getattr(M, "__mutant_source__", None) or (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert _c2_unescaped_interpolations(source) == [] and _c2_stderr_prints_not_through_safe_line(source) == []
+
+
 # ---- the money held back for the final evaluation: every charge says how much, and the table below is the plan's (and the code's)
 
 RESERVE_TABLE = {                                  # (arm, call) -> what that call holds back (R = final_eval_cost, ck = the checkpoint price)
@@ -2425,6 +2559,8 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "one_long_prompt_trips_the_cap": chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit,
                 "every_cap_phase": chk_every_cap_phase_ends_the_run_there,
                 "swallow_at_unreachable_site_changes_nothing": chk_a_swallow_at_an_unreachable_site_changes_nothing,
+                "exc_text_everywhere": chk_every_exception_text_goes_through_exc_text,
+                "exc_text_guard": chk_the_exception_text_guard_holds_on_this_source,
                 "config_and_data_shapes": chk_a_config_or_data_file_of_the_wrong_shape_is_one_refusal,
                 "failing_close_keeps_exit_code": chk_a_failing_client_close_is_recorded_and_keeps_the_exit_code,
                 "dev_and_saves_follow_n_dev": lambda M, tmp, data_dir: chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M),   # (defined further down)
@@ -2566,8 +2702,8 @@ MUTANTS = [
     ("A5a_top_level_cost_cap_ends_as_an_error",
      [('        state["status"], code = "cost cap reached", EXIT_COST_CAP', '        state["status"], code = "cost cap reached", EXIT_ERROR')], ["close_line_top_level_cost_cap"]),
     ("A5b_top_level_cost_cap_forgets_its_status",
-     [('        log.warning("cost cap reached: %s", _safe_line(exc))\n        state["status"], code = "cost cap reached", EXIT_COST_CAP',
-       '        log.warning("cost cap reached: %s", _safe_line(exc))\n        code = EXIT_COST_CAP')], ["close_line_top_level_cost_cap"]),
+     [('        log.warning("cost cap reached: %s", _exc_text(exc))\n        state["status"], code = "cost cap reached", EXIT_COST_CAP',
+       '        log.warning("cost cap reached: %s", _exc_text(exc))\n        code = EXIT_COST_CAP')], ["close_line_top_level_cost_cap"]),
     ("D1_call1_tokens_are_the_first_items_length_times_n",
      [('"tokens": sum(len(renders.get(it).tokens) for it in items), "n": len(items)}', '"tokens": len(renders.get(items[0]).tokens) * len(items), "n": len(items)}')],
      ["call1_holdback_real_lengths"]),
@@ -2658,12 +2794,54 @@ MUTANTS = [
     ("V3_audit_items_not_checked", [("            why = _audit_item_problem(item)\n", "            why = None\n")], ["config_and_data_shapes"]),
     ("V4_replay_items_not_checked", [("        why = _replay_item_problem(item)\n", "        why = None\n")], ["config_and_data_shapes"]),
     ("V5_a_failing_close_escapes",
-     [('                    print(_safe_line("closing the client failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")), file=sys.stderr)\n', "                    raise\n")],
+     [('                    print(_safe_line("closing the client failed: " + _exc_text(exc, 200)), file=sys.stderr)\n', "                    raise\n")],
      ["failing_close_keeps_exit_code"]),
     ("V6_a_failing_close_changes_the_exit_code",
-     [('                    print(_safe_line("closing the client failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")), file=sys.stderr)\n',
+     [('                    print(_safe_line("closing the client failed: " + _exc_text(exc, 200)), file=sys.stderr)\n',
        "                    code = EXIT_ERROR\n")], ["failing_close_keeps_exit_code"]),
     ("V7_dev_state_saves_typed_as_seven", [('out["rl_dev_evals"] + n_dev * ck', 'out["rl_dev_evals"] + 7 * ck')], ["dev_and_saves_follow_n_dev"]),
+    ('E1_stage1_cap_log_raw',
+     [('log.warning("stage 1: cost cap reached: %s", _exc_text(exc))',
+       'log.warning("stage 1: cost cap reached: %s", _safe_line(exc))')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E2_rl_cap_log_raw',
+     [('log.warning("RL arm: cost cap reached in %s: %s", phase, _exc_text(exc))',
+       'log.warning("RL arm: cost cap reached in %s: %s", phase, _safe_line(exc))')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E3_control_cap_log_raw',
+     [('log.warning("control arm: cost cap reached in %s: %s", phase, _exc_text(exc))',
+       'log.warning("control arm: cost cap reached in %s: %s", phase, _safe_line(exc))')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E4_top_level_cap_log_raw',
+     [('log.warning("cost cap reached: %s", _exc_text(exc))',
+       'log.warning("cost cap reached: %s", _safe_line(exc))')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E5_config_refusal_raw',
+     [('    except (ValueError, KeyError, OSError) as exc:\n        print(_safe_line(f"refused: {_exc_text(exc)}"), file=sys.stderr)',
+       '    except (ValueError, KeyError, OSError) as exc:\n        print(_safe_line(f"refused: {exc}"), file=sys.stderr)')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E6_data_refusal_raw',
+     [('    except (ValueError, OSError, KeyError) as exc:\n        print(_safe_line(f"refused: {_exc_text(exc)}"), file=sys.stderr)',
+       '    except (ValueError, OSError, KeyError) as exc:\n        print(_safe_line(f"refused: {exc}"), file=sys.stderr)')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E7_ledger_check_refusal_raw',
+     [('problems.append(f"the spend ledger cannot be used: {_exc_text(exc)}")',
+       'problems.append(f"the spend ledger cannot be used: {_safe_line(exc)}")')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E8_run_id_refusal_raw',
+     [('                problems.append(_exc_text(exc))',
+       '                problems.append(_safe_line(exc))')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E9_reservation_refusal_raw',
+     [('state["status"] = f"refused: spend ledger: {_exc_text(exc, 160)}"',
+       'state["status"] = _safe_line(c1.scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}"))')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E10_run_failed_status_raw',
+     [('state["status"] = f"error: {_exc_text(exc, 200)}"',
+       'state["status"] = _safe_line(c1.scrub(f"error: {type(exc).__name__}: {str(exc)[:200]}"))')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E11_run_failed_log_raw',
+     [('log.error("run failed: %s", _exc_text(exc, 300))',
+       'log.error("run failed: %s", _safe_line(c1.scrub(f"{type(exc).__name__}: {str(exc)[:300]}")))')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E12_close_line_failure_raw',
+     [('could not be written: " + _exc_text(exc, 120)),',
+       'could not be written: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:120]}")),')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E13_final_report_failure_raw',
+     [('"writing the final report failed: " + _exc_text(exc, 200)',
+       '"writing the final report failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")')], ["exc_text_everywhere", "exc_text_guard"]),
+    ('E14_client_close_failure_raw',
+     [('"closing the client failed: " + _exc_text(exc, 200)',
+       '"closing the client failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")')], ["exc_text_everywhere", "exc_text_guard"]),
     ("X1_dev_eval_cap_swallowed",
      [('                res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n',
        '                try:\n                    res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n'
@@ -2678,7 +2856,7 @@ MUTANTS = [
     ("X4_sampler_made_after_a_cap",
      [('        result["stopped_at"] = stage\n        raise\n', '        result["stopped_at"] = stage\n        ctx.backend.sampler("fake://sampler/after-the-cap")\n        raise\n')],
      ["one_long_prompt_trips_the_cap"]),
-    ("W1_an_arm_cap_prints_twice", [('        log.warning("RL arm: cost cap reached in %s: %s", phase, _safe_line(exc))\n', '        log.warning("RL arm: cost cap reached in %s: %s", phase, _safe_line(exc))\n        print("cost cap reached")\n')],
+    ("W1_an_arm_cap_prints_twice", [('        log.warning("RL arm: cost cap reached in %s: %s", phase, _exc_text(exc))\n', '        log.warning("RL arm: cost cap reached in %s: %s", phase, _exc_text(exc))\n        print("cost cap reached")\n')],
      ["arm_cap_prints_once"]),
     ("H1_an_arm_cap_does_not_end_the_run",
      [('            if r["stop"] == "cost_cap_reached":                       # the arm caught its own cap: the run still ends here\n', "            if False:\n")],
@@ -3176,8 +3354,8 @@ def test_mains_except_clauses_stay_narrow():
     flat = {x for h in handlers for x in h}
     assert not flat & {None, "Exception", "BaseException", "AttributeError"}, flat                                  # (the ledger's own handlers name their errors)
     assert sum(1 for h in handlers if set(h) == {"ValueError", "KeyError", "OSError"}) == 2                           # config load, data load: no TypeError
-    widened = src.replace("except (ValueError, KeyError, OSError) as exc:\n        print(_safe_line(f\"refused: {exc}\"), file=sys.stderr)\n        return EXIT_REFUSED\n    arms",
-                          "except Exception as exc:\n        print(_safe_line(f\"refused: {exc}\"), file=sys.stderr)\n        return EXIT_REFUSED\n    arms")
+    widened = src.replace("except (ValueError, KeyError, OSError) as exc:\n        print(_safe_line(f\"refused: {_exc_text(exc)}\"), file=sys.stderr)\n        return EXIT_REFUSED\n    arms",
+                          "except Exception as exc:\n        print(_safe_line(f\"refused: {_exc_text(exc)}\"), file=sys.stderr)\n        return EXIT_REFUSED\n    arms")
     assert widened != src and "Exception" in {x for h in _main_handlers(widened) for x in h}                       # two-way: a widened handler is seen
 
 
@@ -3280,32 +3458,44 @@ def test_the_plans_anchor_caps_sum_ledger_and_step_room_figures_are_the_codes():
 
 
 # ============================================== the mechanical sweep: every interpolation in a message is escaped or allowlisted with a reason
-_C2_MSG_CALLS = {"ValueError", "RuntimeError", "CostCapReached", "LedgerRefused"}          # exceptions whose text can reach a refusal
-_C2_ESCAPERS = {"_n", "_safe_line"}                                                         # C1's two escape helpers (imported, not copied)
+_C2_MSG_CALLS = {"ValueError", "RuntimeError", "CostCapReached", "LedgerRefused", "LedgerPartial", "ArgumentTypeError"}   # exception text reaches a refusal
+_C2_ESCAPERS = {"_n", "_safe_line", "_exc_text"}                                            # C1's three escape helpers (imported, not copied)
+_C2_EXC_NAMES = {"exc", "exc2", "err", "e", "error"}                                          # names a caught exception goes by
 # (outermost function, interpolated expression) -> why it is safe.  A "*" expression allows everything in that function.
 _C2_ALLOW = {
-    ("check_config", "c1.MIN_PAID_CHECKPOINT_USD"): "a constant of C1's price table (a number)",
+    ("_audit_item_problem", "k"): "the loop variable over the literal tuple of key names ('id', 'split', 'template', 'family', 'truth', 'question')",
+    ("_replay_item_problem", "k"): "the loop variable over the literal tuple of key names ('id', 'split', 'family', 'question', 'answer')",
+    ("_leaf_problem", "bad"): "the text `_leaf_problem` returns for an item of a list: its own fixed words (a number, a string, a list ...)",
+    ("_run", "est['fits']"): "a dict of booleans computed by estimate()",
     ("check_config", "c1.HARD_CAP_USD"): "a constant of C1 (a number)",
-    ("require", "name"): "the loop variable over the literal pair ('arm', 'run')",
-    ("run_stage1", "steps"): "a loop counter (an int)",
-    ("run_stage1", "-(-len(items) // t['sft_batch'])"): "an int computed from the item count and the batch size",
-    ("run_all", "r['steps']"): "a step counter (an int) returned by run_rl or run_control",
-    ("load_data", "name"): "the loop variable over the literal tuples ('train', 'dev', 'replay') and ('train', 'dev', 'heldout')",
+    ("check_config", "c1.MIN_PAID_CHECKPOINT_USD"): "a constant of C1's price table (a number)",
+    ("close", "type(exc).__name__"): "an exception CLASS name",
+    ("load_config", "len(problems) - 6"): "a count of problems found (an int)",
     ("load_data", "n"): "the counter of an enumerate over the items (an int)",
     ("load_data", "why"): "the text `_audit_item_problem` or `_replay_item_problem` returns: fixed words and their own literal key names",
-    ("load_config", "len(problems) - 6"): "a count of problems found (an int)",
+    ("load_data", "name"): "the loop variable over the literal tuples ('train', 'dev', 'replay') and ('train', 'dev', 'heldout')",
     ("main", "args.run_id"): "validated by c0().checked_subdir (the run-id pattern) a few lines before it is printed",
-    ("checkpoint_problem", "more"): "a literal string chosen on the line above (empty or ' (the listing had more pages)')",
-    ("_run", "est['fits']"): "a dict of booleans computed by estimate()",
+    ("main", "why"): "the text of C1's `ledger_missing_reason`, which escapes every folder name it names (`_n` inside C1)",
+    ("main", "c1._OWNER_DECIDES"): "C1's own constant sentence",
+    ("require", "name"): "the loop variable over the literal pair ('arm', 'run')",
+    ("run_all", "r['steps']"): "a step counter (an int) returned by run_rl or run_control",
+    ("run_stage1", "steps"): "a loop counter (an int)",
+    ("run_stage1", "-(-len(items) // t['sft_batch'])"): "an int computed from the item count and the batch size",
+    ("save_sampler", "name"): "the fake trainer's own checkpoint name (c2-stage1, c2-rl-stepNNNN ...), chosen by the run code, used only as a fake path",
+    ("save_state", "name"): "the fake trainer's own checkpoint name (c2-stage1, c2-rl-stepNNNN ...), chosen by the run code, used only as a fake path",
 }
 
 
 def _c2_unescaped_interpolations(source: str, allow: dict | None = None) -> list:
-    """Every interpolation inside a message-building f-string (an argument of an exception, `problems.append`, a stderr print, a log
-    call, or the value of a `status` assignment or a return) that is neither escaped nor allowlisted. Escaped: a call of `_n` or
-    `_safe_line`, an f-string nested in `_safe_line(...)`, a constant, a numeric format spec. A `!r` conversion is NOT enough."""
+    """Every value that reaches a message without being escaped or allowlisted. A message is: an argument of an exception, of
+    `problems.append`, of `print` (stdout too), of a log call; a return or yield value; a `status` assignment; and anything
+    built in a local variable first (`msg = f"..."` then `raise X(msg)`), followed through simple assignments of the same
+    function. Shapes: f-strings, `+` concatenation, `%` formatting and `.format(...)`. Escaped: a call of `_n`, `_safe_line` or
+    `_exc_text`, a constant name, a numeric format spec. `!r` is NOT enough (repr keeps spaces). A bare exception (`exc`, `err`,
+    `str(exc)[:200]`, ...) is rejected wherever it is interpolated, even inside `_safe_line`: use `_exc_text`."""
     import ast
     import re as _re
+    ALLOW = _C2_ALLOW if allow is None else allow
     tree = ast.parse(source)
     parents = {}
     for node in ast.walk(tree):
@@ -3324,29 +3514,23 @@ def _c2_unescaped_interpolations(source: str, allow: dict | None = None) -> list
         f = call.func
         return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
 
-    def is_message(joined):
-        node = joined
-        while node in parents:
-            node = parents[node]
-            if isinstance(node, ast.Call):
-                name = call_name(node)
-                if name in _C2_ESCAPERS:
-                    return False
-                if name in _C2_MSG_CALLS:
-                    return True
-                if name == "append" and ast.unparse(node.func.value) == "problems":
-                    return True
-                if name == "print" and any(k.arg == "file" for k in node.keywords):
-                    return True
-                if name in ("error", "warning", "info") and ast.unparse(node.func.value) == "log":
-                    return True
-            if isinstance(node, ast.Assign) and any("status" in ast.unparse(t) or ast.unparse(t) in ("why",) for t in node.targets):
-                return True
-            if isinstance(node, ast.Return) and outer_function(node) in ("checkpoint_problem",):
-                return True
-            if isinstance(node, ast.FunctionDef):
-                return False
-        return False
+    assigns = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and getattr(node, "value", None) is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for tg in targets:
+                if isinstance(tg, ast.Name):
+                    assigns.setdefault((outer_function(node), tg.id), []).append(node.value)
+
+    def assigned_escaped(func, name):
+        vals = assigns.get((func, name))
+        return bool(vals) and all(isinstance(v, ast.Call) and call_name(v) in _C2_ESCAPERS for v in vals)
+
+    def is_exc_expr(expr):
+        if isinstance(expr, ast.Name) and assigned_escaped(outer_function(expr), expr.id):
+            return False                                         # `err = _exc_text(exc, 200)`: the name holds escaped text
+        text = ast.unparse(expr)
+        return bool(_re.fullmatch(r"(?:(?:str|repr)\()?(?:%s)\)?(?:\[[^\]]*\])?" % "|".join(_C2_EXC_NAMES), text))
 
     def escaped(expr):
         if isinstance(expr, ast.Call) and call_name(expr) in _C2_ESCAPERS:
@@ -3359,23 +3543,130 @@ def _c2_unescaped_interpolations(source: str, allow: dict | None = None) -> list
             return all(escaped(v) for v in expr.values)
         return False
 
+    def stringy(expr, func, seen=()):
+        """Is this expression a message being built (an f-string, string `+`/`%`, `.format`, or a variable holding one)?"""
+        if isinstance(expr, ast.JoinedStr):
+            return True
+        if isinstance(expr, ast.Constant):
+            return isinstance(expr.value, str)
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Mod)):
+            return stringy(expr.left, func, seen) or (isinstance(expr.op, ast.Add) and stringy(expr.right, func, seen))
+        if isinstance(expr, ast.Call):
+            return call_name(expr) == "format" and isinstance(expr.func, ast.Attribute)
+        if isinstance(expr, ast.IfExp):
+            return stringy(expr.body, func, seen) or stringy(expr.orelse, func, seen)
+        if isinstance(expr, ast.Name) and (func, expr.id) in assigns and expr.id not in seen:
+            return any(stringy(v, func, seen + (expr.id,)) for v in assigns[(func, expr.id)])
+        return False
+
     found = []
-    for joined in ast.walk(tree):
-        if not isinstance(joined, ast.JoinedStr) or not is_message(joined):
+
+    def leaf(func, expr, spec, line):
+        text = ast.unparse(expr)
+        if is_exc_expr(expr):
+            if (func, text) not in ALLOW:
+                found.append((func, text, "bare exception text", line))
+            return
+        if escaped(expr) or (spec and _re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]?", spec)):
+            return
+        if (func, text) in ALLOW or (func, "*") in ALLOW:
+            return
+        found.append((func, text, "unescaped", line))
+
+    def expand(func, expr, line, seen=()):
+        if isinstance(expr, ast.Constant):
+            return
+        if isinstance(expr, ast.JoinedStr):
+            for part in expr.values:
+                if isinstance(part, ast.FormattedValue):
+                    spec = "".join(v.value for v in part.format_spec.values if isinstance(v, ast.Constant)) if part.format_spec is not None else ""
+                    inner = part.value
+                    numeric = bool(spec) and bool(_re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]?", spec))        # `{left:.1f}`: a number, whatever it was computed from
+                    if not numeric and (isinstance(inner, (ast.JoinedStr, ast.BinOp)) or (isinstance(inner, ast.Name) and (func, inner.id) in assigns
+                                                                                         and inner.id not in seen and not is_exc_expr(inner)
+                                                                                         and (func, inner.id) not in ALLOW)):
+                        expand(func, inner, line, seen)
+                    else:
+                        leaf(func, inner, spec, expr.lineno)
+            return
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            expand(func, expr.left, line, seen)
+            expand(func, expr.right, line, seen)
+            return
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
+            expand(func, expr.left, line, seen)
+            for el in (expr.right.elts if isinstance(expr.right, ast.Tuple) else [expr.right]):
+                expand_value(func, el, line, seen)
+            return
+        if isinstance(expr, ast.Call):
+            if call_name(expr) in _C2_ESCAPERS:
+                return
+            if call_name(expr) == "format" and isinstance(expr.func, ast.Attribute):
+                expand(func, expr.func.value, line, seen)
+                for a in list(expr.args) + [k.value for k in expr.keywords]:
+                    expand_value(func, a, line, seen)
+                return
+            if call_name(expr) in ("scrub", "str"):
+                for a in expr.args:
+                    expand(func, a, line, seen)
+                return
+            return                                       # a call of our own builders: their own messages are checked where built
+        if isinstance(expr, ast.IfExp):
+            expand(func, expr.body, line, seen)
+            expand(func, expr.orelse, line, seen)
+            return
+        if isinstance(expr, ast.Name):
+            # followed through its assignments only where it holds a message being built (or escaped text): a name bound to anything else
+            # (`exp = status.get(...)`, a computed number) is itself the value that reaches the message, and is judged as such
+            if ((func, expr.id) in assigns and expr.id not in seen and not is_exc_expr(expr)
+                    and (assigned_escaped(func, expr.id) or any(stringy(v, func, seen + (expr.id,)) for v in assigns[(func, expr.id)]))):
+                for v in assigns[(func, expr.id)]:
+                    expand(func, v, line, seen + (expr.id,))
+                return
+            leaf(func, expr, "", getattr(expr, "lineno", line))
+            return
+        if isinstance(expr, (ast.Tuple, ast.List)):
+            for el in expr.elts:
+                expand(func, el, line, seen)
+            return
+        leaf(func, expr, "", getattr(expr, "lineno", line))
+
+    def expand_value(func, expr, line, seen):
+        """An argument that is substituted into a template: a string-building expression is expanded, anything else is a leaf."""
+        if isinstance(expr, (ast.JoinedStr, ast.BinOp)) or (isinstance(expr, ast.Name) and (func, expr.id) in assigns and not is_exc_expr(expr)):
+            expand(func, expr, line, seen)
+        else:
+            leaf(func, expr, "", getattr(expr, "lineno", line))
+
+    for node in ast.walk(tree):
+        func = outer_function(node)
+        roots = []
+        if isinstance(node, ast.Call):
+            name = call_name(node)
+            if name in _C2_MSG_CALLS or name == "print" or (name == "append" and ast.unparse(node.func.value) == "problems") \
+                    or (name in ("error", "warning", "info") and isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) == "log"):
+                roots = list(node.args) + [k.value for k in node.keywords if k.arg != "file"]
+        elif isinstance(node, (ast.Return, ast.Yield)) and node.value is not None:
+            roots = [node.value.elts[-1]] if isinstance(node.value, ast.Tuple) else [node.value]     # the MESSAGE is the last field
+            roots = [r for r in roots if stringy(r, func)]
+        elif isinstance(node, ast.Assign) and any("status" in ast.unparse(t) for t in node.targets):
+            roots = [node.value] if stringy(node.value, func) else []
+        for r in roots:
+            expand(func, r, getattr(node, "lineno", 0))
+    # a bare exception is also rejected wherever it is put into text, even inside an escaper's argument (`_safe_line(f"{exc}")`,
+    # `_safe_line("x: " + str(exc))`, `"%s" % exc`, `.format(exc)`, a log or print argument): use `_exc_text`
+    sinks = _C2_MSG_CALLS | {"print", "append", "warning", "error", "info", "format", "_safe_line", "_n", "scrub"}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Name, ast.Call, ast.Subscript)) or not is_exc_expr(node):
             continue
-        func = outer_function(joined)
-        for part in joined.values:
-            if not isinstance(part, ast.FormattedValue):
-                continue
-            text = ast.unparse(part.value)
-            spec = "".join(v.value for v in part.format_spec.values if isinstance(v, ast.Constant)) if part.format_spec is not None else ""
-            if escaped(part.value) or (spec and _re.fullmatch(r"[0-9.,]*[bdeEfFgGxXn%]?", spec)):
-                continue
-            table = _C2_ALLOW if allow is None else allow
-            if (func, text) in table or (func, "*") in table:
-                continue
-            found.append((func, text, part.conversion == 114, joined.lineno))
-    return found
+        up = parents.get(node)
+        if isinstance(up, ast.Subscript) and up.value is node:
+            continue                                                             # `str(exc)[:200]`: the whole slice is judged, not its parts
+        if (isinstance(up, (ast.FormattedValue, ast.Tuple)) or (isinstance(up, ast.BinOp) and isinstance(up.op, (ast.Add, ast.Mod)))
+                or (isinstance(up, ast.Call) and call_name(up) in sinks and node in up.args)):
+            if (outer_function(node), ast.unparse(node)) not in ALLOW:
+                found.append((outer_function(node), ast.unparse(node), "bare exception text", getattr(node, "lineno", 0)))
+    return sorted(set(found))
 
 
 def _c2_stderr_prints_not_through_safe_line(source: str) -> list:
@@ -3421,28 +3712,77 @@ def _c2_escape_sites(source: str):
 
 
 def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_c2():       # (not 'test_source_': a mutant runner may deselect that)
+    import re as _re
     source = (GYM / "c2_train.py").read_text(encoding="utf-8")
     assert _c2_unescaped_interpolations(source) == []
     assert _c2_stderr_prints_not_through_safe_line(source) == []
     assert all(isinstance(r, str) and len(r) > 12 for r in _C2_ALLOW.values())                      # every allowlist entry carries a reason
+    assert not any(t in ("exc", "err", "str(exc)", "repr(exc)", "e") for _, t in _C2_ALLOW)         # no blanket pass for exception text
     # no dead entries: every allowlisted (function, expression) is really an unescaped interpolation in the source
     raw = {(f, t) for f, t, _, _ in _c2_unescaped_interpolations(source, {})}
     assert set(_C2_ALLOW) <= raw, sorted(set(_C2_ALLOW) - raw)
-    # two-way 1: an old-style message (a raw name, a repr'd name, a raw stderr print) is flagged
-    old = ('def f(rel, name, exc):\n    problems.append(f"{rel} differs")\n    raise ValueError(f"bad {name!r}")\n'
-           '    print(f"refused: {exc}", file=sys.stderr)\n    print(state_status, file=sys.stderr)\n')
-    flagged = _c2_unescaped_interpolations(old, {})
-    assert {x[1] for x in flagged} == {"rel", "name", "exc"} and any(x[2] for x in flagged)
-    assert _c2_stderr_prints_not_through_safe_line(old) == [4, 5]
+    # two-way 1: every message shape the guard knows is flagged when it carries a raw name or a bare exception
+    shapes = {
+        "f-string with a raw name": 'def f(rel):\n    raise ValueError(f"{rel} differs")\n',
+        "repr is not enough": 'def f(name):\n    raise ValueError(f"bad {name!r}")\n',
+        "f-string in a return": 'def f(other):\n    return f"x {other.name} y"\n',
+        "stdout print of a raw exception": 'def f(exc):\n    why = f"{type(exc).__name__}: {str(exc)[:120]}"\n    print(f"[{why}]")\n',
+        "stdout print of a name": 'def f(d):\n    print(f"run {d.name}")\n',
+        "concatenation": 'def f(d):\n    raise ValueError("run " + d.name + " is bad")\n',
+        "% formatting": 'def f(d):\n    problems.append("run %s is bad" % d.name)\n',
+        "% formatting with a tuple": 'def f(d, n):\n    print("run %s of %d" % (d.name, n))\n',
+        ".format": 'def f(d):\n    raise ValueError("run {} is bad".format(d.name))\n',
+        ".format with a keyword": 'def f(d):\n    print("run {x} is bad".format(x=d.name))\n',
+        "built in a variable, raised later": 'def f(d):\n    msg = f"run {d.name} is bad"\n    raise ValueError(msg)\n',
+        "built by +=, printed": 'def f(d):\n    msg = "run "\n    msg += d.name\n    print(msg, file=sys.stderr)\n',
+        "a status assignment": 'def f(d):\n    state["status"] = f"run {d.name}"\n',
+        "a raw name through a ternary": 'def f(d, ok):\n    return f"x {d.name}" if ok else "y"\n',
+        "a return tuple's last field": 'def f(d):\n    return 1, f"x {d.name}"\n',
+        "a yield": 'def f(d):\n    yield f"x {d.name}"\n',
+        "bare exception in an f-string": 'def f(exc):\n    problems.append(f"it failed: {exc}")\n',
+        "str(exc) in a log call": 'def f(exc):\n    log.warning("failed: %s", str(exc)[:200])\n',
+        "str(exc) inside _safe_line": 'def f(exc):\n    print(_safe_line(f"{type(exc).__name__}: {str(exc)[:200]}"), file=sys.stderr)\n',
+        "repr(exc)": 'def f(exc):\n    print(f"x {repr(exc)}")\n',
+        "err in a log call": 'def f(err):\n    log.error("failed: %s", err)\n',
+        "a CostCapReached message": 'def f(d):\n    raise c1.CostCapReached(f"over {d.name}")\n',
+    }
+    for label, code in shapes.items():
+        assert _c2_unescaped_interpolations(code, {}), (label, "this shape was not flagged")
+    assert _c2_stderr_prints_not_through_safe_line('def f(s):\n    print(s, file=sys.stderr)\n    print("x", file=sys.stderr)\n') == [2, 3]
+    # ... and the escaped versions of the same shapes pass
+    clean = {
+        "_n in an f-string": 'def f(d):\n    raise ValueError(f"run {_n(d.name)} is bad")\n',
+        "_n in a concatenation": 'def f(d):\n    raise ValueError("run " + _n(d.name) + " is bad")\n',
+        "_n in % formatting": 'def f(d):\n    problems.append("run %s is bad" % _n(d.name))\n',
+        "_n in .format": 'def f(d):\n    print("run {} is bad".format(_n(d.name)))\n',
+        "_exc_text via a variable": 'def f(exc):\n    why = _exc_text(exc, 120)\n    print(f"[{why}]")\n',
+        "_exc_text in an f-string": 'def f(exc):\n    problems.append(f"it failed: {_exc_text(exc)}")\n',
+        "_exc_text in a log call": 'def f(exc):\n    log.warning("failed: %s", _exc_text(exc, 200))\n',
+        "a message variable made of escaped parts": 'def f(d):\n    msg = f"run {_n(d.name)} is bad"\n    raise ValueError(msg)\n',
+    }
+    for label, code in clean.items():
+        assert _c2_unescaped_interpolations(code, {}) == [], (label, _c2_unescaped_interpolations(code, {}))
     # two-way 2: the real source with ONE _n or _safe_line removed (each site in turn) is flagged by one of the two checks
     sites = _c2_escape_sites(source)
     assert len(sites) >= 25
     for node, inner in sites:
         mutated = _replace_node(source, node, inner)
         assert _c2_unescaped_interpolations(mutated) or _c2_stderr_prints_not_through_safe_line(mutated), (node.func.id, inner, "went unnoticed")
-    # two-way 3: a stderr print that skips _safe_line is flagged even when its text is a plain variable
+    # two-way 3: each `_exc_text(...)` site reverted to a raw exception shape is flagged (every one of them, not a sample)
+    exc_sites = list(_re.finditer(r"_exc_text\((exc2?|err)(?:, \d+)?\)", source))
+    assert len(exc_sites) >= 10, len(exc_sites)
+    for m in exc_sites:
+        for raw_shape in (f'f"{{{m.group(1)}}}"', f"str({m.group(1)})"):
+            mutated = source[:m.start()] + raw_shape + source[m.end():]
+            assert _c2_unescaped_interpolations(mutated), (m.group(0), raw_shape, "reverting this _exc_text went unnoticed")
+    # two-way 4: a stderr print that skips _safe_line is flagged even when its text is a plain variable
     mutated = source.replace('print(_safe_line(state["status"]), file=sys.stderr)', 'print(state["status"], file=sys.stderr)', 1)
     assert mutated != source and _c2_stderr_prints_not_through_safe_line(mutated)
+    # two-way 5: the pre-repair-12 shapes of the run-failed status, log line and stderr line are flagged
+    for old, new in (('f"error: {_exc_text(exc, 200)}"', 'f"error: {type(exc).__name__}: {str(exc)[:200]}"'),
+                     ('"run failed: %s", _exc_text(exc, 300)', '"run failed: %s", f"{type(exc).__name__}: {str(exc)[:300]}"'),
+                     ('"closing the client failed: " + _exc_text(exc, 200)', '"closing the client failed: " + f"{exc}"')):
+        assert source.count(old) == 1 and _c2_unescaped_interpolations(source.replace(old, new)), old
 
 
 def test_a_service_expiry_with_a_newline_and_a_command_is_one_escaped_line_through_main(rig, capsys):
