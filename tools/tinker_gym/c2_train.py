@@ -106,6 +106,9 @@ def check_config(cfg: dict) -> None:
         raise ValueError("c2_config.json heldout_pin.sha256 must be a 64-character lowercase hex hash")
     if not cfg.get("preflight", {}).get("c1_checkpoint_min_hours_left", 0) > 0:
         raise ValueError("preflight.c1_checkpoint_min_hours_left must be above 0")
+    pr, cp = c1.price_for(t["base_model"]), cfg["price_usd_per_mtok"]
+    if (cp["prefill"], cp["cached"], cp["sample"], cp["train"]) != (pr.prefill, pr.cached, pr.sample, pr.train):
+        raise ValueError("price_usd_per_mtok does not match C1's price table for the model")
     if t["group_size"] < 2:
         raise ValueError("group_size must be at least 2 (the advantage is reward minus the group mean)")
     if not 0 <= t["kl_coef"] < 10 or t["lr_rl"] <= 0 or t["lr_sft"] <= 0:
@@ -449,10 +452,14 @@ class GuardedMeter:
 
 def step_projection(meter, prompt_lens: list[int], group: int, max_tokens: int, replay_tokens: int, checkpoint: bool) -> dict:
     """The upper-bound token counts and dollars of one RL step: every sample is assumed to run to `max_tokens`. Sampling
-    prefill once per prompt, the sample tokens, the reference scoring of every sequence (prefill price), training on every
+    prefill once per prompt (plus the group - 1 cache-hit prefills at the cached rate), the sample tokens, the reference scoring of every sequence (prefill price), training on every
     sequence, the replay cross-entropy, and (if refreshing) one sampler checkpoint."""
     seqs = sum(prompt_lens) * group + len(prompt_lens) * group * max_tokens
-    prefill = sum(prompt_lens) + seqs
+    # prefill of the sampling calls: the prompt once at the full rate; the other group - 1 samples of it are billed as prefix-cache hits
+    # (tinker/types/sample_response.py:48-51), at the cached rate: expressed here in full-rate tokens
+    price = meter.run.price
+    cached_equiv = (group - 1) * sum(prompt_lens) * price.cached / price.prefill
+    prefill = sum(prompt_lens) + cached_equiv + seqs
     sample = len(prompt_lens) * group * max_tokens
     train = seqs + replay_tokens
     usd = meter.project(prefill=prefill, sample=sample, train=train) + (meter.run.checkpoint_usd if checkpoint else 0.0)
@@ -1083,7 +1090,7 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
     except c1.CostCapReached as exc:
         log.warning("control arm: cost cap reached: %s", exc)
         print("cost cap reached")
-        stop = "cost_cap_reached"
+        return {"steps": steps, "stop": "cost_cap_reached", "best": None}     # at the first sign: no saves, nothing more is spent
     meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)
     state = trainer.save_state("c2-control")
     meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)
@@ -1113,25 +1120,36 @@ def final_eval(ctx: Ctx, name: str, sampler_path: str, meter, reference: dict | 
     return out
 
 
-def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...]) -> dict:
-    """stage 1 -> reference eval -> RL arm and/or control arm -> one final eval each. Returns the result record."""
-    t = ctx.cfg["train"]
-    result: dict = {"arms": {}}
-    s1 = run_stage1(ctx, c1_state)
-    result["stage1"] = s1
-    m1 = ctx.meters["stage1"]
-    ref = final_eval(ctx, "reference_stage1", s1["sampler"], m1, None)
-    result["reference"] = ref
-    for arm in arms:
-        if arm == "rl":
-            r = run_rl(ctx, s1)
-        elif arm == "control":
-            r = run_control(ctx, s1)
-        else:
-            raise ValueError(f"unknown arm {arm}")
-        meter = ctx.meters[arm]
-        fe = final_eval(ctx, arm, r["best"]["sampler"], meter, ref)
-        result["arms"][arm] = {**r, "final": fe}
+def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None = None) -> dict:
+    """stage 1 -> reference eval -> RL arm and/or control arm -> one final eval each. `result` is filled as each stage finishes (so a
+    caller that sees an exception still has everything that was done). ANY cap hit, in a stage, an arm or an evaluation (dev, final or
+    reference), ends the whole run: a cap hit means the cost model was wrong, so the next stage would likely overrun too. The stage is
+    recorded in result["stopped_at"] and CostCapReached is raised: no later stage runs, no later client call is made."""
+    result = {} if result is None else result
+    result.setdefault("arms", {})
+    stage = "stage1"
+    try:
+        s1 = run_stage1(ctx, c1_state)
+        result["stage1"] = s1
+        stage = "reference_eval"
+        ref = final_eval(ctx, "reference_stage1", s1["sampler"], ctx.meters["stage1"], None)
+        result["reference"] = ref
+        for arm in arms:
+            stage = arm
+            if arm == "rl":
+                r = run_rl(ctx, s1)
+            elif arm == "control":
+                r = run_control(ctx, s1)
+            else:
+                raise ValueError(f"unknown arm {arm}")
+            result["arms"][arm] = {**r, "final": None}
+            if r["stop"] == "cost_cap_reached":                       # the arm caught its own cap: the run still ends here
+                raise c1.CostCapReached(f"the {arm} arm hit its cap after {r['steps']} steps: the run ends, no later stage runs")
+            stage = f"{arm}_final_eval"
+            result["arms"][arm]["final"] = final_eval(ctx, arm, r["best"]["sampler"], ctx.meters[arm], ref)
+    except c1.CostCapReached:
+        result["stopped_at"] = stage
+        raise
     return result
 
 
@@ -1181,10 +1199,11 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
     out["stage1"] = (price(train=t["sft_examples"] * (mean_prompt + ans) + (t["sft_examples"] // t["sft_batch"] + 1) * t["replay_per_step"] * rep_len)
                      + 2 * ck)
     seqs = t["prompts_per_step"] * t["group_size"]
-    per_step = (price(prefill=t["prompts_per_step"] * mean_prompt + seqs * (mean_prompt + mt), sample=seqs * mt,
+    cached = (t["group_size"] - 1) * t["prompts_per_step"] * mean_prompt * p["cached"] / 1e6       # the other samples' prompts: cache hits
+    per_step = (cached + price(prefill=t["prompts_per_step"] * mean_prompt + seqs * (mean_prompt + mt), sample=seqs * mt,
                       train=seqs * (mean_prompt + mt) + t["replay_per_step"] * rep_len) + ck)
     out["rl_per_step"] = per_step
-    out["rl_step_parts"] = {"sampling_prefill": price(prefill=t["prompts_per_step"] * mean_prompt), "sample": price(sample=seqs * mt),
+    out["rl_step_parts"] = {"sampling_prefill": price(prefill=t["prompts_per_step"] * mean_prompt), "sampling_cached_prefill": cached, "sample": price(sample=seqs * mt),
                             "reference_scoring": price(prefill=seqs * (mean_prompt + mt)),
                             "training": price(train=seqs * (mean_prompt + mt) + t["replay_per_step"] * rep_len), "checkpoint": ck}
     dev_eval = price(prefill=t["dev_n"] * mean_prompt, sample=t["dev_n"] * mt)
@@ -1428,10 +1447,9 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         state["prereg_sha256"] = c1.sha256_file(run_dir / "prereg.json")
         backend.open()
         ctx = make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state, c1s)
-        result = run_all(ctx, c1_state, tuple(arms))
-        capped = any(a.get("stop") == "cost_cap_reached" for a in result["arms"].values())
-        code = EXIT_COST_CAP if capped else EXIT_OK
-        state["status"] = "cost cap reached" if capped else "done"
+        run_all(ctx, c1_state, tuple(arms), result)                  # any cap hit raises through to the handler below
+        code = EXIT_OK
+        state["status"] = "done"
     except _Stop:
         pass
     except c1.CostCapReached as exc:
@@ -1494,20 +1512,27 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
         final["verdict"] = "INVALID: ledger write failed"
     elif code not in (EXIT_OK, EXIT_COST_CAP):
         final["verdict"] = "INVALID: run errored or refused"
+        final["stage1"], final["reference"] = result.get("stage1"), result.get("reference")
     elif prereg_path.exists() and c1.sha256_file(prereg_path) != state.get("prereg_sha256"):
         final["verdict"] = "INVALID: prereg.json changed after it was registered"
     else:
         arms = result.get("arms", {})
-        final["result"] = {k: {kk: vv for kk, vv in v.items() if kk != "final"} for k, v in arms.items()}
-        final["final_evals"] = {k: v["final"] for k, v in arms.items()}
+        done = {k: v for k, v in arms.items() if v.get("final")}
+        final["stage1"] = result.get("stage1")                        # every stage and arm that finished, with its numbers
         final["reference"] = result.get("reference")
-        passed = {k: v["final"].get("all_pass") for k, v in arms.items()}
-        rl, ctl = passed.get("rl"), passed.get("control")
-        final["verdict"] = ("DRY RUN (fake client): no gate means anything. " if not args.paid else "") + (
-            "RL " + ("PASS" if rl else "FAIL" if rl is not None else "not run") + "; control " +
-            ("PASS" if ctl else "FAIL" if ctl is not None else "not run"))
+        final["result"] = {k: {kk: vv for kk, vv in v.items() if kk != "final"} for k, v in arms.items()}
+        final["final_evals"] = {k: v["final"] for k, v in done.items()}
+        final["stopped_at"] = result.get("stopped_at")
+        prefix = "DRY RUN (fake client): no gate means anything. " if not args.paid else ""
         if code == EXIT_COST_CAP:
-            final["verdict"] += " [stopped at a cost cap]"
+            finished = (["stage1"] if result.get("stage1") else []) + (["reference_eval"] if result.get("reference") else []) + sorted(done)
+            final["verdict"] = (f"{prefix}COST CAP in {result.get('stopped_at') or 'an unknown stage'}: finished {', '.join(finished) or 'nothing'}; "
+                                f"no gate verdict counts [stopped at a cost cap]")
+        else:
+            passed = {k: v["final"].get("all_pass") for k, v in done.items()}
+            rl, ctl = passed.get("rl"), passed.get("control")
+            final["verdict"] = prefix + ("RL " + ("PASS" if rl else "FAIL" if rl is not None else "not run") + "; control " +
+                                         ("PASS" if ctl else "FAIL" if ctl is not None else "not run"))
     c1.write_json(run_dir / "final.json", final)
     return final
 

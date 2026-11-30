@@ -205,17 +205,18 @@ real answers average 39 tokens), so the recorded spend is conservative.
 Every figure in the two tables below is recomputed from `estimate` by `test_the_plans_cost_figures_are_the_codes` (4 decimals), so the plan cannot drift from the code.
 Inputs measured offline with the real tokenizer (the gym venv, network blocked): mean prompt 309.355 tokens over the first 200 train items; C1's Call-1 slice 117,861 tokens over 400 items.
 
-One RL step (P=32 prompts, G=6, mean prompt 309.355 tokens, max 100 completion tokens, 6 replay items of 330 tokens, one sampler checkpoint of $0.02):
+One RL step (P=32 prompts, G=6, mean prompt 309.355 tokens, max 100 completion tokens, 6 replay items of 330 tokens, one sampler checkpoint of $0.02). Sampling with `num_samples` = G bills the prompt's prefill once at the full rate; "for `num_samples > 1` the prompt is shared ... the remaining `num_samples - 1` is billed as cache hits" (tinker/types/sample_response.py:48-51), so the other G-1 prompts are charged at the cached rate ($0.015/M, `c1_train.PRICES`). If the service billed them at the full rate instead, a step would cost about $0.0074 more, about $0.45 over 60 steps: inside the headroom of the $13 cap, not of the $0.50 unmetered reserve alone:
 
 | One RL step | Arithmetic | USD |
 |---|---|---|
-| sampling prefill | 32 x 309.355 = 9,899 tokens x 0.15/1e6 | 0.0015 |
+| sampling prefill | 32 prompts x 309.355 = 9,899 tokens x 0.15/1e6 (once per prompt) | 0.0015 |
+| sampling cache hits | 32 x 5 other samples x 309.355 = 49,497 tokens x 0.015/1e6 (billed as prefix-cache hits: tinker/types/sample_response.py:48-51) | 0.0007 |
 | sample tokens | 32 x 6 x 100 = 19,200 x 0.50/1e6 | 0.0096 |
 | reference scoring | 192 x (309.355 + 100) = 78,596 tokens x 0.15/1e6 | 0.0118 |
 | training | (78,596 + 6 x 330) = 80,576 tokens x 0.75/1e6 | 0.0604 |
 | sampler checkpoint | the placeholder price | 0.0200 |
-| step total | the sum | 0.1033 |
-| per prompt-group | step total / 32 | 0.0032 |
+| step total | the sum | 0.1040 |
+| per prompt-group | step total / 32 | 0.0033 |
 | multiple of the C1 datum | per prompt-group / $0.00024 (a little under the 15-20x anchor band) | 13.5 |
 
 | Phase | Arithmetic | USD (upper bound) |
@@ -223,21 +224,21 @@ One RL step (P=32 prompts, G=6, mean prompt 309.355 tokens, max 100 completion t
 | Stage 1 | 600 x (309.355 + 45) + 26 x 6 x 330 = 264,093 tokens x 0.75/1e6, + 2 saves 0.04 | 0.2381 |
 | Final evaluation (each) | 750 held-out + 60 dev event_knowledge items at (309.355 x 0.15 + 100 x 0.50)/1e6 each, + Call-1: 117,861 x 0.15/1e6 + 400 x 0.50/1e6, + 0.01 | 0.1060 |
 | Stage-1 reference evaluation | one final evaluation | 0.1060 |
-| RL arm: 60 steps | 60 x step total | 6.1984 |
+| RL arm: 60 steps | 60 x step total | 6.2429 |
 | RL dev evals + saves | 7 x (150 x 96.403e-6 + 0.02) + 7 state saves x 0.02 | 0.3812 |
 | RL final evaluation | one final evaluation | 0.1060 |
-| RL arm total | steps + dev + final | 6.6856 |
+| RL arm total | steps + dev + final | 6.7301 |
 | Control arm: 80 steps | 80 x (24 x (309.355 + 45) + 6 x 330) = 10,484.5 tokens x 0.75/1e6 each | 0.6291 |
 | Control saves | 2 x 0.02 | 0.0400 |
 | Control final evaluation | one final evaluation | 0.1060 |
 | Control arm total | steps + saves + final | 0.7750 |
-| Total metered, upper bound | Stage 1 + reference evaluation + RL arm + control arm | 7.8046 |
+| Total metered, upper bound | Stage 1 + reference evaluation + RL arm + control arm | 7.8492 |
 | Unmetered reserve | booked 0.50 (the guard's minimum is 0.25) | 0.5000 |
-| Total with the reserve | | 8.3046 |
+| Total with the reserve | | 8.3492 |
 | Booked on the ledger | the whole run cap, `caps_usd.total` | 13.0000 |
 
-With the real tokenizer the run is $7.8046 + $0.50 = $8.3046. The dry run prints different figures because it uses a fake client: pseudo-tokens, 340-token prompts and a Call-1 slice of 22,211 pseudo-tokens
-(400 items of 12 + per-item spread): `total_upper_bound` 8.1621, `total_with_unmetered_reserve` 8.6621 (the same test recomputes these).
+With the real tokenizer the run is $7.8492 + $0.50 = $8.3492. The dry run prints different figures because it uses a fake client: pseudo-tokens, 340-token prompts and a Call-1 slice of 22,211 pseudo-tokens
+(400 items of 12 + per-item spread): `total_upper_bound` 8.2110, `total_with_unmetered_reserve` 8.7110 (the same test recomputes these).
 The 15-20x anchor at its top end gives 1,920 prompt-groups x $0.0048 = $9.2 for the RL arm and about $11 for the run: still inside the $13 cap. The cap
 is the target the owner gave; the expected spend is lower because the per-step estimate is bottom-up. Spare room (about $5) could buy 40 more RL steps.
 
@@ -250,8 +251,9 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
   prior + cap > $25 refusal), `reserve_spend` BEFORE any client exists, `CostMeter` for every call, and the CLOSE line under `ledger_lock` with `backup_ledger` and `update_pin`.
   A paid run refuses `--spend-ledger`, needs `--paid`, an explicit `--run-id` and `--c1-checkpoint`.
 - Every step projects its whole upper-bound cost (sampling, reference scoring, training, the sampler save, plus the dev eval if one is due) and the money the final
-  evaluations will need, then `require`s it against BOTH the arm cap and the run cap; a step that would cross never starts. `CostCapReached` ends the arm; the final
-  held-out evaluation still runs on the best point (its cost was reserved) and the exit code is 3.
+  evaluations will need, then `require`s it against BOTH the arm cap and the run cap; a step that would cross never starts. ANY cap hit, in Stage 1, an arm or an evaluation (dev, final or reference), ends the whole run (lead ruling):
+  a cap hit means the cost model was wrong, so the next stage would likely overrun too, and the arm's gate verdict would be void. The cap's stage is recorded, `CostCapReached` goes to the top-level handler, no later
+  stage and no later client call follows (no final evaluation of the capped arm, no saves, no control arm), and the exit code is 3. The money held back for the final evaluations is therefore never spent after a cap.
 - Nothing in C1 is edited. Everything C2 needs was importable.
 - Hold-back for the Call-1 evaluation is computed from C1's real prompt lengths (`len(Rendered.tokens)` per item, the count `evaluate_slices` charges by, c1_train.py:817), not
   a per-item guess; 117,861 tokens over 400 items with the real tokenizer. Tested with prompts of 420 tokens, longer than the old 330-token guess plus slack.
@@ -260,8 +262,8 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
   its sampler checkpoint and the dev eval of an eval step included, before it starts.
 - Provenance (paid): the check covers every module the paid path has loaded from the repo, not a fixed list: each `sys.modules` entry whose `__file__` lies inside the git repository (c2_train, c2_reward,
   c2_tasks, c1_train, and what they load: grade.py, decisions.py, pit_audit.py, kalshi_traps.py, train.py ...). Each must equal its copy at HEAD (an uncommitted edit, an edit that is only staged, or a
-  file missing from HEAD is a refusal) and must not be a symbolic link (identical bytes behind a link are refused). The scan runs at the start checks and again in `_run`, after C1's lazily loaded modules
-  exist and before the checkpoint preflight and the reservation. `prereg.json` records the git HEAD, the list of files and their sha256. c2_config.json must equal HEAD's too. Tested against a REAL temporary git repository
+  file missing from HEAD is a refusal) and must not be a symbolic link (identical bytes behind a link are refused). The scan runs three times, in this order: at the start checks (main), first thing in `_run`, then the checkpoint preflight (the one SDK call), then the tokenizer, C1's Call-1 slice and
+  the estimate, then a third scan once more before the reservation, when C1's lazily loaded modules (decisions, pit_audit, kalshi_traps ...) exist, and then `reserve_spend`. `prereg.json` records the git HEAD, the list of files and their sha256. c2_config.json must equal HEAD's too. Tested against a REAL temporary git repository
   (no stub for git), and with stubs for each of nine files.
 - What a refused paid attempt creates (checked against the raw directory listing, nothing filtered). Never a run folder, a prereg or a metrics file. C1's own start check
   `ensure_pin` (c1_train.py `ensure_pin`) does the rest: on an install with NO `spend_ledger.pin` it takes the ledger lock and writes the pin, so even a refusal at the checkpoint preflight
@@ -283,8 +285,10 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
   under and exactly at the requirement of a plain step, an eval step and the last point, with a non-round checkpoint price).
 - A dry run deletes its own temporary output folder when it ends (an explicit `--out-dir` is kept). It never touches the runs folder: no ledger read, no owner-room figure, a temporary output folder. Tested by watching every open, read, stat and listing under a sentinel runs
   path (a mutant that reads the ledger is caught).
-- A Stage-1 cap hit ends the run like any other cap: a truncated Stage 1 is not saved, nothing later runs (no reference evaluation, no RL, no control), the exit code is 3, "cost cap reached" is printed,
-  one close line carries the true spend, the hold is released and final.json is written (status, verdict `[stopped at a cost cap]`). Tested with a cap sweep that crosses the boundary both ways.
+- A cap hit anywhere (Stage 1, the RL arm, the control arm, a dev, final or reference evaluation) ends the run: exit 3, "cost cap reached" printed, one close line with the true spend, the hold released,
+  and final.json reports every stage and arm that finished with its numbers (`stage1`, `reference`, `result`, `final_evals`) plus `stopped_at` (the stage where the cap hit) and a verdict
+  "COST CAP in <stage>: finished ...; no gate verdict counts [stopped at a cost cap]". A truncated Stage 1 is not saved. Tested with a Stage-1 cap sweep, an RL-arm cap and a control-arm cap
+  (no later stage's metrics, trainer or evaluation exists), and a cap inside the reference and the RL final evaluation (patched).
 - The session is closed with C1's `session_status` (`success`, `errored` or `interrupted`, the values `ServiceClient.close` accepts).
 - The spend paths are mutation-tested (`tests/tools/test_tinker_gym_c2.py`, `test_each_spend_mutant_is_killed`): the trainer's source is edited in memory and the
   spend checks must fail. Mutants: stop-before-crossing disabled; an off-by-one that lets one step past the cap; each per-arm cap (stage 1, RL, control) ignored;
@@ -295,7 +299,7 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
   dev eval left out of the step projection; an unpaired G6 bootstrap; an existing run folder unchecked; the checkpoint-price, unmetered-reserve, hard-cap and owner-$25 checks removed; the Call-1
   hold-back guessed per item (first item's length x n, the wrong slice, left out of the final-eval hold-back); an unknown checkpoint expiry accepted; uncommitted, staged-only, missing-from-HEAD or symlinked code accepted;
   provenance limited to four files; the step requirement missing its state save, its sampler save, its last-point cost or all but one dev item; the step charge without its reserve; a top-level cost-cap stop that
-  ends as an error or forgets its status; a dry run that keeps its temp folder; a Stage-1 cap hit not counted; the tokenizer loaded before the paid checks. Every one is killed, and every check passes on the real trainer.
+  ends as an error or forgets its status; a dry run that keeps its temp folder; a Stage-1 cap hit not counted; an arm cap that does not end the run (RL, or the control arm saving after its cap); the stage, the finished stage-1/arm records not kept in the result; the cache-hit prefill left out of the step projection; the tokenizer loaded before the paid checks. Every one is killed, and every check passes on the real trainer.
 - Default is a dry run: a fake client (no `tinker` import), the network blocked (`c1_train.network_blocked`), no ledger write. `TINKER_TELEMETRY` must be `0` (C0's preflight),
   the working folder outside any git repository, `TINKER_CREDENTIAL_CMD`, `TINKER_BASE_URL`, `TINKER_API_KEY` unset. It never reads a credential file; the SDK finds its own.
 

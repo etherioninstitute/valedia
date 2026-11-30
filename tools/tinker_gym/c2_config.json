@@ -88,7 +88,8 @@
   "price_usd_per_mtok": {
     "prefill": 0.15,
     "sample": 0.5,
-    "train": 0.75
+    "train": 0.75,
+    "cached": 0.015
   },
   "token_estimates": {
     "prompt": 340,

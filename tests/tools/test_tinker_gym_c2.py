@@ -994,9 +994,11 @@ def chk_final_evaluation_money_is_kept(M, tmp, data_dir):
         r = Rig(sub(tmp, f"f{n}"), data_dir, M=M, train__rl_max_steps=8, train__eval_every=4, train__early_stop_patience=99,
                 caps_usd__rl_arm=full * frac)
         c = r.ctx(M.FakeBackend(skill=0.5))
-        out = M.run_all(c, "fake://c1", ("rl",))                                  # a final eval that cannot be paid raises here
-        assert out["arms"]["rl"]["stop"] == "cost_cap_reached" and "final" in out["arms"]["rl"]
-        assert c.meters["rl"].spent <= full * frac
+        result = {}
+        with pytest.raises(M.c1.CostCapReached):                                  # a cap hit in the RL arm ends the run
+            M.run_all(c, "fake://c1", ("rl",), result)
+        assert result["stopped_at"] == "rl" and result["arms"]["rl"]["final"] is None
+        assert c.meters["rl"].spent + M.final_eval_cost(c, c.meters["rl"]) <= full * frac + 1e-9    # the final eval's money is still intact
 
 
 def chk_ledger_room_and_booking(M, tmp, data_dir):
@@ -1172,7 +1174,10 @@ def chk_the_step_charge_is_the_projection_of_what_it_runs(M, tmp, data_dir):
     seqs = sum(plens) * G + len(plens) * G * T
     assert rep_tokens > 0
     assert recs[0]["train_tokens"] == seqs + rep_tokens                          # sequences trained on + the replay items
-    assert recs[0]["prefill_tokens"] == sum(plens) + seqs and recs[0]["sample_tokens"] == len(plens) * G * T
+    price = ctx.run_meter.price                                                  # the other G - 1 samples of a prompt are cache hits (cached rate)
+    cached_equiv = (G - 1) * sum(plens) * price.cached / price.prefill
+    assert cached_equiv > 0 and recs[0]["prefill_tokens"] == pytest.approx(sum(plens) + cached_equiv + seqs)
+    assert recs[0]["sample_tokens"] == len(plens) * G * T
 
 
 def chk_the_heldout_pin_is_enforced(M, tmp, data_dir):
@@ -1301,6 +1306,8 @@ def chk_the_step_projection_holds_the_checkpoint_and_the_dev_eval(M, tmp, data_d
     ck = rig.cfg["train"]["checkpoint_usd"]
     assert ck > 0 and with_ck["usd"] - without["usd"] == pytest.approx(ck)       # a sampler save is in the projection
     assert (with_ck["prefill"], with_ck["sample"], with_ck["train"]) == (without["prefill"], without["sample"], without["train"])
+    price = meter.run.price                                                      # the other 2 samples of each prompt: cache hits at the cached rate
+    assert with_ck["prefill"] == pytest.approx(30 + 2 * 30 * price.cached / price.prefill + (30 * 3 + 2 * 3 * 50))
     # a sweep of arm caps: whenever the arm stops for money, it stops BEFORE the calls of the step it cannot pay (a dev eval of an
     # eval step included): the sampling calls made are exactly the completed dev evals and completed steps
     _, _, uctx, _ = rl_run(M, sub(tmp, "u"), data_dir, train__eval_every=2)
@@ -1572,7 +1579,7 @@ def chk_a_close_line_through_the_top_level_cost_cap_handler(M, tmp, data_dir):
     write_ledger(runs, 1.0)
     prior = C1.prior_paid_spend(C1.default_ledger(runs))
 
-    def over_the_cap(ctx, c1_state, arms):                                          # money spent, then a cap hit that no arm caught
+    def over_the_cap(ctx, c1_state, arms, result=None):                             # money spent, then a cap hit that no arm caught
         ctx.meters["stage1"].charge("probe", train=1_000_000)                      # 0.75
         raise M.c1.CostCapReached("the cap, from outside any arm")
     saved, out = M.run_all, io.StringIO()
@@ -1743,6 +1750,89 @@ def chk_a_refused_paid_run_never_loads_the_tokenizer(M, tmp, data_dir):
     assert tiny.main(nofit, paid=True, runs=sub(tmp, "w2") / "runs") == M.EXIT_REFUSED and nofit.codec_calls >= 1
 
 
+def _capped_paid_run(M, tmp, data_dir, name, inflate=3, **over):
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, name), data_dir, M=M, **over)
+    runs = sub(tmp, name) / "runs"
+    write_ledger(runs, 1.0)
+    prior = C1.prior_paid_spend(C1.default_ledger(runs))
+    backend = M.FakeBackend(inflate_after_open=inflate)                             # prompts longer than planned: the cost model was wrong
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = rig.main(backend, paid=True, runs=runs)
+    return rig, runs, backend, code, out.getvalue(), prior
+
+
+def _kinds(run_dir):
+    recs = [json.loads(l) for l in (run_dir / "metrics.jsonl").read_text().splitlines()]
+    return [r.get("kind") for r in recs], {r["name"] for r in recs if r.get("kind") == "final_eval"}
+
+
+def _cap_run_common(M, rig, runs, code, out, prior, stopped_at):
+    assert code == M.EXIT_COST_CAP and "cost cap reached" in out
+    final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+    (c,) = closes(runs, "c2-test-a")                                               # exactly one close line, with the true spend
+    assert c["exit_code"] == M.EXIT_COST_CAP and c["metered_spent_usd"] == pytest.approx(final["spent_usd"]) and c["metered_spent_usd"] > 0
+    assert c["recorded_usd"] == pytest.approx(c["metered_spent_usd"] + rig.cfg["caps_usd"]["unmetered_reserve"])
+    assert C1.prior_paid_spend(C1.default_ledger(runs)) == pytest.approx(prior + c["recorded_usd"])      # the hold is released
+    assert final["status"] == "cost cap reached" and final["stopped_at"] == stopped_at and f"COST CAP in {stopped_at}" in final["verdict"]
+    assert "[stopped at a cost cap]" in final["verdict"] and final["exit_code"] == M.EXIT_COST_CAP
+    assert final["stage1"] and final["stage1"]["steps"] > 0 and final["reference"]["heldout"]["n"] > 0     # what finished is reported with its numbers
+    return final
+
+
+def chk_a_cap_in_any_arm_ends_the_whole_run(M, tmp, data_dir):
+    # a cap inside the RL arm: no RL final evaluation, no control arm, no control trainer, no later client call
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "rl", inflate=10, caps_usd__rl_arm=0.43)
+    final = _cap_run_common(M, rig, runs, code, out, prior, "rl")
+    kinds, finals = _kinds(runs / "c2-test-a")
+    assert finals == {"reference_stage1"} and "control_step" not in kinds and "rl_step" in kinds
+    assert len(backend.started_from) == 2                                          # C1 state (Stage 1) and the Stage-1 state (RL): no control
+    assert final["result"]["rl"]["stop"] == "cost_cap_reached" and final["final_evals"] == {}
+    # a cap inside the control arm: the finished RL arm is reported, the control arm has no final evaluation, no saves
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "control", inflate=6, caps_usd__control_arm=0.09)
+    final = _cap_run_common(M, rig, runs, code, out, prior, "control")
+    kinds, finals = _kinds(runs / "c2-test-a")
+    assert finals == {"reference_stage1", "rl"} and "control_step" in kinds and len(backend.started_from) == 3
+    assert set(final["final_evals"]) == {"rl"} and final["result"]["control"]["stop"] == "cost_cap_reached"
+    assert backend.trainer.state_saves == [] and backend.trainer.sampler_saves == []          # the capped arm saved nothing
+
+
+def chk_a_cap_inside_an_evaluation_reports_every_finished_stage(M, tmp, data_dir):
+    real = M.final_eval
+    for name, stopped, finished in (("reference_stage1", "reference_eval", ("stage1",)), ("rl", "rl_final_eval", ("stage1", "reference_eval"))):
+        def capped(ctx, nm, sampler_path, meter, reference, name=name):
+            if nm == name:
+                raise M.c1.CostCapReached(f"the cap, inside the {nm} evaluation")
+            return real(ctx, nm, sampler_path, meter, reference)
+        M.final_eval = capped
+        try:
+            import contextlib
+            import io
+            rig = Rig(sub(tmp, stopped), data_dir, M=M)
+            runs = sub(tmp, stopped) / "runs"
+            write_ledger(runs, 1.0)
+            prior = C1.prior_paid_spend(C1.default_ledger(runs))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = rig.main(M.FakeBackend(), paid=True, runs=runs)
+        finally:
+            M.final_eval = real
+        assert code == M.EXIT_COST_CAP and "cost cap reached" in out.getvalue()
+        final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+        assert final["stopped_at"] == stopped and f"COST CAP in {stopped}" in final["verdict"]
+        assert final["stage1"] and final["stage1"]["steps"] > 0 and final["stage1"]["state"] and final["stage1"]["sampler"]
+        assert (final["reference"] is not None) == ("reference_eval" in finished)
+        if name == "rl":
+            assert final["reference"]["heldout"]["balanced_accuracy"] is not None          # the finished evaluation's numbers are kept
+            assert "rl" in final["result"], final["result"]                                   # the finished RL arm is reported
+            assert final["result"]["rl"]["steps"] > 0 and final["result"]["rl"]["best"] and final["final_evals"] == {}
+        assert "RL not run" not in final["verdict"] and "control not run" not in final["verdict"]
+        (c,) = closes(runs, "c2-test-a")
+        assert c["exit_code"] == M.EXIT_COST_CAP and C1.prior_paid_spend(C1.default_ledger(runs)) == pytest.approx(prior + c["recorded_usd"])
+
+
 SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
@@ -1767,7 +1857,9 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "provenance_real_git": chk_provenance_against_a_real_git_repository,
                 "dry_run_deletes_temp_root": chk_a_dry_run_deletes_its_own_temp_root,
                 "stage1_cap_hit_ends_the_run": chk_a_stage1_cap_hit_ends_the_run,
-                "refused_paid_run_never_loads_tokenizer": chk_a_refused_paid_run_never_loads_the_tokenizer}
+                "refused_paid_run_never_loads_tokenizer": chk_a_refused_paid_run_never_loads_the_tokenizer,
+                "cap_in_any_arm_ends_the_run": chk_a_cap_in_any_arm_ends_the_whole_run,
+                "cap_in_an_evaluation_reports_stages": chk_a_cap_inside_an_evaluation_reports_every_finished_stage}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -1920,6 +2012,18 @@ MUTANTS = [
     ("G1_a_symlinked_code_file_accepted", [("        if os.path.islink(ap):\n", "        if False:\n")], ["provenance_real_git"]),
     ("G2_only_the_four_main_files_are_scanned", [("    for mod in list(sys.modules.values()):\n", "    for mod in []:\n")], ["provenance_real_git"]),
     ("T1_dry_run_leaves_its_temp_root", [("            shutil.rmtree(out, ignore_errors=True)", "            pass")], ["dry_run_deletes_temp_root"]),
+    ("H1_an_arm_cap_does_not_end_the_run",
+     [('            if r["stop"] == "cost_cap_reached":                       # the arm caught its own cap: the run still ends here\n', "            if False:\n")],
+     ["cap_in_any_arm_ends_the_run"]),
+    ("H2_control_arm_keeps_spending_after_its_cap",
+     [('        return {"steps": steps, "stop": "cost_cap_reached", "best": None}     # at the first sign: no saves, nothing more is spent\n',
+       '        stop = "cost_cap_reached"\n')], ["cap_in_any_arm_ends_the_run"]),
+    ("P1_stage1_not_recorded_in_the_result", [('        result["stage1"] = s1\n', "        pass\n")], ["cap_in_an_evaluation_reports_stages"]),
+    ("P2_stopped_at_not_recorded", [('        result["stopped_at"] = stage\n', "        pass\n")], ["cap_in_any_arm_ends_the_run"]),
+    ("P3_arm_not_recorded_before_its_final_eval", [('            result["arms"][arm] = {**r, "final": None}\n', "            pass\n")],
+     ["cap_in_an_evaluation_reports_stages"]),
+    ("Q1_cache_hit_prefill_left_out_of_the_projection", [("    prefill = sum(prompt_lens) + cached_equiv + seqs", "    prefill = sum(prompt_lens) + seqs")],
+     ["projection_has_checkpoint_and_dev_eval", "step_charge_is_the_projection"]),
     ("S1_stage1_cap_hit_not_counted",
      [('    if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap\n', "    if False:\n")],
      ["stage1_cap_hit_ends_the_run"]),
@@ -2245,7 +2349,7 @@ def test_the_plans_cost_figures_are_the_codes():
     rows = _plan_rows(text)
     e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)    # the offline real-tokenizer inputs
     parts = e["rl_step_parts"]
-    expected = {"sampling prefill": parts["sampling_prefill"], "sample tokens": parts["sample"], "reference scoring": parts["reference_scoring"],
+    expected = {"sampling prefill": parts["sampling_prefill"], "sampling cache hits": parts["sampling_cached_prefill"], "sample tokens": parts["sample"], "reference scoring": parts["reference_scoring"],
                 "training": parts["training"], "sampler checkpoint": parts["checkpoint"], "step total": e["rl_per_step"],
                 "per prompt-group": e["rl_per_step"] / 32, "Stage 1": e["stage1"], "Final evaluation (each)": e["final_eval_each"],
                 "Stage-1 reference evaluation": e["final_eval_each"], "RL arm: 60 steps": e["rl_steps_total"],
@@ -2259,7 +2363,7 @@ def test_the_plans_cost_figures_are_the_codes():
         assert float(rows[label]) == pytest.approx(value, abs=5.1e-5), (label, rows[label], value)
     assert float(rows["multiple of the C1 datum"]) == pytest.approx(e["rl_per_step"] / 32 / 0.00024, abs=0.051)
     # the parts add up, and so do the phases (so a stale row cannot hide behind a right total)
-    assert sum(float(rows[k]) for k in ("sampling prefill", "sample tokens", "reference scoring", "training", "sampler checkpoint")) == pytest.approx(float(rows["step total"]), abs=3e-4)
+    assert sum(float(rows[k]) for k in ("sampling prefill", "sampling cache hits", "sample tokens", "reference scoring", "training", "sampler checkpoint")) == pytest.approx(float(rows["step total"]), abs=3e-4)
     assert float(rows["RL arm: 60 steps"]) + float(rows["RL dev evals + saves"]) + float(rows["RL final evaluation"]) == pytest.approx(float(rows["RL arm total"]), abs=2e-4)
     assert float(rows["Control arm: 80 steps"]) + float(rows["Control saves"]) + float(rows["Control final evaluation"]) == pytest.approx(float(rows["Control arm total"]), abs=2e-4)
     assert (float(rows["Stage 1"]) + float(rows["Stage-1 reference evaluation"]) + float(rows["RL arm total"]) + float(rows["Control arm total"])
