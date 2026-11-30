@@ -571,6 +571,8 @@ class FakeTrainer:
         if self.b.interrupt_step_at == len(self.b.steps) + 1:
             raise KeyboardInterrupt()
         self.b.steps.append({"loss_fn": loss_fn, "lr": lr, "n": len(datums), "datums": datums})
+        if self.b.burst_on_step and len(self.b.steps) == self.b.burst_on_step[0]:
+            self.b._codec.burst = self.b.burst_on_step[1]
         if loss_fn != "cross_entropy" and datums:
             self.b.skill = min(1.0, self.b.skill + self.b.skill_gain)
         elif loss_fn == "cross_entropy":
@@ -596,7 +598,7 @@ class FakeBackend:
     `skill_gain` / `sft_gain` raise it per optimizer step; `skill_script` overrides it step by step (early-stop tests)."""
 
     def __init__(self, skill: float = 0.5, skill_gain: float = 0.01, sft_gain: float = 0.02, skill_script=None, render_len: int = 12,
-                 inflate_after_open: int = 1, inflate_when: tuple | None = None, burst_when: tuple | None = None, fail_sample_at: int | None = None, fail_step_at: int | None = None,
+                 inflate_after_open: int = 1, inflate_when: tuple | None = None, burst_when: tuple | None = None, burst_on_step: tuple | None = None, fail_sample_at: int | None = None, fail_step_at: int | None = None,
                  interrupt_step_at: int | None = None):
         self.skill, self.skill_gain, self.sft_gain = skill, skill_gain, sft_gain
         self._codec = FakeCodec(render_len)
@@ -614,6 +616,7 @@ class FakeBackend:
         self.codec_calls = 0
         self.call_log: list = []
         self.burst_when, self._burst_calls = burst_when, 0
+        self.burst_on_step = burst_on_step                             # (n, factor): after the n-th trainer step, ONE long prompt
         self.inflate_when = inflate_when                               # (sampler-name part, calls, factor): prompts grow mid-evaluation
         self._when_calls = 0
         self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
@@ -1097,8 +1100,10 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
     ck = ctx.run_meter.checkpoint_usd
     final_reserve = final_eval_cost(ctx, meter)
     steps, stop = 0, None
+    phase = "start"                                                    # where a cap hit happened (the saves cannot hit one: see the plan, section 7)
     try:
         for step in range(c["steps"]):
+            phase = "control_step"
             batch = _rl_prompts(ctx, step, c["batch"])                 # the same prompt order the RL arm sees
             datums, toks = [], 0
             for it in batch:
@@ -1119,14 +1124,16 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
             steps += 1
             ctx.writer.write({"kind": "control_step", "step": steps, "n": len(datums), "tokens": toks, "spent_usd": meter.spent})
         stop = "steps_done"
+        phase = "control_state_save"
+        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)
+        state = trainer.save_state("c2-control")
+        phase = "control_sampler_save"
+        meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)
+        sampler = trainer.save_sampler("c2-control-sampler")
     except c1.CostCapReached as exc:
-        log.warning("control arm: cost cap reached: %s", exc)
-        return {"steps": steps, "stop": "cost_cap_reached", "best": None}     # at the first sign: no saves, nothing more is spent
-    meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)
-    state = trainer.save_state("c2-control")
-    meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)
-    sampler = trainer.save_sampler("c2-control-sampler")
-    return {"steps": steps, "stop": stop, "best": {"step": steps, "sampler": sampler, "state": state}}
+        log.warning("control arm: cost cap reached in %s: %s", phase, exc)
+        return {"steps": steps, "stop": "cost_cap_reached", "best": None, "cap_in": phase}   # at the first sign: nothing more is spent
+    return {"steps": steps, "stop": stop, "best": {"step": steps, "sampler": sampler, "state": state}, "cap_in": None}
 
 
 def final_eval(ctx: Ctx, name: str, sampler_path: str, meter, reference: dict | None) -> dict:

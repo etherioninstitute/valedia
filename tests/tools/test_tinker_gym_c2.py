@@ -1876,6 +1876,128 @@ def chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit(M, tmp, data_dir
     assert _only_close_after(backend, ("submit", "c2-control-sampler"))
 
 
+# ---- every cap phase: a burst that trips the cap IN that phase, then the run must end there (no swallowing, nothing after but close)
+
+PHASE_CASES = {
+    # phase: (run kwargs, backend kwargs, stopped_at, the last client call before the cap, how many times that call is made)
+    "step_requirement": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 12, 30000)), "rl", ("step", "cross_entropy"), None),
+    "dev_eval": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 3, 30000)), "rl", ("submit", "c2-rl-step0000"), 3),
+    "state_save": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0004", 7, 4500), skill_gain=0.1), "rl", ("submit", "c2-rl-step0004"), 8),
+    "rl_step": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0002", 7, 5800)), "rl", ("submit", "c2-rl-step0002"), 8),
+    "control_step": ({}, dict(burst_on_step=(12, 30000)), "control", ("step", "cross_entropy"), None),
+}
+# Phases that cannot trip a cost cap, each with its proof (the two property tests below): the save is charged inside a requirement that
+# already covers it. "start" is the initial value, overwritten by the first statement of the loop.
+UNREACHABLE_PHASES = {"sampler_save", "control_state_save", "control_sampler_save", "start"}
+
+
+def _phase_run(M, tmp, data_dir, phase):
+    over, kw, stopped_at, last, count = PHASE_CASES[phase]
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, f"ph_{phase}", inflate=1, backend_kw=kw, **over)
+    return rig, runs, backend, code, out, prior, stopped_at, last, count
+
+
+def chk_every_cap_phase_ends_the_run_there(M, tmp, data_dir):
+    for phase in PHASE_CASES:
+        rig, runs, backend, code, out, prior, stopped_at, last, count = _phase_run(M, tmp, data_dir, phase)
+        final = _cap_run_common(M, rig, runs, code, out, prior, stopped_at)
+        assert final["stopped_in"] == phase, (phase, final["stopped_in"])
+        if stopped_at == "control":
+            assert final["result"]["control"]["steps"] >= 1 and set(final["final_evals"]) == {"rl"}
+        assert backend.call_log[-1][0] == "close"
+        assert _only_close_after(backend, last), (phase, backend.call_log[-4:])        # nothing is called after the call that preceded the cap
+        if count is not None:
+            assert sum(1 for c in backend.call_log if c[0] == last[0] and last[1] in c[1]) == count, phase
+        if phase == "state_save":
+            assert not any(c[0] == "save_state" and "step0004" in c[1] for c in backend.call_log)     # the unpaid save was never made
+        assert [l for l in out.splitlines() if l.strip() == "cost cap reached"] == ["cost cap reached"]
+
+
+def phase_observations(M, tmp, data_dir):
+    """What each phase case does, in numbers (used to show a swallow at an unreachable site changes nothing)."""
+    obs = {}
+    for phase in PHASE_CASES:
+        rig, runs, backend, code, out, prior, stopped_at, last, count = _phase_run(M, tmp, data_dir, phase)
+        final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+        obs[phase] = (code, final["stopped_at"], final["stopped_in"], round(final["spent_usd"], 9), [c[0] for c in backend.call_log].count("save_state"),
+                      len(backend.call_log))
+    return obs
+
+
+def chk_a_swallow_at_an_unreachable_site_changes_nothing(M, tmp, data_dir):
+    real = phase_observations(TR, sub(tmp, "real"), data_dir)
+    assert phase_observations(M, sub(tmp, "mut"), data_dir) == real
+
+
+def test_every_phase_name_in_the_code_has_a_case_or_a_proof():
+    import re
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    literals = set(re.findall(r'phase = "([a-z_]+)"', src))
+    assert literals == set(PHASE_CASES) | UNREACHABLE_PHASES, sorted(literals ^ (set(PHASE_CASES) | UNREACHABLE_PHASES))
+    assert set(PHASE_CASES) & UNREACHABLE_PHASES == set()
+    # two-way: a phase added to the code and not to the tests is seen
+    assert set(re.findall(r'phase = "([a-z_]+)"', src + '\n    phase = "a_new_phase"\n')) - (set(PHASE_CASES) | UNREACHABLE_PHASES) == {"a_new_phase"}
+
+
+def test_the_sampler_save_cannot_trip_the_cap_before_the_step_requirement_does():
+    """RL arm: the requirement `need` of a step that saves a sampler contains that save (need >= ck), so when `charge_checkpoint` would raise,
+    `require(need, reserve)` has already raised: a swallow of the save's CostCapReached is equivalent."""
+    import random
+    price = C1.price_for(C1.PAID_MODEL)
+    rng = random.Random(9)
+    seen_require_only = 0
+    for _ in range(4000):
+        ck = rng.choice((0.001, 0.0137, 0.02))
+        arm_cap, run_cap = rng.uniform(0.0, 1.0), rng.uniform(0.0, 1.0)
+        arm, run = C1.CostMeter(price, arm_cap, checkpoint_usd=ck), C1.CostMeter(price, run_cap, checkpoint_usd=ck)
+        arm.spent, run.spent = rng.uniform(0, arm_cap), rng.uniform(0, run_cap)
+        g = TR.GuardedMeter(run, arm)
+        reserve, extra = rng.uniform(0, 0.3), rng.uniform(0, 0.3)
+        need = ck + extra                                                          # a step with a refresh: its requirement holds the save
+        try:
+            g.require(need, reserve)
+            require_raises = False
+        except C1.CostCapReached:
+            require_raises = True
+        try:
+            g.charge_checkpoint("save_sampler", reserve_usd=reserve)
+            save_raises = False
+        except C1.CostCapReached:
+            save_raises = True
+        assert not save_raises or require_raises                                   # the save raises only where the requirement already had
+        seen_require_only += require_raises and not save_raises
+    assert seen_require_only > 100                                                 # and the converse fails: the requirement is the stricter check
+
+
+def test_the_control_saves_cannot_trip_after_a_step_that_passed():
+    """Control arm: its saves are charged with reserve R - 2 ck right after a last step charged with reserve R, so a passing step implies passing saves."""
+    import random
+    price = C1.price_for(C1.PAID_MODEL)
+    rng = random.Random(11)
+    wrong_reserve_trips = 0
+    for _ in range(4000):
+        ck = rng.choice((0.001, 0.0137, 0.02))
+        arm_cap, run_cap = rng.uniform(0.0, 1.0), rng.uniform(0.0, 1.0)
+        arm, run = C1.CostMeter(price, arm_cap, checkpoint_usd=ck), C1.CostMeter(price, run_cap, checkpoint_usd=ck)
+        arm.spent, run.spent = rng.uniform(0, arm_cap), rng.uniform(0, run_cap)
+        g = TR.GuardedMeter(run, arm)
+        reserve = 2 * ck + rng.uniform(0, 0.3)                                      # final_eval_cost always contains the two saves
+        try:
+            g.charge("control_step", train=rng.randint(0, 600_000), reserve_usd=reserve)
+        except C1.CostCapReached:
+            continue                                                               # the arm ended at its step: no saves are reached
+        g.charge_checkpoint("save_state", reserve_usd=reserve - 2 * ck)            # must not raise
+        g.charge_checkpoint("save_sampler", reserve_usd=reserve - 2 * ck)
+        # two-way: with the whole reserve instead (a wrong argument) the same saves CAN trip
+        arm2, run2 = C1.CostMeter(price, arm_cap, checkpoint_usd=ck), C1.CostMeter(price, run_cap, checkpoint_usd=ck)
+        arm2.spent, run2.spent = arm.spent, run.spent
+        try:
+            TR.GuardedMeter(run2, arm2).charge_checkpoint("save_state", reserve_usd=reserve)
+        except C1.CostCapReached:
+            wrong_reserve_trips += 1
+    assert wrong_reserve_trips > 20
+
+
 def chk_an_arm_cap_prints_once(M, tmp, data_dir):
     rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "once", inflate=10, caps_usd__rl_arm=0.43)
     assert code == M.EXIT_COST_CAP
@@ -1911,7 +2033,9 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "cap_in_an_evaluation_reports_stages": chk_a_cap_inside_an_evaluation_reports_every_finished_stage,
                 "cap_inside_dev_and_control_final_eval": chk_a_cap_inside_a_dev_eval_and_inside_the_control_final_eval,
                 "arm_cap_prints_once": chk_an_arm_cap_prints_once,
-                "one_long_prompt_trips_the_cap": chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit}
+                "one_long_prompt_trips_the_cap": chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit,
+                "every_cap_phase": chk_every_cap_phase_ends_the_run_there,
+                "swallow_at_unreachable_site_changes_nothing": chk_a_swallow_at_an_unreachable_site_changes_nothing}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -2064,6 +2188,38 @@ MUTANTS = [
     ("G1_a_symlinked_code_file_accepted", [("        if os.path.islink(ap):\n", "        if False:\n")], ["provenance_real_git"]),
     ("G2_only_the_four_main_files_are_scanned", [("    for mod in list(sys.modules.values()):\n", "    for mod in []:\n")], ["provenance_real_git"]),
     ("T1_dry_run_leaves_its_temp_root", [("            shutil.rmtree(out, ignore_errors=True)", "            pass")], ["dry_run_deletes_temp_root"]),
+    ("Y1_sampler_save_cap_swallowed_EQUIVALENT",
+     [('                meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve)\n                sampler_path = trainer.save_sampler(f"c2-rl-step{step:04d}")\n',
+       '                try:\n                    meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve)\n                except c1.CostCapReached:\n                    pass\n'
+       '                sampler_path = trainer.save_sampler(f"c2-rl-step{step:04d}")\n')], ["swallow_at_unreachable_site_changes_nothing"]),
+    ("Y2_state_save_cap_swallowed",
+     [('                        meter.charge_checkpoint("save_state", reserve_usd=final_reserve)\n',
+       '                        try:\n                            meter.charge_checkpoint("save_state", reserve_usd=final_reserve)\n'
+       '                        except c1.CostCapReached:\n                            pass\n')], ["every_cap_phase"]),
+    ("Y3_state_save_and_its_charge_skipped",
+     [('                        meter.charge_checkpoint("save_state", reserve_usd=final_reserve)\n'
+       '                        best = {"step": step, "sampler": sampler_path, "state": trainer.save_state(f"c2-rl-step{step:04d}"),\n'
+       '                                "dev": score}\n',
+       '                        best = {"step": step, "sampler": sampler_path, "state": stage1["state"], "dev": score}\n')], ["every_cap_phase"]),
+    ("Y4_rl_step_cap_swallowed",
+     [('            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)\n            steps += 1\n',
+       '            try:\n                rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)\n'
+       '            except c1.CostCapReached:\n                continue\n            steps += 1\n')], ["every_cap_phase"]),
+    ("Y5_step_requirement_cap_swallowed",
+     [('            meter.require(need, final_reserve)                          # the whole step, before any call of it\n',
+       '            try:\n                meter.require(need, final_reserve)\n            except c1.CostCapReached:\n                continue\n')], ["every_cap_phase"]),
+    ("Y6_control_step_cap_swallowed",
+     [('            meter.charge("control_step", train=toks, reserve_usd=final_reserve)\n',
+       '            try:\n                meter.charge("control_step", train=toks, reserve_usd=final_reserve)\n            except c1.CostCapReached:\n                continue\n')],
+     ["every_cap_phase"]),
+    ("Y7_control_state_save_cap_swallowed_EQUIVALENT",
+     [('        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n        state = trainer.save_state("c2-control")\n',
+       '        try:\n            meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n        except c1.CostCapReached:\n            pass\n'
+       '        state = trainer.save_state("c2-control")\n')], ["swallow_at_unreachable_site_changes_nothing"]),
+    ("Y8_control_sampler_save_cap_swallowed_EQUIVALENT",
+     [('        meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n        sampler = trainer.save_sampler("c2-control-sampler")\n',
+       '        try:\n            meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n        except c1.CostCapReached:\n            pass\n'
+       '        sampler = trainer.save_sampler("c2-control-sampler")\n')], ["swallow_at_unreachable_site_changes_nothing"]),
     ("X1_dev_eval_cap_swallowed",
      [('                res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n',
        '                try:\n                    res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n'
@@ -2084,8 +2240,10 @@ MUTANTS = [
      [('            if r["stop"] == "cost_cap_reached":                       # the arm caught its own cap: the run still ends here\n', "            if False:\n")],
      ["cap_in_any_arm_ends_the_run"]),
     ("H2_control_arm_keeps_spending_after_its_cap",
-     [('        return {"steps": steps, "stop": "cost_cap_reached", "best": None}     # at the first sign: no saves, nothing more is spent\n',
-       '        stop = "cost_cap_reached"\n')], ["cap_in_any_arm_ends_the_run"]),
+     [('        return {"steps": steps, "stop": "cost_cap_reached", "best": None, "cap_in": phase}   # at the first sign: nothing more is spent\n',
+       '        state = trainer.save_state("c2-control")\n        sampler = trainer.save_sampler("c2-control-sampler")\n'
+       '        return {"steps": steps, "stop": "cost_cap_reached", "best": {"step": steps, "sampler": sampler, "state": state}, "cap_in": phase}\n')],
+     ["cap_in_any_arm_ends_the_run"]),
     ("P1_stage1_not_recorded_in_the_result", [('        result["stage1"] = s1\n', "        pass\n")], ["cap_in_an_evaluation_reports_stages"]),
     ("P2_stopped_at_not_recorded", [('        result["stopped_at"] = stage\n', "        pass\n")], ["cap_in_any_arm_ends_the_run"]),
     ("P3_arm_not_recorded_before_its_final_eval", [('            result["arms"][arm] = {**r, "final": None}\n', "            pass\n")],
@@ -2112,6 +2270,9 @@ def test_each_spend_mutant_is_killed(mutant, tmp_path, built):
     name, edits, killers = mutant
     M = load_mutant(name, edits)
     for k in killers:
+        if name.endswith("_EQUIVALENT"):                                           # a swallow at a site that cannot trip: proven to change nothing
+            SPEND_CHECKS[k](M, sub(tmp_path, k), built[0])
+            continue
         with pytest.raises((AssertionError, M.c1.CostCapReached)):
             SPEND_CHECKS[k](M, sub(tmp_path, k), built[0])
 
