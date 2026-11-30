@@ -1750,14 +1750,14 @@ def chk_a_refused_paid_run_never_loads_the_tokenizer(M, tmp, data_dir):
     assert tiny.main(nofit, paid=True, runs=sub(tmp, "w2") / "runs") == M.EXIT_REFUSED and nofit.codec_calls >= 1
 
 
-def _capped_paid_run(M, tmp, data_dir, name, inflate=3, **over):
+def _capped_paid_run(M, tmp, data_dir, name, inflate=3, backend_kw=None, **over):
     import contextlib
     import io
     rig = Rig(sub(tmp, name), data_dir, M=M, **over)
     runs = sub(tmp, name) / "runs"
     write_ledger(runs, 1.0)
     prior = C1.prior_paid_spend(C1.default_ledger(runs))
-    backend = M.FakeBackend(inflate_after_open=inflate)                             # prompts longer than planned: the cost model was wrong
+    backend = M.FakeBackend(inflate_after_open=inflate, **(backend_kw or {}))        # prompts longer than planned: the cost model was wrong
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         code = rig.main(backend, paid=True, runs=runs)
@@ -1833,6 +1833,39 @@ def chk_a_cap_inside_an_evaluation_reports_every_finished_stage(M, tmp, data_dir
         assert c["exit_code"] == M.EXIT_COST_CAP and C1.prior_paid_spend(C1.default_ledger(runs)) == pytest.approx(prior + c["recorded_usd"])
 
 
+def _only_close_after(backend, last_call):
+    """The client calls after `last_call` (a (kind, name-part) pair) are exactly [close]."""
+    log = backend.call_log
+    idx = max(i for i, c in enumerate(log) if c[0] == last_call[0] and last_call[1] in c[1])
+    return [c[0] for c in log[idx + 1:]] == ["close"]
+
+
+def chk_a_cap_inside_a_dev_eval_and_inside_the_control_final_eval(M, tmp, data_dir):
+    """Unpatched code, a cost model that goes wrong mid-evaluation: prompts become thousands of times longer after the 3rd call of that evaluation's sampler."""
+    # a dev eval (step 0 of the RL arm): the 4th item's charge is refused before its call
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "dev", inflate=1,
+                                                            backend_kw=dict(inflate_when=("c2-rl-step0000", 3, 30000)), caps_usd__rl_arm=0.43)
+    final = _cap_run_common(M, rig, runs, code, out, prior, "rl")
+    assert final["result"]["rl"]["steps"] == 0 and final["final_evals"] == {}
+    assert sum(1 for c in backend.call_log if c == ("submit", "fake://sampler/c2-rl-step0000")) == 3      # three calls, never the 4th
+    assert _only_close_after(backend, ("submit", "c2-rl-step0000")) and backend.call_log[-1][0] == "close"
+    assert [l for l in out.splitlines() if l.strip() == "cost cap reached"] == ["cost cap reached"]        # printed once
+    # the control arm's FINAL evaluation (the arm itself finished): the RL arm is reported, the control arm has no result of its own
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "cfinal", inflate=1,
+                                                            backend_kw=dict(inflate_when=("c2-control-sampler", 3, 200000)))
+    final = _cap_run_common(M, rig, runs, code, out, prior, "control_final_eval")
+    assert set(final["final_evals"]) == {"rl"} and final["result"]["control"]["steps"] > 0
+    assert sum(1 for c in backend.call_log if c == ("submit", "fake://sampler/c2-control-sampler")) == 3
+    assert _only_close_after(backend, ("submit", "c2-control-sampler")) and backend.call_log[-1][0] == "close"
+    assert [l for l in out.splitlines() if l.strip() == "cost cap reached"] == ["cost cap reached"]
+
+
+def chk_an_arm_cap_prints_once(M, tmp, data_dir):
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "once", inflate=10, caps_usd__rl_arm=0.43)
+    assert code == M.EXIT_COST_CAP
+    assert [l for l in out.splitlines() if l.strip() == "cost cap reached"] == ["cost cap reached"]
+
+
 SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
@@ -1859,7 +1892,9 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "stage1_cap_hit_ends_the_run": chk_a_stage1_cap_hit_ends_the_run,
                 "refused_paid_run_never_loads_tokenizer": chk_a_refused_paid_run_never_loads_the_tokenizer,
                 "cap_in_any_arm_ends_the_run": chk_a_cap_in_any_arm_ends_the_whole_run,
-                "cap_in_an_evaluation_reports_stages": chk_a_cap_inside_an_evaluation_reports_every_finished_stage}
+                "cap_in_an_evaluation_reports_stages": chk_a_cap_inside_an_evaluation_reports_every_finished_stage,
+                "cap_inside_dev_and_control_final_eval": chk_a_cap_inside_a_dev_eval_and_inside_the_control_final_eval,
+                "arm_cap_prints_once": chk_an_arm_cap_prints_once}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -2012,6 +2047,8 @@ MUTANTS = [
     ("G1_a_symlinked_code_file_accepted", [("        if os.path.islink(ap):\n", "        if False:\n")], ["provenance_real_git"]),
     ("G2_only_the_four_main_files_are_scanned", [("    for mod in list(sys.modules.values()):\n", "    for mod in []:\n")], ["provenance_real_git"]),
     ("T1_dry_run_leaves_its_temp_root", [("            shutil.rmtree(out, ignore_errors=True)", "            pass")], ["dry_run_deletes_temp_root"]),
+    ("W1_an_arm_cap_prints_twice", [('        log.warning("RL arm: cost cap reached: %s", exc)\n', '        log.warning("RL arm: cost cap reached: %s", exc)\n        print("cost cap reached")\n')],
+     ["arm_cap_prints_once"]),
     ("H1_an_arm_cap_does_not_end_the_run",
      [('            if r["stop"] == "cost_cap_reached":                       # the arm caught its own cap: the run still ends here\n', "            if False:\n")],
      ["cap_in_any_arm_ends_the_run"]),
@@ -2385,3 +2422,32 @@ def test_the_cost_table_test_can_fail():
     assert abs(stale["final_eval_each"] - e["final_eval_each"]) > 5.1e-5 and abs(stale["total_upper_bound"] - e["total_upper_bound"]) > 5.1e-5
     rows = _plan_rows("| Total with the reserve | x | 8.3046 |\n| Stage 1 | y | **0.2381** |")
     assert rows == {"Total with the reserve": "8.3046", "Stage 1": "0.2381"}
+
+
+def test_the_plans_fallback_and_room_figures_are_the_codes():
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)
+    p = cfg["price_usd_per_mtok"]
+    tokens = (cfg["train"]["group_size"] - 1) * cfg["train"]["prompts_per_step"] * 309.355
+    extra = tokens * (p["prefill"] - p["cached"]) / 1e6                                  # the fallback: the cache hits billed at the full rate
+    steps = cfg["train"]["rl_max_steps"]
+    room = cfg["caps_usd"]["rl_arm"] - e["rl_arm"]
+    for claim in (f"{tokens:,.0f} tokens", f"${extra:.5f} per step", f"${extra * steps:.3f} over {steps} steps",
+                  f"${e['total_upper_bound'] + extra * steps:.3f} (${e['total_with_unmetered_reserve'] + extra * steps:.3f} with the reserve)",
+                  f"an RL arm of ${e['rl_arm'] + extra * steps:.3f}", f"estimate is ${e['rl_arm']:.3f} against its {cfg['caps_usd']['rl_arm']:.1f} cap",
+                  f"${room:.3f} of room, about {int(room / e['rl_per_step'])} more RL steps at ${e['rl_per_step']:.4f}"):
+        assert claim in text, claim
+    assert extra * steps < cfg["caps_usd"]["unmetered_reserve"] and e["rl_arm"] + extra * steps < cfg["caps_usd"]["rl_arm"]
+    assert e["total_with_unmetered_reserve"] + extra * steps < cfg["caps_usd"]["total"]
+    assert 1920 * 0.0048 > cfg["caps_usd"]["rl_arm"] and "above the RL arm's 9.0 cap" in text                      # the anchor's top end overruns the cap
+    assert "sample_response.py:46-50" in text and "48-51" not in text and "40 more RL steps" not in text
+
+
+def test_the_cited_docstring_lines_say_what_the_plan_says():
+    src = Path("~/valedia-data/tinker_gym/.venv/lib/python3.13/site-packages/tinker/types/sample_response.py").expanduser()
+    if not src.exists():
+        pytest.skip("the gym venv is not installed here")
+    lines = src.read_text().splitlines()[45:50]                                         # lines 46-50
+    text = " ".join(l.strip() for l in lines)
+    assert "billed as prefix-cache hits" in text and "not multiplied across samples" in text and "billed as cache hits" in text

@@ -205,12 +205,12 @@ real answers average 39 tokens), so the recorded spend is conservative.
 Every figure in the two tables below is recomputed from `estimate` by `test_the_plans_cost_figures_are_the_codes` (4 decimals), so the plan cannot drift from the code.
 Inputs measured offline with the real tokenizer (the gym venv, network blocked): mean prompt 309.355 tokens over the first 200 train items; C1's Call-1 slice 117,861 tokens over 400 items.
 
-One RL step (P=32 prompts, G=6, mean prompt 309.355 tokens, max 100 completion tokens, 6 replay items of 330 tokens, one sampler checkpoint of $0.02). Sampling with `num_samples` = G bills the prompt's prefill once at the full rate; "for `num_samples > 1` the prompt is shared ... the remaining `num_samples - 1` is billed as cache hits" (tinker/types/sample_response.py:48-51), so the other G-1 prompts are charged at the cached rate ($0.015/M, `c1_train.PRICES`). If the service billed them at the full rate instead, a step would cost about $0.0074 more, about $0.45 over 60 steps: inside the headroom of the $13 cap, not of the $0.50 unmetered reserve alone:
+One RL step (P=32 prompts, G=6, mean prompt 309.355 tokens, max 100 completion tokens, 6 replay items of 330 tokens, one sampler checkpoint of $0.02). Sampling with `num_samples` = G bills the prompt's prefill once at the full rate; "for `num_samples > 1` the prompt is shared ... the remaining `num_samples - 1` is billed as cache hits" (tinker/types/sample_response.py:46-50), so the other G-1 prompts are charged at the cached rate ($0.015/M, `c1_train.PRICES`). If the service billed them at the full rate instead, the extra would be 49,497 tokens x (0.15 - 0.015)/1e6 = $0.00668 per step, $0.401 over 60 steps (the full-rate cost of those tokens is $0.0074; $0.00668 is the part above the cached charge already in the estimate). That fallback gives a run total of $8.250 ($8.750 with the reserve) and an RL arm of $7.131, inside the 13.0 booking and the 9.0 RL cap, and the $0.401 extra is also inside the $0.50 unmetered reserve:
 
 | One RL step | Arithmetic | USD |
 |---|---|---|
 | sampling prefill | 32 prompts x 309.355 = 9,899 tokens x 0.15/1e6 (once per prompt) | 0.0015 |
-| sampling cache hits | 32 x 5 other samples x 309.355 = 49,497 tokens x 0.015/1e6 (billed as prefix-cache hits: tinker/types/sample_response.py:48-51) | 0.0007 |
+| sampling cache hits | 32 x 5 other samples x 309.355 = 49,497 tokens x 0.015/1e6 (billed as prefix-cache hits: tinker/types/sample_response.py:46-50) | 0.0007 |
 | sample tokens | 32 x 6 x 100 = 19,200 x 0.50/1e6 | 0.0096 |
 | reference scoring | 192 x (309.355 + 100) = 78,596 tokens x 0.15/1e6 | 0.0118 |
 | training | (78,596 + 6 x 330) = 80,576 tokens x 0.75/1e6 | 0.0604 |
@@ -239,8 +239,7 @@ One RL step (P=32 prompts, G=6, mean prompt 309.355 tokens, max 100 completion t
 
 With the real tokenizer the run is $7.8492 + $0.50 = $8.3492. The dry run prints different figures because it uses a fake client: pseudo-tokens, 340-token prompts and a Call-1 slice of 22,211 pseudo-tokens
 (400 items of 12 + per-item spread): `total_upper_bound` 8.2110, `total_with_unmetered_reserve` 8.7110 (the same test recomputes these).
-The 15-20x anchor at its top end gives 1,920 prompt-groups x $0.0048 = $9.2 for the RL arm and about $11 for the run: still inside the $13 cap. The cap
-is the target the owner gave; the expected spend is lower because the per-step estimate is bottom-up. Spare room (about $5) could buy 40 more RL steps.
+The 15-20x anchor at its top end gives 1,920 prompt-groups x $0.0048 = $9.2 for the RL arm, which is above the RL arm's 9.0 cap: a run that expensive would stop at that cap, and by the ruling in section 7 the whole run would end there. The real room under the current caps: the RL arm's estimate is $6.730 against its 9.0 cap, so $2.270 of room, about 21 more RL steps at $0.1040 each (the total cap has more room, but the arm cap binds first). The expected spend is lower than the cap because the per-step estimate is bottom-up.
 
 Caps (`caps_usd`): stage 1 + reference eval 0.8, RL arm 9.0, control arm 1.9, unmetered reserve 0.5; their sum (12.2) fits the run cap 13.0, and the run cap fits the owner's
 room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves $7.08.

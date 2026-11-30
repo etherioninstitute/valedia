@@ -456,7 +456,7 @@ def step_projection(meter, prompt_lens: list[int], group: int, max_tokens: int, 
     sequence, the replay cross-entropy, and (if refreshing) one sampler checkpoint."""
     seqs = sum(prompt_lens) * group + len(prompt_lens) * group * max_tokens
     # prefill of the sampling calls: the prompt once at the full rate; the other group - 1 samples of it are billed as prefix-cache hits
-    # (tinker/types/sample_response.py:48-51), at the cached rate: expressed here in full-rate tokens
+    # (tinker/types/sample_response.py:46-50), at the cached rate: expressed here in full-rate tokens
     price = meter.run.price
     cached_equiv = (group - 1) * sum(prompt_lens) * price.cached / price.prefill
     prefill = sum(prompt_lens) + cached_equiv + seqs
@@ -525,6 +525,12 @@ class FakeSampler:
 
     def submit(self, prompt: list, n: int, max_tokens: int, temperature: float, item: dict | None = None):
         self.backend.sample_attempts += 1
+        self.backend.call_log.append(("submit", self.name))
+        w = self.backend.inflate_when
+        if w and w[0] in self.name:
+            self.backend._when_calls += 1
+            if self.backend._when_calls >= w[1]:
+                self.backend._codec.inflate = w[2]                      # from the next item on, every prompt is longer than the plan assumed
         if self.backend.fail_sample_at == self.backend.sample_attempts:
             raise RuntimeError("the fake client failed partway")
         self.backend.sample_calls.append((self.name, n, max_tokens, temperature))
@@ -541,6 +547,7 @@ class FakeSampler:
         return _Done(out)
 
     def logprobs(self, tokens: list, last_n: int):
+        self.backend.call_log.append(("logprobs", self.name))
         self.backend.logprob_calls.append((self.name, len(tokens), last_n))
         return _Done([-0.5 - 0.02 * (self.backend.ref_shift) for _ in range(last_n)])
 
@@ -551,6 +558,7 @@ class FakeTrainer:
         self.state_saves, self.sampler_saves = [], []
 
     def step(self, datums: list, loss_fn: str, lr: float) -> dict:
+        self.b.call_log.append(("step", loss_fn))
         if self.b.fail_step_at == len(self.b.steps) + 1:
             raise RuntimeError("the fake client failed partway")
         if self.b.interrupt_step_at == len(self.b.steps) + 1:
@@ -565,10 +573,12 @@ class FakeTrainer:
         return {"loss": 0.1}
 
     def save_state(self, name: str) -> str:
+        self.b.call_log.append(("save_state", name))
         self.state_saves.append(name)
         return f"fake://state/{name}"
 
     def save_sampler(self, name: str) -> str:
+        self.b.call_log.append(("save_sampler", name))
         self.sampler_saves.append(name)
         self.b.sampler_skill[f"fake://sampler/{name}"] = self.b.skill
         return f"fake://sampler/{name}"
@@ -579,7 +589,7 @@ class FakeBackend:
     `skill_gain` / `sft_gain` raise it per optimizer step; `skill_script` overrides it step by step (early-stop tests)."""
 
     def __init__(self, skill: float = 0.5, skill_gain: float = 0.01, sft_gain: float = 0.02, skill_script=None, render_len: int = 12,
-                 inflate_after_open: int = 1, fail_sample_at: int | None = None, fail_step_at: int | None = None,
+                 inflate_after_open: int = 1, inflate_when: tuple | None = None, fail_sample_at: int | None = None, fail_step_at: int | None = None,
                  interrupt_step_at: int | None = None):
         self.skill, self.skill_gain, self.sft_gain = skill, skill_gain, sft_gain
         self._codec = FakeCodec(render_len)
@@ -595,6 +605,9 @@ class FakeBackend:
         self.started_from: list = []
         self.checkpoint_calls: list = []
         self.codec_calls = 0
+        self.call_log: list = []
+        self.inflate_when = inflate_when                               # (sampler-name part, calls, factor): prompts grow mid-evaluation
+        self._when_calls = 0
         self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
 
     def codec(self, model: str) -> FakeCodec:
@@ -602,14 +615,17 @@ class FakeBackend:
         return self._codec
 
     def checkpoint_status(self, path: str) -> dict:
+        self.call_log.append(("checkpoint_status", path))
         self.checkpoint_calls.append(path)
         return dict(self.checkpoint)
 
     def open(self) -> None:
+        self.call_log.append(("open", ""))
         self.opened = True
         self._codec.inflate = self.inflate_after_open               # prompts longer than the plan assumed (a cap test)
 
     def trainer_from_state(self, state_path: str, ttl_seconds: int) -> FakeTrainer:
+        self.call_log.append(("trainer_from_state", state_path))
         self.started_from.append(state_path)
         self.trainer = FakeTrainer(self)
         return self.trainer
@@ -624,6 +640,7 @@ class FakeBackend:
                                                if c[0] != it["answer"]}}))
 
     def close(self, status: str) -> None:
+        self.call_log.append(("close", status))
         self.closed = status
 
 
@@ -997,7 +1014,6 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
             steps += 1
     except c1.CostCapReached as exc:
         log.warning("RL arm: cost cap reached: %s", exc)
-        print("cost cap reached")
         stop = "cost_cap_reached"
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
             "stopper_best_step": stopper.best_step}
@@ -1089,7 +1105,6 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
         stop = "steps_done"
     except c1.CostCapReached as exc:
         log.warning("control arm: cost cap reached: %s", exc)
-        print("cost cap reached")
         return {"steps": steps, "stop": "cost_cap_reached", "best": None}     # at the first sign: no saves, nothing more is spent
     meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)
     state = trainer.save_state("c2-control")
