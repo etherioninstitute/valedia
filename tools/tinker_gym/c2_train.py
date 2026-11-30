@@ -492,10 +492,12 @@ class FakeCodec:
 
     def __init__(self, render_len: int = 12, inflate: int = 1):
         self.render_len, self.inflate = render_len, inflate        # test knobs: C1-form prompt length; prompt length multiplier
+        self.burst = None                                           # a one-off multiplier for the NEXT prompt encoded, then back to `inflate`
 
     def encode_prompt(self, item: dict) -> list:
         text = tasks().build_prompt(item) if "question" in item and item.get("family") != "kalshi_traps" else str(item.get("question"))
-        return [256 + (i % 7) for i in range(max(2, int(len(text) / c1.CHARS_PER_TOKEN_ESTIMATE)) * self.inflate)]
+        factor, self.burst = (self.burst or self.inflate), None
+        return [256 + (i % 7) for i in range(max(2, int(len(text) / c1.CHARS_PER_TOKEN_ESTIMATE)) * factor)]
 
     def encode_answer(self, text: str) -> list:
         return list(text.encode("utf-8"))
@@ -526,6 +528,11 @@ class FakeSampler:
     def submit(self, prompt: list, n: int, max_tokens: int, temperature: float, item: dict | None = None):
         self.backend.sample_attempts += 1
         self.backend.call_log.append(("submit", self.name))
+        b = self.backend.burst_when
+        if b and b[0] in self.name:
+            self.backend._burst_calls += 1
+            if self.backend._burst_calls == b[1]:
+                self.backend._codec.burst = b[2]                        # ONE long prompt, the next one encoded; every later prompt is normal
         w = self.backend.inflate_when
         if w and w[0] in self.name:
             self.backend._when_calls += 1
@@ -589,7 +596,7 @@ class FakeBackend:
     `skill_gain` / `sft_gain` raise it per optimizer step; `skill_script` overrides it step by step (early-stop tests)."""
 
     def __init__(self, skill: float = 0.5, skill_gain: float = 0.01, sft_gain: float = 0.02, skill_script=None, render_len: int = 12,
-                 inflate_after_open: int = 1, inflate_when: tuple | None = None, fail_sample_at: int | None = None, fail_step_at: int | None = None,
+                 inflate_after_open: int = 1, inflate_when: tuple | None = None, burst_when: tuple | None = None, fail_sample_at: int | None = None, fail_step_at: int | None = None,
                  interrupt_step_at: int | None = None):
         self.skill, self.skill_gain, self.sft_gain = skill, skill_gain, sft_gain
         self._codec = FakeCodec(render_len)
@@ -606,6 +613,7 @@ class FakeBackend:
         self.checkpoint_calls: list = []
         self.codec_calls = 0
         self.call_log: list = []
+        self.burst_when, self._burst_calls = burst_when, 0
         self.inflate_when = inflate_when                               # (sampler-name part, calls, factor): prompts grow mid-evaluation
         self._when_calls = 0
         self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
@@ -631,9 +639,11 @@ class FakeBackend:
         return self.trainer
 
     def sampler(self, path: str) -> FakeSampler:
+        self.call_log.append(("sampler", path))
         return FakeSampler(self, self.sampler_skill.get(path, self.skill), path)
 
     def scorer(self, path: str):
+        self.call_log.append(("scorer", path))
         skill = self.sampler_skill.get(path, self.skill)
         return c1.PolicyScorer(lambda it: ({it["choices"][[c[0] for c in it["choices"]].index(it["answer"])][0]: skill,
                                             **{c[0]: (1 - skill) / max(1, len(it["choices"]) - 1) for c in it["choices"]
@@ -968,8 +978,10 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
     dev_cost = _eval_cost(ctx, meter, dev)
     best = {"step": 0, "sampler": stage1["sampler"], "state": stage1["state"], "dev": None}
     sampler_path, sampler, steps, stop, history = None, None, 0, None, []
+    phase = "start"                                                     # where a cap hit happened: the step requirement, a save, a dev eval, a step
     try:
         for step in range(t["rl_max_steps"] + 1):
+            phase = "step_requirement"
             last = step == t["rl_max_steps"]
             at_eval = step % t["eval_every"] == 0 or last
             refresh = sampler is None or at_eval or step % t["sampler_refresh_every"] == 0
@@ -985,11 +997,14 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                 need = (ck + dev_cost + ck)
             meter.require(need, final_reserve)                          # the whole step, before any call of it
             if refresh:
+                phase = "sampler_save"
                 meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve)
                 sampler_path = trainer.save_sampler(f"c2-rl-step{step:04d}")
                 sampler = ctx.backend.sampler(sampler_path)
             if at_eval:
+                phase = "dev_eval"
                 res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")
+                phase = "state_save"
                 score = res["metrics"]["mean_reward"]
                 score = float("nan") if score is None else score
                 improved = stopper.update(score, step)
@@ -1010,13 +1025,14 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
             if last:
                 stop = "max_steps"
                 break
+            phase = "rl_step"
             rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)
             steps += 1
     except c1.CostCapReached as exc:
-        log.warning("RL arm: cost cap reached: %s", exc)
+        log.warning("RL arm: cost cap reached in %s: %s", phase, exc)
         stop = "cost_cap_reached"
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
-            "stopper_best_step": stopper.best_step}
+            "stopper_best_step": stopper.best_step, "cap_in": phase if stop == "cost_cap_reached" else None}
 
 
 def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj: dict, meter, step: int, reserve: float = 0.0) -> dict:
@@ -1159,6 +1175,7 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
                 raise ValueError(f"unknown arm {arm}")
             result["arms"][arm] = {**r, "final": None}
             if r["stop"] == "cost_cap_reached":                       # the arm caught its own cap: the run still ends here
+                result["stopped_in"] = r.get("cap_in")
                 raise c1.CostCapReached(f"the {arm} arm hit its cap after {r['steps']} steps: the run ends, no later stage runs")
             stage = f"{arm}_final_eval"
             result["arms"][arm]["final"] = final_eval(ctx, arm, r["best"]["sampler"], ctx.meters[arm], ref)
@@ -1537,7 +1554,7 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
         final["reference"] = result.get("reference")
         final["result"] = {k: {kk: vv for kk, vv in v.items() if kk != "final"} for k, v in arms.items()}
         final["final_evals"] = {k: v["final"] for k, v in done.items()}
-        final["stopped_at"] = result.get("stopped_at")
+        final["stopped_at"], final["stopped_in"] = result.get("stopped_at"), result.get("stopped_in")
         prefix = "DRY RUN (fake client): no gate means anything. " if not args.paid else ""
         if code == EXIT_COST_CAP:
             finished = (["stage1"] if result.get("stage1") else []) + (["reference_eval"] if result.get("reference") else []) + sorted(done)

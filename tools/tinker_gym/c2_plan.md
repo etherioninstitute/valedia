@@ -239,10 +239,10 @@ One RL step (P=32 prompts, G=6, mean prompt 309.355 tokens, max 100 completion t
 
 With the real tokenizer the run is $7.8492 + $0.50 = $8.3492. The dry run prints different figures because it uses a fake client: pseudo-tokens, 340-token prompts and a Call-1 slice of 22,211 pseudo-tokens
 (400 items of 12 + per-item spread): `total_upper_bound` 8.2110, `total_with_unmetered_reserve` 8.7110 (the same test recomputes these).
-The 15-20x anchor at its top end gives 1,920 prompt-groups x $0.0048 = $9.2 for the RL arm, which is above the RL arm's 9.0 cap: a run that expensive would stop at that cap, and by the ruling in section 7 the whole run would end there. The real room under the current caps: the RL arm's estimate is $6.730 against its 9.0 cap, so $2.270 of room, about 21 more RL steps at $0.1040 each (the total cap has more room, but the arm cap binds first). The expected spend is lower than the cap because the per-step estimate is bottom-up.
+The 15-20x anchor at its top end gives 1,920 prompt-groups x $0.0048 = $9.2 for the RL arm, which is above the RL arm's 9.0 cap: a run that expensive would stop at that cap, and by the ruling in section 7 the whole run would end there. The real room under the current caps: the RL arm's estimate is $6.730 against its 9.0 cap, so $2.270 of room, about 21 more RL steps at $0.1040 each, or about 20.7 once the dev evals and state saves that come with each extra step are counted ($0.1095 per step) (the total cap has more room, but the arm cap binds first). The expected spend is lower than the cap because the per-step estimate is bottom-up.
 
-Caps (`caps_usd`): stage 1 + reference eval 0.8, RL arm 9.0, control arm 1.9, unmetered reserve 0.5; their sum (12.2) fits the run cap 13.0, and the run cap fits the owner's
-room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves $7.08.
+Caps (`caps_usd`): stage 1 + reference eval 0.8, RL arm 9.0, control arm 1.9, unmetered reserve 0.5; their sum (12.2) fits the run cap 13.0, and the run cap fits the owner's room: with the prior at 4.9168
+(C1's close line: 4.4168 metered + 0.50 reserve), $20.08 remain (25 - 4.9168) and booking $13.00 leaves $7.08 (20.0832 - 13). Only the arithmetic is bound by a test; the prior is the live ledger's and is read, not assumed, by the guard.
 
 ## 7. Spend safety (`c2_train.py` goes through C1's guard)
 

@@ -1860,6 +1860,22 @@ def chk_a_cap_inside_a_dev_eval_and_inside_the_control_final_eval(M, tmp, data_d
     assert [l for l in out.splitlines() if l.strip() == "cost cap reached"] == ["cost cap reached"]
 
 
+def chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit(M, tmp, data_dir):
+    """The cost goes back down after the cap trips (one long prompt, then normal ones): a swallowed cap would let the run carry on and finish."""
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "burstdev", inflate=1,
+                                                            backend_kw=dict(burst_when=("c2-rl-step0000", 3, 30000)), caps_usd__rl_arm=0.43)
+    final = _cap_run_common(M, rig, runs, code, out, prior, "rl")
+    assert final["stopped_in"] == "dev_eval" and final["result"]["rl"]["steps"] == 0 and final["final_evals"] == {}
+    assert sum(1 for c in backend.call_log if c == ("submit", "fake://sampler/c2-rl-step0000")) == 3
+    assert _only_close_after(backend, ("submit", "c2-rl-step0000"))                    # no later submit, scorer, sampler or save: only close
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "burstcf", inflate=1,
+                                                            backend_kw=dict(burst_when=("c2-control-sampler", 3, 200000)))
+    final = _cap_run_common(M, rig, runs, code, out, prior, "control_final_eval")
+    assert set(final["final_evals"]) == {"rl"} and final["result"]["control"]["steps"] > 0
+    assert sum(1 for c in backend.call_log if c == ("submit", "fake://sampler/c2-control-sampler")) == 3
+    assert _only_close_after(backend, ("submit", "c2-control-sampler"))
+
+
 def chk_an_arm_cap_prints_once(M, tmp, data_dir):
     rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "once", inflate=10, caps_usd__rl_arm=0.43)
     assert code == M.EXIT_COST_CAP
@@ -1894,7 +1910,8 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "cap_in_any_arm_ends_the_run": chk_a_cap_in_any_arm_ends_the_whole_run,
                 "cap_in_an_evaluation_reports_stages": chk_a_cap_inside_an_evaluation_reports_every_finished_stage,
                 "cap_inside_dev_and_control_final_eval": chk_a_cap_inside_a_dev_eval_and_inside_the_control_final_eval,
-                "arm_cap_prints_once": chk_an_arm_cap_prints_once}
+                "arm_cap_prints_once": chk_an_arm_cap_prints_once,
+                "one_long_prompt_trips_the_cap": chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -2047,7 +2064,21 @@ MUTANTS = [
     ("G1_a_symlinked_code_file_accepted", [("        if os.path.islink(ap):\n", "        if False:\n")], ["provenance_real_git"]),
     ("G2_only_the_four_main_files_are_scanned", [("    for mod in list(sys.modules.values()):\n", "    for mod in []:\n")], ["provenance_real_git"]),
     ("T1_dry_run_leaves_its_temp_root", [("            shutil.rmtree(out, ignore_errors=True)", "            pass")], ["dry_run_deletes_temp_root"]),
-    ("W1_an_arm_cap_prints_twice", [('        log.warning("RL arm: cost cap reached: %s", exc)\n', '        log.warning("RL arm: cost cap reached: %s", exc)\n        print("cost cap reached")\n')],
+    ("X1_dev_eval_cap_swallowed",
+     [('                res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n',
+       '                try:\n                    res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n'
+       '                except c1.CostCapReached:\n                    continue\n')], ["one_long_prompt_trips_the_cap"]),
+    ("X2_control_final_eval_cap_swallowed",
+     [('            result["arms"][arm]["final"] = final_eval(ctx, arm, r["best"]["sampler"], ctx.meters[arm], ref)\n',
+       '            try:\n                result["arms"][arm]["final"] = final_eval(ctx, arm, r["best"]["sampler"], ctx.meters[arm], ref)\n'
+       '            except c1.CostCapReached:\n                pass\n')], ["one_long_prompt_trips_the_cap"]),
+    ("X3_scorer_call_after_a_cap",
+     [('        result["stopped_at"] = stage\n        raise\n', '        result["stopped_at"] = stage\n        ctx.backend.scorer("fake://sampler/after-the-cap")\n        raise\n')],
+     ["one_long_prompt_trips_the_cap", "cap_inside_dev_and_control_final_eval"]),
+    ("X4_sampler_made_after_a_cap",
+     [('        result["stopped_at"] = stage\n        raise\n', '        result["stopped_at"] = stage\n        ctx.backend.sampler("fake://sampler/after-the-cap")\n        raise\n')],
+     ["one_long_prompt_trips_the_cap"]),
+    ("W1_an_arm_cap_prints_twice", [('        log.warning("RL arm: cost cap reached in %s: %s", phase, exc)\n', '        log.warning("RL arm: cost cap reached in %s: %s", phase, exc)\n        print("cost cap reached")\n')],
      ["arm_cap_prints_once"]),
     ("H1_an_arm_cap_does_not_end_the_run",
      [('            if r["stop"] == "cost_cap_reached":                       # the arm caught its own cap: the run still ends here\n', "            if False:\n")],
@@ -2451,3 +2482,35 @@ def test_the_cited_docstring_lines_say_what_the_plan_says():
     lines = src.read_text().splitlines()[45:50]                                         # lines 46-50
     text = " ".join(l.strip() for l in lines)
     assert "billed as prefix-cache hits" in text and "not multiplied across samples" in text and "billed as cache hits" in text
+
+
+def test_the_plans_anchor_caps_sum_ledger_and_step_room_figures_are_the_codes():
+    import re
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    t, caps = cfg["train"], cfg["caps_usd"]
+    # the top of the 15-20x anchor band: prompt-groups x 20 x the C1 datum cost
+    n = t["prompts_per_step"] * t["rl_max_steps"]
+    rate = 20 * 0.00024
+    assert f"{n:,} prompt-groups x ${rate:.4f} = ${n * rate:.1f}" in text and n * rate == pytest.approx(9.216)
+    # the caps sum with the reserve, and what it is checked against
+    total = caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"]
+    assert f"their sum ({total:.1f}) fits the run cap {caps['total']:.1f}" in text and total <= caps["total"]
+    # the owner's room: the arithmetic from the prior the plan states (the live ledger is not read here)
+    m = re.search(r"with the prior at ([0-9.]+)", text)
+    assert m
+    prior = float(m.group(1))
+    remain = C1.OWNER_C1_CAP_USD - prior
+    assert f"${remain:.2f} remain ({C1.OWNER_C1_CAP_USD:g} - {prior:.4f})" in text
+    assert f"booking ${caps['total']:.2f} leaves ${remain - caps['total']:.2f} ({remain:.4f} - {caps['total']:g})" in text
+    assert remain - caps["total"] > 0
+    # the step room, with and without the dev evals and saves that come with each step
+    e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)
+    room = caps["rl_arm"] - e["rl_arm"]
+    n_dev = t["rl_max_steps"] // t["eval_every"] + 1
+    per_eval = e["rl_dev_evals"] / n_dev + t["checkpoint_usd"]                              # a dev eval, its sampler save, a state save
+    eff = e["rl_per_step"] + per_eval / t["eval_every"]
+    assert f"about {int(room / e['rl_per_step'])} more RL steps at ${e['rl_per_step']:.4f} each, or about {room / eff:.1f} once the dev evals and state saves" in text
+    assert f"(${eff:.4f} per step)" in text
+    # two-way: a wrong prior or a wrong sum is not what the plan says
+    assert f"${C1.OWNER_C1_CAP_USD - 5.9168:.2f} remain" not in text and "their sum (12.0)" not in text
