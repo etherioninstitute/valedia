@@ -4738,6 +4738,7 @@ _ALLOW_PAIRS = _entries(
     ("run", ["kind"], "a fixed word chosen in the code (eval or eval_selected)"), ("run", ["prereg_sha"], "a hex digest"),
     ("run", ["run_dir.name"], "the run id, validated by checked_subdir in main"), ("run", ["args.base_model", "args.mode"], "a PRICES key / an argparse choice"),
     ("run", ["state['status']"], "built only from escaped parts (_exc_text, constants)"),
+    ("run", ["state['ledger_partial']"], "built from constant text and _exc_text (escaped), logged and written to final.json"),
     ("run", ["anti['failures'][:5]"], "failure strings built from dataset family and label names (constants of the data)"),
     ("run", ["args.lr if args.lr is not None else backend.default_lr(args.base_model) if args.mode == 'train' else None"], "a learning-rate number"),
     ("_finish", ["{k: final.get(k) for k in ('status', 'stop_reason', 'steps', 'spent_usd', 'verdict')}"], "selected final fields: numbers and the status/verdict strings, built from escaped parts"),
@@ -5373,10 +5374,11 @@ def _c0_line(model, name="x"):
 
 _PRESETS = {  # the signals of a folder: every value is one way a hand or a crash can leave it
     "prereg": ["absent", "free", "paid", "garbage", "dangling", "cleared", "planted_free"],
-    "log": ["absent", "free", "paid", "free_then_paid", "paid_then_free", "nothing_named", "two_free", "dir", "link"],
+    "log": ["absent", "free", "paid", "free_then_paid", "paid_then_free", "nothing_named", "two_free", "dir", "link",
+            "free_then_padded_paid", "free_then_tabbed_paid"],
     "tasks": [False, True],
-    "ckpt": ["absent", "checkpoint", "download"],
-    "money": ["none", "cost", "final_spent"],
+    "ckpt": ["absent", "checkpoint", "download", "step0", "step0_anti"],
+    "money": ["none", "cost", "final_spent", "eval_spent", "train_spent", "final_negative"],
     "booking": ["none", "paid_line", "free_line", "cleared_line"],
     "nested": [False, True],
 }
@@ -5407,6 +5409,10 @@ def _build_layout(runs, name, lay):
         (d / "train.log").write_text(_c0_line(PAID, name) + _c0_line(FREE, name))
     elif log == "nothing_named":
         (d / "train.log").write_text("2026 INFO a log that names no model\n")
+    elif log == "free_then_padded_paid":                                       # "model= <paid>": spaces after the equals sign
+        (d / "train.log").write_text(_c0_line(FREE, name) + _c0_line(PAID, name).replace("model=", "model=   "))
+    elif log == "free_then_tabbed_paid":
+        (d / "train.log").write_text(_c0_line(FREE, name) + _c0_line(PAID, name).replace("model=", "model=\t"))
     elif log == "two_free":
         (d / "train.log").write_text(_c0_line(FREE, name) + _c0_line(FREE, name))
     elif log == "dir":
@@ -5420,10 +5426,20 @@ def _build_layout(runs, name, lay):
         (d / "checkpoint_path.txt").write_text("tinker://x\n")
     elif lay["ckpt"] == "download":
         (d / "download.json").write_text("{}")
+    elif lay["ckpt"] in ("step0", "step0_anti"):                                  # c1_train.py writes these only after backend.open()
+        (d / "bench_step0.json").write_text(json.dumps({"run_id": name, "model": PAID, "step": 0}))
+        if lay["ckpt"] == "step0_anti":
+            (d / "anti_gaming.json").write_text(json.dumps({"pass": True}))
     if lay["money"] == "cost":
         (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.5}) + "\n")
     elif lay["money"] == "final_spent":
         (d / "final.json").write_text(json.dumps({"spent_usd": 1.5, "unmetered_reserve_usd": 0.5}))
+    elif lay["money"] == "eval_spent":                                           # eval lines carry spent_usd and there is NO cost line
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "eval", "step": 0, "spent_usd": 2.0}) + "\n")
+    elif lay["money"] == "train_spent":
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "train_step", "step": 1, "spent_usd": 3.0}) + "\n")
+    elif lay["money"] == "final_negative":
+        (d / "final.json").write_text(json.dumps({"spent_usd": -1.5}))
     if lay["nested"]:
         (d / "inner").mkdir()
         (d / "inner" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
@@ -5435,7 +5451,7 @@ def _expected_refusal(lay):
     prereg_bad = lay["prereg"] in ("garbage", "dangling")                          # an unreadable prereg refuses whatever the ledger says
     log = lay["log"]
     log_free = log in ("free", "two_free")
-    log_paid = log in ("paid", "free_then_paid", "paid_then_free")
+    log_paid = log in ("paid", "free_then_paid", "paid_then_free", "free_then_padded_paid", "free_then_tabbed_paid")
     log_unknown = log in ("nothing_named", "dir", "link")
     log_present = log != "absent"
     unreadable = log_unknown or (lay["tasks"] and not log_present) or (lay["ckpt"] != "absent" and not log_free and not log_paid)
@@ -5467,6 +5483,13 @@ def test_property_no_folder_layout_with_paid_or_unreadable_evidence_opens_the_ba
         dict(prereg="cleared", log="absent", tasks=False, ckpt="checkpoint", money="none", booking="cleared_line", nested=False),  # (p)
         dict(prereg="free", log="free", tasks=True, ckpt="checkpoint", money="none", booking="none", nested=False),                # fine
         dict(prereg="absent", log="absent", tasks=False, ckpt="absent", money="none", booking="none", nested=False),               # fine
+        dict(prereg="absent", log="absent", tasks=False, ckpt="step0", money="none", booking="none", nested=False),                # repair 26 (A)
+        dict(prereg="absent", log="absent", tasks=False, ckpt="step0_anti", money="none", booking="none", nested=False),
+        dict(prereg="planted_free", log="absent", tasks=False, ckpt="step0", money="none", booking="none", nested=False),
+        dict(prereg="free", log="free", tasks=False, ckpt="step0", money="none", booking="none", nested=False),                    # a free run's own report: fine
+        dict(prereg="free", log="free", tasks=False, ckpt="absent", money="eval_spent", booking="free_line", nested=False),
+        dict(prereg="absent", log="free_then_padded_paid", tasks=False, ckpt="absent", money="none", booking="none", nested=False),
+        dict(prereg="free", log="free", tasks=False, ckpt="absent", money="final_negative", booking="none", nested=False),
     ]
     layouts = [dict(zip(keys, v)) for v in layouts] + named
     runs = tmp_path / "runs"
@@ -6401,3 +6424,337 @@ def test_a_reservation_that_is_partly_done_says_so_in_the_run_status_and_log_not
     monkeypatch.undo()
     assert code == c1.EXIT_REFUSED
     assert json.loads((run_dir / "final.json").read_text())["status"].startswith("refused: spend ledger: ")
+
+
+# ---- Repair 26: the evidence table, case-insensitive markers, regular-file reads, the close writer, the pin order ----
+
+@contextlib.contextmanager
+def _within(seconds):
+    """Fail (instead of hanging the suite) when the body takes longer than `seconds`: a FIFO read blocks forever."""
+    import signal
+
+    def boom(*_a):
+        raise AssertionError(f"timed out after {seconds}s: a run-folder read blocked")
+    old = signal.signal(signal.SIGALRM, boom)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def test_every_file_the_trainer_writes_into_a_run_folder_is_in_the_evidence_table():
+    """Repair 26 (A): the evidence rules read RUN_FOLDER_WRITES. Walk the trainer's source (ast) for every `run_dir / "<name>"`
+    and fail if a written name is missing from the table, or a table entry is never written."""
+    import ast
+    tree = ast.parse(Path(c1.__file__).read_text(encoding="utf-8"))
+    written = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) and isinstance(node.left, ast.Name)
+                and node.left.id == "run_dir" and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)):
+            written.add(node.right.value)
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath"
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "run_dir"):
+            written.update(a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str))
+    assert written, "the walk found no run-folder file at all"
+    assert written <= set(c1.RUN_FOLDER_WRITES), f"written but not in RUN_FOLDER_WRITES: {sorted(written - set(c1.RUN_FOLDER_WRITES))}"
+    assert set(c1.RUN_FOLDER_WRITES) <= written, f"in the table but never written: {sorted(set(c1.RUN_FOLDER_WRITES) - written)}"
+    assert set(c1.RUN_FOLDER_WRITES.values()) <= {"prereg", "log", "money", "spend", "inert"}
+    assert set(c1.C1_SPEND_RECORDS) == {n for n, k in c1.RUN_FOLDER_WRITES.items() if k == "spend"}
+    assert set(c1.CHECKPOINT_FILES) == set(c1.C1_SPEND_RECORDS) | {"download.json"}
+    assert {"bench_step0.json", "checkpoint_path.txt"} <= set(c1.CHECKPOINT_FILES) and "anti_gaming.json" not in c1.CHECKPOINT_FILES
+    assert set(c1.RUN_FOLDER_MONEY_FIELDS) <= set(c1.RUN_FOLDER_WRITES) and all(
+        c1.RUN_FOLDER_WRITES[n] == "money" for n in c1.RUN_FOLDER_MONEY_FIELDS)
+    assert set(c1.RUN_FOLDER_WRITES) <= set(c1.RUN_MARKERS)                             # every written name marks a run folder
+
+
+def _bench_main(case, run_id="c1-b"):
+    runs = case / "runs"
+    backend = FakeBackend()
+    backend.run_dir = runs / run_id
+    code = c1.main(["--mode", "bench", "--run-id", run_id, "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL],
+                   backend=backend, environ=ENV, cwd=case, runs_dir=runs, git=GIT)
+    return code, backend
+
+
+def test_a_paid_step0_record_or_money_on_eval_lines_keeps_the_gate_closed_and_the_backend_shut(tmp_path):
+    """Repair 26 (A): bench_step0.json is written only after backend.open() and a paid eval; metrics eval / train_step lines carry
+    spent_usd with no cost line; a negative final.json spend is still money. None of these may open the paid backend."""
+    def write(d, name, obj):
+        (d / name).write_text(json.dumps(obj))
+
+    def step0(d):
+        write(d, "bench_step0.json", {"model": PAID})
+
+    def step0_anti(d):
+        step0(d)
+        write(d, "anti_gaming.json", {"pass": True})
+
+    def step0_planted_free(d):
+        step0(d)
+        write(d, "prereg.json", {"base_model": FREE})
+
+    def eval_spent(d):
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "eval", "step": 0, "spent_usd": 2.0}) + "\n")
+
+    def eval_spent_free_prereg(d):
+        eval_spent(d)
+        write(d, "prereg.json", {"base_model": FREE})
+
+    def train_spent(d):
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "train_step", "step": 1, "spent_usd": 3.0}) + "\n")
+
+    def final_negative(d):
+        write(d, "final.json", {"spent_usd": -1.0})
+
+    def metrics_negative(d):
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": -1.0}) + "\n")
+    layouts = {"bench_step0.json alone": (step0, True), "step0 next to anti_gaming.json": (step0_anti, True),
+               "step0 under a planted free prereg": (step0_planted_free, True), "eval line with spent_usd, no cost line": (eval_spent, True),
+               "eval spend under a free prereg": (eval_spent_free_prereg, True), "train_step line with spent_usd": (train_spent, True),
+               "a negative final.json spend": (final_negative, False), "a negative cost line": (metrics_negative, False)}
+    for n, (label, (make, adoptable)) in enumerate(layouts.items()):
+        case = tmp_path / f"a{n}"
+        _healthy(case)
+        d = case / "runs" / "c1-x"
+        d.mkdir()
+        make(d)
+        msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+        assert msg and "c1-x" in msg, (label, msg)
+        code, backend = _bench_main(case)
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, (label, code)
+        if adoptable:                                                                     # the way back: book it, the gate opens
+            assert _adopt(case, "c1-x") == 0, label
+            assert c1.folders_vs_ledger(case / "runs", _ledger(case)) is None, label
+    # a FREE run's own step-0 report is vouched for by its free log: no booking needed
+    case = tmp_path / "free"
+    _healthy(case)
+    d = case / "runs" / "c1-free"
+    d.mkdir()
+    (d / "train.log").write_text(_c0_line(FREE, "c1-free"))
+    write(d, "prereg.json", {"base_model": FREE})
+    step0(d)
+    assert c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
+
+
+def test_clear_orphan_refuses_an_orphan_that_holds_a_paid_step0_record(tmp_path, capsys):
+    _healthy(tmp_path)
+    orph = _orphan(tmp_path, "c1-target")
+    (orph / "bench_step0.json").write_text(json.dumps({"model": PAID}))
+    ledger = _ledger(tmp_path)
+    before = (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes())
+    capsys.readouterr()
+    assert _clear(tmp_path, "c1-target")[0] == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "shows spend or a checkpoint: not an orphan" in err, err
+    assert (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes()) == before
+    assert c1._only_a_never_spent_run(orph, PAID) is False and c1._never_spent(orph) is False
+
+
+def test_run_file_names_are_matched_without_regard_to_case(tmp_path):
+    """Repair 26 (A): APFS is case-insensitive. A folder holding only `Train.log` naming the paid model is a run folder."""
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = runs / "c1-x"
+    d.mkdir()
+    (d / "Train.log").write_text(_c0_line(PAID, "c1-x"))
+    if not os.path.lexists(d / "train.log"):
+        pytest.skip("a case-sensitive file system: Train.log is not train.log here")
+    assert c1._has_run_marker(["Train.log"]) and c1._has_run_marker(["PREREG.JSON"]) and not c1._has_run_marker(["notes.txt"])
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c1-x" in msg and "paid model" in msg, msg
+    code, backend = _bench_main(tmp_path)
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    shutil_rm(d)
+    inner = runs / "c1-y" / "Inner"                                                    # and a nested folder with an upper-case marker
+    inner.mkdir(parents=True)
+    (inner / "Prereg.JSON").write_text(json.dumps({"base_model": PAID}))
+    (runs / "c1-y" / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "c1-y" in msg and "nested folder" in msg, msg
+
+
+def test_a_model_value_padded_with_spaces_or_tabs_is_still_the_model(tmp_path):
+    d = tmp_path / "c0-pad"
+    d.mkdir()
+    for pad in ("   ", "\t", " \t "):
+        (d / "train.log").write_text(_c0_line(FREE) + _c0_line(PAID).replace("model=", "model=" + pad))
+        assert c1._c0_status(d) == ("paid", PAID), repr(pad)
+    (d / "train.log").write_text(_c0_line(FREE) + _c0_line(PAID).replace("model=" + PAID, "model="))   # an empty value
+    assert c1._c0_status(d) == ("unreadable", None)
+
+
+def test_a_fifo_named_like_a_run_file_never_hangs_a_reader_and_counts_as_spend(tmp_path):
+    """Repair 26 (E): every read of a run-folder file checks for a regular file first (the descriptor is opened O_NONBLOCK)."""
+    for name in ("metrics.jsonl", "final.json", "prereg.json", "train.log"):
+        case = tmp_path / name.replace(".", "_")
+        _healthy(case)
+        d = case / "runs" / "c1-fifo"
+        d.mkdir()
+        if name != "prereg.json":
+            (d / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+        os.mkfifo(d / name)
+        with _within(20):
+            if name in ("metrics.jsonl", "final.json"):
+                assert c1._shows_money(d) is True and c1._never_spent(d) is False
+            elif name == "prereg.json":
+                assert c1._folder_status(d)[0] == "unreadable"
+            else:                                                                        # a FIFO log: the free prereg must not vouch for it
+                assert c1._c0_status(d)[0] == "unreadable" and c1._c0_evidence(d) == "unreadable"
+            assert c1._final_status(d) is None
+            msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+            assert msg and "c1-fifo" in msg, (name, msg)
+            code, backend = _bench_main(case)
+            assert code == c1.EXIT_REFUSED and backend.opened == 0
+            assert c1.close_evidence(d, "free") is None or name == "train.log"            # (a log is not part of the close evidence)
+    # a FIFO train.log in a CLEARED folder: the clean-orphan test must not read it before it knows it is a plain file
+    case = tmp_path / "cleared"
+    _healthy(case)
+    d = _orphan(case, "c1-cl")
+    (d / "prereg.json").rename(d / "prereg.json.cleared")
+    os.mkfifo(d / "train.log")
+    with open(_ledger(case), "a") as fh:
+        fh.write(json.dumps({"event": "orphan_cleared", "run_id": "c1-cl", "model": PAID}) + "\n")
+    _bak(case).write_bytes(_ledger(case).read_bytes())
+    c1.write_pin(_ledger(case), update=True)
+    with _within(20):
+        assert c1._only_a_never_spent_run(d, PAID) is False
+        msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg and "c1-cl" in msg
+
+
+def test_a_negative_amount_is_money_and_a_second_paid_model_in_a_cleared_log_is_not_covered(tmp_path, capsys):
+    """Repair 26 (D): the verifier's two surviving mutants. `spent != 0` must not become `spent > 0`; a train.log naming the
+    cleared model AND another paid id is not a clean never-spent run (`ids <= {model}`, not `ids & {model}`)."""
+    d = tmp_path / "c1-neg"
+    d.mkdir()
+    (d / "final.json").write_text(json.dumps({"spent_usd": -2.5}))
+    assert c1._shows_money(d) is True and c1._never_spent(d) is False
+    (d / "final.json").write_text(json.dumps({"spent_usd": 0.0}))
+    assert c1._shows_money(d) is False and c1._never_spent(d) is True
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": -0.5}) + "\n")
+    assert c1._shows_money(d) is True
+    # two paid ids in the log of the clear target
+    _healthy(tmp_path / "two")
+    case = tmp_path / "two"
+    orph = _orphan(case, "c1-target")
+    (orph / "train.log").write_text(_c0_line(PAID, "c1-target") + _c0_line("acme/other-paid", "c1-target"))
+    ledger = _ledger(case)
+    before = (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes())
+    assert c1._only_a_never_spent_run(orph, PAID) is False
+    capsys.readouterr()
+    assert _clear(case, "c1-target")[0] == c1.EXIT_REFUSED
+    assert "nothing was changed" in capsys.readouterr().err
+    assert (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes()) == before
+    # and a legacy clearing line does not cover such a folder at the gate
+    with open(ledger, "a") as fh:
+        fh.write(json.dumps({"event": "orphan_cleared", "run_id": "c1-target", "model": PAID}) + "\n")
+    _bak(case).write_bytes(ledger.read_bytes())
+    c1.write_pin(ledger, update=True)
+    msg = c1.folders_vs_ledger(case / "runs", ledger)
+    assert msg and "c1-target" in msg, msg
+
+
+def test_a_close_that_landed_but_whose_backup_or_pin_step_failed_is_partly_done_exit_4(tmp_path, monkeypatch, capsys):
+    """Repair 26 (B): once the close line is in the ledger the run is PARTLY DONE (exit 4), never 'could not be written' + INVALID."""
+    for n, (patch_name, wording) in enumerate((("backup_ledger", "CLOSE line WAS written"), ("update_pin", "CLOSE line WAS written"))):
+        case = tmp_path / f"b{n}"
+        _healthy(case)
+        real = getattr(c1, patch_name)
+        calls = []
+
+        def failing(*a, **k):
+            calls.append(1)
+            if len(calls) >= 2:                                                       # the close's own call (the reservation's came first)
+                raise OSError(5, "I/O error (injected)")
+            return real(*a, **k)
+        monkeypatch.setattr(c1, patch_name, failing)
+        code, backend, run_dir = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL], run_id="c1-after")
+        monkeypatch.undo()
+        capsys.readouterr()
+        recs = lines(_ledger(case))
+        assert recs[-1]["event"] == "close" and recs[-1]["run_id"] == "c1-after", (patch_name, recs[-1])     # the line IS there
+        assert code == c1.EXIT_PARTIAL == 4, (patch_name, code)
+        final = json.loads((run_dir / "final.json").read_text())
+        assert final["exit_code"] == 4 and wording in final["ledger_partial"] and "PARTLY DONE" in final["ledger_partial"], final
+        assert final["status"] != "INVALID_LEDGER" and not final.get("ledger_failed") and final["verdict"] == "BENCH ONLY: no gates", final
+        log = (run_dir / "train.log").read_text()
+        assert "PARTLY DONE" in log and "could not be written" not in log, log
+    # a close whose bytes land as a half line: exit 4, and the wording says so
+    case = tmp_path / "half"
+    _healthy(case)
+    n_writes = []
+
+    def hook(stage, path):
+        if stage == "write":
+            n_writes.append(1)
+        if stage == "fsync" and len(n_writes) >= 2:
+            with open(path, "r+b") as fh:
+                fh.truncate(os.path.getsize(path) - 7)
+            raise OSError(5, "I/O error (injected)")
+    monkeypatch.setattr(c1, "APPEND_TEST_HOOK", hook)
+    monkeypatch.setattr(c1.os, "truncate", lambda *a, **k: (_ for _ in ()).throw(OSError(5, "cannot truncate (injected)")))
+    code, backend, run_dir = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL], run_id="c1-after")
+    monkeypatch.undo()
+    assert code == c1.EXIT_PARTIAL
+    assert "half line" in json.loads((run_dir / "final.json").read_text())["ledger_partial"]
+    # and a close that fails BEFORE anything landed is still exit 1 / INVALID (the old, true wording)
+    case = tmp_path / "before"
+    _healthy(case)
+    seen_writes = []
+
+    def hook_before(stage, path):
+        if stage == "write":
+            seen_writes.append(1)
+            if len(seen_writes) >= 2:                                                  # the close's append: nothing landed
+                raise OSError(5, "I/O error (injected)")
+    monkeypatch.setattr(c1, "APPEND_TEST_HOOK", hook_before)
+    code, backend, run_dir = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL], run_id="c1-after")
+    monkeypatch.undo()
+    assert code == c1.EXIT_ERROR and json.loads((run_dir / "final.json").read_text())["status"] == "INVALID_LEDGER"
+
+
+def _tree(root):
+    """Every file and folder under `root` with its bytes: what a refusal must leave exactly as it found it."""
+    out = {}
+    for p in sorted(Path(root).rglob("*")):
+        rel = str(p.relative_to(root))
+        out[rel] = None if p.is_dir() else p.read_bytes()
+    return out
+
+
+def test_no_refusal_path_writes_a_pin_a_lock_or_a_temp_file(tmp_path, monkeypatch, capsys):
+    """Repair 26 (C): a live install with a healthy, UNPINNED ledger. Every refusal leaves the whole tree byte-identical."""
+    ledger = _ledger(tmp_path)
+    _seed(tmp_path, _close("old", 20.0, 0.5))
+    (tmp_path / "runs" / "c1-dup").mkdir()
+    (tmp_path / "runs" / "c1-dup" / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    base = ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *RES0, *SMALL]
+    refusals = {
+        "an existing run folder": (base, "c1-dup"),
+        "over the owner's cap": (["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "20", *RES0, *SMALL], "c1-new"),
+        "a bad run id": (base, "../escape"),
+        "the default ledger named explicitly": ([*base, "--spend-ledger", str(ledger)], "c1-new"),
+    }
+    for label, (argv, run_id) in refusals.items():
+        before = _tree(tmp_path)
+        capsys.readouterr()
+        backend = FakeBackend()
+        code = c1.main(["--run-id", run_id, *argv], backend=backend, environ=ENV, cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, (label, code)
+        assert _tree(tmp_path) == before, label
+        assert not (tmp_path / "spend_ledger.pin").exists() and not list(tmp_path.rglob("*.lock")) and not list(tmp_path.rglob("*.tmp")), label
+    # a pin that cannot be renamed into place: a refusal that leaves no .pin.tmp and no run folder behind
+    before = _tree(tmp_path)
+    real = os.replace
+    monkeypatch.setattr(c1.os, "replace", lambda src, dst, *a, **k: (_ for _ in ()).throw(OSError(5, "I/O error (injected)"))
+                        if str(dst).endswith(".pin") else real(src, dst, *a, **k))
+    capsys.readouterr()
+    code, backend, run_dir = go(tmp_path, base, run_id="c1-new")
+    monkeypatch.undo()
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "refused:" in err, (code, err)
+    assert not list(tmp_path.rglob("*.pin.tmp")) and not run_dir.exists() and not (tmp_path / "spend_ledger.pin").exists()
+    after = _tree(tmp_path)
+    assert after == before and not list(tmp_path.rglob("*.lock"))                                 # byte-identical: no lock either

@@ -1465,24 +1465,66 @@ def _blank(path: Path) -> bool:
         return False
 
 
-def _shows_money(folder: Path, free: bool = False) -> bool:
-    """Whether a run folder shows real spend: a checkpoint, a cost line above zero, or a final.json above zero. Anything
-    unreadable counts as money. (A free run's cost lines are all zero, and its checkpoints cost nothing: `free`.)"""
+# EVERY file this trainer writes into a run folder, and what it proves about spend. The evidence rules below read this table (a
+# test walks the source with `ast` and fails when a written name is missing here): "prereg" names the model (judged by
+# `_folder_status`); "log" names the model on every line (`_c0_status`); "money" carries money fields (RUN_FOLDER_MONEY_FIELDS);
+# "spend" is written only after a client exists, so its mere presence is evidence of spend unless a free train.log vouches for
+# it; "inert" proves nothing by itself (it is written before any client exists, or it is the free run's own zero line).
+RUN_FOLDER_WRITES = {
+    "prereg.json": "prereg",           # before any client; its base_model is the claim the log must agree with
+    "train.log": "log",                # every line names `model=`
+    "metrics.jsonl": "money",          # cost lines (usd), eval / eval_selected / train_step lines (spent_usd)
+    "final.json": "money",             # spent_usd
+    "anti_gaming.json": "inert",       # local scoring, written before backend.open()
+    "free_log.jsonl": "inert",         # a free run's own zero close line
+    "bench_step0.json": "spend",       # written after backend.open() and a paid step-0 eval
+    "checkpoint_path.txt": "spend",    # a saved checkpoint
+}
+RUN_FOLDER_MONEY_FIELDS = {"metrics.jsonl": ("usd", "spent_usd"), "final.json": ("spent_usd",)}
+RUN_FILE_MAX_BYTES = 64 * 1024 * 1024        # a metrics.jsonl or final.json bigger than this is not read: it counts as spend
+
+
+def _read_run_file(path, limit: int | None = None, errors: str = "strict") -> str:
+    """The text of a run-folder file, read only if it is a REGULAR file within `limit` bytes (checked on the open descriptor,
+    opened O_NONBLOCK so a FIFO named like a run file can never hang the reader). Anything else is an OSError, which every
+    caller counts as spend. A missing file is FileNotFoundError, as before."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        if not free and (Path(folder) / "checkpoint_path.txt").exists():
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")
+        if st.st_size > (RUN_FILE_MAX_BYTES if limit is None else limit):
+            raise OSError("too large to read")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read().decode("utf-8", errors=errors)
+    finally:
+        os.close(fd)
+
+
+def _money_field(v) -> bool:
+    """A money field that is not exactly zero (a non-number, a bool, NaN or a negative amount counts as money)."""
+    return isinstance(v, bool) or not isinstance(v, (int, float)) or v != 0
+
+
+def _record_shows_money(rec, fields) -> bool:
+    return not isinstance(rec, dict) or any(_money_field(rec.get(f, 0)) for f in fields)
+
+
+def _shows_money(folder: Path, free: bool = False) -> bool:
+    """Whether a run folder shows real spend: a spend record (a checkpoint, a step-0 report), a metrics line with a money field
+    above zero (cost, eval or train lines), or a final.json above zero. Anything unreadable counts as money. (A free run's
+    money fields are all zero, and its records cost nothing: `free`.)"""
+    try:
+        if not free and any(os.path.lexists(Path(folder) / n) for n in C1_SPEND_RECORDS):
             return True
         mp = Path(folder) / "metrics.jsonl"
-        if mp.exists():
-            for line in mp.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                if rec.get("kind") == "cost" and rec.get("usd", 0) != 0:
+        if os.path.lexists(mp):
+            for line in _read_run_file(mp).splitlines():
+                if line.strip() and _record_shows_money(json.loads(line), RUN_FOLDER_MONEY_FIELDS["metrics.jsonl"]):
                     return True
         fp = Path(folder) / "final.json"
-        if fp.exists():
-            spent = json.loads(fp.read_text(encoding="utf-8")).get("spent_usd", 0)
-            if isinstance(spent, bool) or not isinstance(spent, (int, float)) or spent != 0:
+        if os.path.lexists(fp):
+            if _record_shows_money(json.loads(_read_run_file(fp)), RUN_FOLDER_MONEY_FIELDS["final.json"]):
                 return True
         return False
     except (OSError, ValueError, AttributeError, TypeError, RecursionError):
@@ -1620,12 +1662,18 @@ def write_pin(ledger: Path, update: bool = False) -> None:
             pass
     lines = _ledger_lines(ledger)
     tmp = pin.with_name(pin.name + ".tmp")
-    _write_new_file(tmp, (json.dumps({"version": PIN_VERSION, "ledger": os.path.realpath(ledger), "created_at": created,
-                                      "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                                      "lines": len(lines), "sha256": _lines_hash(lines),
-                                      "recorded_usd": prior_paid_spend(ledger),
-                                      "floor_usd": prior_paid_spend(ledger, closed_only=True)}) + "\n").encode())
-    os.replace(tmp, pin)
+    try:
+        _write_new_file(tmp, (json.dumps({"version": PIN_VERSION, "ledger": os.path.realpath(ledger), "created_at": created,
+                                          "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                          "lines": len(lines), "sha256": _lines_hash(lines),
+                                          "recorded_usd": prior_paid_spend(ledger),
+                                          "floor_usd": prior_paid_spend(ledger, closed_only=True)}) + "\n").encode())
+        os.replace(tmp, pin)
+    except BaseException:
+        with contextlib.suppress(OSError):                         # a failed pin leaves no half-made temp file behind
+            if os.path.lexists(tmp) and stat.S_ISREG(os.lstat(tmp).st_mode):
+                os.unlink(tmp)
+        raise
 
 
 def update_pin(ledger: Path) -> None:
@@ -1658,7 +1706,7 @@ def ensure_pin(ledger: Path) -> bool:
 
 def _final_status(folder: Path) -> str | None:
     try:
-        st = json.loads((Path(folder) / "final.json").read_text(encoding="utf-8")).get("status")
+        st = json.loads(_read_run_file(Path(folder) / "final.json")).get("status")
         return st if isinstance(st, str) else None
     except (OSError, ValueError, AttributeError, RecursionError):
         return None
@@ -1864,7 +1912,7 @@ def _holds_run(x: Path, depth: int = 0, seen: set | None = None) -> bool:
         names = os.listdir(x)
     except OSError:
         return True
-    if any(m in names for m in RUN_MARKERS) or depth >= 6:
+    if _has_run_marker(names) or depth >= 6:
         return True
     return any(_holds_run(x / n, depth + 1, seen) for n in names if _isdir_or_unknown(x / n))
 
@@ -1971,7 +2019,7 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                 except OSError:
                     yield (False, rel, d, f"folder {_n(rel)} " + _UNLISTABLE)      # never an empty listing: refused, at any depth
                     continue
-                if any(m in names for m in RUN_MARKERS):
+                if _has_run_marker(names):
                     bad = judge(d, rel)
                     if bad:
                         yield bad[0], rel, d, bad[1]
@@ -2056,20 +2104,22 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
 
 
 def _never_spent(folder: Path) -> bool:
-    """A run folder that shows no sign of spend: no cost, eval or train line, no checkpoint, and a final.json (if any)
-    reporting zero. Anything unreadable counts as spend."""
+    """A run folder that shows no sign of spend: no cost, eval or train line, no money field above zero, no spend record (a
+    checkpoint, a step-0 report), and a final.json (if any) reporting zero. Anything unreadable counts as spend."""
     try:
-        if (folder / "checkpoint_path.txt").exists():
+        if any(os.path.lexists(folder / n) for n in C1_SPEND_RECORDS):
             return False
         mp = folder / "metrics.jsonl"
-        if mp.exists():
-            for line in mp.read_text(encoding="utf-8").splitlines():
-                if line.strip() and json.loads(line).get("kind") in ("cost", "eval", "eval_selected", "train_step"):
-                    return False
+        if os.path.lexists(mp):
+            for line in _read_run_file(mp).splitlines():
+                if line.strip():
+                    rec = json.loads(line)
+                    if (not isinstance(rec, dict) or rec.get("kind") in ("cost", "eval", "eval_selected", "train_step")
+                            or _record_shows_money(rec, RUN_FOLDER_MONEY_FIELDS["metrics.jsonl"])):
+                        return False
         fp = folder / "final.json"
-        if fp.exists():
-            spent = json.loads(fp.read_text(encoding="utf-8")).get("spent_usd", 0)
-            if isinstance(spent, bool) or not isinstance(spent, (int, float)) or spent != 0:
+        if os.path.lexists(fp):
+            if _record_shows_money(json.loads(_read_run_file(fp)), RUN_FOLDER_MONEY_FIELDS["final.json"]):
                 return False
         return True
     except (OSError, ValueError, AttributeError, TypeError, RecursionError):
@@ -2082,15 +2132,19 @@ def _paid_prereg_model(folder: Path) -> str | None:
 
 
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,127}")        # what a model id may look like before it is written anywhere
-RUN_MARKERS = ("prereg.json", "prereg.json.cleared", "metrics.jsonl", "final.json", "train.log", "tasks.jsonl",
-               "checkpoint_path.txt", "bench_step0.json", "anti_gaming.json", "free_log.jsonl", "samples.jsonl",
-               "metrics.json", "download.json")
+RUN_MARKERS = tuple(RUN_FOLDER_WRITES) + ("prereg.json.cleared", "tasks.jsonl", "samples.jsonl", "metrics.json", "download.json")
+_RUN_MARKERS_CF = frozenset(m.casefold() for m in RUN_MARKERS)             # file names are matched case-insensitively (APFS is)
+
+
+def _has_run_marker(names) -> bool:
+    return any(n.casefold() in _RUN_MARKERS_CF for n in names)
 KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + ".bak", LEDGER_NAME + ".bak.tmp", LOCK_NAME)
 
 
 LOG_MAX_BYTES = 4 * 1024 * 1024                          # a train.log bigger than this is not read: it is "unreadable"
-CHECKPOINT_FILES = ("checkpoint_path.txt", "download.json")   # a record that a checkpoint exists (and may be downloaded)
-_LOG_MODEL = re.compile(r"\bmodel=([^;\s]+)")           # every line of a C0 or C1 train.log names its model this way
+C1_SPEND_RECORDS = tuple(n for n, k in RUN_FOLDER_WRITES.items() if k == "spend")        # what THIS trainer leaves after it spent
+CHECKPOINT_FILES = C1_SPEND_RECORDS + ("download.json",)       # a spend record (C0 writes download.json)
+_LOG_MODEL = re.compile(r"\bmodel=[ \t]*([^;\s]*)")           # every line of a C0 or C1 train.log names its model this way
 
 
 def _free_model_ids() -> set:
@@ -2116,7 +2170,7 @@ def _c0_status(folder: Path) -> tuple[str, str | None]:
         st = os.stat(f / "train.log")
         if not stat.S_ISREG(st.st_mode) or st.st_size > LOG_MAX_BYTES:
             return "unreadable", None
-        text = (f / "train.log").read_text(encoding="utf-8", errors="replace")
+        text = _read_run_file(f / "train.log", LOG_MAX_BYTES, "replace")
     except OSError:
         return "unreadable", None
     ids = _LOG_MODEL.findall(text)
@@ -2147,7 +2201,7 @@ def _c0_evidence(folder: Path) -> str | None:
 def _log_model_ids(folder: Path) -> set | None:
     """The set of model ids a folder's train.log names, or None when there is no readable log."""
     try:
-        text = (Path(folder) / "train.log").read_text(encoding="utf-8", errors="replace")
+        text = _read_run_file(Path(folder) / "train.log", LOG_MAX_BYTES, "replace")
     except OSError:
         return None
     return set(_LOG_MODEL.findall(text))
@@ -2166,8 +2220,10 @@ def _only_a_never_spent_run(folder: Path, model: str) -> bool:
             if os.path.islink(f / "prereg.json") or _folder_status(f) != ("paid", model):
                 return False
         if os.path.lexists(f / "train.log"):
+            if _c0_status(f)[0] == "unreadable":                     # (a FIFO, a link, a huge or garbled log: never read below)
+                return False
             ids = _log_model_ids(f)
-            if _c0_status(f)[0] == "unreadable" or ids is None or not ids <= {model}:
+            if ids is None or not ids <= {model}:
                 return False
         return _never_spent(f) and not _shows_money(f)
     except OSError:
@@ -2191,7 +2247,7 @@ def _folder_status(folder: Path) -> tuple[str, str | None]:
     except OSError:
         return "unreadable", None
     try:
-        text = (Path(folder) / "prereg.json").read_text(encoding="utf-8")
+        text = _read_run_file(Path(folder) / "prereg.json")
     except FileNotFoundError:
         if os.path.islink(Path(folder) / "prereg.json"):      # a dangling prereg.json link: whatever it hid cannot be judged
             return "unreadable", None
@@ -2263,8 +2319,7 @@ def _log_caps(folder: Path) -> tuple[float | None, float | None]:
     """(run cap, unmetered reserve) from the first lines of a C1 train.log ("... cap=$10.00 (metered budget $9.50,
     unmetered reserve $0.50)"), or (None, None)."""
     try:
-        with open(Path(folder) / "train.log", encoding="utf-8", errors="replace") as fh:
-            head = "".join(fh.readline() for _ in range(5))
+        head = "\n".join(_read_run_file(Path(folder) / "train.log", LOG_MAX_BYTES, "replace").splitlines()[:5])
     except OSError:
         return None, None
     m = _C1_LOG.search(head)
@@ -2284,7 +2339,7 @@ def close_evidence(folder: Path, kind: str) -> dict | None:
         cost = 0.0
         mp = f / "metrics.jsonl"
         if mp.exists():
-            for line in mp.read_text(encoding="utf-8").splitlines():
+            for line in _read_run_file(mp).splitlines():
                 if line.strip():
                     rec = json.loads(line)
                     if rec.get("kind") == "cost":
@@ -2295,7 +2350,7 @@ def close_evidence(folder: Path, kind: str) -> dict | None:
         final_spent, unmetered, complete = 0.0, None, False
         fp = f / "final.json"
         if fp.exists():
-            fin = json.loads(fp.read_text(encoding="utf-8"))
+            fin = json.loads(_read_run_file(fp))
             final_spent = _num(fin.get("spent_usd", 0))
             if final_spent is None:
                 return None
@@ -2307,7 +2362,7 @@ def close_evidence(folder: Path, kind: str) -> dict | None:
         cap = None
         pp = f / "prereg.json"
         if pp.exists():
-            caps = json.loads(pp.read_text(encoding="utf-8")).get("caps", {})
+            caps = json.loads(_read_run_file(pp)).get("caps", {})
             caps = caps if isinstance(caps, dict) else {}
             if "cost_cap_usd" in caps:
                 cap = _num(caps["cost_cap_usd"])
@@ -2346,7 +2401,7 @@ def _cost_evidence(folder: Path) -> float | None:
         total = 0.0
         mp = Path(folder) / "metrics.jsonl"
         if mp.exists():
-            for line in mp.read_text(encoding="utf-8").splitlines():
+            for line in _read_run_file(mp).splitlines():
                 if line.strip():
                     rec = json.loads(line)
                     if rec.get("kind") == "cost":
@@ -2356,7 +2411,7 @@ def _cost_evidence(folder: Path) -> float | None:
                         total += abs(float(usd))
         fp = Path(folder) / "final.json"
         if fp.exists():
-            spent = json.loads(fp.read_text(encoding="utf-8")).get("spent_usd", 0)
+            spent = json.loads(_read_run_file(fp)).get("spent_usd", 0)
             if isinstance(spent, bool) or not isinstance(spent, (int, float)) or not math.isfinite(spent):
                 return None
             total = max(total, abs(float(spent)))
@@ -2805,6 +2860,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
     trainer = None
     selected = None
     code, interrupted, reserved, ledger_failed, token = EXIT_ERROR, False, False, False, None
+    verdict_code = None                                    # the run's own exit code when a partial close changes the exit code
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     budget = args.cost_cap_usd - args.unmetered_reserve_usd
     meter = CostMeter(price_for(args.base_model), budget, sink=metrics.write,
@@ -2983,6 +3039,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
             ledger = getattr(args, "ledger_path", None)
             paid = is_paid(args.base_model)
             if reserved or not paid:                                       # the CLOSE line: actual spend + the reserve
+                close_landed = ""                                          # "", "line" (a whole line) or "half" (a half line)
                 try:
                     unmetered = args.unmetered_reserve_usd if paid else 0.0
                     rec = {"event": "close", "run_id": run_dir.name, "model": args.base_model, "token": token,
@@ -2993,19 +3050,33 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                            "exit_code": code, "status": "closed"}
                     if paid:
                         with ledger_lock(ledger):                          # closes are written under the same lock
-                            append_ledger(ledger, rec)
+                            try:
+                                append_ledger(ledger, rec)
+                            except LedgerAppendFailed as exc_a:            # its bytes (a half line) are in the ledger
+                                close_landed = "half" if exc_a.partial else "line"
+                                raise
+                            close_landed = "line"                          # from here the close line IS in the ledger
                             backup_ledger(ledger)
                             update_pin(ledger)                             # the high-water mark moves after the write
                     else:                                                  # a free run never touches the paid ledger,
                         append_free_log(Path(ledger) if getattr(args, "ledger_explicit", False)   # its backup, pin or lock
                                         else run_dir / "free_log.jsonl", rec)
                 except Exception as exc:
-                    ledger_failed = True
-                    state["ledger_failed"], state["status"] = True, "INVALID_LEDGER"
-                    code = EXIT_ERROR
-                    log.error("the spend ledger CLOSE line could not be written: %s",
-                              _exc_text(exc, 120))
-            _finish(run_dir, args, state, points, meter, selected, code)
+                    if close_landed:                                       # the ledger CHANGED: exit 4, wording that says what landed
+                        what = ("the spend ledger now ends in a half line that is not a record (restore spend_ledger.jsonl from its "
+                                "backup, spend_ledger.jsonl.bak, or have the owner repair it)" if close_landed == "half" else
+                                "the CLOSE line WAS written to the spend ledger (this run's spend is booked), but the backup or the pin "
+                                "was not refreshed (nothing needs restoring: the next paid run or recorded folder refreshes them)")
+                        state["ledger_partial"] = f"PARTLY DONE: {what}: {_exc_text(exc, 120)}"
+                        verdict_code, code = code, EXIT_PARTIAL
+                        log.error("%s", state["ledger_partial"])
+                    else:
+                        ledger_failed = True
+                        state["ledger_failed"], state["status"] = True, "INVALID_LEDGER"
+                        code = EXIT_ERROR
+                        log.error("the spend ledger CLOSE line could not be written: %s",
+                                  _exc_text(exc, 120))
+            _finish(run_dir, args, state, points, meter, selected, code, verdict_code)
         except Exception as exc:                       # a failed report is NOT swallowed: non-zero exit, stamped INVALID
             err = _exc_text(exc, 200)
             log.error("writing the final report failed: %s", err)
@@ -3016,7 +3087,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                                                     "spent_usd": meter.spent})
             except Exception as exc2:
                 log.error("the failure stamp could not be written either: %s", _safe_line(scrub(type(exc2).__name__)))
-        backend.close(session_status(code, interrupted))
+        backend.close(session_status(code if verdict_code is None else verdict_code, interrupted))
         metrics.close()
         for h in handlers:
             log.removeHandler(h)
@@ -3025,7 +3096,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
 
 
 def _finish(run_dir: Path, args, state: dict, points: list[dict], meter: CostMeter, selected: dict | None,
-            code: int) -> None:
+            code: int, verdict_code: int | None = None) -> None:
     """final.json: the state, the selected checkpoint, and PASS/FAIL against the prereg.json ON DISK (re-read and
     re-hashed, so a changed prereg is an INVALID run, not a pass). An error exit is INVALID and never a PASS; a
     cost-cap stop gets its gates computed and labelled."""
@@ -3033,10 +3104,11 @@ def _finish(run_dir: Path, args, state: dict, points: list[dict], meter: CostMet
              "metered_budget_usd": meter.cap, "unmetered_reserve_usd": args.unmetered_reserve_usd,
              "eval_points": len(points), "steps": state.get("steps", 0)}
     prereg_path = run_dir / "prereg.json"
+    vc = code if verdict_code is None else verdict_code          # (the verdict follows the RUN's exit code, not a partial close's 4)
     if state.get("ledger_failed"):
         final["verdict"] = "INVALID: ledger write failed"
         final["parity"] = PARITY_LINE
-    elif code not in (EXIT_OK, EXIT_COST_CAP):
+    elif vc not in (EXIT_OK, EXIT_COST_CAP):
         final["verdict"] = "INVALID: run errored"
         final["parity"] = PARITY_LINE
     elif args.mode == "train" and prereg_path.exists() and points:
@@ -3050,7 +3122,7 @@ def _finish(run_dir: Path, args, state: dict, points: list[dict], meter: CostMet
             final.update(compute_gates(prereg, step0, selected, state["anti_gaming"]))
             final["heldout_slice_reported_once"] = (selected or {}).get("slices", {}).get(SLICE_B)
             final["heldout_split_reported_once"] = {k: (selected or {}).get("slices", {}).get(k) for k in (SLICE_BC, SLICE_BF)}
-            if code == EXIT_COST_CAP:
+            if vc == EXIT_COST_CAP:
                 final["gates_label"] = "stopped at cost cap"
                 final["verdict"] = f"{final['verdict']} [stopped at cost cap]"
     elif args.mode == "bench":
@@ -3188,18 +3260,25 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     except (ValueError, RuntimeError) as exc:                 # a bad id, or the 27th automatic id of a day
         print(f"refused: {_exc_text(exc)}", file=sys.stderr)
         return EXIT_REFUSED
-    if args.mode in ("bench", "train") and is_paid(args.base_model):
-        try:
-            ensure_pin(args.ledger_path)                           # pin a healthy unpinned ledger: only now that nothing can refuse
-        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-            print(f"refused: {_exc_text(exc)}", file=sys.stderr)
-            return EXIT_REFUSED
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     try:
         run_dir.mkdir(exist_ok=False)
     except FileExistsError:                                    # an id taken meanwhile (or named by --run-id)
         print(f"refused: run folder {run_id} already exists", file=sys.stderr)
         return EXIT_REFUSED
+    if args.mode in ("bench", "train") and is_paid(args.base_model):
+        lock_file = Path(args.ledger_path).parent / LOCK_NAME
+        had_lock = os.path.lexists(lock_file)
+        try:
+            ensure_pin(args.ledger_path)                           # pin a healthy unpinned ledger: after EVERY refusal above
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            with contextlib.suppress(OSError):
+                run_dir.rmdir()                                    # the empty folder this call just made: a refusal leaves nothing
+            if not had_lock:
+                with contextlib.suppress(OSError):
+                    os.unlink(lock_file)                           # ... nor the lock file the failed pin step created
+            print(f"refused: {_exc_text(exc)}", file=sys.stderr)
+            return EXIT_REFUSED
     print(f"run {run_id}; other TINKER_ variable names present: {other or 'none'}")
     return run(args, backend, run_dir, data, slices, git if git is not None else git_info(), download_dir)
 

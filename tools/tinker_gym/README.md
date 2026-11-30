@@ -348,14 +348,19 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   planted). A folder is free only if EVERY signal it carries proves it free: every model id named on ANY line of its
   train.log (read whole, never just its first lines; a log over 4 MiB, a link, or one that names no model is unreadable) is on
   the free list, a checkpoint record (`checkpoint_path.txt`, `download.json`) is vouched for by such a log, no cost line or
-  final.json spend is above zero, and its prereg (if any) is free. Any paid signal means "paid"; any signal that cannot be read
+  final.json spend is above zero (any `usd` or `spent_usd` field on a metrics line, positive or negative, counts), and its prereg (if any) is free.
+  `RUN_FOLDER_WRITES` in c1_train.py lists every file the trainer writes into a run folder and what it proves; a step-0 report
+  (`bench_step0.json`) and a checkpoint record are written only after a client exists, so they need a free log to vouch for them
+  (a test walks the source and fails when a written name is missing from the table). File names are matched without regard to case,
+  and a run-folder file is read only if it is a regular file (a FIFO or device counts as spend and is never opened for reading). Any paid signal means "paid"; any signal that cannot be read
   or tied to a free model (a tasks.jsonl without its train.log, a checkpoint no free log vouches for, an odd model id, a dangling
   prereg link) means "unreadable"; both need a PAID booking (a free-model line or an `orphan_cleared` line books nothing), and
   a clearing never covers evidence that appeared after it. A property test generates hundreds of folder layouts from these
   signals and checks that no unbooked paid or unreadable one opens the backend.
 - **Exit codes.** 0 done; 1 error; 2 refused (NOTHING changed on disk: the ledger, `.bak` and pin are byte-identical, no pin was
-  created); 3 cost cap reached; 4 partly done (a recovery command or a reservation changed the ledger and then failed: its message
-  says what changed, names a half line if there is one, and says what is left). A failed append is cut back to its old size; only if
+  created); the run folder is made, and the pin written, only after every refusal; 3 cost cap reached; 4 partly done (a recovery command or a reservation changed the ledger and then failed: its message
+  says what changed, names a half line if there is one, and says what is left; a paid run whose close line landed but whose
+  backup or pin step failed is exit 4 too, with its final.json `ledger_partial`). A failed append is cut back to its old size; only if
   that cannot be done does it count as a change.
 - **C0 (`train.py`) is free-only** by an exact allowlist of model ids (`FREE_MODEL_IDS`), not a `:free` suffix test.
 - **Eval slices** (`--eval-n` per slice per family): (a) in-distribution Call 1: neither a held-out class nor an
