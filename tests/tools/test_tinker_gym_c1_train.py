@@ -3959,6 +3959,129 @@ def test_a_run_folder_nested_inside_another_run_folder_is_refused_as_a_stray_or_
     assert msg and "c1-20261130x" in msg and "adopt-folder --run-id c1-20261130x" in msg
 
 
+def test_a_nested_dot_folder_or_an_unreadable_nested_folder_inside_a_run_folder_is_refused(tmp_path):
+    """N2: `_holds_run` must not skip dot-named folders nor treat an unreadable folder as empty. Two-way: each case passes
+    the gate once the folder is harmless (renamed content removed, permissions restored)."""
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
+    host = runs / "c1-20261129a"
+    assert c1.folders_vs_ledger(runs, ledger) is None
+    for name in (".hidden", ".a/.b"):                                                       # dot-named, one and two levels
+        d = host / name
+        d.mkdir(parents=True)
+        (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "holds a nested folder" in msg and "owner" in msg and "adopt-folder --run-id ." not in msg, (name, msg)
+        assert "move it out" not in msg, msg
+        shutil_rm(host / name.split("/")[0])
+        assert c1.folders_vs_ledger(runs, ledger) is None, name                                # and the way back: harmless again
+    locked = host / "inner"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "holds a nested folder inner/" in msg                                   # unreadable: counted as spend
+    finally:
+        locked.chmod(0o755)
+    assert c1.folders_vs_ledger(runs, ledger) is None                                          # readable and empty: harmless
+
+
+def test_a_dot_named_run_folder_never_makes_the_gate_name_a_command_that_refuses(tmp_path, capsys):
+    """N4: `--run-id .c1-hidden` is refused by every command, so the gate must say the owner decides, and stay closed."""
+    for variant in ("prereg only", "finished paid"):
+        case = tmp_path / variant.replace(" ", "_")
+        runs, ledger = _live_layout(case)
+        assert c1.ensure_pin(ledger) is True
+        hid = runs / ".c1-hidden"
+        hid.mkdir()
+        (hid / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+        if variant == "finished paid":
+            (hid / "final.json").write_text(json.dumps({"spent_usd": 1.0, "unmetered_reserve_usd": 0.5}))
+            ledger.write_text(ledger.read_text() + json.dumps({"event": "reserve", "run_id": ".c1-hidden", "model": PAID,
+                                                               "reserved_usd": 5.0, "token": "h" * 32}) + "\n")
+            _bak(case).write_bytes(ledger.read_bytes())
+            c1.write_pin(ledger, update=True)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and ".c1-hidden" in msg and "owner" in msg and "--mode adopt-folder --run-id .c1-hidden" not in msg, (variant, msg)
+        assert "clear-orphan" not in msg and "move it out" not in msg and "delete" not in msg.lower()
+        code, backend, _ = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-20261130a")
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and "owner" in err                 # the gate stays closed
+        assert c1.main(["--mode", "adopt-folder", "--run-id", ".c1-hidden"], backend=FakeBackend(), environ=ENV, cwd=case,
+                       runs_dir=runs, git=GIT) == c1.EXIT_REFUSED                                 # (the command really would refuse)
+    # a plain name still names its command (the other way of the same coin)
+    plain = runs / "c1-plain"
+    shutil.move(str(runs / ".c1-hidden"), str(plain))
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg is None or "--mode adopt-folder --run-id c1-plain" in msg
+    # restore-from-pin books everything it can and says the dot folder is left to the owner (no crash, nothing lowered)
+    case = tmp_path / "restore"
+    runs, ledger, pin_usd = _pinned_live(case)
+    hid = runs / ".c1-hidden"
+    hid.mkdir()
+    (hid / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    ledger.write_text("")
+    _bak(case).unlink()
+    out = c1.restore_from_pin(runs, ledger)
+    assert out["left"] and ".c1-hidden" in out["left"] and "owner" in out["left"]
+    assert c1.prior_paid_spend(ledger) >= pin_usd - 1e-9 and c1.ledger_missing_reason(runs, ledger)
+
+
+def test_a_folder_chain_a_thousand_levels_deep_is_a_clean_refusal_not_a_recursion_crash(tmp_path, capsys, monkeypatch):
+    """The scan is bounded (it never descends past MAX_WALK_DEPTH) and the paid gate catches RecursionError anyway."""
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
+    chain = runs / "deep"
+    chain.mkdir()
+    here = os.getcwd()
+    try:
+        os.chdir(chain)
+        for _ in range(1100):
+            os.mkdir("a")
+            os.chdir("a")
+    finally:
+        os.chdir(here)
+    try:
+        msg = c1.folders_vs_ledger(runs, ledger)
+        assert msg and "nested more than" in msg and "owner" in msg and "removing it" in msg.replace("never advises moving it out or ", "never ")
+        code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-20261130a")
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and "Traceback" not in err and "nested more than" in err
+    finally:
+        shutil.rmtree(chain)
+    assert c1.folders_vs_ledger(runs, ledger) is None                                           # and the way back: shallow again, the gate opens
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-20261130d")
+    assert code == 0                                                                            # the other way: nothing wrong, the run goes ahead
+    capsys.readouterr()
+    # whatever else recurses too far is a clean refusal as well, in the main gate and in the reservation
+    def boom(*a, **k):
+        raise RecursionError("maximum recursion depth exceeded")
+    monkeypatch.setattr(c1, "ledger_missing_reason", boom)
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-20261130b")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "RecursionError" in err and "Traceback" not in err
+    monkeypatch.undo()
+    monkeypatch.setattr(c1, "reserve_spend", boom)
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-20261130c")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+
+
+def test_the_scan_judges_nine_levels_of_containers_and_refuses_the_next_one(tmp_path):
+    runs, ledger = _live_layout(tmp_path)
+    assert c1.ensure_pin(ledger) is True
+    chain = runs / "archive"
+    for depth in range(1, c1.MAX_WALK_DEPTH + 1):                                              # 'archive' is level 1
+        if depth > 1:
+            chain = chain / "a"
+        chain.mkdir()
+        assert c1.folders_vs_ledger(runs, ledger) is None, depth                                # up to the bound: judged, harmless
+    (chain / "a").mkdir()                                                                      # one more
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert msg and "nested more than" in msg
+    (chain / "a").rmdir()
+    assert c1.folders_vs_ledger(runs, ledger) is None                                          # and back
+
+
 def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):
     runs = tmp_path / "runs"
     (runs / "c1-x" / "sub").mkdir(parents=True)

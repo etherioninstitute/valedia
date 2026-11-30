@@ -1694,6 +1694,17 @@ def _ignorable_file(d: Path) -> bool:
     return not _is_archive_bytes(head)
 
 
+_OWNER_FOLDER = ("its name cannot be given to a command (it is not a plain run id: no leading dot, 1 to 64 characters of "
+                 "A-Z a-z 0-9 . _ -), so no command can book it: the owner decides what it cost (restore spend_ledger.jsonl "
+                 "from its backup, or confirm the run's real spend). This gate never advises moving or removing it")
+MAX_WALK_DEPTH = 8                                      # sub-folders below runs/ that the scan will descend through
+
+
+def _command_name(name: str) -> bool:
+    """Whether a folder name can be given to `--run-id` (a plain run id: no leading dot)."""
+    return bool(c0()._RUN_ID.fullmatch(name))
+
+
 def _pinned_and_healthy(ledger: Path) -> bool:
     """A ledger that holds lines, matches its `.bak` and matches its pin (and HAS a pin): the only state in which a missing
     reservation line can be told from a cut one."""
@@ -1708,6 +1719,8 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
     healthy and pinned (otherwise a cut reservation looks like an orphan): then adopt-folder, which books the run cap."""
     if os.path.islink(d) and not d.exists():
         return "restore its target (removing the link would hide whatever it led to), then re-run the gate"
+    if not _command_name(d.name):
+        return _OWNER_FOLDER
     kind, _m = _folder_status(d)
     if kind == "unreadable":
         return (f"repair it first (restore its permissions or contents; do not remove it), then record it with "
@@ -1754,14 +1767,15 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
             return None
         nested = "/" in rel
         if d.name not in ids:
-            return (not nested), (f"run folder {rel} shows a paid run or real spend but the spend ledger has no line for it: the ledger "
+            return (not nested and _command_name(d.name)), (f"run folder {rel} shows a paid run or real spend but the spend ledger has no line for it: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
                                   + (f"Move it back into runs/ first, then " if nested else "") + _remedy(d, ledger))
         if (kind == "paid" and (d / "final.json").exists() and d.name not in closed
                 and _final_status(d) != "INVALID_LEDGER"):
-            return (not nested), (f"run folder {rel} shows a finished paid run but the spend ledger has no close line for it: the ledger "
-                                  f"was cut or replaced. Restore it from its backup or from the run folders' final.json, or record the "
-                                  f"folder's spend with --mode adopt-folder --run-id {d.name}")
+            return (not nested and _command_name(d.name)), (f"run folder {rel} shows a finished paid run but the spend ledger has no close line for it: the ledger "
+                                  f"was cut or replaced. Restore it from its backup or from the run folders' final.json, "
+                                  + (f"or record the folder's spend with --mode adopt-folder --run-id {d.name}" if _command_name(d.name)
+                                     else f"or: {_OWNER_FOLDER}"))
         return None
 
     def nested_runs(d: Path, rel: str):
@@ -1774,10 +1788,11 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
             if _holds_run(x):
                 yield (False, f"{rel}/{x.name}", x,
                        f"run folder {rel} holds a nested folder {x.name}/ with run files in it (a run folder inside a run "
-                       f"folder): its spend could be hidden, so it is treated as spend; move it out to its own folder "
-                       f"directly in runs/ (it must stay inside runs/), then record it with --mode adopt-folder --run-id {x.name}")
+                       f"folder): its spend could be hidden, so it is treated as spend; "
+                       + (f"move it out to its own folder directly in runs/ (it must stay inside runs/), then record it with "
+                          f"--mode adopt-folder --run-id {x.name}" if _command_name(x.name) else _OWNER_FOLDER))
 
-    def walk(base: Path, rel_base: str):
+    def walk(base: Path, rel_base: str, depth: int = 0):
         top = not rel_base
         for d in sorted(base.iterdir()):
             rel = rel_base + d.name
@@ -1797,8 +1812,12 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                     if bad:
                         yield bad[0], rel, d, bad[1]
                     yield from nested_runs(d, rel)
+                elif depth >= MAX_WALK_DEPTH:
+                    yield (False, rel, d, f"{rel} in runs/ is nested more than {MAX_WALK_DEPTH} folders deep and cannot be "
+                                          f"judged: it is treated as spend; the owner decides what it holds (this gate never "
+                                          f"advises moving it out or removing it)")
                 else:
-                    yield from walk(d, rel + "/")        # a container (an archive folder): its run folders are judged too
+                    yield from walk(d, rel + "/", depth + 1)        # a container (an archive folder): its run folders are judged too
             elif not (_ignorable_file(d) or (top and d.name in KNOWN_RUNS_FILES and d.is_file() and not os.path.islink(d))):
                 yield (False, rel, d, f"{rel} in runs/ is not a run folder or a known ledger file (a zip, an archive, a stray "
                                       f"file): it could hide a run's spend, so it is treated as spend; restore it: extract an "
@@ -2433,7 +2452,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                     raise LedgerRefused("no spend ledger path")
                 token = reserve_spend(ledger, run_dir.name, args.base_model, args.cost_cap_usd)
                 reserved = True
-            except (LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:
+            except (LedgerRefused, OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
                 state["status"] = scrub(f"refused: spend ledger: {type(exc).__name__}: {str(exc)[:160]}")
                 log.error("%s", state["status"])
                 code = EXIT_REFUSED
@@ -2657,8 +2676,8 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 if why:
                     problems.append(why)
                 prior = prior_paid_spend(args.ledger_path)
-            except (OSError, ValueError, TypeError, OverflowError) as exc:
-                problems.append(f"the spend ledger cannot be used: {exc}")
+            except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+                problems.append(f"the spend ledger cannot be used: {type(exc).__name__}: {exc}")
             else:
                 if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:
                     problems.append(f"prior spend ${prior:.4f} + this cap ${args.cost_cap_usd:.2f} is over the owner's "
