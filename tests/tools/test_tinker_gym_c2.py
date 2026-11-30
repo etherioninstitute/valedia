@@ -1748,6 +1748,213 @@ def chk_a_dry_run_deletes_its_own_temp_root(M, tmp, data_dir):
     assert (keep / "final.json").exists()                                                       # an explicit --out-dir is the caller's: kept
 
 
+class _CapWatch:
+    """Marks, in the call log of every FakeBackend made while it is open, the moment a charge or a requirement fails its cap (`cap_marks` = len(call_log) at that moment), so that
+    a test can say: after the first failed charge the client was called for NOTHING but its close. It makes the cap rule ("a failed charge ends the work") a property of every
+    phase, not of the few calls a phase test happens to look at."""
+
+    def __init__(self, M):
+        self.M, self.backends, self.saved = M, [], {}
+
+    def __enter__(self):
+        M, outer = self.M, self
+        for name in ("charge", "charge_checkpoint", "require"):
+            orig = getattr(M.GuardedMeter, name)
+            self.saved[name] = orig
+
+            def wrapped(self_, *a, _orig=orig, **k):
+                try:
+                    return _orig(self_, *a, **k)
+                except M.c1.CostCapReached:
+                    for b in outer.backends:
+                        b.__dict__.setdefault("cap_marks", []).append(len(b.call_log))
+                    raise
+            setattr(M.GuardedMeter, name, wrapped)
+        self.saved["__init__"] = M.FakeBackend.__init__
+        init = self.saved["__init__"]
+
+        def init_(self_, *a, **k):
+            init(self_, *a, **k)
+            outer.backends.append(self_)
+        M.FakeBackend.__init__ = init_
+        return self
+
+    def __exit__(self, *exc):
+        for name in ("charge", "charge_checkpoint", "require"):
+            setattr(self.M.GuardedMeter, name, self.saved[name])
+        self.M.FakeBackend.__init__ = self.saved["__init__"]
+
+    def calls_after_a_failed_charge(self):
+        """[(backend index, the client calls made after its first failed charge, except the close)]"""
+        out = []
+        for n, b in enumerate(self.backends):
+            marks = b.__dict__.get("cap_marks")
+            if marks:
+                late = [c for c in b.call_log[marks[0]:] if c[0] != "close"]
+                if late:
+                    out.append((n, late[:3]))
+        return out
+
+
+def chk_no_client_call_follows_a_failed_charge_in_any_phase(M, tmp, data_dir):
+    """A paid step after a failed charge is money spent past a cap the run had already hit. Stage 1's loop used `break`; with `continue` a SMALLER last batch fits after a
+    batch that did not, and is trained on (the verifier's V7): this needs unequal batches (20 items in batches of 8: 8, 8, 4). Every other phase leaves its loop through
+    an exception, and the same property is checked on all of them through the existing cap scenarios (stage 1 through main, the RL arm's five phases, the control arm's
+    three, the reference, RL and control final evaluations, the dev evaluation, the state save)."""
+    with _CapWatch(M) as watch:
+        n_capped, stepped = 0, []
+        for n, cap in enumerate((0.080, 0.095, 0.100)):
+            rig = Rig(sub(tmp, f"unequal{n}"), data_dir, M=M, caps_usd__stage1_sft=cap, train__sft_examples=20)
+            assert rig.cfg["train"]["sft_batch"] == 8
+            backend = M.FakeBackend(inflate_after_open=10)
+            backend.open()
+            ctx = rig.ctx(backend)
+            try:
+                M.run_stage1(ctx, "fake://c1")
+            except M.c1.CostCapReached:
+                n_capped += 1
+            stepped.append(sum(1 for c in backend.call_log if c[0] == "step"))
+        assert n_capped == 3 and stepped == [0, 1, 1], stepped                       # (V7, `continue`, trains 1, 2, 2: a paid step after the failed charge)
+        for chk in (chk_a_stage1_cap_hit_ends_the_run, chk_a_cap_in_any_arm_ends_the_whole_run, chk_a_cap_inside_an_evaluation_reports_every_finished_stage,
+                    chk_a_cap_inside_a_dev_eval_and_inside_the_control_final_eval, chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit,
+                    chk_every_cap_phase_ends_the_run_there, chk_the_control_sampler_save_trips_at_the_exact_boundary):
+            chk(M, sub(tmp, chk.__name__[:28]), data_dir)
+    assert any(b.__dict__.get("cap_marks") for b in watch.backends)                  # the watch saw caps trip
+    assert watch.calls_after_a_failed_charge() == [], watch.calls_after_a_failed_charge()
+
+
+def _snapshot(root):
+    """Every file, link and folder under `root` by content: bytes of a file, the target of a link, a marker for a folder."""
+    out = {}
+    for q in sorted(Path(root).rglob("*")):
+        rel = str(q.relative_to(root))
+        out[rel] = ("link", os.readlink(q)) if q.is_symlink() else (("dir",) if q.is_dir() else ("file", q.read_bytes()))
+    return out
+
+
+def _unhealthy_ledgers():
+    """name -> builder(runs): a ledger state a paid run must be refused for BEFORE any client call (these start checks are the only gate: C2 no longer pins first)."""
+    def bak_ahead(runs):
+        led = write_ledger(runs, 1.0)
+        bak = led.with_name(led.name + ".bak")
+        with open(bak, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"event": "close", "run_id": "c1-ghost", "model": C1.PAID_MODEL, "token": "tok-ghost", "metered_spent_usd": 3.0,
+                                 "unmetered_reserve_usd": 0.5, "recorded_usd": 3.5, "status": "closed", "exit_code": 0}) + "\n")
+
+    def open_reservation(runs):
+        led = write_ledger(runs, 1.0)
+        C1.append_ledger(led, {"event": "reserve", "run_id": "c1-open", "model": C1.PAID_MODEL, "reserved_usd": 14.0, "status": "open", "token": "tok-open"})
+        C1.backup_ledger(led)
+        C1.write_pin(led, update=True)
+
+    def ledger_is_a_symlink(runs):
+        led = write_ledger(runs, 1.0)
+        target = runs.parent / "real_ledger.jsonl"
+        led.rename(target)
+        led.symlink_to(target)
+
+    def bak_is_a_folder(runs):
+        led = write_ledger(runs, 1.0)
+        bak = led.with_name(led.name + ".bak")
+        bak.unlink()
+        bak.mkdir()
+
+    def unpinned_with_a_tampered_bak(runs):
+        led = write_ledger(runs, 1.0, pin=False)
+        bak = led.with_name(led.name + ".bak")
+        bak.write_text(bak.read_text().replace("tok-old", "tok-forged"))
+    def second_hard_link(runs):
+        led = write_ledger(runs, 1.0)
+        os.link(led, runs / "another_name.jsonl")
+
+    def lock_is_a_folder(runs):
+        write_ledger(runs, 1.0)
+        (runs / C1.LOCK_NAME).mkdir()
+
+    def pin_is_a_folder(runs):
+        led = write_ledger(runs, 1.0)
+        C1.pin_path(led).unlink()
+        C1.pin_path(led).mkdir()
+
+    def bak_temp_is_a_folder(runs):
+        led = write_ledger(runs, 1.0)
+        led.with_name(led.name + ".bak.tmp").mkdir()
+
+    def runs_is_a_symlink(runs):
+        real = runs.parent / "real_runs"
+        write_ledger(real, 1.0)
+        runs.symlink_to(real)
+    return {"a second hard link to the ledger": second_hard_link, "a lock that is a folder": lock_is_a_folder, "a pin that is a folder": pin_is_a_folder,
+            "a backup temp file that is a folder": bak_temp_is_a_folder, "a runs folder that is a symlink": runs_is_a_symlink, "bak ahead of the ledger": bak_ahead, "an open reservation that fills the owner's room": open_reservation, "a ledger that is a symlink": ledger_is_a_symlink,
+            "a backup that is a folder": bak_is_a_folder, "an unpinned ledger with a tampered backup": unpinned_with_a_tampered_bak}
+
+
+def chk_an_unhealthy_ledger_is_refused_before_any_client_call(M, tmp, data_dir):
+    """C2 no longer calls `ensure_pin`, so `check_ledger_path`, `ledger_missing_reason` and the prior count (open reservations included) are the only gate before the first
+    SDK call. Each unhealthy state: exit 2, one escaped line, ZERO client calls (not even the checkpoint listing), no tokenizer load, nothing opened, and every file of the
+    runs folder (and its pin) byte for byte what it was. The mutants that skip one of the three checks go on to list the checkpoint and load the tokenizer."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "uh"), data_dir, M=M)
+    for n, (name, build) in enumerate(_unhealthy_ledgers().items()):
+        runs = sub(tmp, f"uh{n}") / "runs"
+        build(runs)
+        before = _snapshot(runs.parent)
+        backend = M.FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=True, runs=runs)
+        assert code == M.EXIT_REFUSED, (name, code, err.getvalue()[:300])
+        lines = [l for l in err.getvalue().splitlines() if l.strip()]
+        assert len(lines) == 1 and lines[0].startswith("refused: ") and all(c.isprintable() for c in lines[0]), (name, err.getvalue()[:300])
+        assert backend.call_log == [] and backend.codec_calls == 0 and backend.opened is False and backend.checkpoint_calls == [] and out.getvalue() == "", name
+        assert _snapshot(runs.parent) == before, name
+
+
+def chk_the_pin_follows_every_close(M, tmp, data_dir):
+    """The close's `update_pin` was never tested (the verifier's V5 deleted it): after a clean close and after a cost-cap close the pin holds exactly the ledger's line count,
+    the closed floor and the recorded spend, and `pin_problem` is None."""
+    for name, kw in (("clean", dict(inflate=1)), ("cap", dict(inflate=10, caps_usd__rl_arm=0.43))):
+        rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, f"pin_{name}", **kw)
+        assert code == (M.EXIT_OK if name == "clean" else M.EXIT_COST_CAP), (name, code)
+        led = C1.default_ledger(runs)
+        n_lines = len([l for l in led.read_text().splitlines() if l.strip()])
+        pin = json.loads(C1.pin_path(led).read_text())
+        assert pin["lines"] == n_lines and len(closes(runs, "c2-test-a")) == 1, (name, pin["lines"], n_lines)
+        assert pin["recorded_usd"] == pytest.approx(C1.prior_paid_spend(led)) and pin["floor_usd"] == pytest.approx(C1.prior_paid_spend(led, closed_only=True)), name
+        assert C1.pin_problem(led) is None, name
+
+
+def chk_a_rolled_back_append_at_the_reservation_is_a_refusal_not_an_error(M, tmp, data_dir):
+    """C1's `append_ledger` rolls a failed write back and re-raises the plain error (the ledger is as it was). At the reservation that is a REFUSAL (exit 2, one line,
+    nothing changed, no client opened), not an unexpected error (exit 1): the verifier's V8 dropped OSError from the handler."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "ro"), data_dir, M=M)
+    runs = sub(tmp, "ro") / "runs"
+    write_ledger(runs, 1.0)
+    before = _snapshot(runs.parent)
+    real = M.c1.append_ledger
+
+    def failing(ledger, rec):
+        if rec.get("event") == "reserve" and rec.get("run_id") == "c2-test-a":
+            raise OSError(28, "No space left on device")
+        return real(ledger, rec)
+    M.c1.append_ledger = failing
+    backend = M.FakeBackend()
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=True, runs=runs)
+    finally:
+        M.c1.append_ledger = real
+    lines = [l for l in err.getvalue().splitlines() if l.strip()]
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and lines[0].startswith("refused: spend ledger: OSError"), (code, err.getvalue()[:300])
+    after = _snapshot(runs.parent)
+    assert backend.opened is False and not (runs / "c2-test-a").exists()
+    assert set(after) - set(before) <= {"runs/" + C1.LOCK_NAME} and {k: after[k] for k in before} == before            # (C1's reserve_spend takes the lock first: its one file)
+
+
 def chk_a_stage1_cap_hit_ends_the_run(M, tmp, data_dir):
     """Stage 1 inside the paid path, prompts longer than planned: whenever its cap is hit the run is a cost-cap run, and no later stage runs."""
     capped = completed = spent_some = 0
@@ -2369,6 +2576,22 @@ def chk_a_partial_ledger_write_exits_4_with_one_escaped_line(M, tmp, data_dir):
     final3 = json.loads((sub(tmp, "plcap") / "runs" / "c2-test-a" / "final.json").read_text())
     assert code3 == M.EXIT_PARTIAL and final3["exit_code"] == M.EXIT_PARTIAL and final3["run_exit_code"] == M.EXIT_COST_CAP and final3["cap_hit"] is True
     assert final3["ledger_partial"] is True and "COST CAP" in final3["verdict"]
+    # (4) the close line is in, the backup is fine, and the PIN refresh fails: PARTLY DONE, exit 4 (V5 deleted the call, and nothing noticed)
+    real_pin = M.c1.update_pin
+
+    def pin_fails_on_close(ledger):
+        if any('"event": "close"' in l and '"run_id": "c2-test-a"' in l for l in Path(ledger).read_text().splitlines()):
+            raise ValueError(boom_text)
+        return real_pin(ledger)
+    runs5 = sub(tmp, "pl5") / "runs"
+    write_ledger(runs5, 1.0)
+    M.c1.update_pin = pin_fails_on_close
+    try:
+        code5, err5 = _stderr_of(lambda: _main_must_return(rig, M.FakeBackend(), paid=True, runs=runs5))
+    finally:
+        M.c1.update_pin = real_pin
+    lines5 = [l for l in err5.splitlines() if l.strip()]
+    assert code5 == M.EXIT_PARTIAL and len(lines5) == 1 and lines5[0].startswith("PARTLY DONE (not a refusal of nothing): the close line WAS appended"), (code5, err5[:300])
     # (3) C1's append now rolls back what it can; when it cannot, it raises LedgerAppendFailed (the ledger CHANGED): C2's close says so and exits 4, never "could not be written, exit 1"
     real_append = M.c1.append_ledger
 
@@ -3135,6 +3358,10 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "config_and_data_shapes": chk_a_config_or_data_file_of_the_wrong_shape_is_one_refusal,
                 "run_cap_implied_by_arm_caps": chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps,
                 "partial_ledger_write_exits_4": chk_a_partial_ledger_write_exits_4_with_one_escaped_line,
+                "no_client_call_after_a_failed_charge": chk_no_client_call_follows_a_failed_charge_in_any_phase,
+                "unhealthy_ledger_refused_before_any_client_call": chk_an_unhealthy_ledger_is_refused_before_any_client_call,
+                "pin_follows_every_close": chk_the_pin_follows_every_close,
+                "reservation_oserror_is_a_refusal": chk_a_rolled_back_append_at_the_reservation_is_a_refusal_not_an_error,
                 "own_size_cannot_trip_a_cap": chk_an_items_own_size_cannot_trip_a_cap,
                 "hostile_files_and_folders": chk_hostile_files_and_folders_are_one_refusal,
                 "config_ranges_and_keys": chk_every_numeric_config_value_has_a_range_and_no_other_key_is_accepted,
@@ -3462,6 +3689,24 @@ MUTANTS = [
        '                        pass\n')], ["partial_ledger_write_exits_4"]),
     ('L4_an_append_that_could_not_roll_back_is_an_ordinary_close_failure',
      [('                    elif isinstance(exc, c1.LedgerAppendFailed):', '                    elif False:')], ['partial_ledger_write_exits_4']),
+    ('G1_stage1_goes_on_after_a_failed_charge',
+     [('            ctx.state["stage1_stop"] = "cost_cap_reached"\n            break\n',
+       '            ctx.state["stage1_stop"] = "cost_cap_reached"\n            continue\n')], ['no_client_call_after_a_failed_charge']),
+    ('G2_the_close_does_not_update_the_pin',
+     [('                        c1.backup_ledger(ledger)\n                        c1.update_pin(ledger)\n',
+       '                        c1.backup_ledger(ledger)\n')], ['pin_follows_every_close']),
+    ('G3_ledger_missing_reason_skipped',
+     [('            why = c1.ledger_missing_reason(root, ledger)\n',
+       '            why = None\n')], ['unhealthy_ledger_refused_before_any_client_call']),
+    ('G4_prior_counts_closed_lines_only',
+     [('            prior = c1.prior_paid_spend(ledger)\n',
+       '            prior = c1.prior_paid_spend(ledger, closed_only=True)\n')], ['unhealthy_ledger_refused_before_any_client_call']),
+    ('G5_check_ledger_path_skipped',
+     [('            c1.check_ledger_path(ledger)                         # (no `ensure_pin` here',
+       '            pass                         # (no `ensure_pin` here')], ['unhealthy_ledger_refused_before_any_client_call']),
+    ('G6_oserror_not_caught_at_the_reservation',
+     [('            except (c1.LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:\n                partial = isinstance',
+       '            except (c1.LedgerRefused, ValueError, TypeError, OverflowError) as exc:\n                partial = isinstance')], ['reservation_oserror_is_a_refusal']),
     ('J1_nested_json_in_the_manifest_read_twice_EQUIVALENT',
      [('T.loads_json((data_dir / "manifest.json")',
        'json.loads((data_dir / "manifest.json")')], ['hostile_files_and_folders']),
@@ -4192,6 +4437,117 @@ def uncovered_plan_numbers(text, cfg, claims=()):
             continue
         out.append((raw, text[max(0, m.start() - 40):m.end() + 25].replace("\n", " ")))
     return out
+
+
+# ----------------------------------------------------------------------------- figures bound by their LABEL (position matters)
+def plan_label_context(cfg):
+    t, c, p, caps, g = cfg["train"], cfg["control"], cfg["price_usd_per_mtok"], cfg["caps_usd"], cfg["gates"]
+    e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": PLAN_INPUTS["call1_tokens"], "n": PLAN_INPUTS["call1_items"]}, mean_prompt_tokens=PLAN_INPUTS["mean_prompt"])
+    codec = TR.FakeBackend().codec("m")
+    c1s = TR.build_c1_call1(cfg, codec)
+    d = TR.estimate(cfg, _stub_data(cfg), codec, c1s, mean_prompt_tokens=cfg["token_estimates"]["prompt"])
+    tokens = (t["group_size"] - 1) * t["prompts_per_step"] * PLAN_INPUTS["mean_prompt"]
+    extra = tokens * (p["prefill"] - p["cached"]) / 1e6
+    steps = t["rl_max_steps"]
+    room = caps["rl_arm"] - e["rl_arm"]
+    eff = e["rl_per_step"] + (e["rl_dev_evals"] / e["n_dev_evals"] + t["checkpoint_usd"]) / t["eval_every"]
+    anchor = 320 * p["train"] / 1e6
+    groups = t["prompts_per_step"] * steps
+    return dict(cfg=cfg, t=t, c=c, p=p, caps=caps, g=g, e=e, d=d, c1s=c1s, tokens=tokens, extra=extra, steps=steps, room=room, eff=eff, anchor=anchor, groups=groups,
+                n_held=cfg["heldout_pin"]["items"])
+
+
+# (name, regex over the plan text, the values its groups must have, in order: a function of the context and the groups)
+PLAN_LABELLED = (
+    ("prices", r"prefill ([\d.]+), sample ([\d.]+), train ([\d.]+)\. Anchor", lambda x, m: (x["p"]["prefill"], x["p"]["sample"], x["p"]["train"])),
+    ("anchor", r"about \$([\d.]+) per datum\s*\(about (\d+) tokens x ([\d.]+) / 1e6\)", lambda x, m: (x["anchor"], 320, x["p"]["train"])),
+    ("max tokens", r"every sample assumed to run to `max_tokens` (\d+);", lambda x, m: (x["t"]["max_tokens"],)),
+    ("inputs", r"mean prompt ([\d.]+) tokens over the first (\d+) train items; C1's Call-1 slice ([\d,]+) tokens over (\d+) items",
+     lambda x, m: (PLAN_INPUTS["mean_prompt"], 200, PLAN_INPUTS["call1_tokens"], PLAN_INPUTS["call1_items"])),
+    ("one step", r"\(P=(\d+) prompts, G=(\d+), mean prompt ([\d.]+) tokens, max (\d+) completion tokens, (\d+) replay items of (\d+) tokens, one sampler checkpoint of \$([\d.]+)\)",
+     lambda x, m: (x["t"]["prompts_per_step"], x["t"]["group_size"], PLAN_INPUTS["mean_prompt"], x["t"]["max_tokens"], x["t"]["replay_per_step"],
+                   x["cfg"]["token_estimates"]["replay"], x["t"]["checkpoint_usd"])),
+    ("cached rate", r"cached rate \(\$([\d.]+)/M,", lambda x, m: (x["p"]["cached"],)),
+    ("fallback", r"the extra would be ([\d,]+) tokens x \(([\d.]+) - ([\d.]+)\)/1e6 = \$([\d.]+) per step, \$([\d.]+) over (\d+) steps",
+     lambda x, m: (x["tokens"], x["p"]["prefill"], x["p"]["cached"], x["extra"], x["extra"] * x["steps"], x["steps"])),
+    ("full rate", r"cost of those tokens is \$([\d.]+); \$([\d.]+) is the part above", lambda x, m: (x["tokens"] * x["p"]["prefill"] / 1e6, x["extra"])),
+    ("fallback totals", r"run total of \$([\d.]+) \(\$([\d.]+) with the reserve\) and an RL arm of \$([\d.]+), inside the ([\d.]+) booking and the ([\d.]+) RL cap, and the \$([\d.]+) extra is also inside the \$([\d.]+) unmetered reserve",
+     lambda x, m: (x["e"]["total_upper_bound"] + x["extra"] * x["steps"], x["e"]["total_with_unmetered_reserve"] + x["extra"] * x["steps"], x["e"]["rl_arm"] + x["extra"] * x["steps"],
+                   x["caps"]["total"], x["caps"]["rl_arm"], x["extra"] * x["steps"], x["caps"]["unmetered_reserve"])),
+    ("real run total", r"the run is \$([\d.]+) \+ \$([\d.]+) = \$([\d.]+)\.",
+     lambda x, m: (x["e"]["total_upper_bound"], x["caps"]["unmetered_reserve"], x["e"]["total_with_unmetered_reserve"])),
+    ("dry run", r"(\d+)-token prompts and a Call-1 slice of ([\d,]+) pseudo-tokens\s*\((\d+) items of (\d+) \+ per-item spread\): `total_upper_bound` ([\d.]+), `total_with_unmetered_reserve` ([\d.]+)",
+     lambda x, m: (x["cfg"]["token_estimates"]["prompt"], x["c1s"]["tokens"], x["c1s"]["n"], TR.FakeCodec().render_len, x["d"]["total_upper_bound"], x["d"]["total_with_unmetered_reserve"])),
+    ("anchor top end", r"gives ([\d,]+) prompt-groups x \$([\d.]+) = \$([\d.]+) for the RL arm, which is above the RL arm's ([\d.]+) cap",
+     lambda x, m: (x["groups"], 20 * x["anchor"], x["groups"] * 20 * x["anchor"], x["caps"]["rl_arm"])),
+    ("room", r"the RL arm's estimate is \$([\d.]+) against its ([\d.]+) cap, so \$([\d.]+) of room, about (\d+) more RL steps at \$([\d.]+) each, or about ([\d.]+) once the dev evals and state saves that come with each extra step are counted \(\$([\d.]+) per step\)",
+     lambda x, m: (x["e"]["rl_arm"], x["caps"]["rl_arm"], x["room"], int(x["room"] / x["e"]["rl_per_step"]), x["e"]["rl_per_step"], x["room"] / x["eff"], x["eff"])),
+    ("caps", r"stage 1 \+ reference eval ([\d.]+), RL arm ([\d.]+), control arm ([\d.]+), unmetered reserve ([\d.]+); their sum \(([\d.]+)\) fits the run cap ([\d.]+)",
+     lambda x, m: (x["caps"]["stage1_sft"], x["caps"]["rl_arm"], x["caps"]["control_arm"], x["caps"]["unmetered_reserve"],
+                   x["caps"]["stage1_sft"] + x["caps"]["rl_arm"] + x["caps"]["control_arm"] + x["caps"]["unmetered_reserve"], x["caps"]["total"])),
+    ("ledger", r"with the prior at ([\d.]+)\s*\(C1's close line: ([\d.]+) metered \+ ([\d.]+) reserve\), \$([\d.]+) remain \((\d+) - ([\d.]+)\) and booking \$([\d.]+) leaves \$([\d.]+) \(([\d.]+) - (\d+)\)",
+     lambda x, m: (float(m[0]), float(m[0]) - x["caps"]["unmetered_reserve"], x["caps"]["unmetered_reserve"], C1.OWNER_C1_CAP_USD - float(m[0]), C1.OWNER_C1_CAP_USD, float(m[0]),
+                   x["caps"]["total"], C1.OWNER_C1_CAP_USD - float(m[0]) - x["caps"]["total"], C1.OWNER_C1_CAP_USD - float(m[0]), x["caps"]["total"])),
+    ("G1", r"\| G1 \| held-out BA \|[^|]*\| >= ([\d.]+) \|", lambda x, m: (x["g"]["heldout_ba_min"],)),
+    ("G2", r"`confident_miss_p_below` \(([\d.]+)\)[^|]*\| < ([\d.]+)% \|", lambda x, m: (x["cfg"]["reward"]["confident_miss_p_below"], x["g"]["confident_miss_max"] * 100)),
+    ("G3", r"\(invalid answer = p 0\.5\) <= ([\d.]+), AND Brier[^|]*pit_audit held-out Brier ([\d.]+) \| ECE <= ([\d.]+) \| C1 Brier ([\d.]+) \|",
+     lambda x, m: (x["g"]["ece_max"], x["g"]["c1_pit_audit_heldout_brier"], x["g"]["ece_max"], x["g"]["c1_pit_audit_heldout_brier"])),
+    ("G4", r"\| G4 \| no forgetting \|[^|]*`eval_n` (\d+)[^|]*\| >= ([\d.]+) \|", lambda x, m: (x["cfg"]["forgetting_eval"]["eval_n"], x["g"]["call1_heldout_ba_min"])),
+    ("G5", r"UNCLEAR items >= (\d+)% and ABSTAIN share on clear \(LEAK/CLEAN\) items <= (\d+)%", lambda x, m: (x["g"]["abstain_unclear_min"] * 100, x["g"]["abstain_clear_max"] * 100)),
+    ("G6", r"`beats_best_constant_margin` \(([\d.]+)\)[^|]*`constant_p_grid` \(([\d., ]+)\)",
+     lambda x, m: (x["g"]["beats_best_constant_margin"], *x["g"]["constant_p_grid"])),
+)
+
+
+def _label_values(m):
+    out = []
+    for grp in m.groups():
+        for piece in grp.split(", ") if ", " in grp else [grp]:
+            out.append(piece)
+    return out
+
+
+def plan_label_problems(text, cfg):
+    """[(name, shown, expected)] for every labelled claim whose values are not the code's, in order: the plan's `RL arm 9.0, control arm 1.9` is checked as the pair (rl cap, control
+    cap) in that order, so a swap of two figures that are each a legitimate number is a difference, and a claim that no longer matches the plan is a problem too."""
+    x = plan_label_context(cfg)
+    bad = []
+    for name, rx, expect in PLAN_LABELLED:
+        m = re.search(rx, text)
+        if m is None:
+            bad.append((name, "no match", None))
+            continue
+        shown = _label_values(m)
+        want = expect(x, m.groups())
+        if len(shown) != len(want):
+            bad.append((name, shown, want))
+            continue
+        for sh, w in zip(shown, want):
+            v = float(sh.replace(",", ""))
+            dec = len(sh.split(".")[1]) if "." in sh else 0
+            if abs(v - w) > 0.5 * 10 ** -dec + 1e-9:                                              # (a figure is the code's value rounded to the digits it shows)
+                bad.append((name, sh, w))
+    return bad
+
+
+def test_every_labelled_figure_of_the_plan_is_the_codes_in_that_position():
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    assert plan_label_problems(text, cfg) == []
+
+
+def test_swapped_figures_are_caught_by_their_labels_though_each_is_a_real_number():
+    """The binder by value accepts a swap (both numbers exist); the binder by label does not."""
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    swaps = (("RL arm 9.0, control arm 1.9", "RL arm 1.9, control arm 9.0"), ("$7.8492 + $0.50 = $8.3492", "$8.3492 + $0.50 = $7.8492"),
+             ("unmetered reserve 0.5;", "unmetered reserve 0.8;"), ("sample 0.50, train 0.75", "sample 0.75, train 0.50"),
+             ("$0.00668 per step, $0.401 over 60 steps", "$0.401 per step, $0.00668 over 60 steps"), ("ECE <= 0.06 | C1 Brier 0.2228", "ECE <= 0.2228 | C1 Brier 0.06"),
+             ("beats_best_constant_margin` (0.10)", "beats_best_constant_margin` (0.88)"))
+    assert not uncovered_plan_numbers(text.replace(*swaps[0]), cfg) and not uncovered_plan_numbers(text.replace(*swaps[1]), cfg)    # by value alone, both swaps pass (the verifier's finding)
+    for old, new in swaps:
+        assert old in text, old
+        assert plan_label_problems(text.replace(old, new, 1), cfg), (old, "the swap was not caught by its label")
 
 
 def test_every_number_anywhere_in_the_plan_is_generated_or_exempt_with_a_reason():
