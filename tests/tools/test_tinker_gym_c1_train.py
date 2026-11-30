@@ -4251,6 +4251,8 @@ def test_a_folder_that_can_be_entered_but_not_listed_is_refused_at_every_depth_a
                     u.chmod(mode)
                     msg = c1.folders_vs_ledger(runs, ledger)
                     assert msg and "cannot be listed" in msg and "owner" in msg and "u" in msg, (label, msg)
+                    exact = "folder u cannot be listed" if where == "runs" else "folder archive/u cannot be listed"
+                    assert exact in msg, (label, msg)                                          # named once, as the folder itself
                     capsys.readouterr()
                     code, backend, _ = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL],
                                           run_id="c1-20261130a")
