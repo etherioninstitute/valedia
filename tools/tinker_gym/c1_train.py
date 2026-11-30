@@ -1749,9 +1749,9 @@ def _exc_text(exc, limit: int | None = None) -> str:
         if exc.strerror:
             parts.append(_safe_line(exc.strerror))
         if exc.filename is not None:
-            parts.append(_n(exc.filename))
+            parts.append(_n(scrub(exc.filename)))
         if getattr(exc, "filename2", None) is not None:
-            parts.append("-> " + _n(exc.filename2))
+            parts.append("-> " + _n(scrub(exc.filename2)))
         return ": ".join(parts)
     text = scrub(str(exc))
     return f"{name}: {_n(text[:limit] if limit else text)}"
@@ -1792,8 +1792,9 @@ def _pinned_and_healthy(ledger: Path) -> bool:
 def _c0_words(folder: Path) -> str:
     """What the C0 evidence in a folder is, said truthfully: a paid model, or a log that cannot be read."""
     if _c0_evidence(folder) == "paid":
-        return "C0-style evidence of a paid model (a train.log and tasks.jsonl)"
-    return "C0-style files (tasks.jsonl and a train.log) whose train.log cannot be read or understood, so it may hide a paid run"
+        return "C0-style evidence of a paid model (its train.log names one)"
+    return ("C0-style evidence (a train.log, tasks.jsonl or a checkpoint record) that cannot be read or understood or tied to a free "
+            "model, so it may hide a paid run")
 
 
 def _remedy(d: Path, ledger: Path | None = None) -> str:
@@ -1877,9 +1878,11 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         recs = _read_ledger(ledger) if Path(ledger).exists() else []
     except (OSError, ValueError, TypeError, RecursionError):
         return                                           # (an unreadable ledger is refused by the other checks)
+    def paid_line(r):                                     # a free-model line books no paid spend (it could be a forged $0 line)
+        return not (r["model"] in PRICES and not is_paid(r["model"]))
     ids = {r["run_id"] for r in recs if r["run_id"]}
-    closed = {r["run_id"] for r in recs if r["event"] == "close" and r["run_id"]}
-    booked = {r["run_id"] for r in recs if r["run_id"] and r["event"] != "orphan_cleared"}     # a clearing books nothing
+    closed = {r["run_id"] for r in recs if r["event"] == "close" and r["run_id"] and paid_line(r)}
+    booked = {r["run_id"] for r in recs if r["run_id"] and r["event"] != "orphan_cleared" and paid_line(r)}   # a clearing books nothing
 
     def judge(d: Path, rel: str):
         kind, _model = _folder_status(d)
@@ -1890,8 +1893,11 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         if not shows:
             return None
         nested = "/" in rel
-        if d.name not in (booked if c0_paid else ids):
-            return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} shows a paid run or real spend but the spend ledger has no line for it: the ledger "
+        if d.name not in (booked if (c0_paid or kind == "paid") else ids):
+            what = (f"holds {_c0_words(d)}" if c0_paid else "shows a paid run or real spend")
+            has = (f"the spend ledger's only line for it is a clearing or a free-model line, which books no paid spend"
+                   if d.name in ids else "the spend ledger has no line for it")
+            return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} {what} but {has}: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
                                   + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) else "")
                                   + _remedy(d, ledger))
@@ -2011,6 +2017,8 @@ def _why_counted(folder: Path) -> str:
     kind, _m = _folder_status(folder)
     if kind == "unreadable":
         return f"run folder {name} (or its prereg or log) cannot be read or understood, so it is treated as spend"
+    if _c0_evidence(folder) is not None:
+        return f"run folder {name} holds {_c0_words(folder)}, so it is treated as spend"
     return f"run {name} used a paid model or shows spend"
 
 
@@ -2069,7 +2077,6 @@ def _paid_prereg_model(folder: Path) -> str | None:
     return model if kind == "paid" else None
 
 
-_C0_LOG = re.compile(r"\brun (\S+); dry_run=(True|False); model=([^;\s]+);")
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,127}")        # what a model id may look like before it is written anywhere
 RUN_MARKERS = ("prereg.json", "prereg.json.cleared", "metrics.jsonl", "final.json", "train.log", "tasks.jsonl",
                "checkpoint_path.txt", "bench_step0.json", "anti_gaming.json", "free_log.jsonl", "samples.jsonl",
@@ -2077,30 +2084,60 @@ RUN_MARKERS = ("prereg.json", "prereg.json.cleared", "metrics.jsonl", "final.jso
 KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + ".bak", LEDGER_NAME + ".bak.tmp", LOCK_NAME)
 
 
+LOG_MAX_BYTES = 4 * 1024 * 1024                          # a train.log bigger than this is not read: it is "unreadable"
+CHECKPOINT_FILES = ("checkpoint_path.txt", "download.json")   # a record that a checkpoint exists (and may be downloaded)
+_LOG_MODEL = re.compile(r"\bmodel=([^;\s]+)")           # every line of a C0 or C1 train.log names its model this way
+
+
+def _free_model_ids() -> set:
+    """Every model id that is provably free: C0's allowlist and the free rows of the price table."""
+    return set(c0().FREE_MODEL_IDS) | {m for m in PRICES if not is_paid(m)}
+
+
 def _c0_status(folder: Path) -> tuple[str, str | None]:
-    """A folder with no prereg.json: C0's own (train.py writes tasks.jsonl and a train.log whose first line names its
-    model id; there is no prereg) is "free" when that model is on C0's free allowlist, "paid" (needs a ledger line) when it
-    names another model, and "unreadable" when the log cannot be read or names nothing. Anything else is ("none", None)."""
+    """What a folder's train.log (the run's own record of its model) proves, read WHOLE (never just its first lines, never
+    just its first match): ("none", None) with no train.log and no tasks.jsonl; "free" when every model id it names is on the
+    free list; "paid" (with that model) when ANY id it names is not; "unreadable" when anything cannot be read or understood
+    (a tasks.jsonl without its train.log, a log that is a link, not a plain file or over LOG_MAX_BYTES, a log that names no
+    model, an id with odd characters). Whatever prereg.json says, "paid" and "unreadable" need a booking."""
     f = Path(folder)
     try:
-        if not ((f / "train.log").exists() and (f / "tasks.jsonl").exists()):
+        has_log, has_tasks = os.path.lexists(f / "train.log"), os.path.lexists(f / "tasks.jsonl")
+        if not has_log and not has_tasks:
             return "none", None
-        with open(f / "train.log", encoding="utf-8", errors="replace") as fh:
-            head = "".join(fh.readline() for _ in range(5))
+        if not has_log:
+            return "unreadable", None                     # C0's pair is incomplete: the model of this folder is unknown
+        if os.path.islink(f / "train.log"):
+            return "unreadable", None
+        st = os.stat(f / "train.log")
+        if not stat.S_ISREG(st.st_mode) or st.st_size > LOG_MAX_BYTES:
+            return "unreadable", None
+        text = (f / "train.log").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "unreadable", None
-    m = _C0_LOG.search(head)
-    if m is None or not _MODEL_ID.fullmatch(m.group(3)):      # a model id with a control character in it is never written down
+    ids = _LOG_MODEL.findall(text)
+    if not ids:
         return "unreadable", None
-    return ("free" if m.group(3) in c0().FREE_MODEL_IDS else "paid"), m.group(3)
+    free = _free_model_ids()
+    paid = next((m for m in ids if _MODEL_ID.fullmatch(m) and m not in free), None)
+    if paid is not None:
+        return "paid", paid
+    if any(not _MODEL_ID.fullmatch(m) for m in ids):     # a model id with a control character in it is never written down
+        return "unreadable", None
+    return "free", ids[0]
 
 
 def _c0_evidence(folder: Path) -> str | None:
-    """"paid" when a C0 train.log (with its tasks.jsonl) names a model that is not on the free allowlist, "unreadable" when
-    that log cannot be read or understood, else None. Whatever the folder's prereg.json says (a free one can be planted),
-    this evidence needs a BOOKING."""
+    """"paid" when the folder's train.log names a model that is not free, "unreadable" when its evidence cannot be tied to a
+    free model: a log that cannot be read, a tasks.jsonl without a log, or a checkpoint record that no free log vouches for.
+    Else None (every signal proves the folder free, or there is none). Whatever the folder's prereg.json says (a free one can
+    be planted), this evidence needs a BOOKING."""
     kind = _c0_status(folder)[0]
-    return kind if kind in ("paid", "unreadable") else None
+    if kind in ("paid", "unreadable"):
+        return kind
+    if kind != "free" and any(os.path.lexists(Path(folder) / n) for n in CHECKPOINT_FILES):
+        return "unreadable"                                # a checkpoint whose model nothing identifies as free
+    return None
 
 
 def _folder_status(folder: Path) -> tuple[str, str | None]:
@@ -2297,7 +2334,7 @@ def _adopt_booking(runs_root: Path, ledger: Path, folder: Path, run_id: str, mov
     changes nothing, then the close line is appended and the backup and the pin follow. A failure after the append is a
     LedgerPartial that says so (never a refusal: the ledger changed)."""
     rec = _adopt_plan(runs_root, ledger, folder, run_id)
-    append_ledger(ledger, rec)
+    _append_checked(ledger, rec, f"recording run {run_id}")                # run_id: validated by _exact_run_folder
     try:
         backup_ledger(ledger)
         if move_pin and pin_path(ledger).exists():
@@ -2385,17 +2422,18 @@ def restore_from_pin(runs_root: Path, ledger: Path) -> dict:
         adopted, topped, written = [], 0.0, []
         try:
             for rel, rec in plans:
-                append_ledger(ledger, rec)
+                _append_checked(ledger, rec, f"recording run {_n(rel)}")
                 written.append(rel)
                 backup_ledger(ledger)
                 adopted.append((rel, rec["recorded_usd"]))
             total = prior_paid_spend(ledger)
             if total < pinned_usd:
                 topped = pinned_usd - total
-                append_ledger(ledger, {"event": "close", "run_id": f"pin-restore-{uuid.uuid4().hex[:8]}", "model": PAID_MODEL,
+                _append_checked(ledger, {"event": "close", "run_id": f"pin-restore-{uuid.uuid4().hex[:8]}", "model": PAID_MODEL,
                                        "metered_spent_usd": topped, "unmetered_reserve_usd": 0.0, "recorded_usd": topped,
                                        "adopted": True, "mode": "restore-from-pin", "status": "restored",
-                                       "token": uuid.uuid4().hex, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                                       "token": uuid.uuid4().hex, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")},
+                               "topping the ledger up to the pin")
                 written.append("top-up")
                 backup_ledger(ledger)
             write_pin(ledger, update=True)
@@ -2463,6 +2501,9 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
             if okind == "paid" and not _never_spent(other):
                 raise LedgerRefused(f"run {_n(other.name)} used a paid model, shows spend and is not in the ledger: the "
                                     f"ledger looks deleted; nothing is cleared")
+        for _adoptable, rel, _d, why_other in _scan_folders(runs_root, ledger, skip=run_id):    # whatever would close the GATE
+            if rel != run_id:                                       # (loops, dangling links, unlistable or nested folders, strays...)
+                raise LedgerRefused(f"the gate is closed on another entry, so nothing is cleared: {why_other}")
         prereg, cleared = folder / "prereg.json", folder / "prereg.json.cleared"
         if _c0_evidence(folder) is not None:     # C0-style evidence of a paid model, or unreadable: a clearing would hide it
             raise LedgerRefused(f"run {run_id} holds {_c0_words(folder)}, whether or "
@@ -2477,8 +2518,8 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
             raise LedgerRefused(f"run {run_id} already has a prereg.json.cleared: nothing was changed")
         if not os.access(folder, os.W_OK | os.X_OK):
             raise LedgerRefused(f"run folder {run_id} is not writable, so its prereg.json cannot be renamed: nothing was changed")
-        append_ledger(ledger, {"event": "orphan_cleared", "run_id": run_id, "model": model,
-                               "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        _append_checked(ledger, {"event": "orphan_cleared", "run_id": run_id, "model": model,
+                               "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}, f"clearing run {run_id}")
         try:
             os.replace(prereg, cleared)
             err = None
@@ -2555,14 +2596,70 @@ def ledger_lock(ledger: Path):
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
+APPEND_TEST_HOOK = None                    # test-only: called as hook(stage, path) after "write", "flush", "fsync" and "close"
+
+
+class LedgerAppendFailed(OSError):
+    """An append to the ledger failed AFTER some of its bytes landed and could not be taken back: the ledger now differs
+    from what it was. `partial` is True when it ends in a half line (not a record)."""
+
+    def __init__(self, cause: BaseException, partial: bool):
+        super().__init__(f"{type(cause).__name__} after the ledger changed")
+        self.cause, self.partial = cause, partial
+
+
 def append_ledger(ledger: Path, rec: dict) -> None:
-    """One JSON line, appended and flushed. Append-only: nothing in this program rewrites or truncates the ledger."""
+    """One JSON line, appended and flushed. Append-only: nothing in this program rewrites the ledger. If the write fails
+    after some bytes landed, the ledger is cut back to its size before the call; if that cannot be done the failure is a
+    LedgerAppendFailed (the ledger CHANGED), and otherwise the plain error (the ledger is as it was)."""
     path = check_ledger_path(ledger)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, sort_keys=True, default=str, allow_nan=False) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    line = json.dumps(rec, sort_keys=True, default=str, allow_nan=False) + "\n"        # (a NaN refuses here, before any write)
+    before = path.stat().st_size if path.exists() else 0
+
+    def hook(stage):
+        if APPEND_TEST_HOOK is not None:
+            APPEND_TEST_HOOK(stage, path)
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+            hook("write")
+            fh.flush()
+            hook("flush")
+            os.fsync(fh.fileno())
+            hook("fsync")
+        hook("close")
+    except BaseException as exc:
+        after = path.stat().st_size if path.exists() else 0
+        if after != before:
+            try:
+                os.truncate(path, before)                      # take the half or whole line back
+                after = path.stat().st_size
+            except OSError:
+                pass
+        if after == before:
+            raise
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                partial = fh.read(1) != b"\n"
+        except OSError:
+            partial = True
+        raise LedgerAppendFailed(exc, partial) from exc
+
+
+def _append_checked(ledger: Path, rec: dict, what: str) -> None:
+    """append_ledger, except that a failure that left the ledger changed is a LedgerPartial (exit 4), never a refusal."""
+    try:
+        append_ledger(ledger, rec)
+    except LedgerAppendFailed as exc:
+        raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): while {what}, the write to the ledger failed "
+                            f"({_exc_text(exc.cause)}) and the ledger is now DIFFERENT from before: "
+                            + ("it ends in a half line that is not a record, so every command refuses until spend_ledger.jsonl is "
+                               "restored from its backup (spend_ledger.jsonl.bak) or the owner repairs it"
+                               if exc.partial else
+                               "it holds the new line, whole, but the backup and the pin were not refreshed (nothing needs restoring: the "
+                               "next paid run or recorded folder refreshes them)"))
 
 
 def append_free_log(path: Path, rec: dict) -> None:
@@ -2600,9 +2697,9 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
             raise LedgerRefused(f"prior ${prior:.4f} + cap ${cap_usd:.2f} is over the owner's ${OWNER_C1_CAP_USD:g} for C1. "
                                 + _OWNER_DECIDES)
         token = uuid.uuid4().hex
-        append_ledger(ledger, {"event": "reserve", "run_id": run_id, "model": model, "reserved_usd": cap_usd,
+        _append_checked(ledger, {"event": "reserve", "run_id": run_id, "model": model, "reserved_usd": cap_usd,
                                "status": "open", "token": token,
-                               "at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                               "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}, f"reserving run {_n(run_id)}")
         try:
             backup_ledger(ledger)
             update_pin(ledger)                               # the pin is a high-water mark: it moves after the write
@@ -2721,7 +2818,8 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                 token = reserve_spend(ledger, run_dir.name, args.base_model, args.cost_cap_usd)
                 reserved = True
             except (LedgerRefused, OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
-                state["status"] = f"refused: spend ledger: {_exc_text(exc, 160)}"
+                state["status"] = (f"partly done: spend ledger: {_exc_text(exc, 160)}" if isinstance(exc, LedgerPartial)
+                                   else f"refused: spend ledger: {_exc_text(exc, 160)}")
                 log.error("%s", state["status"])
                 code = EXIT_PARTIAL if isinstance(exc, LedgerPartial) else EXIT_REFUSED
                 raise _Early()
@@ -2943,7 +3041,6 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         else:
             try:
                 check_ledger_path(args.ledger_path)
-                ensure_pin(args.ledger_path)                       # pin a healthy unpinned ledger BEFORE deciding
                 why = ledger_missing_reason(root, args.ledger_path)
                 if why:
                     problems.append(why)
@@ -3000,7 +3097,9 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         print(f"restored from the pin: topped up ${out['topped_up']:.6f}; the ledger now holds ${out['total']:.6f} "
               f"(pin ${out['pin_usd']:.6f}); pinned again")
         if out["left"]:
-            print(f"PARTLY DONE (not a refusal of nothing): the ledger was changed and the pin moved as printed above, but the "
+            what = ("the ledger was changed (booked as printed above) and the pin moved" if out["adopted"] or out["topped_up"] > 0
+                    else "nothing was booked and nothing was topped up ($0.000000): only the pin was moved, to match the ledger")
+            print(f"PARTLY DONE (not a refusal of nothing): {what}, but the "
                   f"folder gate is still closed: {_safe_line(scrub(out['left']))}", file=sys.stderr)
             return EXIT_PARTIAL
         return EXIT_OK
@@ -3038,6 +3137,12 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     except (ValueError, RuntimeError) as exc:                 # a bad id, or the 27th automatic id of a day
         print(f"refused: {_exc_text(exc)}", file=sys.stderr)
         return EXIT_REFUSED
+    if args.mode in ("bench", "train") and is_paid(args.base_model):
+        try:
+            ensure_pin(args.ledger_path)                           # pin a healthy unpinned ledger: only now that nothing can refuse
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            print(f"refused: {_exc_text(exc)}", file=sys.stderr)
+            return EXIT_REFUSED
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     try:
         run_dir.mkdir(exist_ok=False)

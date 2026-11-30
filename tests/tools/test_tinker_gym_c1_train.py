@@ -3288,8 +3288,9 @@ def _live_layout(tmp_path):
     (paid / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n" + json.dumps({"kind": "cost", "usd": 4.416810749999987}) + "\n")
     (paid / "final.json").write_text(json.dumps({"spent_usd": 4.416810749999987, "status": "done", "unmetered_reserve_usd": 0.5,
                                                  "cost_cap_usd": 10.0, "exit_code": 0}))
-    for f in ("anti_gaming.json", "bench_step0.json", "train.log"):
+    for f in ("anti_gaming.json", "bench_step0.json"):
         (paid / f).write_text("{}\n")
+    (paid / "train.log").write_text(_c0_line(PAID, "c1-20261129a"))                       # a real log names its model on its first line
     (paid / "checkpoint_path.txt").write_text("tinker://x\n")
     for name in ("c1-20261129free-bench", "c1-20261129free-smoke", "c1-20261129free-smoke2"):
         f = runs / name
@@ -3297,7 +3298,7 @@ def _live_layout(tmp_path):
         (f / "prereg.json").write_text(json.dumps({"base_model": FREE}))
         (f / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n" + json.dumps({"kind": "cost", "usd": 0.0}) + "\n")
         (f / "final.json").write_text(json.dumps({"spent_usd": 0.0, "status": "done"}))
-        (f / "train.log").write_text("log\n")
+        (f / "train.log").write_text(_c0_line(FREE, name))
         if name != "c1-20261129free-bench":
             (f / "checkpoint_path.txt").write_text("tinker://x\n")
     tok = "a355230f706b4433b0ec008014631ac0"
@@ -4698,12 +4699,23 @@ _ALLOW_PAIRS = _entries(
     ("main", ["args.run_id", "rid", "args.run_id or make_run_id(root, taken=ledger_run_ids(args.ledger_path))"], _RUN_ID_OK),
     ("_remedy", ["d.name"], "guarded by `not _command_name(d.name): return _OWNER_FOLDER` above: matches the run-id pattern"),
     ("_only_regular", ["what"], "a constant label chosen by check_ledger_path"),
+    ("_append_checked", ["what"], "a sentence chosen by the writer; run ids in it are validated or escaped with _n"),
+    ("_download_selected", ["str(dest)"], "a path under the gym's own download folder named by a validated run id (a result field, not a message)"),
+    ("anti_gaming_report", ["*"], "policy names written in the code, dataset slice names and float metrics"),
+    ("append_ledger", ["exc"], "the original exception object carried as .cause: it is escaped by _exc_text where it is printed"),
+    ("append_ledger", ["fh.read(1) != b'\\n'"], "a Python bool, not text"),
+    ("clear_orphan_prereg", ["why_other"], "a finding message of _scan_folders, built from escaped parts"),
+    ("git_info", ["head.stdout.strip() if head.returncode == 0 else 'unknown'"], "a git commit id (hex) or the word unknown, a result field"),
+    ("run", ["step"], "an integer step counter"),
     ("backup_ledger", ["_lines_missing(bak, real)"], "a line count (int)"),
     ("_read_ledger", ["n"], "a line number (int)"), ("pin_problem", ["n"], "a line count (int)"),
     ("_exact_run_folder", ["type(exc).__name__"], "an exception CLASS name"), ("close", ["type(exc).__name__"], "an exception CLASS name"),
     ("export_urls", ["type(exc).__name__"], "an exception CLASS name"),
     ("run", ["_safe_line(scrub(type(exc2).__name__))"], "a CLASS name through the control-character guard"),
-    ("_exc_text", ["*"], "the escape helper itself: it builds its text from _n and _safe_line"),
+    ("_exc_text", ["type(exc).__name__"], "an exception CLASS name"),
+    ("_exc_text", ["exc.strerror"], "strerror is the operating system's own fixed message (e.g. 'Permission denied'), through _safe_line"),
+    ("_exc_text", ["_safe_line(scrub(str(exc)))"], "the text of OUR OWN LedgerRefused/LedgerPartial, built from escaped parts, guarded once more"),
+    ("_n", ["*"], "the escape helper itself: it builds its text one character at a time"),
     ("_safe_line", ["*"], "the control-character guard itself"),
     ("main", ["_safe_line(p)"], "`problems` entries are built from escaped parts; _safe_line is the last guard"),
     ("main", ["_safe_line(scrub(out['left']))"], "out['left'] is folders_vs_ledger's text (built from escaped names), guarded once more"),
@@ -4732,7 +4744,7 @@ _ALLOW_PAIRS = _entries(
     ("build_eval_slices", ["*"], "dataset family and slice names (constants of the data)"),
     ("check_leakage", ["*"], "dataset item ids, families, splits and answer letters (data of the dataset, never a path)"),
     ("checked_adapter", ["key", "kw.get('base_model')", "kw.get(key)", "want", "model", "sorted(set(kw) - set(C1_ADAPTER) - {'base_model'})"],
-     "keys of the adapter settings (constants of C1_ADAPTER), the lora_kwargs values the server returns (numbers and the base model id) and the operator's --base-model repr"),
+     "keys of the adapter settings (constants of C1_ADAPTER), the lora_kwargs values (numbers and the base model id) which come from the local c1_config.json of this repository (decisions.py), and the operator's --base-model repr"),
     ("eval_mixed_balanced", ["fam.name"], "dataset family names (constants of the data)"),
     ("validate_rendered", ["r.choice_pos", "r.labels", "sorted(r.label_tokens)"], "token positions (ints) and the choice LETTERS (A, B, C...) from the renderer"),
     ("result", ["k", "tuple(zero.shape)"], "a choice letter and a tensor shape (ints)"),
@@ -4740,12 +4752,14 @@ _ALLOW_PAIRS = _entries(
     ("run_dry", ["args.batch_size", "args.eval_n", "args.checkpoint_usd", "args.max_checkpoints", "rep['tokens']", "rep['train_datums']",
                  "rep['train_datums_by_family']", "rep['steps_per_epoch']", "rep['eval_items_per_pass']", "model",
                  "projected_checkpoints(rep['train_datums'], args)", "lr if lr is not None else 'unavailable offline'",
-                 "(f'{k}={len(v)}' for k, v in slices.items())", "json.dumps(rep, sort_keys=True)"],
+                 "(f'{k}={len(v)}' for k, v in slices.items())", "json.dumps(rep, sort_keys=True)",
+                 "rep['eval_tokens_per_pass']", "rep['train_tokens_per_epoch']"],
      "numbers and fixed words of the dry-run report, the dataset slice names and a PRICES key"),
 )
 _ALLOW = {"pairs": _ALLOW_PAIRS,
           "safe_calls": {"pin_problem": "returns text built from escaped parts", "ledger_missing_reason": "returns text built from escaped parts", "_remedy": "returns text built from escaped parts",
                          "_why_counted": "returns text built from escaped parts", "_c0_words": "returns constant sentences"},
+          "sink_calls": {"_append_checked": "its `what` argument becomes part of the PARTLY DONE message, so every caller's text is checked"},
           "escapers": {"_n", "_exc_text"}, "guards": {"_safe_line", "scrub"}, "exc_names": {"exc", "exc2", "err", "e", "error"}}
 
 
@@ -4792,6 +4806,27 @@ _MISSED_SHAPES = {
     "a name derived by a method, then interpolated": 'def f(d):\n    x = d.name.strip()\n    raise LedgerRefused(f"{x}")\n',
     "_safe_line(d.name): spaces survive": 'def f(d):\n    raise LedgerRefused(f"run {_safe_line(d.name)}")\n',
     "_safe_line of a bare name in a call": 'def f(d):\n    print(_safe_line(d.name))\n',
+    # --- the gaps the verifier and the C2 builder found (repair 24)
+    "list append then join": 'def f(d):\n    parts = []\n    parts.append(d.name)\n    raise LedgerRefused(", ".join(parts))\n',
+    "list extend then join": 'def f(d):\n    parts = ["x"]\n    parts.extend([d.name])\n    raise LedgerRefused(" ".join(parts))\n',
+    "warnings.warn": 'def f(d):\n    warnings.warn(f"{d.name}")\n',
+    "os.write": 'def f(d):\n    os.write(2, f"{d.name}".encode())\n',
+    "a precision spec on a string": 'def f(d):\n    raise LedgerRefused(f"{d.name:.64}")\n',
+    "a width spec on a string": 'def f(d):\n    raise LedgerRefused(f"{d.name:>20}")\n',
+    "return str(exc)": 'def f(exc):\n    return str(exc)\n',
+    "return repr(exc)": 'def f(exc):\n    return repr(exc)\n',
+    "a status tuple-assign": 'def f(d):\n    state["status"], code = d.name, 1\n',
+    "comprehension shadowing": 'def f(names):\n    x = _n(names[0])\n    raise LedgerRefused(", ".join(f"{x}" for x in names))\n',
+    "self.log": 'def f(self, d):\n    self.log.error(f"{d.name}")\n',
+    "a for-loop target": 'def f(names):\n    for n in names:\n        raise LedgerRefused(f"{n}")\n',
+    "a with target": 'def f(p):\n    with open(p) as fh:\n        raise LedgerRefused(f"{fh}")\n',
+    "a reassigned parameter": 'def f(msg):\n    msg = "x"\n    raise LedgerRefused(msg)\n',
+    "problems.extend": 'def f(d):\n    problems.extend([f"{d.name}"])\n',
+    "problems +=": 'def f(d):\n    problems += [f"{d.name}"]\n',
+    "an UPPERCASE local holding str(exc)": 'def f(exc):\n    MSG = str(exc)\n    raise LedgerRefused(MSG)\n',
+    "a dict return": 'def f(d):\n    return {"error": f"{d.name}"}\n',
+    "a tuple return": 'def f(d):\n    return (False, f"{d.name}")\n',
+    "a walrus target": 'def f(names):\n    if (n := names[0]):\n        raise LedgerRefused(f"{n}")\n',
 }
 _CLEAN_SHAPES = {
     "_n in an f-string": 'def f(d):\n    raise LedgerRefused(f"run {_n(d.name)} is bad")\n',
@@ -4805,6 +4840,11 @@ _CLEAN_SHAPES = {
     "numbers with a spec": 'def f(x):\n    raise LedgerRefused(f"amount {x:.4f}")\n',
     "constants": 'def f():\n    raise LedgerRefused("x " + OWNER_TEXT)\n',
     "len() of a list": 'def f(xs):\n    raise LedgerRefused(f"{len(xs)} items")\n',
+    "list append of an escaped name, then join": 'def f(d):\n    parts = []\n    parts.append(_n(d.name))\n    raise LedgerRefused(", ".join(parts))\n',
+    "warnings.warn of an escaped name": 'def f(d):\n    warnings.warn(_n(d.name))\n',
+    "a module UPPERCASE constant": 'def f():\n    raise LedgerRefused(OWNER_TEXT)\n',
+    "a dict return of escaped text": 'def f(exc):\n    return {"error": _exc_text(exc)}\n',
+    "status tuple of constants": 'def f():\n    state["status"], state["stop_reason"] = "bench done", "bench"\n',
 }
 
 
@@ -4818,19 +4858,38 @@ def test_the_message_guard_flags_every_missed_shape_and_passes_the_escaped_ones(
     assert _mg.stale_entries({"pairs": {("f", "other.name"): "x" * 14}}, set()) == [("f", "other.name")]
 
 
+def test_an_allowlist_entry_never_vouches_for_a_name_that_was_assigned_exception_text():
+    code = 'def f(exc):\n    msg = str(exc)\n    raise LedgerRefused(msg)\n'
+    assert _mg.unescaped_interpolations(code, {"pairs": {("f", "msg"): "a test reason"}})            # the entry does not save it
+    assert _mg.unescaped_interpolations(code, {"pairs": {("f", "*"): "a test reason"}})              # nor does a wildcard for the function
+    # ... and a name that only holds escaped text may be allowlisted or not
+    assert _mg.unescaped_interpolations('def f(d):\n    msg = _n(d.name)\n    raise LedgerRefused(msg)\n', {"pairs": {}}) == []
+
+
 def test_the_message_guard_flags_each_real_site_reverted_to_a_raw_shape():
+    """EVERY `_n(...)` call and EVERY `_exc_text(...)` call of the real source, reverted one at a time, is flagged."""
+    import ast as _ast
     source = (GYM / "c1_train.py").read_text()
-    import re as _re
-    sites = [m for m in _re.finditer(r"_n\(((?:other|d|x|rel|bak|pin|pinned|real|p|i|run_id)[A-Za-z_.\[\]'0-9]*)\)", source)]
-    assert len(sites) >= 20
-    for m in sites[::3]:                                                                         # every third site (all were checked by hand)
-        mutated = source[:m.start()] + m.group(1) + source[m.end():]
-        assert _mg.unescaped_interpolations(mutated, _ALLOW), (m.group(0), "removing this _n went unnoticed")
-    sites = [m for m in _re.finditer(r"_exc_text\((exc2?|err)(?:, \d+)?\)", source)]
-    assert len(sites) >= 12, len(sites)
-    for m in sites[::3]:
-        mutated = source[:m.start()] + f'f"{{{m.group(1)}}}"' + source[m.end():]
-        assert _mg.unescaped_interpolations(mutated, _ALLOW), (m.group(0), "reverting this _exc_text went unnoticed")
+    tree = _ast.parse(source)
+    lines = source.splitlines(keepends=True)
+    offsets = [0]
+    for ln in lines:
+        offsets.append(offsets[-1] + len(ln.encode()))
+
+    def span(node):
+        return (offsets[node.lineno - 1] + node.col_offset, offsets[node.end_lineno - 1] + node.end_col_offset)
+    raw = source.encode()
+    reverted = 0
+    for node in _ast.walk(tree):
+        if not (isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name) and node.func.id in ("_n", "_exc_text")):
+            continue
+        a, b = span(node)
+        inner = _ast.get_source_segment(source, node.args[0])
+        replacement = inner if node.func.id == "_n" else f'f"{{{inner}}}"'
+        mutated = (raw[:a] + replacement.encode() + raw[b:]).decode()
+        assert _mg.unescaped_interpolations(mutated, _ALLOW), (node.func.id, node.lineno, "reverting this call went unnoticed")
+        reverted += 1
+    assert reverted >= 60, reverted
     mutated = source.replace("why = _exc_text(exc, 120)", 'why = f"{type(exc).__name__}: {str(exc)[:120]}"')
     assert mutated != source and _mg.unescaped_interpolations(mutated, _ALLOW)                    # run_dry's old stdout shape
     mutated = source.replace('raise TrainingDiverged(f"training metric {_n(k)} is {x}")', 'raise TrainingDiverged(f"training metric {k!r} is {x}")')
@@ -5289,6 +5348,356 @@ def test_clear_orphan_refuses_when_another_folder_holds_unbooked_c0_evidence_wha
     msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
     assert msg and "c0-leg" in msg and "adopt-folder --run-id c0-leg" in msg, msg                    # still closed on the legacy folder
     assert _adopt(case, "c0-leg") == 0 and c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
+
+
+def _c0_line(model, name="x"):
+    return f"2026-11-28 18:36:56,658 INFO run {name}; dry_run=False; model={model}; other TINKER_ variable names present: none\n"
+
+
+_PRESETS = {  # the signals of a folder: every value is one way a hand or a crash can leave it
+    "prereg": ["absent", "free", "paid", "garbage", "dangling", "cleared", "planted_free"],
+    "log": ["absent", "free", "paid", "free_then_paid", "paid_then_free", "nothing_named", "two_free", "dir", "link"],
+    "tasks": [False, True],
+    "ckpt": ["absent", "checkpoint", "download"],
+    "money": ["none", "cost", "final_spent"],
+    "booking": ["none", "paid_line", "free_line", "cleared_line"],
+    "nested": [False, True],
+}
+
+
+def _build_layout(runs, name, lay):
+    d = runs / name
+    d.mkdir(parents=True)
+    pre = lay["prereg"]
+    if pre in ("free", "planted_free"):
+        (d / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    elif pre == "paid":
+        (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+    elif pre == "garbage":
+        (d / "prereg.json").write_text("not json")
+    elif pre == "dangling":
+        (d / "prereg.json").symlink_to(d / "nowhere.json")
+    elif pre == "cleared":
+        (d / "prereg.json.cleared").write_text(json.dumps({"base_model": PAID}))
+    log = lay["log"]
+    if log == "free":
+        (d / "train.log").write_text(_c0_line(FREE, name))
+    elif log == "paid":
+        (d / "train.log").write_text(_c0_line(PAID, name))
+    elif log == "free_then_paid":
+        (d / "train.log").write_text(_c0_line(FREE, name) + "2026 INFO more\n" + _c0_line(PAID, name))
+    elif log == "paid_then_free":
+        (d / "train.log").write_text(_c0_line(PAID, name) + _c0_line(FREE, name))
+    elif log == "nothing_named":
+        (d / "train.log").write_text("2026 INFO a log that names no model\n")
+    elif log == "two_free":
+        (d / "train.log").write_text(_c0_line(FREE, name) + _c0_line(FREE, name))
+    elif log == "dir":
+        (d / "train.log").mkdir()
+    elif log == "link":
+        (d / "other.log").write_text(_c0_line(FREE, name))
+        (d / "train.log").symlink_to(d / "other.log")
+    if lay["tasks"]:
+        (d / "tasks.jsonl").write_text("{}\n")
+    if lay["ckpt"] == "checkpoint":
+        (d / "checkpoint_path.txt").write_text("tinker://x\n")
+    elif lay["ckpt"] == "download":
+        (d / "download.json").write_text("{}")
+    if lay["money"] == "cost":
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.5}) + "\n")
+    elif lay["money"] == "final_spent":
+        (d / "final.json").write_text(json.dumps({"spent_usd": 1.5, "unmetered_reserve_usd": 0.5}))
+    if lay["nested"]:
+        (d / "inner").mkdir()
+        (d / "inner" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    return d
+
+
+def _expected_refusal(lay):
+    """The oracle, written from the SIGNALS and not from the source: must the gate refuse this folder?"""
+    prereg_bad = lay["prereg"] in ("garbage", "dangling")                          # an unreadable prereg refuses whatever the ledger says
+    log = lay["log"]
+    log_free = log in ("free", "two_free")
+    log_paid = log in ("paid", "free_then_paid", "paid_then_free")
+    log_unknown = log in ("nothing_named", "dir", "link")
+    log_present = log != "absent"
+    unreadable = log_unknown or (lay["tasks"] and not log_present) or (lay["ckpt"] != "absent" and not log_free and not log_paid)
+    paid_signal = lay["prereg"] == "paid" or log_paid or lay["money"] != "none"
+    evidence = paid_signal or unreadable or lay["nested"]
+    booked = lay["booking"] == "paid_line"
+    if prereg_bad or lay["nested"]:
+        return True
+    return evidence and not booked
+
+
+def test_property_no_folder_layout_with_paid_or_unreadable_evidence_opens_the_backend_unbooked(tmp_path):
+    """Repair 24: examples were patching one layout at a time. This generates folders from the combinations of every signal a folder
+    can carry (prereg, train.log, tasks.jsonl, checkpoint records, cost lines, a booking, a nested run folder) and asserts ONE
+    invariant over every layout: with any paid or unreadable signal and no paid booking, the gate refuses (and bench never opens
+    the backend); with every signal provably free the gate passes. The oracle is written from the signals, not from the code."""
+    import itertools
+    import random
+    keys = list(_PRESETS)
+    space = list(itertools.product(*[_PRESETS[k] for k in keys]))
+    rng = random.Random(24)
+    layouts = rng.sample(space, 700)
+    named = [                                                                                    # the verifier's layouts and the old holes
+        dict(prereg="absent", log="free_then_paid", tasks=True, ckpt="checkpoint", money="none", booking="none", nested=False),   # (e)
+        dict(prereg="planted_free", log="paid", tasks=False, ckpt="checkpoint", money="none", booking="none", nested=False),      # (d)
+        dict(prereg="planted_free", log="absent", tasks=True, ckpt="checkpoint", money="none", booking="none", nested=False),     # (r)
+        dict(prereg="planted_free", log="absent", tasks=False, ckpt="checkpoint", money="none", booking="none", nested=False),
+        dict(prereg="absent", log="paid", tasks=True, ckpt="checkpoint", money="none", booking="free_line", nested=False),        # (l)
+        dict(prereg="cleared", log="absent", tasks=False, ckpt="checkpoint", money="none", booking="cleared_line", nested=False),  # (p)
+        dict(prereg="free", log="free", tasks=True, ckpt="checkpoint", money="none", booking="none", nested=False),                # fine
+        dict(prereg="absent", log="absent", tasks=False, ckpt="absent", money="none", booking="none", nested=False),               # fine
+    ]
+    layouts = [dict(zip(keys, v)) for v in layouts] + named
+    runs = tmp_path / "runs"
+    ledger = _ledger(tmp_path)
+    refused = passed = benched = 0
+    for n, lay in enumerate(layouts):
+        shutil_rm(runs)
+        runs.mkdir()
+        (tmp_path / "spend_ledger.pin").unlink(missing_ok=True)
+        rows = [{**_reserve("c1-base", 5.0), "token": "b" * 32}, {**_close("c1-base", 1.0), "token": "b" * 32}]
+        if lay["booking"] == "paid_line":
+            rows.append({**_close("c0-prop", 0.0, 0.5, PAID), "token": "p" * 32})
+        elif lay["booking"] == "free_line":
+            rows.append({**_close("c0-prop", 0.0, 0.0, FREE), "token": "f" * 32})
+        elif lay["booking"] == "cleared_line":
+            rows.append({"event": "orphan_cleared", "run_id": "c0-prop", "model": PAID})
+        _seed(tmp_path, *rows)
+        _pin_seeded(tmp_path)
+        _build_layout(runs, "c0-prop", lay)
+        msg = c1.folders_vs_ledger(runs, ledger)
+        want = _expected_refusal(lay)
+        if want:
+            assert msg and "c0-prop" in msg, (n, lay, msg)
+            refused += 1
+            if n % 7 == 0 or n >= len(layouts) - len(named):                                     # a bench through main for a spread of layouts
+                backend = FakeBackend()
+                backend.run_dir = runs / "c1-bench"
+                code = c1.main(["--mode", "bench", "--run-id", "c1-bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL],
+                               backend=backend, environ=ENV, cwd=tmp_path, runs_dir=runs, git=GIT)
+                assert code != 0 and backend.opened == 0, (n, lay, code)
+                benched += 1
+        else:
+            assert msg is None, (n, lay, msg)
+            passed += 1
+    assert refused > 100 and passed > 10 and benched > 30, (refused, passed, benched)           # the sample really exercises both sides
+    assert len(layouts) >= 700
+
+
+def test_a_train_log_over_the_size_bound_or_with_the_model_on_a_late_line_is_judged_whole(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    d = runs / "c0-big"
+    d.mkdir()
+    (d / "train.log").write_text(_c0_line(FREE) + ("2026 INFO filler line\n" * 40) + _c0_line(PAID))     # the paid line is far below line 5
+    assert c1._c0_status(d) == ("paid", PAID)
+    (d / "train.log").write_text(_c0_line(FREE) + ("2026 INFO filler line\n" * 40))
+    assert c1._c0_status(d) == ("free", FREE)
+    monkeypatch.setattr(c1, "LOG_MAX_BYTES", 200)                                                # too large to read whole: unreadable
+    assert c1._c0_status(d) == ("unreadable", None) and c1._c0_evidence(d) == "unreadable"
+
+
+def _hook_failing(stage_to_fail, cut=None):
+    """An APPEND_TEST_HOOK that fails at `stage_to_fail` (optionally after cutting `cut` bytes off the end: a half line)."""
+    def hook(stage, path):
+        if stage == stage_to_fail:
+            if cut:
+                os.truncate(path, os.path.getsize(path) - cut)
+            raise OSError(5, "I/O error (injected)")
+    return hook
+
+
+def _writers(tmp_path, monkeypatch):
+    """The four commands that append to the ledger, each set up fresh in its own folder: (name, run, expect_line_added)."""
+    def adopt_case(case):
+        _healthy(case)
+        d = case / "runs" / "c1-spent"
+        d.mkdir()
+        (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 1.0}) + "\n")
+        (d / "final.json").write_text(json.dumps({"spent_usd": 1.0, "unmetered_reserve_usd": 0.5}))
+        return lambda: _adopt(case, "c1-spent")
+
+    def clear_case(case):
+        _healthy(case)
+        _orphan(case, "c1-orph")
+        return lambda: _clear(case)[0]
+
+    def restore_case(case):
+        runs, ledger, _ = _pinned_live(case)
+        ledger.write_text("")
+        _bak(case).unlink()
+        return lambda: _restore(case)
+
+    def bench_case(case):
+        _healthy(case)
+        return lambda: go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL], run_id="c1-after")[0]
+    return {"adopt-folder": adopt_case, "clear-orphan": clear_case, "restore-from-pin": restore_case, "bench reservation": bench_case}
+
+
+def test_every_writer_that_fails_after_its_bytes_landed_says_what_changed_and_exits_4_or_changes_nothing_and_exits_2(tmp_path, monkeypatch, capsys):
+    """Repair 24 (2): append_ledger now reports whether the ledger CHANGED. A failure at write, flush, fsync or close (also after
+    half a line) is exit 2 only when the ledger is byte-identical afterwards (the bytes were taken back); otherwise it is PARTLY
+    DONE, exit 4, and a half line is named as such."""
+    n = 0
+    for name, setup in _writers(tmp_path, monkeypatch).items():
+        for stage in ("write", "flush", "fsync", "close"):
+            for cut, truncate_works in ((None, True), (None, False), (7, True), (7, False)):
+                if cut and stage in ("write", "flush"):
+                    continue                                                                     # (nothing to cut yet before the fsync stage)
+                n += 1
+                case = tmp_path / f"w{n}"
+                run = setup(case)
+                ledger = _ledger(case)
+                before = ledger.read_bytes()
+                monkeypatch.setattr(c1, "APPEND_TEST_HOOK", _hook_failing(stage, cut))
+                if not truncate_works:
+                    monkeypatch.setattr(c1.os, "truncate", lambda *a, **k: (_ for _ in ()).throw(OSError(5, "cannot truncate (injected)")))
+                capsys.readouterr()
+                code = run()
+                err = capsys.readouterr().err
+                monkeypatch.undo()
+                after = ledger.read_bytes()
+                label = (name, stage, cut, truncate_works)
+                if truncate_works:
+                    assert after == before and code == c1.EXIT_REFUSED, (label, code, err)         # the bytes were taken back: a true refusal
+                    assert "PARTLY DONE" not in err, (label, err)
+                else:
+                    assert after != before and code == c1.EXIT_PARTIAL, (label, code, err)
+                    log = err
+                    if name == "bench reservation":
+                        log = ((case / "runs" / "c1-after" / "train.log").read_text() + (case / "runs" / "c1-after" / "final.json").read_text())
+                    assert "PARTLY DONE" in log and "DIFFERENT from before" in log, (label, log)
+                    assert ("half line" in log) == bool(cut), (label, log)
+    assert n >= 28
+
+
+def test_a_restore_that_only_moved_the_pin_says_exactly_that(tmp_path, capsys):
+    runs, ledger, pin_usd = _pinned_live(tmp_path)
+    (runs / "c1-20261129a" / "final.json").unlink()                                              # the open reservation covers it: nothing to adopt
+    ledger.write_text(ledger.read_text().splitlines(keepends=True)[0])
+    _bak(tmp_path).write_text(ledger.read_text())
+    (runs / "archive").mkdir()
+    (runs / "archive" / "notes.zip").write_bytes(b"PK\x03\x04" + b"\x00" * 20)                   # a stray archive keeps the gate closed
+    capsys.readouterr()
+    assert _restore(tmp_path) == c1.EXIT_PARTIAL
+    err = capsys.readouterr().err
+    assert "nothing was booked and nothing was topped up ($0.000000): only the pin was moved" in err, err
+    assert "the ledger was changed (booked as printed above)" not in err
+    assert c1.pin_problem(ledger) is None
+
+
+def test_the_gate_words_for_unreadable_evidence_and_a_legacy_clearing_are_true(tmp_path):
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    d = _c0_folder(runs, "c0-x", log_ok=False)
+    _plant_free_prereg(d)
+    msg = c1.folders_vs_ledger(runs, ledger)
+    assert "cannot be read or understood or tied to a free model" in msg and "shows a paid run or real spend" not in msg, msg
+    case = tmp_path / "blank"
+    _plant_free_prereg(_c0_folder(case / "runs", "c0-y", log_ok=False))
+    reason = c1.ledger_missing_reason(case / "runs", _ledger(case))
+    assert "holds C0-style evidence" in reason and "used a paid model or shows spend" not in reason, reason
+    case = tmp_path / "legacy"
+    _healthy(case)
+    d2 = _c0_folder(case / "runs", "c0-leg", model=PAID, checkpoint=False)
+    with open(_ledger(case), "a") as fh:
+        fh.write(json.dumps({"event": "orphan_cleared", "run_id": "c0-leg", "model": PAID}) + "\n")
+    _bak(case).write_bytes(_ledger(case).read_bytes())
+    c1.write_pin(_ledger(case), update=True)
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert "only line for it is a clearing or a free-model line" in msg and "has no line for it" not in msg, msg
+
+
+def test_a_free_model_line_or_a_clearing_never_covers_paid_evidence_and_a_later_checkpoint_is_not_covered(tmp_path):
+    for label, line in (("a free-model close line", {"event": "close", "run_id": "c0-z", "model": FREE, "metered_spent_usd": 0.0}),
+                        ("a free-model reservation", {"event": "reserve", "run_id": "c0-z", "model": FREE, "reserved_usd": 0.0})):
+        case = tmp_path / label.replace(" ", "_")
+        _healthy(case)
+        _c0_folder(case / "runs", "c0-z", model=PAID)
+        with open(_ledger(case), "a") as fh:
+            fh.write(json.dumps(line) + "\n")
+        _bak(case).write_bytes(_ledger(case).read_bytes())
+        c1.write_pin(_ledger(case), update=True)
+        msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+        assert msg and "c0-z" in msg, (label, msg)                                                # (a paid line would cover it: see adopt below)
+        assert _adopt(case, "c0-z") == c1.EXIT_REFUSED or c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
+    # a paid prereg folder covered only by a free-model line is not covered either
+    case = tmp_path / "paidprereg"
+    _healthy(case)
+    d = _orphan(case, "c1-pp")
+    with open(_ledger(case), "a") as fh:
+        fh.write(json.dumps({"event": "close", "run_id": "c1-pp", "model": FREE, "metered_spent_usd": 0.0}) + "\n")
+    _bak(case).write_bytes(_ledger(case).read_bytes())
+    c1.write_pin(_ledger(case), update=True)
+    assert "c1-pp" in (c1.folders_vs_ledger(case / "runs", _ledger(case)) or "")
+    # a cleared orphan passes only while NOTHING appeared after the clearing: a checkpoint planted later is judged by `booked`
+    case = tmp_path / "cleared"
+    _healthy(case)
+    d = _orphan(case, "c1-late")
+    assert _clear(case, "c1-late")[0] == 0 and c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
+    (d / "checkpoint_path.txt").write_text("tinker://planted\n")
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg and "c1-late" in msg, msg
+    code, backend, _ = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL], run_id="c1-next")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+
+
+def test_clear_orphan_refuses_whenever_the_gate_would_on_any_other_entry(tmp_path, capsys):
+    makers = {
+        "a symlink loop": lambda runs: (runs / "loop").symlink_to("loop"),
+        "a dangling link": lambda runs: (runs / "dead").symlink_to(runs / "nowhere"),
+        "a stray archive": lambda runs: (runs / "stray.zip").write_bytes(b"PK\x03\x04" + b"\x00" * 20),
+        "a nested run folder": lambda runs: ((runs / "free-run" / "inner").mkdir(parents=True),
+                                              (runs / "free-run" / "prereg.json").write_text(json.dumps({"base_model": FREE})),
+                                              (runs / "free-run" / "inner" / "prereg.json").write_text(json.dumps({"base_model": PAID}))),
+        "a too-deep folder": lambda runs: (runs / "a" / "b" / "c" / "d" / "e" / "f" / "g" / "h" / "i" / "j").mkdir(parents=True),
+    }
+    for n, (label, make) in enumerate(makers.items()):
+        case = tmp_path / f"o{n}"
+        _healthy(case)
+        orph = _orphan(case, "c1-target")
+        make(case / "runs")
+        before = (_ledger(case).read_bytes(), _bak(case).read_bytes(), c1.pin_path(_ledger(case)).read_bytes())
+        capsys.readouterr()
+        assert _clear(case, "c1-target")[0] == c1.EXIT_REFUSED, label
+        err = capsys.readouterr().err
+        assert "the gate is closed on another entry, so nothing is cleared" in err, (label, err)
+        assert (_ledger(case).read_bytes(), _bak(case).read_bytes(), c1.pin_path(_ledger(case)).read_bytes()) == before and (orph / "prereg.json").exists()
+    # the other way: an orphan with only harmless neighbours still clears
+    case = tmp_path / "fine"
+    _healthy(case)
+    _orphan(case, "c1-target")
+    (case / "runs" / "free-run").mkdir()
+    (case / "runs" / "free-run" / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    assert _clear(case, "c1-target")[0] == 0
+
+
+def test_an_oserror_file_name_is_scrubbed_before_it_is_escaped():
+    text = c1._exc_text(PermissionError(13, "Permission denied", "/runs/x?sig=SECRET"))
+    assert "SECRET" not in text and "scrubbed" in text
+    assert "SECRET" not in c1._exc_text(OSError(2, "No such file", "/a", None, "/b?X-Amz-Signature=SECRET"))
+
+
+def test_a_bench_refused_over_the_cap_creates_no_pin_and_a_good_one_does(tmp_path, capsys):
+    """Repair 24 (6): exit 2 means nothing changed on disk, so ensure_pin must not run before the refusals."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    _seed(tmp_path, {**_reserve("c1-big", 20.0), "token": "b" * 32}, {**_close("c1-big", 19.0, 0.5), "token": "b" * 32})
+    _bak(tmp_path).write_bytes(_ledger(tmp_path).read_bytes())                                    # a healthy ledger, no pin
+    assert not (tmp_path / "spend_ledger.pin").exists()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-over")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's" in capsys.readouterr().err
+    assert not (tmp_path / "spend_ledger.pin").exists() and not (runs / "c1-over").exists()       # nothing on disk changed
+    case = tmp_path / "good"
+    _seed(case, {**_reserve("c1-ok", 5.0), "token": "b" * 32}, {**_close("c1-ok", 1.0, 0.5), "token": "b" * 32})
+    _bak(case).write_bytes(_ledger(case).read_bytes())
+    code, backend, _ = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL], run_id="c1-good")
+    assert code == 0 and (case / "spend_ledger.pin").exists()                                    # a run that goes ahead pins the ledger
 
 
 def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):

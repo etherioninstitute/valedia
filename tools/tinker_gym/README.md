@@ -344,6 +344,19 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   its folder shows no spend (no cost, eval or train line, no checkpoint, `final.json` at 0), and every other paid run
   folder missing from the ledger also shows none. It then logs an `orphan_cleared` line in the ledger (the id is never
   reused), renames the prereg to `prereg.json.cleared`, and refreshes the backup.
+- **What makes a folder "free" (and what needs a booking).** The gate does not trust prereg.json alone (a free one can be
+  planted). A folder is free only if EVERY signal it carries proves it free: every model id named on ANY line of its
+  train.log (read whole, never just its first lines; a log over 4 MiB, a link, or one that names no model is unreadable) is on
+  the free list, a checkpoint record (`checkpoint_path.txt`, `download.json`) is vouched for by such a log, no cost line or
+  final.json spend is above zero, and its prereg (if any) is free. Any paid signal means "paid"; any signal that cannot be read
+  or tied to a free model (a tasks.jsonl without its train.log, a checkpoint no free log vouches for, an odd model id, a dangling
+  prereg link) means "unreadable"; both need a PAID booking (a free-model line or an `orphan_cleared` line books nothing), and
+  a clearing never covers evidence that appeared after it. A property test generates hundreds of folder layouts from these
+  signals and checks that no unbooked paid or unreadable one opens the backend.
+- **Exit codes.** 0 done; 1 error; 2 refused (NOTHING changed on disk: the ledger, `.bak` and pin are byte-identical, no pin was
+  created); 3 cost cap reached; 4 partly done (a recovery command or a reservation changed the ledger and then failed: its message
+  says what changed, names a half line if there is one, and says what is left). A failed append is cut back to its old size; only if
+  that cannot be done does it count as a change.
 - **C0 (`train.py`) is free-only** by an exact allowlist of model ids (`FREE_MODEL_IDS`), not a `:free` suffix test.
 - **Eval slices** (`--eval-n` per slice per family): (a) in-distribution Call 1: neither a held-out class nor an
   eval-only phrasing frame; (b) held-out Call 1: a held-out class OR an eval-only frame (kalshi_traps'
