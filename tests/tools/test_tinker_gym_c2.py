@@ -1686,6 +1686,63 @@ def chk_a_dry_run_deletes_its_own_temp_root(M, tmp, data_dir):
     assert (keep / "final.json").exists()                                                       # an explicit --out-dir is the caller's: kept
 
 
+def chk_a_stage1_cap_hit_ends_the_run(M, tmp, data_dir):
+    """Stage 1 inside the paid path, prompts longer than planned: whenever its cap is hit the run is a cost-cap run, and no later stage runs."""
+    capped = completed = spent_some = 0
+    for n in range(12):
+        cap = 0.08 + 0.005 * n                                                    # from just above the estimate upward
+        rig = Rig(sub(tmp, f"s{n}"), data_dir, M=M, caps_usd__stage1_sft=cap)
+        runs = sub(tmp, f"s{n}") / "runs"
+        write_ledger(runs, 1.0)
+        prior = C1.prior_paid_spend(C1.default_ledger(runs))
+        backend = M.FakeBackend(inflate_after_open=10)
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = rig.main(backend, paid=True, runs=runs)
+        run_dir = runs / "c2-test-a"
+        steps = [json.loads(l) for l in (run_dir / "metrics.jsonl").read_text().splitlines() if '"stage1_step"' in l and '"kind": "stage1_step"' in l]
+        if code == M.EXIT_REFUSED:
+            continue                                                              # the estimate did not fit this cap: refused before anything
+        if code == M.EXIT_COST_CAP:
+            capped += 1
+            assert "cost cap reached" in out.getvalue()
+            assert backend.sample_calls == [] and backend.started_from == ["tinker://fake/weights/c1"]      # no reference eval, no RL, no control
+            final = json.loads((run_dir / "final.json").read_text())
+            (c,) = closes(runs, "c2-test-a")
+            assert final["status"] == "cost cap reached" and "[stopped at a cost cap]" in final["verdict"] and final["exit_code"] == M.EXIT_COST_CAP
+            assert c["exit_code"] == M.EXIT_COST_CAP and c["metered_spent_usd"] == pytest.approx(final["spent_usd"])
+            spent_some += c["metered_spent_usd"] > 0                              # (a hit after some Stage-1 steps: the true spend is on the close line)
+            assert c["recorded_usd"] == pytest.approx(c["metered_spent_usd"] + rig.cfg["caps_usd"]["unmetered_reserve"])
+            assert C1.prior_paid_spend(C1.default_ledger(runs)) == pytest.approx(prior + c["recorded_usd"])      # the hold is released
+        else:
+            completed += 1
+            assert code == M.EXIT_OK and len(steps) == -(-rig.cfg["train"]["sft_examples"] // rig.cfg["train"]["sft_batch"]), (cap, len(steps))
+    assert capped >= 2 and completed >= 2 and spent_some >= 1                      # the sweep crossed the boundary both ways
+
+
+def chk_a_refused_paid_run_never_loads_the_tokenizer(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "k"), data_dir, M=M)
+    runs = sub(tmp, "w") / "runs"
+    write_ledger(runs, 1.0)
+    before = raw_tree(runs.parent)
+    expired = M.FakeBackend()
+    expired.checkpoint = {"found": False, "expires_at": None}
+    assert rig.main(expired, paid=True, runs=runs) == M.EXIT_REFUSED and expired.codec_calls == 0 and expired.checkpoint_calls
+    edited = M.FakeBackend()
+    with stubbed_git(M, rig.cfg_path, show=lambda rel: (GYM / rel).read_bytes() + (b"#x" if rel == "c2_reward.py" else b"")):
+        argv = ["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--paid", "--run-id", "c2-test-a", "--c1-checkpoint", "tinker://fake/weights/c1"]
+        assert M.main(argv, backend=edited, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED
+    assert edited.codec_calls == 0 and edited.checkpoint_calls == []                # refused by provenance: no tokenizer, no SDK call
+    assert raw_tree(runs.parent) == before
+    ok = M.FakeBackend()                                                              # two-way: a clean run does load it, after the checks
+    assert rig.main(ok, paid=True, runs=runs) == M.EXIT_OK and ok.codec_calls >= 1
+    tiny = Rig(sub(tmp, "k2"), data_dir, M=M, caps_usd__rl_arm=0.001)               # the estimate refuses: that one needs the tokenizer
+    nofit = M.FakeBackend()
+    assert tiny.main(nofit, paid=True, runs=sub(tmp, "w2") / "runs") == M.EXIT_REFUSED and nofit.codec_calls >= 1
+
+
 SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
@@ -1708,7 +1765,9 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "rl_step_charge_holds_back_reserve": chk_the_rl_step_charge_holds_back_the_final_eval_money,
                 "close_line_top_level_cost_cap": chk_a_close_line_through_the_top_level_cost_cap_handler,
                 "provenance_real_git": chk_provenance_against_a_real_git_repository,
-                "dry_run_deletes_temp_root": chk_a_dry_run_deletes_its_own_temp_root}
+                "dry_run_deletes_temp_root": chk_a_dry_run_deletes_its_own_temp_root,
+                "stage1_cap_hit_ends_the_run": chk_a_stage1_cap_hit_ends_the_run,
+                "refused_paid_run_never_loads_tokenizer": chk_a_refused_paid_run_never_loads_the_tokenizer}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -1815,7 +1874,9 @@ MUTANTS = [
     ("M30_unknown_checkpoint_expiry_accepted",
      [('        return "the C1 checkpoint reports no expiry time (unknown, not \'never\'): refused until the service says when it expires"',
        "        return None")], ["refused_attempts_leave_nothing"]),
-    ("M31_uncommitted_code_accepted", [('        problems += prov["problems"]\n', "        pass\n"), ('            if prov["problems"]:\n', "            if False:\n")],
+    ("M31_uncommitted_code_accepted", [('        problems += prov["problems"]\n', "        pass\n"),
+                                       ('            prov = code_provenance()\n            if prov["problems"]:\n', '            prov = code_provenance()\n            if False:\n'),
+                                       ("(decisions, pit_audit ...) are loaded\n            if prov[\"problems\"]:\n", "(decisions, pit_audit ...) are loaded\n            if False:\n")],
      ["uncommitted_code_refused"]),
     ("M32_no_pin_attempt_also_creates_the_run_folder",
      [("            try:                                                    # the reservation: before any client exists\n",
@@ -1859,6 +1920,13 @@ MUTANTS = [
     ("G1_a_symlinked_code_file_accepted", [("        if os.path.islink(ap):\n", "        if False:\n")], ["provenance_real_git"]),
     ("G2_only_the_four_main_files_are_scanned", [("    for mod in list(sys.modules.values()):\n", "    for mod in []:\n")], ["provenance_real_git"]),
     ("T1_dry_run_leaves_its_temp_root", [("            shutil.rmtree(out, ignore_errors=True)", "            pass")], ["dry_run_deletes_temp_root"]),
+    ("S1_stage1_cap_hit_not_counted",
+     [('    if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap\n', "    if False:\n")],
+     ["stage1_cap_hit_ends_the_run"]),
+    ("K1_tokenizer_loaded_before_the_paid_checks",
+     [("        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache\n",
+       "        backend.codec(model)\n        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache\n")],
+     ["refused_paid_run_never_loads_tokenizer"]),
 ]
 
 
@@ -2152,3 +2220,64 @@ def test_a_mutant_that_always_passes_g6_is_caught(heldout_full):
     g6 = g6_of(heldout_full, fake)
     assert TR.compute_gates(m, REF, 0.88, GATES, g6)["gates"]["beats_best_constant"]["pass"] is False
     assert M.compute_gates(m, REF, 0.88, GATES, g6)["gates"]["beats_best_constant"]["pass"] is True   # the mutant lets it through
+
+
+# ============================================================== the plan's cost figures are the code's
+
+def _plan_rows(text):
+    rows = {}
+    for line in text.splitlines():
+        if line.startswith("|") and not line.startswith("|---"):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cells) >= 3:
+                rows[cells[0].replace("*", "")] = cells[-1].replace("*", "")
+    return rows
+
+
+def _stub_data(cfg):
+    return {"train": [], "heldout": [None] * cfg["heldout_pin"]["items"],
+            "dev": [{"family": "event_knowledge"}] * (cfg["data"]["pairs"]["dev"] // 5 * 2) + [{"family": "other"}] * 100}
+
+
+def test_the_plans_cost_figures_are_the_codes():
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    rows = _plan_rows(text)
+    e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)    # the offline real-tokenizer inputs
+    parts = e["rl_step_parts"]
+    expected = {"sampling prefill": parts["sampling_prefill"], "sample tokens": parts["sample"], "reference scoring": parts["reference_scoring"],
+                "training": parts["training"], "sampler checkpoint": parts["checkpoint"], "step total": e["rl_per_step"],
+                "per prompt-group": e["rl_per_step"] / 32, "Stage 1": e["stage1"], "Final evaluation (each)": e["final_eval_each"],
+                "Stage-1 reference evaluation": e["final_eval_each"], "RL arm: 60 steps": e["rl_steps_total"],
+                "RL dev evals + saves": e["rl_dev_and_saves"], "RL final evaluation": e["final_eval_each"], "RL arm total": e["rl_arm"],
+                "Control arm: 80 steps": e["control_steps_total"], "Control saves": e["control_saves"],
+                "Control final evaluation": e["final_eval_each"], "Control arm total": e["control_arm"],
+                "Total metered, upper bound": e["total_upper_bound"], "Unmetered reserve": cfg["caps_usd"]["unmetered_reserve"],
+                "Total with the reserve": e["total_with_unmetered_reserve"], "Booked on the ledger": cfg["caps_usd"]["total"]}
+    for label, value in expected.items():
+        assert label in rows, label
+        assert float(rows[label]) == pytest.approx(value, abs=5.1e-5), (label, rows[label], value)
+    assert float(rows["multiple of the C1 datum"]) == pytest.approx(e["rl_per_step"] / 32 / 0.00024, abs=0.051)
+    # the parts add up, and so do the phases (so a stale row cannot hide behind a right total)
+    assert sum(float(rows[k]) for k in ("sampling prefill", "sample tokens", "reference scoring", "training", "sampler checkpoint")) == pytest.approx(float(rows["step total"]), abs=3e-4)
+    assert float(rows["RL arm: 60 steps"]) + float(rows["RL dev evals + saves"]) + float(rows["RL final evaluation"]) == pytest.approx(float(rows["RL arm total"]), abs=2e-4)
+    assert float(rows["Control arm: 80 steps"]) + float(rows["Control saves"]) + float(rows["Control final evaluation"]) == pytest.approx(float(rows["Control arm total"]), abs=2e-4)
+    assert (float(rows["Stage 1"]) + float(rows["Stage-1 reference evaluation"]) + float(rows["RL arm total"]) + float(rows["Control arm total"])
+            == pytest.approx(float(rows["Total metered, upper bound"]), abs=3e-4))
+    # the dry run's own figures, as the plan quotes them
+    fake = TR.FakeBackend()
+    c1s = TR.build_c1_call1(cfg, fake.codec("m"))
+    d = TR.estimate(cfg, _stub_data(cfg), fake.codec("m"), c1s, mean_prompt_tokens=cfg["token_estimates"]["prompt"])
+    import re
+    m = re.search(r"`total_upper_bound` ([0-9.]+), `total_with_unmetered_reserve` ([0-9.]+)", text)
+    assert m and float(m.group(1)) == pytest.approx(d["total_upper_bound"], abs=5.1e-5) and float(m.group(2)) == pytest.approx(d["total_with_unmetered_reserve"], abs=5.1e-5)
+    assert f"{c1s['tokens']:,} pseudo-tokens" in text
+
+
+def test_the_cost_table_test_can_fail():
+    cfg = full_cfg()
+    e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)
+    stale = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861 * 3, "n": 400}, mean_prompt_tokens=309.355)
+    assert abs(stale["final_eval_each"] - e["final_eval_each"]) > 5.1e-5 and abs(stale["total_upper_bound"] - e["total_upper_bound"]) > 5.1e-5
+    rows = _plan_rows("| Total with the reserve | x | 8.3046 |\n| Stage 1 | y | **0.2381** |")
+    assert rows == {"Total with the reserve": "8.3046", "Stage 1": "0.2381"}

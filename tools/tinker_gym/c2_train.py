@@ -587,9 +587,11 @@ class FakeBackend:
         self.closed = None
         self.started_from: list = []
         self.checkpoint_calls: list = []
+        self.codec_calls = 0
         self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
 
     def codec(self, model: str) -> FakeCodec:
+        self.codec_calls += 1                                       # the real one loads a tokenizer: a refused paid run must not get here
         return self._codec
 
     def checkpoint_status(self, path: str) -> dict:
@@ -910,6 +912,8 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
         steps += 1
         ctx.writer.write({"kind": "stage1_step", "step": steps, "n": len(datums), "replay": len(rep_d), "tokens": toks,
                           "spent_usd": meter.spent})
+    if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap
+        raise c1.CostCapReached(f"stage 1 hit its cap after {steps} of {-(-len(items) // t['sft_batch'])} steps: no later stage runs")
     ck = ctx.run_meter.checkpoint_usd
     meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)
     state = trainer.save_state("c2-stage1")
@@ -1157,15 +1161,18 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
     return out
 
 
-def estimate(cfg: dict, data: dict, codec, call1: dict | None = None) -> dict:
+def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_prompt_tokens: float | None = None) -> dict:
     """The planned cost of each phase from the real item lengths (the codec's), upper bound (every sample runs to
     max_tokens). Mirrors what the run charges; printed by the dry run and written to c2_plan.md."""
     t, c, caps = cfg["train"], cfg["control"], cfg["caps_usd"]
     p = cfg["price_usd_per_mtok"]
     price = lambda prefill=0, sample=0, train=0: (prefill * p["prefill"] + sample * p["sample"] + train * p["train"]) / 1e6
-    mean_prompt = sum(len(codec.encode_prompt(i)) for i in data["train"][:200]) / min(200, len(data["train"]))
-    if getattr(codec, "renderer_name", "") == "fake":              # pseudo-tokens: never plan below the config's estimate
-        mean_prompt = max(mean_prompt, cfg["token_estimates"]["prompt"])
+    if mean_prompt_tokens is not None:                              # a measured mean (the plan's inputs): no item is encoded
+        mean_prompt = mean_prompt_tokens
+    else:
+        mean_prompt = sum(len(codec.encode_prompt(i)) for i in data["train"][:200]) / min(200, len(data["train"]))
+        if getattr(codec, "renderer_name", "") == "fake":          # pseudo-tokens: never plan below the config's estimate
+            mean_prompt = max(mean_prompt, cfg["token_estimates"]["prompt"])
     rep_len = cfg["token_estimates"]["replay"]
     ck = t["checkpoint_usd"]
     mt = t["max_tokens"]
@@ -1177,6 +1184,9 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None) -> dict:
     per_step = (price(prefill=t["prompts_per_step"] * mean_prompt + seqs * (mean_prompt + mt), sample=seqs * mt,
                       train=seqs * (mean_prompt + mt) + t["replay_per_step"] * rep_len) + ck)
     out["rl_per_step"] = per_step
+    out["rl_step_parts"] = {"sampling_prefill": price(prefill=t["prompts_per_step"] * mean_prompt), "sample": price(sample=seqs * mt),
+                            "reference_scoring": price(prefill=seqs * (mean_prompt + mt)),
+                            "training": price(train=seqs * (mean_prompt + mt) + t["replay_per_step"] * rep_len), "checkpoint": ck}
     dev_eval = price(prefill=t["dev_n"] * mean_prompt, sample=t["dev_n"] * mt)
     n_dev = t["rl_max_steps"] // t["eval_every"] + 1
     out["rl_dev_evals"] = n_dev * (dev_eval + ck)
@@ -1185,9 +1195,12 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None) -> dict:
     fam_n = sum(1 for i in data["dev"] if i["family"] == FAMILY_PAIR[1])
     fam = price(prefill=fam_n * mean_prompt, sample=fam_n * mt)
     out["final_eval_each"] = held + fam + call1_cost + 0.01
-    out["rl_arm"] = t["rl_max_steps"] * per_step + out["rl_dev_evals"] + 7 * ck + out["final_eval_each"]
-    out["control_arm"] = (c["steps"] * (price(train=c["batch"] * (mean_prompt + ans) + t["replay_per_step"] * rep_len)) + 2 * ck
-                          + out["final_eval_each"])
+    out["rl_steps_total"] = t["rl_max_steps"] * per_step
+    out["rl_dev_and_saves"] = out["rl_dev_evals"] + 7 * ck
+    out["rl_arm"] = out["rl_steps_total"] + out["rl_dev_and_saves"] + out["final_eval_each"]
+    out["control_steps_total"] = c["steps"] * price(train=c["batch"] * (mean_prompt + ans) + t["replay_per_step"] * rep_len)
+    out["control_saves"] = 2 * ck
+    out["control_arm"] = out["control_steps_total"] + out["control_saves"] + out["final_eval_each"]
     out["stage1_with_reference_eval"] = out["stage1"] + out["final_eval_each"]
     out["total_upper_bound"] = out["stage1_with_reference_eval"] + out["rl_arm"] + out["control_arm"]
     out["total_with_unmetered_reserve"] = out["total_upper_bound"] + caps["unmetered_reserve"]
@@ -1362,7 +1375,20 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     result: dict = {}
     interrupted = False
     try:
-        codec = backend.codec(model)
+        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache
+            prov = code_provenance()
+            if prov["problems"]:
+                state["status"] = "refused: " + "; ".join(prov["problems"])
+                print(state["status"], file=sys.stderr)
+                code = EXIT_REFUSED
+                raise _Stop()
+            why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
+            if why:                                                 # before the reservation: nothing booked, nothing created
+                state["status"] = f"refused: {why}"
+                print(state["status"], file=sys.stderr)
+                code = EXIT_REFUSED
+                raise _Stop()
+        codec = backend.codec(model)                                # the tokenizer (bundled, offline: see the plan, section 7)
         c1s = build_c1_call1(cfg, codec)                            # real prompt lengths of C1's Call-1 slice (offline)
         est = estimate(cfg, data, codec, c1s)
         print(json.dumps({"plan": {"paid": bool(args.paid), "arms": list(arms), "model": model, "mean_prompt_tokens":
@@ -1378,12 +1404,6 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             prov = code_provenance()                                # again, now that C1's modules (decisions, pit_audit ...) are loaded
             if prov["problems"]:
                 state["status"] = "refused: " + "; ".join(prov["problems"])
-                print(state["status"], file=sys.stderr)
-                code = EXIT_REFUSED
-                raise _Stop()
-            why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
-            if why:                                                 # before the reservation: nothing booked, nothing created
-                state["status"] = f"refused: {why}"
                 print(state["status"], file=sys.stderr)
                 code = EXIT_REFUSED
                 raise _Stop()
