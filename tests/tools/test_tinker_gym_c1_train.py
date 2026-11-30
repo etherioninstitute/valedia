@@ -5165,6 +5165,68 @@ def test_a_failed_backup_refresh_after_a_clear_says_nothing_needs_restoring_and_
     assert c1.scrub("a (perhaps a C0-style folder): b") == "a (perhaps a C0-style folder): b"
 
 
+def test_a_self_looping_run_id_symlink_is_a_clean_refusal_through_main(tmp_path, capsys):
+    """Repair 21: Path.resolve() raises RuntimeError("Symlink loop") on Python 3.12; main must refuse, never crash."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    os.symlink("c1-loop", runs / "c1-loop")                                                  # c1-loop -> c1-loop
+    backend = FakeBackend()
+    capsys.readouterr()
+    code = c1.main(["--mode", "bench", "--run-id", "c1-loop", *SMALL], backend=backend, environ=ENV, cwd=tmp_path, runs_dir=runs, git=GIT)
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED == 2 and backend.opened == 0
+    assert err.count("\n") == 1 and err.startswith("refused: RuntimeError: Symlink") and "Traceback" not in err, err
+    (runs / "c1-loop").unlink()                                                              # the way back: a plain run id goes ahead
+    backend = FakeBackend()
+    backend.run_dir = runs / "c1-ok"
+    assert c1.main(["--mode", "bench", "--run-id", "c1-ok", *SMALL], backend=backend, environ=ENV, cwd=tmp_path, runs_dir=runs, git=GIT) == 0
+
+
+def test_a_readable_but_unsearchable_folder_is_judged_by_the_helpers_not_skipped(tmp_path):
+    """Repair 21: _isdir_or_unknown / _holds_run / nested_runs must treat a PermissionError from is_dir() as 'a folder we cannot
+    look into' (spend), never as 'not a folder' and never as a crash."""
+    box = tmp_path / "box"
+    (box / "child").mkdir(parents=True)
+    try:
+        box.chmod(0o400)
+        assert c1._isdir_or_unknown(box / "child") is True                                    # is_dir() would raise here
+        assert c1._holds_run(box) is True                                                     # listable, children unsearchable: refused
+    finally:
+        box.chmod(0o755)
+    assert c1._isdir_or_unknown(box / "child") is True and c1._isdir_or_unknown(box / "nothing") is False
+    assert c1._holds_run(box) is False                                                        # the way back: searchable and empty of run files
+    runs, ledger = _live_layout(tmp_path / "live")
+    assert c1.ensure_pin(ledger) is True
+    host = runs / "c1-20261129a"
+    (host / "inner" / "deeper").mkdir(parents=True)
+    try:
+        host.chmod(0o400)                                                                     # the run folder itself: readable, not searchable
+        found = [m for _a, _r, _d, m in c1._scan_folders(runs, ledger)]
+        assert any("holds a nested folder inner/" in m for m in found), found                 # nested_runs still looks at its sub-folders
+    finally:
+        host.chmod(0o755)
+
+
+def test_a_failed_rename_reports_a_cleared_prereg_that_is_present_and_a_prereg_that_is_gone(tmp_path, capsys, monkeypatch):
+    _healthy(tmp_path)
+    ledger = _ledger(tmp_path)
+    d = _orphan(tmp_path, "c1-orph")
+    real = os.replace
+
+    def rename_then_fail(src, dst, *a, **k):
+        if str(src).endswith("prereg.json") and str(dst).endswith("prereg.json.cleared"):
+            real(src, dst, *a, **k)                                                           # the rename happened, then something failed
+            raise OSError(5, "I/O error after the rename")
+        return real(src, dst, *a, **k)
+    monkeypatch.setattr(c1.os, "replace", rename_then_fail)
+    capsys.readouterr()
+    assert _clear(tmp_path)[0] == c1.EXIT_PARTIAL
+    err = capsys.readouterr().err
+    assert "observed now: prereg.json absent, prereg.json.cleared present" in err, err
+    assert (d / "prereg.json.cleared").exists() and not (d / "prereg.json").exists()
+    assert lines(ledger)[-1]["event"] == "orphan_cleared"
+
+
 def test_a_free_spend_ledger_behind_a_symlink_to_runs_or_a_run_folder_is_refused(tmp_path):
     runs = tmp_path / "runs"
     (runs / "c1-x" / "sub").mkdir(parents=True)
