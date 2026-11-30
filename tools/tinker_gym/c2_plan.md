@@ -246,7 +246,7 @@ Caps (`caps_usd`): stage 1 + reference eval 0.8, RL arm 9.0, control arm 1.9, un
 
 ## 7. Spend safety (`c2_train.py` goes through C1's guard)
 
-- Imports `c1_train` and calls its own functions: the start checks (`check_ledger_path`, `ensure_pin`, `ledger_missing_reason`, `prior_paid_spend`, the
+- Imports `c1_train` and calls its own functions: the start checks (`check_ledger_path`, `ledger_missing_reason`, `prior_paid_spend`, the
   prior + cap > $25 refusal), `reserve_spend` BEFORE any client exists, `CostMeter` for every call, and the CLOSE line under `ledger_lock` with `backup_ledger` and `update_pin`.
   A paid run refuses `--spend-ledger`, needs `--paid`, an explicit `--run-id` and `--c1-checkpoint`.
 - Every step projects its whole upper-bound cost (sampling, reference scoring, training, the sampler save, plus the dev eval if one is due) and the money the final
@@ -264,10 +264,7 @@ Caps (`caps_usd`): stage 1 + reference eval 0.8, RL arm 9.0, control arm 1.9, un
   file missing from HEAD is a refusal) and must not be a symbolic link (identical bytes behind a link are refused). The scan runs three times, in this order: at the start checks (main), first thing in `_run`, then the checkpoint preflight (the one SDK call), then the tokenizer, C1's Call-1 slice and
   the estimate, then a third scan once more before the reservation, when C1's lazily loaded modules (decisions, pit_audit, kalshi_traps ...) exist, and then `reserve_spend`. `prereg.json` records the git HEAD, the list of files and their sha256. c2_config.json must equal HEAD's too. Tested against a REAL temporary git repository
   (no stub for git), and with stubs for each of nine files.
-- What a refused paid attempt creates (checked against the raw directory listing, nothing filtered). Never a run folder, a prereg or a metrics file. C1's own start check
-  `ensure_pin` (c1_train.py `ensure_pin`) does the rest: on an install with NO `spend_ledger.pin` it takes the ledger lock and writes the pin, so even a refusal at the checkpoint preflight
-  creates two files, `runs/spend_ledger.lock` and the pin next to `runs/`; a refusal at the reservation (an id already in the ledger) creates the same two. On an install that already has its
-  pin, `ensure_pin` has nothing to do and a refused attempt creates nothing at all. Tested exactly (`no_pin_attempt_creates_only_the_pin`).
+- What a refused paid attempt creates (checked against the raw directory listing, nothing filtered). Never a run folder, a prereg or a metrics file. C2 does not call C1's `ensure_pin` at its start checks (C1 repair 26 moved its own to after every refusal: a refused attempt leaves no pin and no lock), so a refusal before the reservation (the checkpoint preflight, the estimate, the data's own size, a provenance or config problem) creates nothing at all, on a pinned or an unpinned install. A refusal AT the reservation (an id already in the ledger) is C1's `reserve_spend`, which takes the ledger lock and pins a healthy unpinned ledger before it decides: on an install with no `spend_ledger.pin` that creates two files, `runs/spend_ledger.lock` and the pin next to `runs/`. Tested exactly (`no_pin_attempt_creates_only_the_pin`).
 - Order of a paid run: the start checks (environment, committed config, held-out pin, provenance, C1's ledger checks, the owner-room refusal, a run-folder-name check that creates nothing); then, inside the
   run and BEFORE any tokenizer, estimate or cache work, a fresh provenance scan and the C1-checkpoint preflight (the one SDK call); then the tokenizer, C1's Call-1 slice and the estimate (a refusal if it does not
   fit the caps); then provenance once more (C1's lazily loaded modules now exist); then `reserve_spend`; and only then the run folder and `prereg.json`. A refused attempt leaves no folder and no file

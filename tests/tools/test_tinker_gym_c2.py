@@ -1482,8 +1482,9 @@ def chk_call1_holdback_comes_from_the_real_prompt_lengths(M, tmp, data_dir):
 
 
 def chk_no_pin_refused_attempt_creates_only_the_pin(M, tmp, data_dir):
-    """What a refused paid attempt leaves behind, from the RAW directory listing (nothing filtered out). C1's `ensure_pin` takes the ledger
-    lock, so even a refusal at the checkpoint preflight creates `runs/spend_ledger.lock`; with no `spend_ledger.pin` it also writes the pin."""
+    """What a refused paid attempt leaves behind, from the RAW directory listing (nothing filtered out). C2 no longer pins at its start checks (C1 repair 26: the
+    pin and the lock only after every refusal), so a refusal BEFORE the reservation (the checkpoint preflight, the estimate, the data's size ...) creates nothing at
+    all, even with no `spend_ledger.pin`; a refusal AT the reservation (an id already in the ledger) is C1's own `reserve_spend`, which takes the lock and pins first."""
     rig = Rig(sub(tmp, "n"), data_dir, M=M)
     lock_rel = str(Path("runs") / C1.LOCK_NAME)
 
@@ -1502,10 +1503,10 @@ def chk_no_pin_refused_attempt_creates_only_the_pin(M, tmp, data_dir):
     gone = M.FakeBackend()                                                        # refused at the checkpoint preflight
     gone.checkpoint = {"found": False, "expires_at": None}
     created, pin_rel = attempt("w", gone)
-    assert created == sorted([pin_rel, lock_rel]), created                        # the pin AND the lock, exactly
-    created, pin_rel = attempt("w2", M.FakeBackend(), ledger_id="c2-test-a")      # refused AT the reservation (the id is in the ledger)
+    assert created == [], created                                                 # no pin, no lock: nothing at all
+    created, pin_rel = attempt("w2", M.FakeBackend(), ledger_id="c2-test-a")      # refused AT the reservation (the id is in the ledger): C1's reserve_spend pins and locks first
     assert created == sorted([pin_rel, lock_rel]), created
-    created, _ = attempt("w3", gone, pin=True)                                    # a pinned install: ensure_pin has nothing to do, nothing is created
+    created, _ = attempt("w3", gone, pin=True)                                    # a pinned install: nothing is created
     assert created == [], created
     assert gone.opened is False
 
@@ -2791,7 +2792,7 @@ def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
                 setattr(owner, k, saved[k])
     def boom(*a, **k):
         raise ValueError(EVIL)
-    code, err = paid("pin", ensure_pin=(M.c1, boom))
+    code, err = paid("pin", prior_paid_spend=(M.c1, boom))
     assert code == M.EXIT_REFUSED and _one_line(err, "refused: the spend ledger cannot be used: ").endswith(want())
     c0 = M.c1.c0()
     code, err = paid("sub", checked_subdir=(c0, boom))

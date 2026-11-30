@@ -1663,8 +1663,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
         ledger = c1.default_ledger(root)
         try:                                                     # C1's start checks, the same functions in the same order
-            c1.check_ledger_path(ledger)
-            c1.ensure_pin(ledger)
+            c1.check_ledger_path(ledger)                         # (no `ensure_pin` here: C1 repair 26 pins only after every refusal; `reserve_spend` pins a healthy unpinned ledger itself)
             why = c1.ledger_missing_reason(root, ledger)
             if why:
                 problems.append(why)
