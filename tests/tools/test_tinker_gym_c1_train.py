@@ -4136,7 +4136,7 @@ def _deadline(seconds):
         signal.signal(signal.SIGALRM, old)
 
 
-def test_symlink_loops_are_visited_once_so_the_scan_is_linear_and_every_loop_is_refused(tmp_path):
+def test_symlink_loops_are_visited_once_so_the_scan_is_linear_and_every_loop_is_refused(tmp_path, monkeypatch):
     import time
     runs, ledger, pin_usd = _pinned_live(tmp_path)
     ring = runs / "ring"
@@ -4166,10 +4166,19 @@ def test_symlink_loops_are_visited_once_so_the_scan_is_linear_and_every_loop_is_
     sub.mkdir()
     for i in range(10):
         (sub / f"s{i}").symlink_to(sub)
+    calls = []
+    real_holds = c1._holds_run
+
+    def counting(x, depth=0, seen=None):
+        calls.append(depth)
+        return real_holds(x, depth, seen)
+    monkeypatch.setattr(c1, "_holds_run", counting)
     t0 = time.perf_counter()
     with _deadline(10):
         msg = c1.folders_vs_ledger(runs, ledger)
+    monkeypatch.undo()
     assert time.perf_counter() - t0 < 2.0 and msg and "holds a nested folder sub/" in msg
+    assert len(calls) <= 3, calls                                                               # the folder, then its first link: a revisit stops the walk
     shutil_rm(sub)
     assert c1.folders_vs_ledger(runs, ledger) is None
 
@@ -4182,6 +4191,7 @@ def test_a_link_to_a_folder_already_in_runs_is_refused_and_a_self_loop_is_called
     assert any("already reached" in m for _a, _r, _d, m in c1._scan_folders(runs, ledger))     # and the twin is never judged twice
     (runs / "alias").unlink()
     assert c1.folders_vs_ledger(runs, ledger) is None
+    assert c1._link_state(runs / "c1-20261129a") is None and c1._link_state(runs / "no-such-name") is None   # not a link: nothing to say
     (runs / "up").symlink_to(runs)                                                              # a link up to runs/ itself
     first = next(iter(c1._scan_folders(runs, ledger)))
     assert first[1] == "up" and "already reached" in first[3]                                  # caught at the link, not a level below
