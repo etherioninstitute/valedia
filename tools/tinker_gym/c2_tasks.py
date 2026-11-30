@@ -1080,12 +1080,20 @@ def build_all(out_dir: str | Path, cfg: dict | None = None, seed: int | None = N
     return manifest
 
 
+def loads_json(text: str):
+    """json.loads, where a document nested too deeply for the parser (RecursionError) is a ValueError like any other unreadable file."""
+    try:
+        return json.loads(text)
+    except RecursionError:
+        raise ValueError("a JSON document nests too deeply to read") from None
+
+
 def load_jsonl(path: str | Path) -> list[dict]:
     """The JSON objects of a .jsonl file; a line that is not an object is a ValueError (one refusal, never a TypeError later)."""
     out = []
     for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
         if line.strip():
-            rec = json.loads(line)
+            rec = loads_json(line)
             if not isinstance(rec, dict):
                 raise ValueError(f"{Path(path).name} line {n} is not a JSON object")
             out.append(rec)
@@ -1105,7 +1113,7 @@ def check_manifest(manifest, names: tuple[str, ...] = ()) -> None:
 def verify_heldout(out_dir: str | Path) -> None:
     """Raises ValueError unless the locked held-out file matches the manifest hash and is read-only."""
     out = Path(out_dir)
-    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    manifest = loads_json((out / "manifest.json").read_text(encoding="utf-8"))
     check_manifest(manifest, (HELDOUT_NAME,))
     p = out / HELDOUT_NAME
     if _sha(p.read_text(encoding="utf-8")) != manifest["files"][HELDOUT_NAME]["sha256"]:

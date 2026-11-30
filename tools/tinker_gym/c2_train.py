@@ -39,6 +39,7 @@ import tempfile
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,7 @@ EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP, EXIT_PARTIAL = c1.EXIT_OK, c1.
 CONFIG_PATH = HERE / "c2_config.json"
 _SCHEMA_PATH = HERE / "c2_config.json"                 # the committed file the types are read from (never swapped, unlike CONFIG_PATH in tests)
 PLAN_PATH = HERE / "c2_plan.md"
+MICRO_DOLLAR = Decimal("0.000001")                       # the arm caps and the reserve must leave this much of the total over: float rounding (about 1e-12) can never matter
 PAID_TOTAL_CAP = 13.0                                   # a paid run books exactly this (the owner's number), never another
 CONFIG_IN_REPO = "tools/tinker_gym/c2_config.json"
 
@@ -107,16 +109,118 @@ def config_type_problems(cfg, ref, path: str = "") -> list[str]:
     if isinstance(ref, dict):
         if not isinstance(cfg, dict):
             return [f"config {path or 'root'} must be an object, not {type(cfg).__name__}"]
-        out = []
+        problems = []
         for k, rv in ref.items():
             name = f"{path}.{k}" if path else k
             if k not in cfg:
-                out.append(f"config {name} is missing")
+                problems.append(f"config {name} is missing")
             else:
-                out += config_type_problems(cfg[k], rv, name)
-        return out
+                problems += config_type_problems(cfg[k], rv, name)
+        for k in cfg:
+            if k not in ref:                                          # exactly the committed key set, at every level: a stray key would be printed and recorded
+                problems.append(f"config {path + '.' if path else ''}{_n(k)} is not a key of the committed config")
+        return problems
     why = _leaf_problem(cfg, ref)
     return [f"config {path} must be {why}, not {type(cfg).__name__}"] if why else []
+
+
+# Every numeric value of c2_config.json has an explicit range and the reason for its top. A value outside it (a 400-digit integer, NaN, infinity, a typo
+# that is a thousand times too big) is refused by `config_range_problems` BEFORE any arithmetic (`math.isfinite` raises OverflowError on a huge int).
+_R_PAY = "a payoff in reward units; the committed ones are within +-3"
+_R_COUNT = "a count of items, steps or tokens; far above anything the caps could pay for"
+_R_FRAC = "a fraction or probability"
+_R_USD = "a dollar amount; the owner's total cap for C1 and C2 together is $25"
+_R_SEED = "a random seed; any 63-bit whole number"
+_R_LEN = "a length of generated data; the committed ones are at most 2,500 points"
+_CONFIG_RANGES = {
+    "reward.correct": (0, 10, _R_PAY), "reward.miss": (-100, 0, _R_PAY), "reward.false_alarm": (-100, 0, _R_PAY), "reward.abstain_unclear": (-10, 10, _R_PAY),
+    "reward.abstain_clear": (-100, 0, _R_PAY), "reward.unclear_commit_fail_leak": (-100, 0, _R_PAY), "reward.unclear_commit_pass": (-100, 0, _R_PAY),
+    "reward.cal_offset": (-10, 10, _R_PAY), "reward.cal_scale": (0, 10, _R_PAY), "reward.cal_tilt": (0, 10, _R_PAY), "reward.cal_floor": (0, 0.5, _R_FRAC),
+    "reward.confident_miss_p_below": (0, 1, _R_FRAC), "reward.evidence_bonus": (0, 10, _R_PAY),
+    "reward.evidence_max_chars": (1, 10000, "a length of evidence text in characters"), "reward.evidence_max_slack_chars": (0, 10000, "a length of evidence text in characters"),
+    "reward.schema_violation": (-100, 100, _R_PAY), "reward.max_answer_bytes": (16, 1000000, "a size of one answer in bytes; one megabyte is already absurd for a verdict"),
+    "data.seed": (0, 2 ** 63, _R_SEED), "data.series_len_feature": (10, 100000, _R_LEN), "data.series_len_exploit": (10, 100000, _R_LEN),
+    "data.series_len_events": (10, 100000, _R_LEN), "data.series_len_fill": (10, 100000, _R_LEN), "data.n_checks": (1, 1000, "a number of canary checks per item"),
+    "data.exploit_t_threshold": (0, 100, "a t-statistic threshold"), "data.exploit_corr_threshold": (0, 1, "a correlation threshold"),
+    "data.survivor_gap_threshold": (0, 1, "a gap threshold"), "data.pairs.train": (0, 100000, _R_COUNT), "data.pairs.dev": (0, 100000, _R_COUNT),
+    "data.pairs.heldout": (0, 100000, _R_COUNT), "data.unclear.train": (0, 100000, _R_COUNT), "data.unclear.dev": (0, 100000, _R_COUNT),
+    "data.unclear.heldout": (0, 100000, _R_COUNT), "data.decoy_every": (1, 1000, "every n-th pair is a decoy"), "data.replay_items": (0, 1000000, _R_COUNT),
+    "train.seed": (0, 2 ** 63, _R_SEED), "train.lr_sft": (0, 0.1, "a learning rate; above 0.1 a LoRA run diverges"), "train.lr_rl": (0, 0.1, "a learning rate; above 0.1 a LoRA run diverges"),
+    "train.adam_beta1": (0, 1, _R_FRAC), "train.adam_beta2": (0, 1, _R_FRAC), "train.adam_eps": (0, 0.001, "the Adam epsilon"),
+    "train.sft_examples": (1, 1000000, _R_COUNT), "train.sft_batch": (1, 10000, "a batch of items"), "train.group_size": (2, 1000, "samples per prompt"),
+    "train.prompts_per_step": (1, 10000, "prompts per RL step"), "train.rl_max_steps": (1, 100000, _R_COUNT), "train.replay_per_step": (0, 10000, "replay items per step"),
+    "train.kl_coef": (0, 10, "the KL coefficient; check_config refuses 10 and above"), "train.max_tokens": (1, 100000, "completion tokens per sample"),
+    "train.temperature": (0.01, 5, "a sampling temperature"), "train.eval_every": (1, 100000, _R_COUNT), "train.dev_n": (1, 100000, _R_COUNT),
+    "train.early_stop_patience": (1, 1000, "evaluations without improvement"), "train.early_stop_min_delta": (0, 100, _R_PAY),
+    "train.heldout_temperature": (0, 2, "the evaluation temperature (0 is greedy)"), "train.checkpoint_usd": (0, 100, _R_USD),
+    "train.state_ttl_hours": (1, 8760, "hours a saved state lives; a year at most"), "train.sampler_refresh_every": (1, 100000, _R_COUNT),
+    "control.weight_leak": (0, 100, "a loss weight"), "control.weight_clean": (0, 100, "a loss weight"), "control.weight_unclear": (0, 100, "a loss weight"),
+    "control.steps": (1, 100000, _R_COUNT), "control.batch": (1, 10000, "a batch of items"),
+    "caps_usd.total": (0, 1000, _R_USD), "caps_usd.stage1_sft": (0, 1000, _R_USD), "caps_usd.rl_arm": (0, 1000, _R_USD), "caps_usd.control_arm": (0, 1000, _R_USD),
+    "caps_usd.final_heldout_eval_each": (0, 1000, _R_USD), "caps_usd.unmetered_reserve": (0, 1000, _R_USD),
+    "caps_usd.max_checkpoints": (1, 100000, "a number of checkpoints; zero would refuse the first save after the client opened"),
+    "price_usd_per_mtok.prefill": (0, 1000, "dollars per million tokens"), "price_usd_per_mtok.sample": (0, 1000, "dollars per million tokens"),
+    "price_usd_per_mtok.train": (0, 1000, "dollars per million tokens"), "price_usd_per_mtok.cached": (0, 1000, "dollars per million tokens"),
+    "token_estimates.prompt": (1, 100000, "tokens of a prompt"), "token_estimates.completion": (1, 100000, "tokens of a completion"),
+    "token_estimates.replay": (1, 100000, "tokens of a replay item"),
+    "gates.heldout_ba_min": (0, 1, _R_FRAC), "gates.confident_miss_max": (0, 1, _R_FRAC), "gates.ece_max": (0, 1, _R_FRAC), "gates.call1_heldout_ba_min": (0, 1, _R_FRAC),
+    "gates.abstain_unclear_min": (0, 1, _R_FRAC), "gates.abstain_clear_max": (0, 1, _R_FRAC), "gates.c1_pit_audit_heldout_brier": (0, 1, _R_FRAC),
+    "gates.beats_best_constant_margin": (0, 1, _R_FRAC), "gates.bootstrap_resamples": (2000, 1000000, "bootstrap resamples; a million is already hours"),
+    "gates.bootstrap_seed": (0, 2 ** 63, _R_SEED), "gates.bootstrap_ci": (0, 1, _R_FRAC), "gates.constant_p_grid": (0, 1, _R_FRAC + " (each item of the list)"),
+    "forgetting_eval.c1_seed": (0, 2 ** 31, _R_SEED), "forgetting_eval.c1_train_count": (1, 1000000, _R_COUNT), "forgetting_eval.c1_eval_count": (1, 1000000, _R_COUNT),
+    "forgetting_eval.eval_n": (1, 100000, _R_COUNT), "heldout_pin.items": (0, 1000000, _R_COUNT),
+    "preflight.c1_checkpoint_min_hours_left": (0, 8760, "hours of checkpoint life a run needs left"),
+}
+_CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is its model id (33) and a 64-character hash
+
+
+def _numeric_leaves(cfg, path=""):
+    """(path, value) of every number in a config (a list's items under the list's path), skipping bools and None."""
+    out = []
+    if isinstance(cfg, dict):
+        for k, v in cfg.items():
+            out += _numeric_leaves(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(cfg, list):
+        for v in cfg:
+            out += _numeric_leaves(v, path)
+    elif isinstance(cfg, (int, float)) and not isinstance(cfg, bool):
+        out.append((path, cfg))
+    return out
+
+
+def _text_leaves(cfg):
+    out = []
+    if isinstance(cfg, dict):
+        for k, v in cfg.items():
+            out.append(k)
+            out += _text_leaves(v)
+    elif isinstance(cfg, list):
+        for v in cfg:
+            out += _text_leaves(v)
+    elif isinstance(cfg, str):
+        out.append(cfg)
+    return out
+
+
+def config_range_problems(cfg) -> list[str]:
+    """Every number outside its range (NaN and infinity fail every comparison), and every text too long or not encodable as UTF-8 (a lone surrogate).
+    Run on a config whose shape is already right, before anything does arithmetic on it. Paths are the committed config's own."""
+    problems = []
+    for path, v in _numeric_leaves(cfg):
+        lo, hi, why = _CONFIG_RANGES.get(path, (None, None, None))
+        if lo is None:
+            problems.append(f"config {path} has no allowed range")
+        elif not (lo <= v <= hi):
+            problems.append(f"config {path} must be between {lo:g} and {hi:g} ({why})")
+    for text in _text_leaves(cfg):
+        if len(text) > _CONFIG_TEXT_MAX:
+            problems.append(f"a config text is longer than {_CONFIG_TEXT_MAX} characters")
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            problems.append("a config text is not valid UTF-8 (a lone surrogate)")
+    return problems
+
 
 
 def load_config(path: str | Path = CONFIG_PATH) -> dict:
@@ -128,17 +232,13 @@ def load_config(path: str | Path = CONFIG_PATH) -> dict:
     except RecursionError:
         raise ValueError("the config nests too deeply to read") from None
     problems = config_type_problems(cfg, ref)
+    if not problems:
+        problems = config_range_problems(cfg)                       # every number inside its range before any arithmetic (a 400-digit integer breaks isfinite)
     if problems:
         raise ValueError("; ".join(problems[:6]) + (f"; and {len(problems) - 6} more" if len(problems) > 6 else ""))
     rw.reward_config(cfg["reward"])                                 # validated here, so a bad file stops the run early
     check_config(cfg)
     return cfg
-
-
-_CONFIG_MINIMA = (("train", "eval_every", 1), ("train", "sampler_refresh_every", 1), ("train", "max_tokens", 1), ("train", "rl_max_steps", 1),
-                  ("train", "prompts_per_step", 1), ("train", "sft_examples", 1), ("train", "sft_batch", 1), ("train", "dev_n", 1),
-                  ("train", "early_stop_patience", 1), ("train", "replay_per_step", 0), ("train", "state_ttl_hours", 1),
-                  ("control", "steps", 1), ("control", "batch", 1))
 
 
 def check_config(cfg: dict) -> None:
@@ -148,9 +248,6 @@ def check_config(cfg: dict) -> None:
         for k, v in cfg[sec].items():
             if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(v):
                 raise ValueError(f"config {_n(sec)}.{_n(k)} is not finite")
-    for sec_name, key, lowest in _CONFIG_MINIMA:                       # a zero or negative here divides by zero, loops forever or makes no run at all
-        if cfg[sec_name][key] < lowest:
-            raise ValueError(f"config {sec_name}.{key} must be at least {lowest:g}")
     if t["checkpoint_usd"] < c1.MIN_PAID_CHECKPOINT_USD:
         raise ValueError(f"checkpoint_usd {_n(t['checkpoint_usd'])} is below the guard's minimum {c1.MIN_PAID_CHECKPOINT_USD}")
     if caps["unmetered_reserve"] < c1.MIN_PAID_UNMETERED_RESERVE_USD:
@@ -158,8 +255,9 @@ def check_config(cfg: dict) -> None:
     if caps["total"] > c1.HARD_CAP_USD:
         raise ValueError(f"caps_usd.total {_n(caps['total'])} is above the hard cap {c1.HARD_CAP_USD}")
     arm_sum = caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"]
-    if arm_sum + caps["unmetered_reserve"] > caps["total"] + 1e-9:
-        raise ValueError(f"arm caps {arm_sum:.2f} + unmetered reserve {_n(caps['unmetered_reserve'])} exceed the total {_n(caps['total'])}")
+    exact = lambda x: Decimal(repr(float(x)))                         # the shortest decimal of each number: compared in exact decimal arithmetic, no tolerance
+    if exact(caps["stage1_sft"]) + exact(caps["rl_arm"]) + exact(caps["control_arm"]) + exact(caps["unmetered_reserve"]) + MICRO_DOLLAR > exact(caps["total"]):
+        raise ValueError(f"arm caps {arm_sum:.2f} + unmetered reserve {_n(caps['unmetered_reserve'])} (and one micro-dollar of slack) exceed the total {_n(caps['total'])}")
     g = cfg["gates"]
     if not (g["bootstrap_resamples"] >= 2000 and 0 < g["bootstrap_ci"] < 1 and g["beats_best_constant_margin"] >= 0
             and g["constant_p_grid"] and all(0 <= x <= 1 for x in g["constant_p_grid"])):
@@ -1267,11 +1365,32 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
 
 # ------------------------------------------------------------------------------------------------ data, plan, main
 
+# The longest text of the committed data is a 668-character question; these are the bounds an item may have (a sixfold margin over it and over the
+# plan's mean prompt of 309 tokens). The cost of the items that pass is then checked as a whole by `worst_case_costs`, so no item's own size can trip a cap.
+_FIELD_MAX = {"id": 100, "split": 20, "template": 100, "family": 100, "question": 4000, "answer": 100, "leaky_line": 400}
+_CHOICE_MAX, _LABEL_MAX, _DESC_MAX = 26, 100, 600
+
+
+def _text_fits(v, limit: int) -> bool:
+    """Text no longer than `limit` that survives a strict UTF-8 encode (a lone surrogate does not)."""
+    if not isinstance(v, str) or len(v) > limit:
+        return False
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _text_ok(v, limit: int) -> bool:
+    """`_text_fits`, and not empty."""
+    return _text_fits(v, limit) and bool(v.strip())
+
+
 def _text_problem(item: dict, keys: tuple[str, ...]) -> str | None:
     for k in keys:
-        v = item.get(k)
-        if not isinstance(v, str) or not v.strip():
-            return f"{k} must be non-empty text"
+        if not _text_ok(item.get(k), _FIELD_MAX[k]):
+            return f"{k} must be non-empty text of at most {_FIELD_MAX[k]} characters, valid UTF-8"
     return None
 
 
@@ -1285,8 +1404,8 @@ def _audit_item_problem(item: dict) -> str | None:
     truth, line = item.get("truth"), item.get("leaky_line")
     if not isinstance(truth, str) or truth not in rw.TRUTHS:
         return "truth must be LEAK, CLEAN or UNCLEAR"
-    if line is not None and not isinstance(line, str):
-        return "leaky_line must be text or null"
+    if line is not None and not _text_fits(line, _FIELD_MAX["leaky_line"]):
+        return f"leaky_line must be text of at most {_FIELD_MAX['leaky_line']} characters, valid UTF-8, or null"
     if truth == "LEAK" and not (line and line.strip()):
         return "a LEAK item needs a non-empty leaky_line"
     return None
@@ -1299,8 +1418,9 @@ def _replay_item_problem(item: dict) -> str | None:
     if why:
         return why
     ch = item.get("choices")
-    if not (isinstance(ch, list) and all(isinstance(c, (list, tuple)) and len(c) == 2 and isinstance(c[0], str) and isinstance(c[1], str) for c in ch)):
-        return "choices must be a list of [label, description] text pairs"
+    if not (isinstance(ch, list) and len(ch) <= _CHOICE_MAX and all(isinstance(c, (list, tuple)) and len(c) == 2 and _text_ok(c[0], _LABEL_MAX)
+                                                                    and _text_ok(c[1], _DESC_MAX) for c in ch)):
+        return f"choices must be a list of at most {_CHOICE_MAX} [label, description] text pairs (labels up to {_LABEL_MAX}, descriptions up to {_DESC_MAX} characters, valid UTF-8)"
     try:
         c1.dec().validate_item(item)
     except (ValueError, KeyError, TypeError, IndexError):
@@ -1315,7 +1435,7 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
         got = hashlib.sha256((data_dir / T.HELDOUT_NAME).read_bytes()).hexdigest()
         if got != pinned_sha:
             raise ValueError(f"the held-out set's hash {_n(got[:12])} is not the pinned {_n(pinned_sha[:12])} in c2_config.json")
-    manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = T.loads_json((data_dir / "manifest.json").read_text(encoding="utf-8"))
     T.check_manifest(manifest, ("train.jsonl", "dev.jsonl", "replay.jsonl", T.HELDOUT_NAME))
     out = {"manifest": manifest, "train": T.load_jsonl(data_dir / "train.jsonl"), "dev": T.load_jsonl(data_dir / "dev.jsonl"),
            "heldout": T.load_jsonl(data_dir / T.HELDOUT_NAME), "replay": T.load_jsonl(data_dir / "replay.jsonl")}
@@ -1335,9 +1455,9 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
         why = _replay_item_problem(item)
         if why:
             raise ValueError(f"replay item {n}: {why}")
-    if len(set(ids)) != len(ids):
-        raise ValueError("an item id appears in more than one place (the paired evaluation needs unique ids)")
-    if any(i["split"] != "heldout" for i in out["heldout"]) or any(i["split"] != "train" for i in out["train"]):
+    if len(set(ids)) != len(ids) or len({i["id"] for i in out["replay"]}) != len(out["replay"]):
+        raise ValueError("an item id appears in more than one place (the paired evaluation and the replay need unique ids)")
+    if any(i["split"] != "heldout" for i in out["heldout"]) or any(i["split"] != "train" for i in out["train"]) or any(i["split"] != "dev" for i in out["dev"]):
         raise ValueError("an item sits in the wrong split file")
     ids_h = {i["template"] for i in out["heldout"]}
     ids_t = {i["template"] for i in out["train"]} | {i["template"] for i in out["dev"]}
@@ -1345,6 +1465,48 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
         raise ValueError(f"train/dev and held-out templates overlap: {_n(sorted(ids_h & ids_t)[:3])}")
     if any(i["split"] != "train" or i["family"] != "kalshi_traps" for i in out["replay"]):
         raise ValueError("the replay mix holds a non-train or non-kalshi_traps item (C1's eval split must never be used)")
+    return out
+
+
+def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
+    """The money the run can spend, from the REAL length of every prompt it will send, step by step in the order the run will send them (`_rl_prompts`,
+    `_batch_order` and `replay_batch` are deterministic), assuming every sample runs to `max_tokens`, every dev evaluation improves (a state save each) and
+    nothing stops early: the same upper bound the run charges. Each arm's total includes the final-evaluation money the run holds back (`final_eval_cost`).
+    `fits` is whether each arm stays inside its cap, the final evaluation inside `final_heldout_eval_each` and the whole inside the total: data that
+    passes this can never trip a cap because of its own size (the `estimate` above uses a mean over 200 train items, which one long item can break)."""
+    t, c, caps = cfg["train"], cfg["control"], cfg["caps_usd"]
+    run_meter, meters = build_meters(cfg)
+    ctx = make_ctx(cfg, data, None, codec, run_meter, meters, None, None, {}, c1s)
+    ck, mt, meter = t["checkpoint_usd"], t["max_tokens"], meters["rl"]
+    reserve = final_eval_cost(ctx, meter)
+    items = _batch_order(ctx.train, t["seed"], -1)[: t["sft_examples"]]
+    stage1, n = 0.0, 0                                          # (the arm's own two saves are inside the hold-back `reserve`, as the run charges them)
+    for i in range(0, len(items), t["sft_batch"]):
+        toks = sum(len(ctx.prompt(it)) + len(codec.encode_answer(sft_target(it))) for it in items[i:i + t["sft_batch"]])
+        toks += sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, 1000 + n, t["replay_per_step"]))
+        stage1 += meter.project(train=toks)
+        n += 1
+    dev_cost = _eval_cost(ctx, meter, ctx.dev[: t["dev_n"]])
+    rl = 0.0
+    for step in range(t["rl_max_steps"] + 1):
+        at_eval = is_eval_step(t, step)
+        if step == t["rl_max_steps"]:
+            rl += ck + dev_cost + ck
+            continue
+        plens = [len(ctx.prompt(it)) for it in _rl_prompts(ctx, step, t["prompts_per_step"])]
+        rep_tokens = sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, step, t["replay_per_step"]))
+        proj = step_projection(meter, plens, t["group_size"], mt, rep_tokens, at_eval or step % t["sampler_refresh_every"] == 0)
+        rl += proj["usd"] + ((dev_cost + ck) if at_eval else 0.0)
+    control = 0.0
+    for step in range(c["steps"]):
+        toks = sum(len(ctx.prompt(it)) + len(codec.encode_answer(sft_target(it))) for it in _rl_prompts(ctx, step, c["batch"]))
+        toks += sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, step, t["replay_per_step"]))
+        control += meter.project(train=toks)
+    final_spend = reserve - 2 * ck - 0.01                      # the evaluations themselves (the reserve also holds the two saves and 0.01)
+    out = {"stage1": stage1 + reserve, "rl": rl + reserve, "control": control + reserve, "final_eval": final_spend, "reserve": reserve}
+    out["total_with_unmetered_reserve"] = stage1 + rl + control + 3 * reserve + caps["unmetered_reserve"]
+    out["fits"] = {"stage1": out["stage1"] <= caps["stage1_sft"], "rl": out["rl"] <= caps["rl_arm"], "control": out["control"] <= caps["control_arm"],
+                   "final_eval": final_spend <= caps["final_heldout_eval_each"], "total": out["total_with_unmetered_reserve"] <= caps["total"]}
     return out
 
 
@@ -1464,7 +1626,11 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
          runs_dir: Path | None = None) -> int:
     args = build_parser().parse_args(argv)
     environ = os.environ if environ is None else environ
-    problems = c1.c0().preflight(environ, Path.cwd() if cwd is None else cwd)
+    try:
+        problems = [_n(p) for p in c1.c0().preflight(environ, Path.cwd() if cwd is None else cwd)]       # C0's texts carry the working folder's name, raw: escaped as they come in
+    except OSError as exc:                 # e.g. a parent folder of the working folder cannot be searched (C0's inside_git_repo): as C1 does
+        problems = [f"the working folder cannot be checked for a git repository ({type(exc).__name__}: a parent folder cannot be "
+                    f"searched): run from a folder whose parents can be read"]
     try:
         cfg = load_config(args.config)
     except (ValueError, KeyError, OSError) as exc:
@@ -1591,6 +1757,12 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             print(_safe_line(state["status"]), file=sys.stderr)
             code = EXIT_REFUSED
             raise _Stop()
+        worst = worst_case_costs(cfg, data, codec, c1s)             # the data's own size, item by item: refused before anything is booked
+        if not all(worst["fits"].values()):
+            state["status"] = f"refused: the data's own size would pass a cap: {worst['fits']}"
+            print(_safe_line(state["status"]), file=sys.stderr)
+            code = EXIT_REFUSED
+            raise _Stop()
         if args.paid:
             prov = code_provenance()                                # again, now that C1's modules (decisions, pit_audit ...) are loaded
             if prov["problems"]:
@@ -1694,6 +1866,8 @@ class _Stop(Exception):
 def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, code: int) -> dict:
     final = {**state, "exit_code": code, "spent_usd": run_meter.spent, "spent_by_phase": {k: m.spent for k, m in meters.items()},
              "checkpoints": run_meter.checkpoints}
+    if state.get("ledger_partial"):                           # PARTLY DONE wins: the process exits 4 and final.json says 4, with the run's own ending beside it
+        final.update({"exit_code": EXIT_PARTIAL, "run_exit_code": code, "cap_hit": code == EXIT_COST_CAP})
     prereg_path = run_dir / "prereg.json"
     if state.get("ledger_failed"):
         final["verdict"] = "INVALID: ledger write failed"

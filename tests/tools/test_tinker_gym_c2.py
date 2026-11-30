@@ -8,6 +8,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import socket
 import sys
 from pathlib import Path
@@ -608,12 +609,12 @@ class Rig:
         run_dir.mkdir(exist_ok=True)
         return self.M.make_ctx(self.cfg, self.data, backend, backend.codec("m"), run_meter, meters, writer, run_dir, {})
 
-    def main(self, backend, *extra, paid=False, runs=Ellipsis, run_id="c2-test-a", checkpoint="tinker://fake/weights/c1", config=None, data_dir=None):
+    def main(self, backend, *extra, paid=False, runs=Ellipsis, run_id="c2-test-a", checkpoint="tinker://fake/weights/c1", config=None, data_dir=None, cwd=None):
         argv = ["--data-dir", str(data_dir or self.data_dir), "--config", str(config or self.cfg_path), "--out-dir", str(self.tmp / "out")]
         if paid:
             argv += ["--paid", "--run-id", run_id, "--c1-checkpoint", checkpoint]
         with stubbed_git(self.M, Path(config) if config else self.cfg_path):                    # (the config in use stands in for "the committed one")
-            return self.M.main(argv + list(extra), backend=backend, environ=self.env, cwd=self.tmp,
+            return self.M.main(argv + list(extra), backend=backend, environ=self.env, cwd=cwd or self.tmp,
                                runs_dir=(self.tmp / "runs") if runs is Ellipsis else runs)
 
 
@@ -1029,7 +1030,7 @@ def chk_the_control_sampler_save_trips_at_the_exact_boundary(M, tmp, data_dir):
     spent + ck + (R - 2 ck) rounds one ulp past the cap, so the save CAN trip (the first save has a slack of ck and cannot). The run must end
     there: the save charged, inside the cap handler, never made unpaid."""
     exact, obs = control_boundary_observations(M, tmp, data_dir)
-    assert exact == 0.05690945                                                    # the verifier's reproduced state
+    assert exact == PLAN_TEST_CONSTANTS["control_boundary_cap"]                   # the verifier's reproduced state (the plan quotes it)
     under, at, over = obs[-1], obs[0], obs[1]
     assert at[:3] == ("cost_cap_reached", "control_sampler_save", 2)             # the step passed, the second save tripped
     assert at[3] == 1 and at[4] == ("c2-control",) and at[5] == () and at[7] == 1     # one checkpoint metered, the state saved, NO sampler save made unpaid
@@ -1762,9 +1763,9 @@ def chk_a_stage1_cap_hit_ends_the_run(M, tmp, data_dir):
         with contextlib.redirect_stdout(out):
             code = rig.main(backend, paid=True, runs=runs)
         run_dir = runs / "c2-test-a"
-        steps = [json.loads(l) for l in (run_dir / "metrics.jsonl").read_text().splitlines() if '"stage1_step"' in l and '"kind": "stage1_step"' in l]
         if code == M.EXIT_REFUSED:
-            continue                                                              # the estimate did not fit this cap: refused before anything
+            continue                                                              # the estimate (or the data's own size) did not fit this cap: refused before anything
+        steps = [json.loads(l) for l in (run_dir / "metrics.jsonl").read_text().splitlines() if '"stage1_step"' in l and '"kind": "stage1_step"' in l]
         if code == M.EXIT_COST_CAP:
             capped += 1
             assert "cost cap reached" in out.getvalue()
@@ -1844,7 +1845,7 @@ def chk_a_cap_in_any_arm_ends_the_whole_run(M, tmp, data_dir):
     assert len(backend.started_from) == 2                                          # C1 state (Stage 1) and the Stage-1 state (RL): no control
     assert final["result"]["rl"]["stop"] == "cost_cap_reached" and final["final_evals"] == {}
     # a cap inside the control arm: the finished RL arm is reported, the control arm has no final evaluation, no saves
-    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "control", inflate=6, caps_usd__control_arm=0.09)
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "control", inflate=6, caps_usd__control_arm=0.075)
     final = _cap_run_common(M, rig, runs, code, out, prior, "control")
     kinds, finals = _kinds(runs / "c2-test-a")
     assert finals == {"reference_stage1", "rl"} and "control_step" in kinds and len(backend.started_from) == 3
@@ -2079,7 +2080,7 @@ def _data_with_item_field(data_dir, tmp, tag, filename, key, value, truth=None, 
     return out, (sha if filename == T.HELDOUT_NAME else None)
 
 
-_BAD_TEXT = (5, None, "", ["a"], {"a": 1}, True)
+_BAD_TEXT = (5, None, "", ["a"], {"a": 1}, True, "a\ud800b")                  # (the last: a lone surrogate, which no UTF-8 encode survives)
 # every field the prompt, the grader, the codec and the evaluation read, with values of the wrong kind for it (and the truth of the item it is set on)
 AUDIT_FIELD_CASES = {
     "id": (None, _BAD_TEXT + (DROP,)), "split": (None, _BAD_TEXT + (DROP,)), "template": (None, _BAD_TEXT + (DROP,)), "family": (None, _BAD_TEXT + (DROP,)),
@@ -2091,7 +2092,8 @@ REPLAY_FIELD_CASES = {
     "choices": ("abc", 5, None, [], [["A"]], [["A", "x"]], [["A", "x"], ["A", "y"]], [["A", 5], ["B", "y"]], [[5, "x"], ["B", "y"]], [["A", "x", "z"], ["B", "y"]],
                 [["", "x"], ["B", "y"]], [[f"L{n}", "d"] for n in range(27)],
                 lambda r: [c + ["z"] for c in r["choices"]], lambda r: [[c[0]] for c in r["choices"]], lambda r: [{"label": c[0]} for c in r["choices"]],
-                lambda r: [[c[0], 5] for c in r["choices"]], DROP),
+                lambda r: [[c[0], 5] for c in r["choices"]], lambda r: [[c[0], "d\ud800"] for c in r["choices"]], lambda r: [[c[0], "d" * 601] for c in r["choices"]],
+                lambda r: [["l" * 101, c[1]] for c in r["choices"]], DROP),
 }
 # keys the code reads off an item that are not item fields to validate (with the reason)
 NOT_ITEM_FIELDS: dict = {}                                       # (none: every key the trainer reads off an item is an item field with a case above)
@@ -2121,7 +2123,7 @@ def chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call(M, tmp,
     rig = Rig(sub(tmp, "fld"), data_dir, M=M)
     good = rig.cfg
 
-    def run(bad_dir, pin, paid):
+    def run(bad_dir, pin, paid, mention):
         cfg = copy.deepcopy(good)
         if pin:
             cfg["heldout_pin"]["sha256"] = pin
@@ -2134,30 +2136,51 @@ def chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call(M, tmp,
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = _main_must_return(rig, backend, paid=paid, runs=runs, config=path, data_dir=bad_dir)
-        _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None)
+        _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None, mention)
     n_run = [0]
     for filename in ("train.jsonl", "dev.jsonl", T.HELDOUT_NAME):
         for key, (truth, wrongs) in AUDIT_FIELD_CASES.items():
-            for k, wrong in enumerate(wrongs):
+            for k, wrong in enumerate(list(wrongs) + (["x" * (M._FIELD_MAX[key] + 1)] if key in M._FIELD_MAX else [])):               # (and one text just over its length bound)
                 n_run[0] += 1
                 bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", filename, key, wrong, truth)
-                run(bad_dir, pin, paid=k == 0)                                       # dry for every wrong value, paid for the first of each field
+                run(bad_dir, pin, paid=k == 0, mention=(key,))                                # dry for every wrong value, paid for the first of each field; the message names the field
                 shutil_rmtree(bad_dir)
     for key, wrongs in REPLAY_FIELD_CASES.items():
-        for k, wrong in enumerate(wrongs):
+        for k, wrong in enumerate(list(wrongs) + (["x" * (M._FIELD_MAX[key] + 1)] if key in M._FIELD_MAX else [])):
             n_run[0] += 1
             bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", "replay.jsonl", key, wrong)
-            run(bad_dir, pin, paid=k == 0)
+            run(bad_dir, pin, paid=k == 0, mention=(key, "decision\\x20check"))     # (a wrong choice list or answer may be named by C1's own decision check)
             shutil_rmtree(bad_dir)
     for filename in ("train.jsonl", "dev.jsonl", T.HELDOUT_NAME, "replay.jsonl"):             # an empty split divides by zero later: refused now
         n_run[0] += 1
         bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", filename, "id", "x", empty=True)
-        run(bad_dir, pin, paid=True)
+        run(bad_dir, pin, paid=True, mention="has\\x20no\\x20items")
         shutil_rmtree(bad_dir)
+    n_run[0] += 1                                                                              # a 50-megabyte question (it used to pass validation)
+    bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", "train.jsonl", "question", "q" * (PLAN_TEST_CONSTANTS["oversized_question_mb"] * 1_000_000))
+    run(bad_dir, pin, paid=True, mention="question")
+    shutil_rmtree(bad_dir)
+    n_run[0] += 1                                                                              # the dev file holding items whose split says train
+    bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", "dev.jsonl", "split", "train")
+    run(bad_dir, pin, paid=True, mention="wrong\\x20split")
+    shutil_rmtree(bad_dir)
+    first_replay_id = json.loads(next(l for l in (Path(data_dir) / "replay.jsonl").read_text().splitlines() if l.strip()))["id"]
+    n_run[0] += 1                                                                              # two replay items with one id: the replay file's SECOND item gets the first's id
+    bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", "replay.jsonl", "id", first_replay_id)
+    lines = [l for l in (bad_dir / "replay.jsonl").read_text().splitlines() if l.strip()]
+    rec = json.loads(lines[1])
+    rec["id"] = first_replay_id
+    lines[1] = json.dumps(rec)
+    (bad_dir / "replay.jsonl").write_text("".join(l + "\n" for l in lines))
+    man = json.loads((bad_dir / "manifest.json").read_text())
+    man["files"]["replay.jsonl"]["sha256"] = hashlib.sha256((bad_dir / "replay.jsonl").read_bytes()).hexdigest()
+    (bad_dir / "manifest.json").write_text(json.dumps(man))
+    run(bad_dir, pin, paid=True, mention="unique")
+    shutil_rmtree(bad_dir)
     first_train_id = json.loads(next(l for l in (Path(data_dir) / "train.jsonl").read_text().splitlines() if l.strip()))["id"]
     n_run[0] += 1
     bad_dir, pin = _data_with_item_field(data_dir, sub(tmp, "fd"), f"{n_run[0]}", "dev.jsonl", "id", first_train_id)       # one id in two places
-    run(bad_dir, pin, paid=True)
+    run(bad_dir, pin, paid=True, mention="unique")
     shutil_rmtree(bad_dir)
     ok = M.FakeBackend()                                                                       # two-way: the untouched data runs
     assert _main_must_return(rig, ok, config=rig.cfg_path) == M.EXIT_OK
@@ -2180,6 +2203,11 @@ def test_every_item_field_the_code_reads_has_a_wrong_kind_case_and_every_case_is
     chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call(TR, tmp_path, built[0])
 
 
+COUNT_KEYS = (("train", "eval_every"), ("train", "sampler_refresh_every"), ("train", "max_tokens"), ("train", "rl_max_steps"), ("train", "prompts_per_step"),
+              ("train", "sft_examples"), ("train", "sft_batch"), ("train", "dev_n"), ("train", "early_stop_patience"), ("train", "replay_per_step"),
+              ("train", "state_ttl_hours"), ("control", "steps"), ("control", "batch"), ("caps_usd", "max_checkpoints"), ("forgetting_eval", "eval_n"))
+
+
 def chk_a_config_value_below_its_minimum_is_one_refusal(M, tmp, data_dir):
     """eval_every 0 divides by zero in the loop, max_tokens below 1 makes empty answers, control.steps 0 makes no control arm: each of them (and the
     other counts the run divides by or loops over) is refused by `check_config` as exit 2 with one line, dry and paid, before anything is reserved."""
@@ -2187,7 +2215,8 @@ def chk_a_config_value_below_its_minimum_is_one_refusal(M, tmp, data_dir):
     import io
     rig = Rig(sub(tmp, "min"), data_dir, M=M)
     n = 0
-    for sec, key, lowest in M._CONFIG_MINIMA:
+    minima = [(sec, key, M._CONFIG_RANGES[f"{sec}.{key}"][0]) for sec, key in COUNT_KEYS]
+    for sec, key, lowest in minima:
         for value in (lowest - 1, lowest - 1000, -7):
             cfg = copy.deepcopy(rig.cfg)
             cfg[sec][key] = value
@@ -2203,14 +2232,14 @@ def chk_a_config_value_below_its_minimum_is_one_refusal(M, tmp, data_dir):
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     code = _main_must_return(rig, backend, paid=paid, runs=runs, config=path)
                 _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None, f"{sec}.{key}")
-    assert {(a, b) for a, b, _ in M._CONFIG_MINIMA} >= {("train", "eval_every"), ("train", "max_tokens"), ("control", "steps"), ("control", "batch")}
-    for sec, key, lowest in M._CONFIG_MINIMA:                                                  # two-way: exactly the minimum is never what is refused
+    assert all(low >= 0 for _, _, low in minima) and {(a, b) for a, b, _ in minima} >= {("train", "eval_every"), ("train", "max_tokens"), ("control", "steps"), ("caps_usd", "max_checkpoints")}
+    for sec, key, lowest in minima:                                                  # two-way: exactly the minimum is never what is refused
         edge = copy.deepcopy(rig.cfg)
         edge[sec][key] = lowest
         try:
             M.check_config(edge)
         except ValueError as exc:
-            assert "must be at least" not in str(exc) or f"{sec}.{key} " not in str(exc), (sec, key, str(exc))                      # (another rule may refuse the combination, never the minimum itself)
+            assert "must be between" not in str(exc) or f"{sec}.{key} " not in str(exc), (sec, key, str(exc))                      # (another rule may refuse the combination, never the minimum itself)
 
 
 def chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps(M, tmp=None, data_dir=None):
@@ -2218,7 +2247,7 @@ def chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps(M, tmp=None, dat
     the run cap is at least the sum of the arm caps) the run check can never be the one that trips: every charge goes to exactly one arm, so the run
     meter's spend is the sum of the arms' spends, and an arm that passes its own cap leaves the sum under the sum of the caps. A mutant that drops
     the run check is therefore equivalent (N10); one that drops the ARM check is not (N11). Shown on sampled states, the outcomes of the module under
-    test and of the real trainer must agree wherever the caps obey `check_config`'s inequality by at least its own 1e-9 tolerance; and the check is
+    test and of the real trainer must agree wherever the caps obey `check_config`'s inequality (exact decimal arithmetic, one micro-dollar of slack, no tolerance); and the check is
     shown to be needed when that inequality is broken (outcomes then differ)."""
     import random
     price = C1.price_for(C1.PAID_MODEL)
@@ -2236,10 +2265,10 @@ def chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps(M, tmp=None, dat
         except mod.c1.CostCapReached:
             return False
     differ_valid = differ_broken = 0
-    for n in range(6000):
+    for n in range(PLAN_TEST_CONSTANTS["run_cap_samples"]):
         caps = [rng.choice((0.8, 9.0, 1.9, rng.uniform(0.01, 3))) for _ in range(3)]
         unmetered = rng.choice((0.25, 0.5, 0.9))
-        slack = rng.choice((1e-9, 1e-6, 0.01, 0.8, rng.uniform(1e-6, 1.0)))
+        slack = rng.choice((1e-6, 1e-6, 0.01, 0.8, rng.uniform(1e-6, 1.0)))             # (check_config now leaves at least one micro-dollar, exactly)
         run_cap = sum(caps) + slack                                                       # run cap = total - unmetered >= the sum of the arm caps
         j = rng.randrange(3)
         spents = [rng.uniform(0, caps[i]) if i < j else (rng.uniform(0, caps[i]) if i == j else 0.0) for i in range(3)]
@@ -2307,7 +2336,8 @@ def chk_a_partial_ledger_write_exits_4_with_one_escaped_line(M, tmp, data_dir):
 
     def backup_fails_on_close(ledger):
         calls.append(1)
-        if len(calls) >= 2:
+        lines = Path(ledger).read_text().splitlines()
+        if any('"event": "close"' in l and '"run_id": "c2-test-a"' in l for l in lines):          # the close line of THIS run is in: its backup fails
             raise ValueError(boom_text)
         return real_backup(ledger)
     runs2 = sub(tmp, "pl2") / "runs"
@@ -2327,8 +2357,238 @@ def chk_a_partial_ledger_write_exits_4_with_one_escaped_line(M, tmp, data_dir):
     (c,) = closes(runs2, "c2-test-a")
     assert c["exit_code"] == M.EXIT_OK and statuses == ["success"]
     final = json.loads((runs2 / "c2-test-a" / "final.json").read_text())
-    assert final["ledger_partial"] is True and final["exit_code"] == M.EXIT_OK and final["verdict"].startswith("RL ") and "INVALID" not in final["verdict"]
-    assert not final.get("ledger_failed") and final["status"] == "done"
+    assert final["ledger_partial"] is True and final["exit_code"] == M.EXIT_PARTIAL == code2 and final["run_exit_code"] == M.EXIT_OK and final["cap_hit"] is False
+    assert final["verdict"].startswith("RL ") and "INVALID" not in final["verdict"] and not final.get("ledger_failed") and final["status"] == "done"
+    # the same after a cost-cap ending: PARTLY DONE wins (the process and final.json both say 4), and final.json records the cap beside it
+    M.c1.backup_ledger = backup_fails_on_close
+    try:
+        code3, err3 = _stderr_of(lambda: _capped_paid_run(M, tmp, data_dir, "plcap", inflate=10, caps_usd__rl_arm=0.43)[3])
+    finally:
+        M.c1.backup_ledger = real_backup
+    final3 = json.loads((sub(tmp, "plcap") / "runs" / "c2-test-a" / "final.json").read_text())
+    assert code3 == M.EXIT_PARTIAL and final3["exit_code"] == M.EXIT_PARTIAL and final3["run_exit_code"] == M.EXIT_COST_CAP and final3["cap_hit"] is True
+    assert final3["ledger_partial"] is True and "COST CAP" in final3["verdict"]
+
+
+def _refuse(M, rig, tmp, tag, *, cfg=None, text=None, data_dir=None, paid_too=True, mention=None, cwd=None, absent=(), plan_line=False):
+    """Run main on a config object (or raw config text) and/or a data folder, dry and paid: exit 2, one escaped line, no client, no ledger, folder or
+    run change (paid), and the message names the wrong thing (`mention`); nothing in `absent` may appear in the output."""
+    import contextlib
+    import io
+    base = sub(tmp, f"rf_{tag}")
+    path = base / "cfg.json"
+    path.write_text(text if text is not None else json.dumps(rig.cfg if cfg is None else cfg), encoding="utf-8")
+    for paid in ((False, True) if paid_too else (False,)):
+        runs = sub(tmp, f"rf_{tag}_{int(paid)}") / "runs"
+        write_ledger(runs, 1.0)
+        before = raw_tree(runs.parent)
+        backend = M.FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        kw = dict(paid=paid, runs=runs, config=path, data_dir=data_dir)
+        if cwd is not None:
+            kw["cwd"] = cwd
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, **kw)
+        _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None, mention, plan_line)
+        assert not any(a in err.getvalue() for a in absent), (absent, err.getvalue())
+
+
+def _data_with_raw_line(data_dir, tmp, tag, filename, raw):
+    """A copy of the data folder whose `filename` has `raw` (any text, e.g. a deeply nested document) as its first line (or the whole file for the manifest)."""
+    import shutil
+    out = Path(tmp) / f"data_{tag}"
+    shutil.copytree(data_dir, out)
+    man = json.loads((out / "manifest.json").read_text())
+    path = out / filename
+    path.chmod(0o644)
+    if filename == "manifest.json":
+        path.write_text(raw, encoding="utf-8")
+        return out, None
+    lines = [l for l in path.read_text().splitlines() if l.strip()]
+    lines[0] = raw
+    path.write_text("".join(l + "\n" for l in lines))
+    sha = T._sha(path.read_text(encoding="utf-8")) if filename == T.HELDOUT_NAME else hashlib.sha256(path.read_bytes()).hexdigest()
+    man["files"][filename]["sha256"] = sha
+    (out / "manifest.json").write_text(json.dumps(man))
+    if filename == T.HELDOUT_NAME:
+        path.chmod(0o444)
+    return out, (sha if filename == T.HELDOUT_NAME else None)
+
+
+def chk_hostile_files_and_folders_are_one_refusal(M, tmp, data_dir):
+    """Nested JSON in every file the loader reads, an unsearchable parent of the working folder and a working folder whose name carries text: exit 2, one escaped
+    line, nothing changed, dry and paid (these used to escape main as a RecursionError, a PermissionError and a raw line)."""
+    rig = Rig(sub(tmp, "hf"), data_dir, M=M)
+    nested = "[" * 200000 + "]" * 200000
+    for filename in ("manifest.json", "train.jsonl", "dev.jsonl", T.HELDOUT_NAME, "replay.jsonl"):
+        bad, pin = _data_with_raw_line(data_dir, sub(tmp, "hf"), filename.split(".")[0], filename, nested)
+        cfg = copy.deepcopy(rig.cfg)
+        if pin:
+            cfg["heldout_pin"]["sha256"] = pin
+        _refuse(M, rig, tmp, f"nest_{filename.split('.')[0]}", cfg=cfg, data_dir=bad, mention="nests\\x20too\\x20deeply")
+        shutil_rmtree(bad)
+    _refuse(M, rig, tmp, "nest_cfg", text=nested, mention="nests\\x20too\\x20deeply")
+    # a deeply nested object, not only a list
+    _refuse(M, rig, tmp, "nest_cfg2", text='{"a":' * 100000 + "1" + "}" * 100000, mention="nests\\x20too\\x20deeply")
+    # a parent of the working folder that cannot be searched (C0's inside_git_repo raises PermissionError): C1's wording, one line
+    locked = sub(tmp, "hf") / "locked"
+    (locked / "work").mkdir(parents=True, exist_ok=True)
+    locked.chmod(0o000)
+    try:
+        _refuse(M, rig, tmp, "locked", cwd=locked / "work", mention="cannot be checked for a git repository")
+    finally:
+        locked.chmod(0o755)
+    # a working folder whose name carries spaces, a newline and an escape code: C0's text puts it in raw, C2 escapes it as it comes in
+    real = M.c1.c0().preflight
+    evil = "/x y\nrm -rf ~\x1b[31m"
+    M.c1.c0().preflight = lambda environ, cwd: [f"working folder {evil} is inside a git repository (run from /elsewhere)"]
+    try:
+        _refuse(M, rig, tmp, "cwdname", mention="working\\x20folder", absent=("rm -rf", "x y", "\x1b"))
+    finally:
+        M.c1.c0().preflight = real
+
+
+def chk_every_numeric_config_value_has_a_range_and_no_other_key_is_accepted(M, tmp, data_dir):
+    """A 400-digit integer used to make math.isfinite raise OverflowError out of main; every number of the committed config has an explicit range (and a
+    reason), NaN and infinity fail every range, and a config may carry exactly the committed keys at every level (a stray key was printed and recorded)."""
+    rig = Rig(sub(tmp, "nr"), data_dir, M=M)
+    committed = full_cfg()
+    leaves = M._numeric_leaves(committed)
+    nulls = {"forgetting_eval.c1_train_count", "forgetting_eval.c1_eval_count"}                  # (null in the committed file: numbers when set)
+    assert {p for p, _ in leaves} | nulls == set(M._CONFIG_RANGES), sorted(({p for p, _ in leaves} | nulls) ^ set(M._CONFIG_RANGES))     # every number has a row, every row a number
+    for path, v in leaves:
+        lo, hi, why = M._CONFIG_RANGES[path]
+        assert lo <= v <= hi and len(why) > 12, (path, v, lo, hi)                               # the committed value is inside, and the row has its reason
+    n = 0
+
+    def set_path(cfg, path, value):
+        node = cfg
+        keys = path.split(".")
+        for k in keys[:-1]:
+            node = node[k]
+        if isinstance(node[keys[-1]], list):
+            node[keys[-1]] = [value] * 3
+        else:
+            node[keys[-1]] = value
+    for path, v in leaves:
+        lo, hi, why = M._CONFIG_RANGES[path]
+        for label, value in (("a 400-digit integer", 10 ** 400), ("above the top", hi + 1 if isinstance(hi, int) else hi * 2 + 1)) + \
+                ((("below the bottom", lo - 1),) if lo > 0 else ()) + ((("NaN", float("nan")), ("infinity", float("inf"))) if isinstance(v, float) and n < 30 else ()):
+            n += 1
+            cfg = copy.deepcopy(rig.cfg)
+            set_path(cfg, path, value)
+            _refuse(M, rig, tmp, f"num{n}", cfg=cfg, paid_too=(label == "a 400-digit integer"), mention=path.split(".")[-1] if label != "NaN" else None)
+    # a 400-digit integer written as raw text, where json.dumps of the rig's dict could hide it behind a conversion
+    _refuse(M, rig, tmp, "rawbig", text=json.dumps(rig.cfg).replace('"eval_every": 2', '"eval_every": ' + "9" * 400), mention="eval_every")
+    # unknown keys at every level
+    for path in ["", "reward", "data", "data.pairs", "data.unclear", "train", "control", "caps_usd", "price_usd_per_mtok", "token_estimates", "gates", "forgetting_eval",
+                 "heldout_pin", "preflight"]:
+        cfg = copy.deepcopy(rig.cfg)
+        node = cfg
+        for k in [x for x in path.split(".") if x]:
+            node = node[k]
+        node["x; rm -rf ~"] = 1
+        _refuse(M, rig, tmp, f"key_{path or 'root'}", cfg=cfg, mention="not\\x20a\\x20key", absent=("rm -rf", "; rm"))
+    cfg = copy.deepcopy(rig.cfg)
+    cfg["caps_usd"]["\ud800"] = 1
+    _refuse(M, rig, tmp, "key_surrogate", cfg=cfg, mention="not\\x20a\\x20key")
+    # a lone surrogate in a config text (the model id, the loss function, the pin's hash) and a text too long
+    for sec, key in (("train", "base_model"), ("train", "loss_fn"), ("heldout_pin", "sha256")):
+        cfg = copy.deepcopy(rig.cfg)
+        cfg[sec][key] = "a\ud800b"
+        _refuse(M, rig, tmp, f"sur_{key}", cfg=cfg, mention=("UTF-8", "must\\x20be", "loss_fn"))
+        cfg[sec][key] = "a" * 500
+        _refuse(M, rig, tmp, f"long_{key}", cfg=cfg, mention=("longer", "must\\x20be", "loss_fn", "is\\x20not"))
+    # the arm caps and the reserve against the total are compared exactly, in decimal, with one micro-dollar of slack and no tolerance
+    base = copy.deepcopy(rig.cfg)
+    base["caps_usd"].update({"total": 13.0, "unmetered_reserve": 1.0})
+    for label, caps, ok in (("over by 9e-10 (the old tolerance let this through)", (4.0, 4.0, 4.0000000009), False), ("exactly equal to the total", (4.0, 4.0, 4.0), False),
+                            ("one micro-dollar of slack", (4.0, 4.0, 3.999999), True), ("well under", (4.0, 4.0, 3.0), True)):
+        cfg = copy.deepcopy(base)
+        cfg["caps_usd"].update({"stage1_sft": caps[0], "rl_arm": caps[1], "control_arm": caps[2]})
+        try:
+            M.check_config(cfg)
+            refused = False
+        except ValueError:
+            refused = True
+        assert refused == (not ok), label
+    cfg = copy.deepcopy(base)
+    cfg["caps_usd"].update({"stage1_sft": 4.0, "rl_arm": 4.0, "control_arm": 4.0000000009})
+    _refuse(M, rig, tmp, "exactcaps", cfg=cfg, mention="micro-dollar")
+
+
+def _data_with_every_question_of_length(data_dir, tmp, tag, filename, length):
+    """A copy of the data folder in which EVERY question of `filename` is `length` characters long (inside the per-item bound), the manifest following."""
+    import shutil
+    out = Path(tmp) / f"data_{tag}"
+    shutil.copytree(data_dir, out)
+    man = json.loads((out / "manifest.json").read_text())
+    path = out / filename
+    path.chmod(0o644)
+    lines = []
+    for l in path.read_text().splitlines():
+        if l.strip():
+            rec = json.loads(l)
+            rec["question"] = (rec["question"] + " " + "x" * length)[:length]
+            lines.append(json.dumps(rec))
+    path.write_text("".join(l + "\n" for l in lines))
+    sha = T._sha(path.read_text(encoding="utf-8")) if filename == T.HELDOUT_NAME else hashlib.sha256(path.read_bytes()).hexdigest()
+    man["files"][filename]["sha256"] = sha
+    (out / "manifest.json").write_text(json.dumps(man))
+    if filename == T.HELDOUT_NAME:
+        path.chmod(0o444)
+    return out, (sha if filename == T.HELDOUT_NAME else None)
+
+
+def chk_an_items_own_size_cannot_trip_a_cap(M, tmp, data_dir):
+    """`estimate` measures the mean of 200 train items, so a long item in another split first tripped a cap after the money was booked and the client opened.
+    `worst_case_costs` sums the REAL length of every prompt the run will send, in the order it will send them: (1) for stage 1 and the control arm it is
+    exactly what a run spends, for the RL arm an upper bound; (2) data with every question near the per-item bound, in any split, is refused before anything
+    is booked when its cost passes a cap, and is run when the caps leave room (so the refusal is about money, not about length)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "ws"), data_dir, M=M, train__early_stop_patience=99)
+    codec = M.FakeBackend().codec("m")
+    c1s = M.build_c1_call1(rig.cfg, codec)
+    base = M.worst_case_costs(rig.cfg, rig.data, codec, c1s)
+    assert all(base["fits"].values()) and base["reserve"] > 0
+    ck = rig.cfg["train"]["checkpoint_usd"]
+    ctx = rig.ctx(M.FakeBackend(skill=0.2, skill_gain=0.08))
+    result = M.run_all(ctx, "fake://c1", ("rl", "control"))
+    hist = result["arms"]["rl"]["dev_history"]
+    slack = 2 * ck + 0.01                                           # (the reserve holds two saves and 0.01 that the final evaluation does not spend)
+    assert ctx.meters["stage1"].spent == pytest.approx(base["stage1"] - 0.01, abs=1e-9)         # (the arm's own two saves are inside the reserve; only its 0.01 is not spent)
+    assert ctx.meters["control"].spent == pytest.approx(base["control"] - 0.01, abs=1e-9)
+    saves = sum(1 for h in hist if h["improved"] and h["step"] > 0)                          # the bound assumes a state save at every evaluation; step 0 saves none, and a step that did not improve saves none
+    assert len(hist) == len(M.dev_eval_steps(rig.cfg["train"])) and result["arms"]["rl"]["stop"] == "max_steps"
+    assert ctx.meters["rl"].spent == pytest.approx(base["rl"] - slack - (len(hist) - saves) * ck, abs=1e-9)
+    est = M.estimate(rig.cfg, rig.data, codec, c1s)
+    caps = {"stage1_sft": max(base["stage1"], est["stage1_with_reference_eval"]) * 1.01, "rl_arm": max(base["rl"], est["rl_arm"]) * 1.01,
+            "control_arm": max(base["control"], est["control_arm"]) * 1.01, "final_heldout_eval_each": base["final_eval"] * 1.01}
+    tight = copy.deepcopy(rig.cfg)
+    tight["caps_usd"].update(caps)
+    cfg_path = sub(tmp, "ws") / "tight.json"
+    cfg_path.write_text(json.dumps(tight), encoding="utf-8")
+    ok = M.FakeBackend()
+    assert _main_must_return(rig, ok, config=cfg_path) == M.EXIT_OK and ok.opened                       # the normal data fits the tight caps: it runs
+    for filename in ("train.jsonl", "dev.jsonl", T.HELDOUT_NAME):
+        bad, pin = _data_with_every_question_of_length(data_dir, sub(tmp, "ws"), filename.split(".")[0], filename, 3900)
+        cfg = copy.deepcopy(tight)
+        if pin:
+            cfg["heldout_pin"]["sha256"] = pin
+        _refuse(M, rig, tmp, f"size_{filename.split('.')[0]}", cfg=cfg, data_dir=bad,
+                mention=("data's own size",) + (("estimate does not fit",) if filename == "train.jsonl" else ()), plan_line=True)      # (the train mean is the estimate's own input)
+        loose = copy.deepcopy(rig.cfg)
+        if pin:
+            loose["heldout_pin"]["sha256"] = pin
+        loose_path = sub(tmp, "ws") / f"loose_{filename.split('.')[0]}.json"
+        loose_path.write_text(json.dumps(loose), encoding="utf-8")
+        run_ok = M.FakeBackend()
+        assert _main_must_return(rig, run_ok, config=loose_path, data_dir=bad) == M.EXIT_OK, filename                   # with the money, the same long items run
+        shutil_rmtree(bad)
+    cheap = copy.deepcopy(rig.cfg)                                                                      # the final-evaluation cap is read: a cap under its cost refuses
+    cheap["caps_usd"]["final_heldout_eval_each"] = base["final_eval"] / 2
+    _refuse(M, rig, tmp, "finalcap", cfg=cheap, mention="data's own size", plan_line=True)
 
 
 def _main_must_return(rig, backend, **kw):
@@ -2339,14 +2599,15 @@ def _main_must_return(rig, backend, **kw):
         raise AssertionError(f"main raised {type(exc).__name__} instead of returning an exit code: {str(exc)[:120]}") from exc
 
 
-def _one_refusal(M, rig, code, out, err, backend, runs=None, before=None, mention=None):
+def _one_refusal(M, rig, code, out, err, backend, runs=None, before=None, mention=None, plan_line=False):
     assert code == M.EXIT_REFUSED, (code, err)
     lines = err.splitlines()
     assert len(lines) == 1 and lines[0].startswith("refused: ") and "Traceback" not in err, err                 # one escaped line, never a traceback
     assert all(c.isprintable() for c in lines[0])
-    assert out == "" and backend.call_log == [] and backend.codec_calls == 0                                    # nothing printed, no client opened or called
+    assert ((out == "" and backend.codec_calls == 0 and backend.call_log == []) or (plan_line and out.startswith('{"plan"') and out.count("\n") == 1)) and all(c[0] == "checkpoint_status" for c in backend.call_log) and not backend.opened   # nothing printed (but a plan line, where the estimate was made), no client opened or called
     if mention:
-        assert mention in err, (mention, err)
+        wanted = (mention,) if isinstance(mention, str) else tuple(mention)                    # the REASON: the message names the field (any of these) that was wrong
+        assert any(m in err for m in wanted), (wanted, err)
     if runs is not None:
         assert raw_tree(runs.parent) == before                                                                   # nothing reserved, no folder made
 
@@ -2609,10 +2870,10 @@ def chk_every_reserve_argument_is_the_final_eval_money(M, tmp, data_dir):
 def chk_the_dev_eval_holds_back_the_final_eval_money(M, tmp, data_dir):
     """A cost model that goes wrong in the first dev evaluation (prompts 9800 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
     evaluation, charged with the final-eval money held back, stops there; with that reserve dropped it runs on into the RL steps."""
-    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "dv", inflate=1, backend_kw=dict(burst_when=("c2-rl-step0000", 3, 9800)),
-                                                            caps_usd__rl_arm=0.43)
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "dv", inflate=1, backend_kw=dict(burst_when=("c2-rl-step0000", 3, PLAN_TEST_CONSTANTS["dev_eval_burst"])),
+                                                            caps_usd__rl_arm=PLAN_TEST_CONSTANTS["dev_eval_rl_cap"])
     final = _cap_run_common(M, rig, runs, code, out, prior, "rl")
-    assert final["stopped_in"] == "dev_eval"
+    assert final["stopped_in"] == "dev_eval" and round(final["spent_by_phase"]["rl"], 6) == PLAN_TEST_CONSTANTS["dev_eval_spent"]       # (the plan quotes this spend of the RL arm)
     assert sum(1 for c in backend.call_log if c == ("submit", "fake://sampler/c2-rl-step0000")) == 3 and _only_close_after(backend, ("submit", "c2-rl-step0000"))
 
 
@@ -2851,6 +3112,9 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "config_and_data_shapes": chk_a_config_or_data_file_of_the_wrong_shape_is_one_refusal,
                 "run_cap_implied_by_arm_caps": chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps,
                 "partial_ledger_write_exits_4": chk_a_partial_ledger_write_exits_4_with_one_escaped_line,
+                "own_size_cannot_trip_a_cap": chk_an_items_own_size_cannot_trip_a_cap,
+                "hostile_files_and_folders": chk_hostile_files_and_folders_are_one_refusal,
+                "config_ranges_and_keys": chk_every_numeric_config_value_has_a_range_and_no_other_key_is_accepted,
                 "config_minima": chk_a_config_value_below_its_minimum_is_one_refusal,
                 "item_fields_checked": lambda M, tmp, data_dir: chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call(M, tmp, data_dir),
                 "failing_close_keeps_exit_code": chk_a_failing_client_close_is_recorded_and_keeps_the_exit_code,
@@ -3134,7 +3398,7 @@ MUTANTS = [
      [('"closing the client failed: " + _exc_text(exc, 200)',
        '"closing the client failed: " + c1.scrub(f"{type(exc).__name__}: {str(exc)[:200]}")')], ["exc_text_everywhere", "exc_text_guard"]),
     ('U1_leaky_line_kind_not_checked',
-     [('    if line is not None and not isinstance(line, str):\n',
+     [('    if line is not None and not _text_fits(line, _FIELD_MAX["leaky_line"]):\n',
        '    if False:\n')], ['item_fields_checked']),
     ('U2_leak_without_a_line_accepted',
      [('    if truth == "LEAK" and not (line and line.strip()):\n',
@@ -3146,20 +3410,17 @@ MUTANTS = [
      [('        c1.dec().validate_item(item)\n',
        '        pass\n')], ['item_fields_checked']),
     ('U5_replay_choice_kinds_not_checked',
-     [('    if not (isinstance(ch, list) and all(',
-       '    if False and not (isinstance(ch, list) and all(')], ['item_fields_checked']),
+     [('    if not (isinstance(ch, list) and len(ch) <= _CHOICE_MAX and all(',
+       '    if False and not (isinstance(ch, list) and len(ch) <= _CHOICE_MAX and all(')], ['item_fields_checked']),
     ('U6_text_fields_not_checked',
-     [('        if not isinstance(v, str) or not v.strip():\n',
-       '        if False:\n')], ['item_fields_checked']),
+     [('    return _text_fits(v, limit) and bool(v.strip())\n',
+       '    return _text_fits(v, limit)\n')], ['item_fields_checked']),
     ('U7_duplicate_ids_accepted',
-     [('    if len(set(ids)) != len(ids):\n',
-       '    if False:\n')], ['item_fields_checked']),
+     [('    if len(set(ids)) != len(ids) or ',
+       '    if False or ')], ['item_fields_checked']),
     ('U8_truth_not_checked',
      [('    if not isinstance(truth, str) or truth not in rw.TRUTHS:\n',
        '    if False:\n')], ['item_fields_checked']),
-    ('B1_config_minima_not_checked',
-     [('        if cfg[sec_name][key] < lowest:\n',
-       '        if False:\n')], ['config_minima']),
     ("T1_the_dry_traceback_is_printed_line_by_line",
      [('            for frame in traceback.extract_tb(exc.__traceback__):\n                print(_safe_line(f"  at {_n(frame.filename)}:{frame.lineno} in {_n(frame.name)}"), file=sys.stderr)\n            print(_safe_line(_exc_text(exc, 300)), file=sys.stderr)\n',
        '            for tb_line in traceback.format_exc().splitlines():\n                print(_safe_line(tb_line), file=sys.stderr)\n')], ["exc_text_everywhere", "exc_text_guard"]),
@@ -3176,6 +3437,48 @@ MUTANTS = [
     ('L3_a_partial_close_is_treated_as_a_failed_close',
      [('                        appended = True\n',
        '                        pass\n')], ["partial_ledger_write_exits_4"]),
+    ('J1_nested_json_in_the_manifest_read_twice_EQUIVALENT',
+     [('T.loads_json((data_dir / "manifest.json")',
+       'json.loads((data_dir / "manifest.json")')], ['hostile_files_and_folders']),
+    ('J2_config_ranges_not_checked',
+     [('        problems = config_range_problems(cfg)',
+       '        problems = []')], ['config_ranges_and_keys']),
+    ('J3_unknown_config_keys_accepted',
+     [('        for k in cfg:\n            if k not in ref:',
+       '        for k in cfg:\n            if False:')], ['config_ranges_and_keys']),
+    ('J4_unsearchable_parent_escapes',
+     [('    except OSError as exc:                 # e.g. a parent folder',
+       '    except ZeroDivisionError as exc:                 # e.g. a parent folder')], ['hostile_files_and_folders']),
+    ('J5_preflight_text_not_escaped',
+     [('problems = [_n(p) for p in c1.c0().preflight(',
+       'problems = [p for p in c1.c0().preflight(')], ['hostile_files_and_folders']),
+    ('J6_worst_case_refusal_removed',
+     [('        if not all(worst["fits"].values()):',
+       '        if False:')], ['own_size_cannot_trip_a_cap']),
+    ('J7_item_text_length_not_bounded',
+     [('        if not _text_ok(item.get(k), _FIELD_MAX[k]):',
+       '        if not isinstance(item.get(k), str):')], ['item_fields_checked']),
+    ('J8_lone_surrogates_accepted',
+     [('    except UnicodeEncodeError:\n        return False\n    return True\n\n\ndef _text_ok',
+       '    except UnicodeEncodeError:\n        pass\n    return True\n\n\ndef _text_ok')], ['item_fields_checked']),
+    ('J9_arm_caps_compared_with_a_tolerance',
+     [('+ MICRO_DOLLAR > exact(caps["total"]):',
+       '> exact(caps["total"]) + Decimal("0.000000001"):')], ['config_ranges_and_keys']),
+    ('J10_dev_split_value_not_checked',
+     [(' or any(i["split"] != "dev" for i in out["dev"])',
+       ' or False')], ['item_fields_checked']),
+    ('J11_duplicate_replay_ids_accepted',
+     [(' or len({i["id"] for i in out["replay"]}) != len(out["replay"])',
+       ' or False')], ['item_fields_checked']),
+    ('J12_final_json_keeps_the_runs_exit_code_after_a_partial_close',
+     [('final.update({"exit_code": EXIT_PARTIAL, "run_exit_code": code, "cap_hit": code == EXIT_COST_CAP})',
+       'final.update({"cap_hit": code == EXIT_COST_CAP})')], ['partial_ledger_write_exits_4']),
+    ('J13_final_evaluation_cap_not_read',
+     [('"final_eval": final_spend <= caps["final_heldout_eval_each"]',
+       '"final_eval": True')], ['own_size_cannot_trip_a_cap']),
+    ('J14_worst_case_leaves_out_the_dev_evaluations',
+     [('            rl += ck + dev_cost + ck\n',
+       '            rl += ck + ck\n')], ['own_size_cannot_trip_a_cap']),
     ("X1_dev_eval_cap_swallowed",
      [('                res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n',
        '                try:\n                    res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")\n'
@@ -3728,6 +4031,196 @@ def test_every_number_in_the_plans_cost_tables_is_bound_to_the_code_or_exempt_wi
     assert any("9999" in re.findall(r"\d+", c) and "9999" not in bound and "9999" not in PLAN_EXEMPT_NUMBERS for row in stray for c in row)
 
 
+# ----------------------------------------------------------------------------- every number anywhere in the plan
+_PLAN_NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?:e-?\d+)?")
+# text whose digits are not figures of the model, each rule with its reason
+PLAN_RULES = (
+    (re.compile(r"[\w/.-]+\.py:\d+(?:-\d+)?|`:\d+(?:-\d+)?`|, :\d+(?:-\d+)?|\(:\d+(?:-\d+)?|\bline \d+|\blines \d+(?:-\d+)?"), "a source line citation (the citations tests read these lines)"),
+    (re.compile(r"\b[A-Za-z_][A-Za-z_]*[0-9]+[A-Za-z_0-9]*\b|\b[GP][0-9](?:[-\u2013][GP]?[0-9])?\b|\bG1\u2013G6\b"), "an identifier with a digit in it (G1, P2, C1, c2_..., Y8, v20.9 ...)"),
+    (re.compile(r"\b20\d\d-\d\d-\d\d\b|\b\d{1,2}:\d\d(?::\d\d)?\b|\b0\.\d+\.\d+\b|\bv\d+(?:\.\d+)*\b|\b\d+\.\d+\.\d+\b"), "a date, a time of day or a version"),
+    (re.compile(r"^\s*\d+\.(?= )|^#+ \d+\.|\bsection \d+\b|\bsections \d+(?: and \d+)?\b|\bSection \d+\b", re.M), "a list or section number"),
+    (re.compile(r"UTF-8|\bc1-\d{8}[a-z]\b|\[\d+\]"), "a C1 run id (its date and letter) or the stop token written in brackets"),
+    (re.compile(r"1e6|e-6|1e-6|1e-9|\b\d+x\b|\b\d+-\d+x\b|\b15-20x\b"), "a unit or a quoted multiple (the 15-20x anchor band is the owner's own)"),
+)
+# figures that are neither computed nor structural, each in the sentence it appears in, with the reason it is allowed to stand
+PLAN_EXEMPT = {
+    "prompts of 420 tokens": "the render length the Call-1 hold-back check uses (`FakeBackend(render_len=420)` in `chk_call1_holdback_comes_from_the_real_prompt_lengths`)",
+    "668 characters": "measured on the committed generated data (state/c2_data, git-ignored): the longest question of train, dev, held-out and replay; the bound above it is checked against the same data by the data's own validation",
+}
+_R_C1 = "a fact of C1's own run or ledger at the time the plan was written (its train.log, its close line, the live ledger), quoted, not computed here"
+_R_GAP = ("a mean reward of the section 3 policy summary: a function of the payoff constants and the held-out composition, computed when the plan was written and NOT "
+          "recomputed by a test (a known gap, listed here and not hidden)")
+_R_REAL = "measured offline with the real tokenizer or on the committed generated data (state/c2_data, git-ignored) when the plan was written"
+PLAN_EXEMPT.update({
+    "(0.21) and far below one right 60% of the time (0.43)": _R_GAP, "mean reward 0.292 (an always-FAIL_LEAK": "the constant policy's mean over the held-out composition, bound: it is a value of `best_constant_rewards` on that composition",
+    "(mean difference 1.16)": _R_GAP, "about 0.017": "an order-of-magnitude reading of the standard error of a balanced accuracy on 400 items; quoted, not computed",
+    "(about 3.4 MB)": _R_REAL, "paid -4.0 for PASS": "the abandoned earlier rule of the first draft, quoted for contrast; no code or config holds it",
+    "costs about -4 at p 0.01 and about -3.3 at p 0.05": "rounded readings of the generated payoff table's -4.06 and -3.26 cells (the table cells are bound by value)",
+    "always-FAIL_LEAK policy (0.29)": "the constant policy's mean over the held-out composition, bound by value as above, rounded to two places",
+    "(4 decimals)": "the number of decimals the cost tables are compared to",
+    "BA 0.8775": _R_C1, "| 0.8775 (C1 final)": _R_C1, "0.0075 below C1's 0.8775": _R_C1 + "; the 0.0075 is 0.8775 minus the G4 threshold (asserted by the binder test)",
+    "+0.575 with p 0.5": "a figure of an abandoned first draft of the payoff, quoted for contrast; no code or config holds it",
+    "dev 8; held-out: 0 dropped": _R_REAL + " (the generator's drop counts in its manifest)",
+    "-0.608 |": _R_GAP, "50% / 60% / 70% of clear items | 0.212 / 0.426 / 0.653": _R_GAP, "77.5% (C1's pit_audit level) | 0.828": _R_GAP,
+    "85% / 95% | 1.021 / 1.296": _R_GAP, "0.912 / 0.547 (vs 1.08": _R_GAP, "drift up to 14%": _R_GAP,
+    "mean prompt 309 tokens (max 400), mean oracle answer 39 tokens (max 59)": _R_REAL, "real answers average 39 tokens": _R_REAL,
+    "rank 16": "C1's adapter rank, `c1_train.C1_ADAPTER['rank']` (checked by the plan's own citation tests)",
+    "with the prior at 4.9168 (C1's close line: 4.4168": _R_C1 + "; the arithmetic on it is recomputed by test_the_plans_anchor_caps_sum_ledger_and_step_room_figures_are_the_codes",
+    "$20.08 remain (25 - 4.9168)": _R_C1 + "; recomputed by the same test", "leaves $7.08 (20.0832 - 13)": _R_C1 + "; recomputed by the same test",
+    "(0.391162 spent, 8 submits)": "what mutant Z1 spent on the same run (observed once when the mutant was written); the real run's 0.020288 and 3 submits are asserted by `dev_eval_holds_back_final_eval_money`",
+})
+PLAN_TEST_CONSTANTS = {"dev_eval_burst": 9800, "run_cap_samples": 6000, "control_boundary_cap": 0.05690945, "dev_eval_spent": 0.020288, "dev_eval_rl_cap": 0.43,
+                       "oversized_question_mb": 50}                    # figures the plan quotes from checks of this file (used there by name)
+
+
+def plan_value_pool(cfg):
+    """Every value the plan may quote by VALUE: the config's numbers, what `estimate` returns on the real-tokenizer inputs and on the dry run's, the payoff
+    cells, C1's constants, the data counts and the arithmetic the plan's prose does on them (the fallback bill, the room, the anchor, the sums, the ledger)."""
+    pool = set()
+
+    def add(v):
+        if isinstance(v, bool) or v is None:
+            return
+        if isinstance(v, (int, float)):
+            pool.add(float(v))
+        elif isinstance(v, dict):
+            for x in v.values():
+                add(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                add(x)
+    add(cfg)
+    t, c, p, caps, tk = cfg["train"], cfg["control"], cfg["price_usd_per_mtok"], cfg["caps_usd"], cfg["token_estimates"]
+    e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)
+    add(e)
+    codec = TR.FakeBackend().codec("m")
+    c1s = TR.build_c1_call1(cfg, codec)
+    add(TR.estimate(cfg, _stub_data(cfg), codec, c1s, mean_prompt_tokens=tk["prompt"]))
+    add(c1s["tokens"])
+    add(list(PLAN_INPUTS.values()))
+    add(list(PLAN_TEST_CONSTANTS.values()))
+    add([TR.EXIT_OK, TR.EXIT_ERROR, TR.EXIT_REFUSED, TR.EXIT_COST_CAP, TR.EXIT_PARTIAL, float(TR.MICRO_DOLLAR)])
+    rcfg = R.reward_config(cfg["reward"])
+    for truth in R.TRUTHS:                                                                    # the payoff table at the plan's own p columns
+        for verdict in R.VERDICTS:
+            for q in (0.01, 0.05, 0.1, 0.2, 0.5, 0.8, 0.9, 0.95, 0.97, 0.99):
+                add(R.decision_payoff(verdict, truth, rcfg) + R.calibration_term(q, truth, rcfg, verdict))
+    comp = [{"id": f"{tr}{n}", "truth": tr, "leaky_line": "z = x.max()"} for tr, k in (("LEAK", 300), ("CLEAN", 300), ("UNCLEAR", 150)) for n in range(k)]
+    add(list(TR.best_constant_rewards(comp, rcfg, cfg["gates"]["constant_p_grid"])["means"].values()))      # the constant policies over the held-out composition
+    import inspect
+    p_conf = inspect.signature(R.oracle_answer).parameters["p_conf"].default                                  # the oracle's own confidence (0.97)
+    add([p_conf, math.fsum(R.grade_answer(R.oracle_answer(i, p_conf), i, rcfg)["reward"] for i in comp) / len(comp)])    # and its mean reward
+    add(list(TR._FIELD_MAX.values()) + [TR._CHOICE_MAX, TR._LABEL_MAX, TR._DESC_MAX])
+    for text_ in expected_plan_rows(cfg)[1]:                                                 # every number the cost tables are built from (token counts included)
+        try:
+            add(float(text_.replace(",", "").rstrip("e-").replace("e-6", "")))
+        except ValueError:
+            pass
+    add([C1.OWNER_C1_CAP_USD, C1.HARD_CAP_USD, C1.MIN_PAID_UNMETERED_RESERVE_USD, C1.MIN_PAID_CHECKPOINT_USD, TR.PAID_TOTAL_CAP])
+    for row in R.payoff_table():
+        add(row["reward"])
+    tokens = (t["group_size"] - 1) * t["prompts_per_step"] * 309.355
+    extra = tokens * (p["prefill"] - p["cached"]) / 1e6
+    steps = t["rl_max_steps"]
+    room = caps["rl_arm"] - e["rl_arm"]
+    n_dev = e["n_dev_evals"]
+    eff = e["rl_per_step"] + (e["rl_dev_evals"] / n_dev + t["checkpoint_usd"]) / t["eval_every"]
+    anchor = 320 * p["train"] / 1e6
+    groups = t["prompts_per_step"] * steps
+    add([tokens, extra, extra * steps, tokens * p["prefill"] / 1e6, e["total_upper_bound"] + extra * steps, e["total_with_unmetered_reserve"] + extra * steps,
+         e["rl_arm"] + extra * steps, room, int(room / e["rl_per_step"]), room / eff, eff, anchor, 20 * anchor, 15 * anchor, groups, groups * 20 * anchor,
+         caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"], 320, c["steps"] * c["batch"], 2 * steps])
+    add([cfg["heldout_pin"]["items"], cfg["data"]["pairs"]["train"] * 2 + cfg["data"]["unclear"]["train"], cfg["data"]["pairs"]["dev"] * 2 + cfg["data"]["unclear"]["dev"],
+         cfg["data"]["pairs"]["heldout"] * 2 + cfg["data"]["unclear"]["heldout"], 2 * cfg["data"]["pairs"]["train"], 2 * cfg["data"]["pairs"]["dev"], 2 * cfg["data"]["pairs"]["heldout"],
+         cfg["data"]["pairs"]["train"] * 2 + cfg["data"]["unclear"]["train"] + cfg["data"]["pairs"]["dev"] * 2 + cfg["data"]["unclear"]["dev"]])
+    return pool
+
+
+def _decimals(token):
+    return len(re.match(r"\d+", token.split(".")[1]).group(0)) if "." in token else 0
+
+
+def uncovered_plan_numbers(text, cfg, claims=()):
+    """(token, sentence) of every number of the plan that is not (1) inside a generated claim (an exact string the code produces), (2) inside text a PLAN_RULES
+    rule says is structural, (3) inside an exempt sentence of PLAN_EXEMPT, or (4) equal, to the digits it shows, to a value of `plan_value_pool`."""
+    cover = bytearray(len(text))
+    spans = [m for rx, _ in PLAN_RULES for m in rx.finditer(text)]
+    spans += [m for claim in claims for m in re.finditer(re.escape(claim), text)]
+    spans += [m for snippet in PLAN_EXEMPT for m in re.finditer(r"\s+".join(re.escape(w) for w in snippet.split()), text)]            # (the plan's lines are wrapped)
+    for m in spans:
+        cover[m.start():m.end()] = b"\1" * (m.end() - m.start())
+    pool = plan_value_pool(cfg)
+    out = []
+    for m in _PLAN_NUMBER.finditer(text):
+        if cover[m.start()]:
+            continue
+        raw = m.group(0).rstrip(",")
+        digits = raw.replace(",", "")
+        try:
+            v = float(digits)
+        except ValueError:
+            continue
+        dec = _decimals(digits)
+        tol = 0.5 * 10 ** -dec + 1e-12 if dec else 1e-9                                         # a whole number must be a whole number of the pool, exactly
+        percent = text[m.end():m.end() + 1] == "%"                                                # (only a figure followed by % may be a fraction of the pool times 100)
+        if any(abs(abs(q) - v) <= tol for q in pool) or (percent and any(abs(q * 100 - v) <= max(tol, 1e-9) * (100 if dec else 1) for q in pool if 0 < abs(q) < 1.0001)):
+            continue
+        out.append((raw, text[max(0, m.start() - 40):m.end() + 25].replace("\n", " ")))
+    return out
+
+
+def test_every_number_anywhere_in_the_plan_is_generated_or_exempt_with_a_reason():
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    assert uncovered_plan_numbers(text, cfg) == []
+    assert all(len(r) > 12 for r in PLAN_EXEMPT.values()) and all(len(r) > 12 for _, r in PLAN_RULES)
+    flat = re.sub(r"\s+", " ", text)
+    assert all(re.sub(r"\s+", " ", snippet) in flat for snippet in PLAN_EXEMPT), [k for k in PLAN_EXEMPT if re.sub(r"\s+", " ", k) not in flat]       # no dead exemption
+    assert abs((0.8775 - cfg["gates"]["call1_heldout_ba_min"]) - 0.0075) < 1e-9                                                                   # the one derived figure of the C1 facts
+    assert "result_timeout_s" not in cfg["train"] and "final_heldout_eval_each" in cfg["caps_usd"]
+
+
+def _different_figure(token, pool_check):
+    """`token` with its last digit bumped until the result is a number the plan binder does not know."""
+    digits = token.replace(",", "")
+    dec = len(digits.split(".")[1]) if "." in digits else 0
+    v = float(digits)
+    for k in range(1, 400):
+        nv = v + k * 10 ** -dec
+        shown = f"{nv:,.{dec}f}" if "," in token else f"{nv:.{dec}f}"
+        if not pool_check(shown):
+            return shown
+    raise AssertionError(token)
+
+
+def test_a_mutated_figure_anywhere_in_the_plan_is_caught():
+    """Two-way: the binder is not a rubber stamp. Each figure the verifier named, and a sample of the others (prose, tables, inline), is changed in ONE place to
+    a number nothing in the code produces, and the binder must then report it."""
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    pool = plan_value_pool(cfg)
+
+    def known(shown):
+        v = float(shown.replace(",", ""))
+        dec = len(shown.split(".")[1]) if "." in shown else 0
+        tol = 0.5 * 10 ** -dec + 1e-12 if dec else 1e-9
+        return any(abs(abs(q) - v) <= tol for q in pool)
+    named = ["7.8492", "8.3492", "340", "0.0074", "0.00668", "0.401", "9.2", "22,211", "8.2110", "8.7110", "2.270", "0.1095", "13.5", "0.2381", "264,093",
+             "9,899", "0.00024", "0.50", "0.25", "6.2429", "0.3812", "1,920", "20.7", "12", "0.0048"]
+    caught = 0
+    for token in named:
+        for m in re.finditer(r"(?<![\w.])" + re.escape(token) + r"(?![\w]|\.\d)", text):
+            mutated = text[:m.start()] + _different_figure(token, known) + text[m.end():]
+            before = uncovered_plan_numbers(text, cfg)
+            after = uncovered_plan_numbers(mutated, cfg)
+            if len(after) > len(before):
+                caught += 1
+                break
+        else:
+            raise AssertionError(f"{token}: no occurrence of it in the plan is held by the binder")
+    assert caught == len(named)
+
+
 def test_the_plans_arithmetic_column_is_the_codes():
     cfg = full_cfg()
     text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
@@ -3827,6 +4320,21 @@ def test_mains_except_clauses_stay_narrow():
     widened = src.replace("except (ValueError, KeyError, OSError) as exc:\n        print(_safe_line(f\"refused: {_exc_text(exc)}\"), file=sys.stderr)\n        return EXIT_REFUSED\n    arms",
                           "except Exception as exc:\n        print(_safe_line(f\"refused: {_exc_text(exc)}\"), file=sys.stderr)\n        return EXIT_REFUSED\n    arms")
     assert widened != src and "Exception" in {x for h in _main_handlers(widened) for x in h}                       # two-way: a widened handler is seen
+
+
+def test_deeply_nested_json_is_a_value_error_in_every_reader(tmp_path):
+    """The manifest is read twice (`verify_heldout`, then `load_data`), both through `loads_json`, so mutant J1 (the second read raw) is equivalent: the first read
+    already refuses what the second would choke on."""
+    deep = "[" * 200000 + "]" * 200000
+    with pytest.raises(ValueError, match="nests too deeply"):
+        T.loads_json(deep)
+    (tmp_path / "x.jsonl").write_text('{"a": 1}\n' + deep + "\n")
+    with pytest.raises(ValueError, match="nests too deeply"):
+        T.load_jsonl(tmp_path / "x.jsonl")
+    (tmp_path / "manifest.json").write_text(deep)
+    with pytest.raises(ValueError, match="nests too deeply"):
+        T.verify_heldout(tmp_path)
+    assert T.loads_json('{"a": [1, 2]}') == {"a": [1, 2]}
 
 
 def test_jsonl_lines_and_manifests_of_the_wrong_shape_raise_a_value_error(tmp_path):
@@ -3938,18 +4446,23 @@ _C2_PAIRS = {
     ("_run", "state['status']"): "built only from escaped parts (_exc_text, _n, constants) at each of its assignments, which are guarded where made",
     ("_run", "est['fits']"): "a dict of booleans computed by estimate()",
     ("_run", "prov['problems']"): "the provenance problem strings: code_provenance builds each from constants and `_n` of every file name",
+    ("_audit_item_problem", "_FIELD_MAX['leaky_line']"): "an int from the length table of this file",
+    ("_run", "worst['fits']"): "a dict of booleans computed by worst_case_costs()",
+    ("_text_problem", "_FIELD_MAX[k]"): "an int from the length table of this file",
     ("_text_problem", "k"): "the loop variable over the literal key-name tuples its two callers pass",
+    ("config_range_problems", "path"): "the path of a number of the config just checked: only the committed file's own keys get this far (type_problems refused any other key first)",
+    ("config_range_problems", "why"): "a reason string of this file's own range table",
+    ("config_type_problems", "f'{path}.{k}' if path else k"): "a key of `ref`, the committed config (the loop is over its items)",
+    ("config_type_problems", "path + '.' if path else ''"): "the path of committed keys built by the recursion",
     ("check_config", "c1.HARD_CAP_USD"): "a constant of C1 (a number)",
     ("check_config", "c1.MIN_PAID_CHECKPOINT_USD"): "a constant of C1's price table (a number)",
-    ("check_config", "key"): "the loop variable over the literal _CONFIG_MINIMA table (a section and key name of this file)",
-    ("check_config", "sec_name"): "the loop variable over the literal _CONFIG_MINIMA table (a section and key name of this file)",
     ("close", "type(exc).__name__"): "an exception CLASS name",
-    ("load_config", "problems[:6]"): "the problem strings `config_type_problems` builds from the committed file's own key names and type names",
+    ("load_config", "problems[:6]"): "the problem strings `config_type_problems` and `config_range_problems` build: the committed file's own key names, its range table and type names, and `_n` of any other key or text",
     ("load_data", "n"): "the counter of an enumerate over the items (an int)",
     ("load_data", "name"): "the loop variable over the literal tuples ('train', 'dev', 'replay') and ('train', 'dev', 'heldout')",
     ("main", "args.run_id"): "validated by c0().checked_subdir (the run-id pattern) a few lines before it is printed",
     ("main", "c1._OWNER_DECIDES"): "C1's own constant sentence",
-    ("main", "p"): "an entry of `problems`: each is a constant or escaped where appended, and `problems.append` is itself a guarded sink",
+    ("main", "p"): "an entry of `problems`: a constant, a message built from escaped parts at its `problems.append` (itself a guarded sink), or one of C0's preflight texts, each escaped by `_n` as it enters the list",
     ("require", "name"): "the loop variable over the literal pair ('arm', 'run')",
     ("run_all", "r['steps']"): "a step counter (an int) returned by run_rl or run_control",
     ("run_stage1", "-(-len(items) // t['sft_batch'])"): "an int computed from the item count and the batch size",
@@ -3963,7 +4476,9 @@ _C2_SAFE_CALLS = {
     "checkpoint_problem": "returns text built from constants, numbers and `_n` of everything the service sent",
     "_leaf_problem": "returns fixed words (a number, a string, a list ...)",
     "ledger_missing_reason": "C1's function: returns text built from escaped parts",
-    "dumps": "json.dumps escapes every control character of every string, so its output is one line; what it is given here is numbers, validated names and constants",
+    "dumps": ("json.dumps escapes every control character of every string, so its output is one line; and what it is given here has no outside text in it: "
+              "load_config accepts exactly the committed key set at every level (so the config's keys and its caps are the committed names and range-checked numbers), "
+              "the model is a price-table id check_config validated, the arms are the validated words rl and control, and the rest is numbers and booleans"),
 }
 
 
