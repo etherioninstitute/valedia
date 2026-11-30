@@ -856,15 +856,18 @@ def test_gates_are_computed_from_the_config_and_can_fail(rig):
     ref = {"brier": 0.25}
     good = {"balanced_accuracy": 0.9, "confident_miss_rate": 0.01, "ece": 0.04, "brier": 0.1, "abstain_unclear": 0.8,
             "abstain_clear": 0.1}
-    out = TR.compute_gates(good, ref, 0.88, g)
+    g6ok = {"pass": True, "diff_mean": 0.5, "diff_ci_low": 0.4, "best_constant": "always_FAIL_LEAK_p0.5"}
+    out = TR.compute_gates(good, ref, 0.88, g, g6ok)
     assert out["all_pass"] and out["verdict"] == "C2 GATES PASS"
     for key, worse in (("balanced_accuracy", 0.87), ("confident_miss_rate", 0.03), ("ece", 0.07), ("brier", 0.26),
                        ("abstain_unclear", 0.7), ("abstain_clear", 0.2)):
-        bad = TR.compute_gates({**good, key: worse}, ref, 0.88, g)
+        bad = TR.compute_gates({**good, key: worse}, ref, 0.88, g, g6ok)
         assert not bad["all_pass"], key
-    assert not TR.compute_gates(good, ref, 0.86, g)["all_pass"]                                   # forgetting
-    assert not TR.compute_gates(good, ref, None, g)["all_pass"]
-    assert not TR.compute_gates({**good, "brier": 0.23}, {"brier": 0.2}, 0.88, g)["all_pass"]     # not below the reference's
+    assert not TR.compute_gates(good, ref, 0.86, g, g6ok)["all_pass"]                              # forgetting
+    assert not TR.compute_gates(good, ref, None, g, g6ok)["all_pass"]
+    assert not TR.compute_gates({**good, "brier": 0.23}, {"brier": 0.2}, 0.88, g, g6ok)["all_pass"]   # not below the reference's
+    assert not TR.compute_gates(good, ref, 0.88, g, {**g6ok, "pass": False})["all_pass"]   # G6 failing fails the run
+    assert not TR.compute_gates(good, ref, 0.88, g)["all_pass"]                                    # no G6 computed: fail closed
 
 
 def test_eval_metrics_definitions():
@@ -1416,7 +1419,8 @@ def test_the_gate_report_records_tape_lag_and_event_knowledge_ba(rig):
     rc = sum(1 for r in tape if r["truth"] == "CLEAN" and r["verdict"] == "PASS") / sum(1 for r in tape if r["truth"] == "CLEAN")
     assert res["arms"]["rl"]["final"]["family_report"]["tape_lag_heldout"]["balanced_accuracy"] == pytest.approx((rl + rc) / 2)
     assert "all_pass" in res["arms"]["rl"]["final"]                              # a report only: no family gate was added
-    assert set(res["arms"]["rl"]["final"]["gates"]) == {"heldout_ba", "confident_miss", "calibration", "call1_no_forgetting", "abstention"}
+    assert set(res["arms"]["rl"]["final"]["gates"]) == {"heldout_ba", "confident_miss", "calibration", "call1_no_forgetting", "abstention",
+                                                                "beats_best_constant"}
 
 
 # ============================================================ held-out pin, overwrite refusal, checkpoint TTL, plan hygiene
@@ -1472,3 +1476,95 @@ def test_the_plan_does_not_name_a_checkpoint_path():
     plan = (GYM / "c2_plan.md").read_text(encoding="utf-8")
     assert not re.search(r"tinker://[0-9a-f]{8}-[0-9a-f]{4}", plan)             # the repo mirrors publicly: no run id in it
     assert re.search(r"tinker://[0-9a-f]{8}-[0-9a-f]{4}", "tinker://e658c150-71f5-5834-a3c9-4179d6782d71:train:0/weights/x")
+
+
+# ============================================================================ G6: beat the best constant policy
+
+def policy_rows(items, answers):
+    rows = []
+    for it in items:
+        g = R.grade_answer(answers[it["id"]], it, CFG)
+        rows.append({"id": it["id"], "truth": it["truth"], "family": it["family"], "verdict": g["verdict"], "p_leak": g["p_leak"],
+                     "reward": g["reward"]})
+    return rows
+
+
+def g6_of(items, answers):
+    return TR.g6_report(policy_rows(items, answers), items, CFG, GATES)
+
+
+def test_g6_is_in_the_config_and_the_plan():
+    for key in ("beats_best_constant_margin", "bootstrap_resamples", "bootstrap_seed", "bootstrap_ci", "constant_p_grid"):
+        assert key in GATES
+    assert GATES["bootstrap_resamples"] >= 2000 and GATES["bootstrap_ci"] == 0.95
+    plan = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    assert "G6" in plan and "P4" in plan and "paired bootstrap" in plan
+    for bad in ({**GATES, "bootstrap_resamples": 1999}, {**GATES, "bootstrap_ci": 1.0}, {**GATES, "beats_best_constant_margin": -0.1},
+                {**GATES, "constant_p_grid": []}):
+        with pytest.raises(ValueError, match="bootstrap"):
+            TR.check_config({**full_cfg(), "gates": bad})
+
+
+def test_the_best_constant_is_the_max_over_pass_fail_leak_and_abstain(heldout_full):
+    best = TR.best_constant_rewards(heldout_full, CFG, GATES["constant_p_grid"])
+    assert best["name"].startswith("always_FAIL_LEAK") and 0.25 < best["mean"] < 0.35
+    assert set(best["means"]) == {f"always_{v}_p{p:g}" for v in R.VERDICTS for p in GATES["constant_p_grid"]}
+    assert best["mean"] == max(best["means"].values())
+    assert best["means"]["always_ABSTAIN_p0.5"] < 0 and best["means"]["always_PASS_p0.5"] < 0
+
+
+def test_g6_fails_always_fail_leak_and_the_other_constants_and_passes_an_oracle(heldout_full):
+    items = heldout_full
+    const = TR.best_constant_rewards(items, CFG, GATES["constant_p_grid"])
+    fake_fail_leak = {i["id"]: ans("FAIL_LEAK", 0.5) for i in items}                    # the best constant itself
+    r = g6_of(items, fake_fail_leak)
+    assert r["pass"] is False and r["diff_mean"] == pytest.approx(0.0, abs=1e-9) and r["diff_ci_low"] <= 0.0 < GATES["beats_best_constant_margin"]
+    assert r["best_constant"] == const["name"]
+    for v in ("PASS", "ABSTAIN"):
+        assert g6_of(items, {i["id"]: ans(v, 0.5) for i in items})["pass"] is False
+    oracle = {i["id"]: R.oracle_answer(i) for i in items}
+    ro = g6_of(items, oracle)
+    assert ro["pass"] is True and ro["diff_ci_low"] > GATES["beats_best_constant_margin"] and ro["diff_mean"] > 1.0
+    # in between: right 77.5% of the time passes, right 50% does not
+    assert g6_of(items, policy_answers(items, 0.775))["pass"] is True
+    assert g6_of(items, policy_answers(items, 0.50))["pass"] is False
+    # two-way: the margin is what decides a close one, not only the sign
+    close = g6_of(items, policy_answers(items, 0.6))
+    assert close["diff_mean"] > 0 and (close["pass"] == (close["diff_ci_low"] > GATES["beats_best_constant_margin"]))
+    loose = TR.g6_report(policy_rows(items, policy_answers(items, 0.6)), items, CFG, dict(GATES, beats_best_constant_margin=0.0))
+    tight = TR.g6_report(policy_rows(items, policy_answers(items, 0.6)), items, CFG, dict(GATES, beats_best_constant_margin=0.5))
+    assert loose["pass"] is True and tight["pass"] is False
+
+
+def test_the_bootstrap_is_paired_seeded_and_has_the_resamples_it_says(heldout_full):
+    diffs = [0.5 * (i % 3) - 0.2 for i in range(300)]
+    a = TR.paired_bootstrap(diffs, 2000, 7, 0.95)
+    assert a == TR.paired_bootstrap(diffs, 2000, 7, 0.95)                               # fixed seed: the same interval
+    assert a != TR.paired_bootstrap(diffs, 2000, 8, 0.95)
+    mean, lo, hi = a
+    assert mean == pytest.approx(sum(diffs) / len(diffs)) and lo < mean < hi
+    wide = TR.paired_bootstrap(diffs, 2000, 7, 0.99)
+    assert wide[1] <= lo and wide[2] >= hi
+    assert TR.paired_bootstrap([0.3] * 50, 2000, 7, 0.95) == (pytest.approx(0.3), pytest.approx(0.3), pytest.approx(0.3))
+    r = g6_of(heldout_full, {i["id"]: R.oracle_answer(i) for i in heldout_full})
+    assert r["resamples"] >= 2000 and r["seed"] == GATES["bootstrap_seed"] and r["ci"] == 0.95
+    assert r == g6_of(heldout_full, {i["id"]: R.oracle_answer(i) for i in heldout_full})  # the whole report is reproducible
+
+
+def test_g6_reaches_the_gate_report_of_both_arms(rig):
+    res = TR.run_all(rig.ctx(TR.FakeBackend()), "fake://c1", ("rl", "control"))
+    for arm in ("rl", "control"):
+        fin = res["arms"][arm]["final"]
+        g6 = fin["beats_best_constant"]
+        assert fin["gates"]["beats_best_constant"]["pass"] is g6["pass"] and g6["resamples"] >= 2000
+        assert g6["best_constant"].startswith("always_")
+
+
+def test_a_mutant_that_always_passes_g6_is_caught(heldout_full):
+    old = '        "beats_best_constant": ({"pass": bool(g6["pass"]),'
+    M = load_mutant("g6_always_pass", [(old, '        "beats_best_constant": ({"pass": True,')])
+    fake = {i["id"]: ans("FAIL_LEAK", 0.5) for i in heldout_full}
+    m, _ = score_policy(heldout_full, fake)
+    g6 = g6_of(heldout_full, fake)
+    assert TR.compute_gates(m, REF, 0.88, GATES, g6)["gates"]["beats_best_constant"]["pass"] is False
+    assert M.compute_gates(m, REF, 0.88, GATES, g6)["gates"]["beats_best_constant"]["pass"] is True   # the mutant lets it through

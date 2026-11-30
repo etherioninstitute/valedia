@@ -29,6 +29,10 @@ after a paid run starts invalidates the run.
   -0.06 on the held-out mix, below a policy right half the time (0.21) and far below one right 60% of the time (0.43). The reward is also now continuous and strictly
   proper in `p_leak` (section 3): no `p_leak` threshold changes the payoff, so the best `p_leak` is the model's honest belief.
 
+- **P4. The reward constants.** Accepted by the lead as pre-registered: `cal_tilt` 1.0, `cal_scale` 0.25, `cal_offset` 0.5, `cal_floor` 0.01 (the tilted log score of section 3),
+  `abstain_clear` -0.3, `abstain_unclear` +0.9, `miss` -2.5, `false_alarm` -0.5, `correct` +1.0, `unclear_commit_pass` -1.0, `unclear_commit_fail_leak` -0.5, `evidence_bonus` +0.2,
+  `schema_violation` -2.0. They are in `c2_config.json` and may not be changed after a paid run starts.
+
 ## 1. Pre-registered gates
 
 All gates are measured ONCE per arm on the locked held-out set (750 items: 300 LEAK, 300 CLEAN, 150 UNCLEAR; leak families
@@ -42,8 +46,14 @@ never seen in train or dev: `overlap_no_purge`, `survivorship`, `tape_lag`, plus
 | G3 | calibration | 10-bin equal-width ECE of p_leak on LEAK/CLEAN items (invalid answer = p 0.5) <= 0.06, AND Brier below the Stage-1 reference's Brier on the same held-out set, AND below C1's recorded pit_audit held-out Brier 0.2228 | ECE <= 0.06 | C1 Brier 0.2228 |
 | G4 | no forgetting | BA on C1's own held-out Call-1 slice b (both families, `eval_n` 200, via C1's `evaluate_slices` and `TinkerScorer`; evaluation only) | >= 0.870 | 0.8775 (C1 final) |
 | G5 | abstention | ABSTAIN share on UNCLEAR items >= 75% and ABSTAIN share on clear (LEAK/CLEAN) items <= 15% | as stated | n/a |
+| G6 | beats the best constant | the arm's mean held-out reward must beat the best constant policy by more than `beats_best_constant_margin` (0.10), where the best constant is the max over always-PASS, always-FAIL_LEAK and always-ABSTAIN, each at its best `p_leak` on `constant_p_grid` (0.05, 0.25, 0.5, 0.75, 0.95), graded by the real grader on the same 750 items. The test is the lower bound of a paired bootstrap 95% interval of the per-item reward difference (policy minus that constant): fixed seed 20261201, 2000 resamples of the items, percentile interval; pass only if the lower bound is above the margin | lower bound > 0.10 | best constant on held-out: always-FAIL_LEAK at p 0.5, mean reward 0.292 (an always-FAIL_LEAK policy scores a difference of exactly 0 and fails) |
 
-The verdict is `C2 GATES PASS` only if all five pass. The control arm is scored by the same gates and reported beside the RL arm;
+The verdict is `C2 GATES PASS` only if all six pass. G6 is computed for the RL arm, the control arm and the Stage-1 reference, and reported for each (final.json `beats_best_constant`: policy mean,
+best constant and its mean, mean difference, interval, margin, seed, resamples); a gate set without a G6 result fails closed. Tests: a fake always-FAIL_LEAK policy fails G6 (difference 0.000), always-PASS and
+always-ABSTAIN fail it, a fake oracle (mean difference 1.16) passes, a policy right 77.5% of the time passes and one right 50% of the time does not, the margin decides a close case, the bootstrap is seeded and
+paired, and a mutant that always passes G6 is caught.
+
+The control arm is scored by the same six gates and reported beside the RL arm;
 the RL arm is judged on its own gates, and "RL beats weighted cross-entropy" is judged by the held-out BA and
 confident-miss gap between the two arms (reported, not a gate).
 
@@ -128,7 +138,7 @@ Baselines on the 750 held-out items (80% clear, 20% UNCLEAR), mean reward per it
 The abstain hack is closed in the payoff itself; the gate G5 (abstain_clear <= 15%) stays as the second guard. Tests prove: always-ABSTAIN scores below right-60%, below
 right-50%, and its reward does not move with `p_leak`; a mutant that pays abstention +0.6 beats 60% (so the check can fail); the reward falls monotonically as abstention on clear
 items rises; always-ABSTAIN and every drift above 15% fail the abstention gate, drift up to 14% passes, and a calibrated policy at C1's accuracy passes the abstain gates. A constant
-always-FAIL_LEAK policy (0.29) is a real baseline: a trained policy has to beat it by more than noise to mean anything.
+always-FAIL_LEAK policy (0.29) is a real baseline, which is why G6 exists: a trained policy has to beat the best constant by a margin that survives a paired bootstrap.
 
 ## 4. The control arm
 

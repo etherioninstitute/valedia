@@ -96,6 +96,10 @@ def check_config(cfg: dict) -> None:
     arm_sum = caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"]
     if arm_sum + caps["unmetered_reserve"] > caps["total"] + 1e-9:
         raise ValueError(f"arm caps {arm_sum:.2f} + unmetered reserve {caps['unmetered_reserve']} exceed the total {caps['total']}")
+    g = cfg["gates"]
+    if not (g["bootstrap_resamples"] >= 2000 and 0 < g["bootstrap_ci"] < 1 and g["beats_best_constant_margin"] >= 0
+            and g["constant_p_grid"] and all(0 <= x <= 1 for x in g["constant_p_grid"])):
+        raise ValueError("gates: bootstrap_resamples >= 2000, 0 < bootstrap_ci < 1, margin >= 0 and a p grid in [0, 1] are required")
     pin = cfg.get("heldout_pin", {})
     if not (isinstance(pin.get("sha256"), str) and len(pin["sha256"]) == 64 and all(c in "0123456789abcdef" for c in pin["sha256"])):
         raise ValueError("c2_config.json heldout_pin.sha256 must be a 64-character lowercase hex hash")
@@ -265,7 +269,46 @@ def eval_metrics(rows: list[dict], miss_p_below: float) -> dict:
     return out
 
 
-def compute_gates(heldout: dict, reference: dict, call1_ba: float | None, g: dict) -> dict:
+def best_constant_rewards(items: list[dict], rcfg, p_grid) -> dict:
+    """The strongest constant policy on `items`: every (verdict, p_leak) of {PASS, FAIL_LEAK, ABSTAIN} x `p_grid` answered to every
+    item without evidence, graded by the real grader. Returns {"name", "mean", "rewards": {id: reward}, "means": {name: mean}}."""
+    means, per = {}, {}
+    for verdict in rw.VERDICTS:
+        for p in p_grid:
+            text = rw.answer_text(verdict, p, "")
+            r = {i["id"]: rw.grade_answer(text, i, rcfg)["reward"] for i in items}
+            name = f"always_{verdict}_p{p:g}"
+            means[name], per[name] = math.fsum(r.values()) / len(r), r
+    best = max(means, key=lambda k: (means[k], k))
+    return {"name": best, "mean": means[best], "rewards": per[best], "means": means}
+
+
+def paired_bootstrap(diffs: list[float], resamples: int, seed: int, ci: float) -> tuple[float, float, float]:
+    """(mean, lower, upper) of the mean of `diffs`: `resamples` resamples of the items with replacement, a fixed seed, the percentile
+    interval of level `ci` (the lower bound is the (1-ci)/2 quantile)."""
+    n = len(diffs)
+    rng = random.Random(seed)
+    means = sorted(math.fsum(diffs[j] for j in rng.choices(range(n), k=n)) / n for _ in range(resamples))
+    lo = means[int(((1 - ci) / 2) * resamples)]
+    hi = means[min(resamples - 1, int((1 - (1 - ci) / 2) * resamples))]
+    return math.fsum(diffs) / n, lo, hi
+
+
+def g6_report(rows: list[dict], items: list[dict], rcfg, g: dict) -> dict:
+    """G6: the policy's mean held-out reward must beat the best constant policy (max over always-PASS, always-FAIL_LEAK and
+    always-ABSTAIN, each at its best p_leak on the grid) by more than `beats_best_constant_margin`, with the lower bound of the
+    paired bootstrap interval of the per-item reward difference above that margin."""
+    const = best_constant_rewards(items, rcfg, g["constant_p_grid"])
+    diffs = [r["reward"] - const["rewards"][r["id"]] for r in rows]
+    mean, lo, hi = paired_bootstrap(diffs, g["bootstrap_resamples"], g["bootstrap_seed"], g["bootstrap_ci"])
+    margin = g["beats_best_constant_margin"]
+    return {"pass": bool(lo > margin), "policy_mean_reward": math.fsum(r["reward"] for r in rows) / len(rows),
+            "best_constant": const["name"], "best_constant_mean_reward": const["mean"], "diff_mean": mean, "diff_ci_low": lo,
+            "diff_ci_high": hi, "margin": margin, "resamples": g["bootstrap_resamples"], "seed": g["bootstrap_seed"], "ci": g["bootstrap_ci"],
+            "constant_means": const["means"]}
+
+
+def compute_gates(heldout: dict, reference: dict, call1_ba: float | None, g: dict, g6: dict | None = None) -> dict:
     """The pre-registered gates (c2_plan.md section 1). `reference` = the Stage-1 reference's held-out metrics."""
     def num(x):
         return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
@@ -286,6 +329,10 @@ def compute_gates(heldout: dict, reference: dict, call1_ba: float | None, g: dic
                                 and num(heldout["abstain_clear"]) and heldout["abstain_clear"] <= g["abstain_clear_max"]),
                        "abstain_unclear": heldout["abstain_unclear"], "abstain_clear": heldout["abstain_clear"],
                        "need": f"UNCLEAR >= {g['abstain_unclear_min']}, clear <= {g['abstain_clear_max']}"},
+        "beats_best_constant": ({"pass": bool(g6["pass"]), "diff_mean": g6["diff_mean"], "diff_ci_low": g6["diff_ci_low"],
+                                 "best_constant": g6["best_constant"], "need": f"paired-bootstrap {g['bootstrap_ci']:g} lower bound of the "
+                                 f"reward gain over the best constant policy above {g['beats_best_constant_margin']}"}
+                                if g6 is not None else {"pass": False, "why": "G6 not computed (fail closed)"}),
     }
     ok = all(v["pass"] for v in gates.values())
     return {"gates": gates, "all_pass": ok, "verdict": "C2 GATES PASS" if ok else "C2 GATES FAIL"}
@@ -957,12 +1004,13 @@ def final_eval(ctx: Ctx, name: str, sampler_path: str, meter, reference: dict | 
     ek = fam["metrics"]["by_family"].get(FAMILY_PAIR[1], {})
     gap = (ek["balanced_accuracy"] - tl["balanced_accuracy"]
            if ek.get("balanced_accuracy") is not None and tl.get("balanced_accuracy") is not None else None)
-    out = {"name": name, "sampler": sampler_path, "heldout": res["metrics"], "call1_heldout_ba": call1,
+    g6 = g6_report(res["rows"], ctx.heldout, ctx.rcfg, ctx.cfg["gates"])
+    out = {"name": name, "sampler": sampler_path, "heldout": res["metrics"], "call1_heldout_ba": call1, "beats_best_constant": g6,
            "family_report": {FAMILY_PAIR[0] + "_heldout": tl, FAMILY_PAIR[1] + "_dev": ek, "dev_minus_heldout_ba": gap,
                              "note": "reported for the reader; no gate. tape_lag is held out, event_knowledge is a train family "
                                      "(dev items, in-distribution)"}}
     if reference is not None:
-        out.update(compute_gates(res["metrics"], reference["heldout"], call1, ctx.cfg["gates"]))
+        out.update(compute_gates(res["metrics"], reference["heldout"], call1, ctx.cfg["gates"], g6))
     ctx.writer.write({"kind": "final_eval", **out})
     (ctx.run_dir / f"heldout_rows_{name}.json").write_text(json.dumps(res["rows"]), encoding="utf-8")
     return out
