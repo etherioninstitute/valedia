@@ -115,13 +115,47 @@ def check_config(cfg: dict) -> None:
         raise ValueError("the control arm must see at least as many train prompts as the RL arm")
 
 
-def committed_config_bytes() -> bytes | None:
-    """c2_config.json as committed at HEAD (git show, read-only), or None if git or the file is unavailable."""
+def git_show(rel: str) -> bytes | None:
+    """`rel` (a file in tools/tinker_gym) as committed at HEAD (git show, read-only), or None if git or the file is unavailable."""
     try:
-        out = subprocess.run(["git", "-C", str(HERE), "show", f"HEAD:{CONFIG_IN_REPO}"], capture_output=True, timeout=30)
+        out = subprocess.run(["git", "-C", str(HERE), "show", f"HEAD:./{rel}"], capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout if out.returncode == 0 else None
+
+
+def git_head() -> str | None:
+    try:
+        out = subprocess.run(["git", "-C", str(HERE), "rev-parse", "HEAD"], capture_output=True, timeout=30, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 and len(out.stdout.strip()) == 40 else None
+
+
+def committed_config_bytes() -> bytes | None:
+    """c2_config.json as committed at HEAD, or None if git or the file is unavailable."""
+    return git_show(CONFIG_PATH.name)
+
+
+CODE_FILES = ("c2_train.py", "c2_reward.py", "c2_tasks.py", "c1_train.py")
+
+
+def code_provenance() -> dict:
+    """{"git_head", "sha256": {file: hex of the working copy}, "problems": [...]}: the four code files a paid run executes, each
+    compared with HEAD's copy. An uncommitted edit (or no git) is a problem, and a paid run refuses on it."""
+    problems, digests = [], {}
+    head = git_head()
+    if head is None:
+        problems.append("the git HEAD could not be read (a paid run needs committed code)")
+    for name in CODE_FILES:
+        work = (HERE / name).read_bytes()
+        digests[name] = hashlib.sha256(work).hexdigest()
+        committed = git_show(name)
+        if committed is None:
+            problems.append(f"{name} could not be read from git HEAD")
+        elif committed != work:
+            problems.append(f"{name} differs from the committed copy (an uncommitted edit): commit it before a paid run")
+    return {"git_head": head, "sha256": digests, "problems": problems}
 
 
 def paid_config_problems(config_path: str | Path, cfg: dict) -> list[str]:
@@ -408,9 +442,12 @@ class FakeCodec:
     effort = 0.0
     renderer_name = "fake"
 
+    def __init__(self, render_len: int = 12, inflate: int = 1):
+        self.render_len, self.inflate = render_len, inflate        # test knobs: C1-form prompt length; prompt length multiplier
+
     def encode_prompt(self, item: dict) -> list:
         text = tasks().build_prompt(item) if "question" in item and item.get("family") != "kalshi_traps" else str(item.get("question"))
-        return [256 + (i % 7) for i in range(max(2, int(len(text) / c1.CHARS_PER_TOKEN_ESTIMATE)))]
+        return [256 + (i % 7) for i in range(max(2, int(len(text) / c1.CHARS_PER_TOKEN_ESTIMATE)) * self.inflate)]
 
     def encode_answer(self, text: str) -> list:
         return list(text.encode("utf-8"))
@@ -423,7 +460,7 @@ class FakeCodec:
 
     def render(self, item: dict):
         labels = [c[0] for c in item["choices"]]
-        return c1.Rendered(tokens=list(range(12)), choice_pos=8, label_tokens={l: i for i, l in enumerate(labels)}, labels=labels)
+        return c1.Rendered(tokens=list(range(self.render_len)), choice_pos=8, label_tokens={l: i for i, l in enumerate(labels)}, labels=labels)
 
     def replay_datum(self, item: dict) -> tuple[dict, int]:
         r = self.render(item)
@@ -437,6 +474,9 @@ class FakeSampler:
         self.backend, self.skill, self.name = backend, skill, name
 
     def submit(self, prompt: list, n: int, max_tokens: int, temperature: float, item: dict | None = None):
+        self.backend.sample_attempts += 1
+        if self.backend.fail_sample_at == self.backend.sample_attempts:
+            raise RuntimeError("the fake client failed partway")
         self.backend.sample_calls.append((self.name, n, max_tokens, temperature))
         rng = random.Random(f"{self.name}/{len(self.backend.sample_calls)}/{len(prompt)}")
         out = []
@@ -461,6 +501,10 @@ class FakeTrainer:
         self.state_saves, self.sampler_saves = [], []
 
     def step(self, datums: list, loss_fn: str, lr: float) -> dict:
+        if self.b.fail_step_at == len(self.b.steps) + 1:
+            raise RuntimeError("the fake client failed partway")
+        if self.b.interrupt_step_at == len(self.b.steps) + 1:
+            raise KeyboardInterrupt()
         self.b.steps.append({"loss_fn": loss_fn, "lr": lr, "n": len(datums), "datums": datums})
         if loss_fn != "cross_entropy" and datums:
             self.b.skill = min(1.0, self.b.skill + self.b.skill_gain)
@@ -484,8 +528,13 @@ class FakeBackend:
     """No network, no tinker import: the dry run's client and the tests'. `skill` is how often a sampled answer is right;
     `skill_gain` / `sft_gain` raise it per optimizer step; `skill_script` overrides it step by step (early-stop tests)."""
 
-    def __init__(self, skill: float = 0.5, skill_gain: float = 0.01, sft_gain: float = 0.02, skill_script=None):
+    def __init__(self, skill: float = 0.5, skill_gain: float = 0.01, sft_gain: float = 0.02, skill_script=None, render_len: int = 12,
+                 inflate_after_open: int = 1, fail_sample_at: int | None = None, fail_step_at: int | None = None,
+                 interrupt_step_at: int | None = None):
         self.skill, self.skill_gain, self.sft_gain = skill, skill_gain, sft_gain
+        self._codec = FakeCodec(render_len)
+        self.inflate_after_open, self.fail_sample_at, self.fail_step_at = inflate_after_open, fail_sample_at, fail_step_at
+        self.interrupt_step_at, self.sample_attempts = interrupt_step_at, 0
         self.skill_script = list(skill_script) if skill_script else None
         self.steps, self.sample_calls, self.logprob_calls, self.opened = [], [], [], False
         self.sampler_skill: dict = {}
@@ -498,7 +547,7 @@ class FakeBackend:
         self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
 
     def codec(self, model: str) -> FakeCodec:
-        return FakeCodec()
+        return self._codec
 
     def checkpoint_status(self, path: str) -> dict:
         self.checkpoint_calls.append(path)
@@ -506,6 +555,7 @@ class FakeBackend:
 
     def open(self) -> None:
         self.opened = True
+        self._codec.inflate = self.inflate_after_open               # prompts longer than the plan assumed (a cap test)
 
     def trainer_from_state(self, state_path: str, ttl_seconds: int) -> FakeTrainer:
         self.started_from.append(state_path)
@@ -1064,7 +1114,7 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
     return out
 
 
-def estimate(cfg: dict, data: dict, codec) -> dict:
+def estimate(cfg: dict, data: dict, codec, call1: dict | None = None) -> dict:
     """The planned cost of each phase from the real item lengths (the codec's), upper bound (every sample runs to
     max_tokens). Mirrors what the run charges; printed by the dry run and written to c2_plan.md."""
     t, c, caps = cfg["train"], cfg["control"], cfg["caps_usd"]
@@ -1088,10 +1138,10 @@ def estimate(cfg: dict, data: dict, codec) -> dict:
     n_dev = t["rl_max_steps"] // t["eval_every"] + 1
     out["rl_dev_evals"] = n_dev * (dev_eval + ck)
     held = price(prefill=len(data["heldout"]) * mean_prompt, sample=len(data["heldout"]) * mt)
-    call1 = price(prefill=400 * rep_len, sample=400)
+    call1_cost = price(prefill=call1["tokens"], sample=call1["n"]) if call1 else price(prefill=400 * rep_len, sample=400)
     fam_n = sum(1 for i in data["dev"] if i["family"] == FAMILY_PAIR[1])
     fam = price(prefill=fam_n * mean_prompt, sample=fam_n * mt)
-    out["final_eval_each"] = held + fam + call1 + 0.01
+    out["final_eval_each"] = held + fam + call1_cost + 0.01
     out["rl_arm"] = t["rl_max_steps"] * per_step + out["rl_dev_evals"] + 7 * ck + out["final_eval_each"]
     out["control_arm"] = (c["steps"] * (price(train=c["batch"] * (mean_prompt + ans) + t["replay_per_step"] * rep_len)) + 2 * ck
                           + out["final_eval_each"])
@@ -1118,10 +1168,10 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str) -> dict:
+def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, prov: dict | None = None) -> dict:
     return {"run_id": run_id, "paid": bool(args.paid), "base_model": cfg["train"]["base_model"],   # base_model: what C1's folder gate reads
             "c1_checkpoint": c1_state, "config_sha256": rw.config_sha256(args.config), "heldout_pin": cfg["heldout_pin"],
-            "arms": args.arms,
+            "code": {"git_head": (prov or {}).get("git_head"), "sha256": (prov or {}).get("sha256")}, "arms": args.arms,
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "caps_usd": cfg["caps_usd"],
             "estimate": est, "reward": cfg["reward"], "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
@@ -1138,22 +1188,30 @@ def build_meters(cfg: dict):
     return run_meter, meters
 
 
-def make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state) -> "Ctx":
+def make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state, c1s=None) -> "Ctx":
     ctx = Ctx(cfg=cfg, backend=backend, codec=codec, run_meter=run_meter, meters=meters, writer=writer, run_dir=run_dir,
               train=data["train"], dev=data["dev"], heldout=data["heldout"], replay=data["replay"],
               rcfg=rw.reward_config(cfg["reward"]), state=state)
-    _setup_c1_slices(ctx, cfg, backend, cfg["train"]["base_model"])
+    _setup_c1_slices(ctx, cfg, backend, cfg["train"]["base_model"], c1s)
     return ctx
 
 
-def _setup_c1_slices(ctx: Ctx, cfg: dict, backend, model: str) -> None:
+def build_c1_call1(cfg: dict, codec) -> dict:
+    """C1's held-out Call-1 slice (b) with the token counts C1 itself charges by (`len(Rendered.tokens)` per item, c1_train.py
+    `evaluate_slices`): {"slices", "renders", "tokens", "n"}. Evaluation data only; built offline."""
     f = cfg["forgetting_eval"]
     data = c1.build_data(f["c1_seed"], f["c1_train_count"], f["c1_eval_count"])
     c1.check_leakage(data)
-    ctx.c1_slices = c1.build_eval_slices(data, f["eval_n"], f["c1_seed"])
-    ctx.c1_renders = c1.RenderCache(ctx.codec._c1 if hasattr(ctx.codec, "_c1") else ctx.codec)
-    n = len(ctx.c1_slices[c1.SLICE_B])
-    ctx.state["call1_cost"] = ctx.run_meter.project(prefill=n * cfg["token_estimates"]["replay"], sample=n)
+    slices = c1.build_eval_slices(data, f["eval_n"], f["c1_seed"])
+    renders = c1.RenderCache(codec._c1 if hasattr(codec, "_c1") else codec)
+    items = slices[c1.SLICE_B]
+    return {"slices": slices, "renders": renders, "tokens": sum(len(renders.get(it).tokens) for it in items), "n": len(items)}
+
+
+def _setup_c1_slices(ctx: Ctx, cfg: dict, backend, model: str, c1s: dict | None = None) -> None:
+    c1s = c1s or build_c1_call1(cfg, ctx.codec)
+    ctx.c1_slices, ctx.c1_renders = c1s["slices"], c1s["renders"]
+    ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["tokens"], sample=c1s["n"])   # the slack is final_eval_cost's
 
 
 def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path | None = None,
@@ -1169,6 +1227,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     arms = tuple(a for a in args.arms.split(",") if a)
     if not arms or set(arms) - {"rl", "control"}:
         problems.append("--arms is a comma list of rl, control")
+    prov = None
     if args.paid and args.spend_ledger:
         problems.append("a paid run always uses the default spend ledger: --spend-ledger is refused")
     if args.paid and not (args.c1_checkpoint and args.c1_checkpoint.startswith("tinker://")):
@@ -1177,6 +1236,8 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         problems.append("--paid needs an explicit --run-id")
     if args.paid:
         problems += paid_config_problems(args.config, cfg)
+        prov = code_provenance()
+        problems += prov["problems"]
     if not c1.is_paid(cfg["train"]["base_model"]):
         problems.append("the base model is not a paid model id the guard knows")
     try:
@@ -1185,6 +1246,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         print(f"refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED
     root = ledger = run_dir = None
+    prov = prov if args.paid else code_provenance()
     if args.paid:
         root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
         ledger = c1.default_ledger(root)
@@ -1214,12 +1276,12 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         return EXIT_REFUSED
     if args.paid:
         backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
-        return _run(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, ledger)
+        return _run(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, ledger, prov)
     # a dry run: a fake client, a temporary folder, no ledger, no runs folder, and the network blocked
     backend = backend or FakeBackend(skill=args.skill)
     out = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="c2-dry-"))
     with c1.network_blocked():
-        return _run(args, cfg, data, backend, args.run_id or "c2-dry", out, "fake://c1-state", arms, None)
+        return _run(args, cfg, data, backend, args.run_id or "c2-dry", out, "fake://c1-state", arms, None, prov)
 
 
 def checkpoint_problem(status: dict, min_hours_left: float, now: datetime | None = None) -> str | None:
@@ -1228,8 +1290,8 @@ def checkpoint_problem(status: dict, min_hours_left: float, now: datetime | None
         more = " (the listing had more pages)" if status.get("more_pages") else ""
         return f"the C1 checkpoint was not found on the service{more}: it may have expired (48 h TTL)"
     exp = status.get("expires_at")
-    if exp is None:
-        return None
+    if exp is None:                                         # an unknown expiry is not "never": refused
+        return "the C1 checkpoint reports no expiry time (unknown, not 'never'): refused until the service says when it expires"
     now = now or datetime.now(timezone.utc)
     if exp.tzinfo is None:
         exp = exp.replace(tzinfo=timezone.utc)
@@ -1240,7 +1302,7 @@ def checkpoint_problem(status: dict, min_hours_left: float, now: datetime | None
     return None
 
 
-def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, ledger) -> int:
+def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, ledger, prov=None) -> int:
     """Paid: preflight, the reservation, and only then the run folder. Dry: no ledger at all. A refusal leaves nothing behind."""
     caps, t = cfg["caps_usd"], cfg["train"]
     model = t["base_model"]
@@ -1252,7 +1314,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     interrupted = False
     try:
         codec = backend.codec(model)
-        est = estimate(cfg, data, codec)
+        c1s = build_c1_call1(cfg, codec)                            # real prompt lengths of C1's Call-1 slice (offline)
+        est = estimate(cfg, data, codec, c1s)
         print(json.dumps({"plan": {"paid": bool(args.paid), "arms": list(arms), "model": model, "mean_prompt_tokens":
                                    round(est["mean_prompt_tokens"], 1),
                                    "estimate_usd": {k: round(v, 4) for k, v in est.items() if isinstance(v, float) and k != "mean_prompt_tokens"},
@@ -1285,11 +1348,11 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         run_meter.sink = writer.write
         for m in meters.values():
             m.arm.sink = writer.write
-        prereg = _prereg(args, cfg, data, est, c1_state, run_id)
+        prereg = _prereg(args, cfg, data, est, c1_state, run_id, prov)
         (run_dir / "prereg.json").write_text(json.dumps(prereg, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
         state["prereg_sha256"] = c1.sha256_file(run_dir / "prereg.json")
         backend.open()
-        ctx = make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state)
+        ctx = make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state, c1s)
         result = run_all(ctx, c1_state, tuple(arms))
         capped = any(a.get("stop") == "cost_cap_reached" for a in result["arms"].values())
         code = EXIT_COST_CAP if capped else EXIT_OK

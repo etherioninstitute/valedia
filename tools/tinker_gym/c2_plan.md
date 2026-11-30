@@ -81,7 +81,7 @@ UNCLEAR and is **checked by executing the snippet**, never taken from the templa
   broker's fill rule): UNCLEAR only if one completion leaks and the other is clean.
 - Items whose executed truth disagrees with the intended label are dropped with their twin and counted (manifest
   `dropped_by_executed_truth`). Current build: train 24 items (12 pairs, all `shift_align/inline`, a signal too weak for the
-  t-threshold), dev 8, held-out 0.
+  t-threshold), dev 8; held-out: 0 dropped, all 750 kept.
 - Counts: train 1500 (600 LEAK, 600 CLEAN, 300 UNCLEAR), dev 375 (150/150/75), held-out 750 (300/300/150), replay 600.
   Families: train and dev = `shift_align`, `full_sample_scale`, `bfill`, `event_knowledge`, `fill_close_open`, UNCLEAR
   `unclear_timestamp`, `unclear_series_lag`; held-out = `overlap_no_purge`, `survivorship`, `tape_lag`, UNCLEAR
@@ -107,8 +107,8 @@ Schema violation -2.0 (nothing else).
 Why this form (review finding): the earlier rule paid -4.0 for PASS on a LEAK with p < 0.20 and -2.5 above, so for a belief of 2% or more the best answer was exactly
 p = 0.20, G2 went to 0 by construction and calibration was pushed off. The new calibration term is strictly proper: for a belief q the expected score
 `q S(p,1) + (1-q) S(p,0)` has derivative `q(1+k)/p - (1-q)/(1-p) - k`, zero at p = q, and is concave, so the unique best p_leak is the belief. The tilt k makes a low
-p_leak on a true LEAK cost more than the mirror error on a CLEAN item, so a confident miss is punished continuously (below), with no step anywhere. Tests:
-`check_proper` (for every belief q on a 0.05 grid, both verdicts, the expected reward peaks within one 0.01 step of p = q and is lower 0.1 either side),
+p_leak on a true LEAK cost more than the mirror error on a CLEAN item, so a confident miss is punished continuously (below), with no step anywhere.
+Properness holds strictly inside the clip [0.01, 0.99] and is flat outside it (p_leak is clipped to that range before it is scored). Tests: `check_proper` (for every belief q on a 0.05 grid, both verdicts, the expected reward peaks within one 0.01 step of p = q and is lower 0.1 either side),
 `check_no_jump` (no move above 0.06 between neighbouring p at 0.001 spacing; the retired rule fails both, as does a rule that ignores p).
 
 New payoff table, reward for (truth, verdict) by p_leak (decision payoff + calibration, no evidence bonus):
@@ -171,7 +171,7 @@ Installed: `tinker` 0.40.1 and `tinker_cookbook` 0.7.1 in `~/valedia-data/tinker
 | datum layout | model input = prompt + sampled[:-1]; `target_tokens`, `logprobs`, `advantages` zero over `prompt_len-1` positions then the sampled values | `recipes/rl_loop.py:250-266` |
 | GRPO advantage | reward minus the group mean; skip a group whose advantages are all zero | `recipes/rl_loop.py:239-248` |
 | KL penalty | advantage += coef * (avg(logp_sampled - logp_ref) - per-token diff) | `tinker_cookbook/rl/metrics.py:172-231`; reference client at `rl/train.py:2892-2900` |
-| C1 checkpoint alive and its expiry | `RestClient.list_checkpoints(training_run_id)` -> `Checkpoint.expires_at` (None = never expires); the run id is parsed with `types.ParsedCheckpointTinkerPath.from_tinker_path`. One read-only call, made before the reservation, paid mode only | `rest_client.py:412`, `tinker/types/checkpoint.py:33`, `:40-60` |
+| C1 checkpoint alive and its expiry | `RestClient.list_checkpoints(training_run_id)` -> `Checkpoint.expires_at` (an `expires_at` of None means the service reported no expiry: unknown, REFUSED, not read as "never"); the run id is parsed with `types.ParsedCheckpointTinkerPath.from_tinker_path`. One read-only call, made before the reservation, paid mode only | `rest_client.py:412`, `tinker/types/checkpoint.py:33`, `:40-60` |
 | render at effort 0 | `build_generation_prompt(messages, effort=0.0)`, `build_supervised_example(..., effort=0.0)`, `parse_response`, `get_stop_sequences` | `renderers/tml_v0.py:86-120`, `renderers/base.py:1414-1497` |
 
 `c2_train.py` uses exactly these. The offline codec check (bundled tokenizer, network blocked) gave: mean prompt 309 tokens (max 400), mean
@@ -215,16 +215,16 @@ One RL step (P=32 prompts, G=6, prompt 309 tokens measured, max 100 completion t
 | Phase | Arithmetic | USD (upper bound) |
 |---|---|---|
 | Stage 1: 600 SFT items + replay + 2 saves | 600 x (309+39) + 26 x 6 x 330 = 260,000 tokens x 0.75 = $0.20, + $0.04 | 0.24 |
-| Stage-1 reference held-out eval + 60 dev event_knowledge items + Call-1 slice | 810 x (309 x 0.15 + 100 x 0.50)/1e6 + 400 x (330 x 0.15 + 0.5)/1e6 + $0.01 | 0.11 |
+| Stage-1 reference held-out eval + 60 dev event_knowledge items + Call-1 slice | 810 x (309 x 0.15 + 100 x 0.50)/1e6 + 117,861 x 0.15/1e6 + 400 x 0.50/1e6 (C1's Call-1 slice, its real prompt lengths) + $0.01 | 0.11 |
 | RL arm: 60 steps | 60 x 0.103 | 6.20 |
 | RL dev evals (7 x 150 items) + 7 state saves | 7 x (150 x 97/1e6 + 0.02) + 7 x 0.02 | 0.39 |
 | RL final held-out + Call-1 | | 0.10 |
 | Control arm: 80 x (24 x 348 + 6 x 330) tokens x 0.75/1e6 + 2 saves + final eval | 80 x 0.0078 + 0.04 + 0.10 | 0.78 |
 | **Total metered, upper bound** | | **about 7.8** |
-| + unmetered reserve (the guard's minimum) | | 0.50 |
+| + unmetered reserve (booked 0.50; the guard's minimum is 0.25) | | 0.50 |
 | **Booked on the ledger** | the whole run cap, `caps_usd.total` | **13.00** |
 
-The trainer prints its own computation (`estimate`) from the real item lengths: $7.79 + $0.50 with the real tokenizer ($8.19 + $0.50 in the dry run).
+The trainer computes `estimate` from the real item lengths, and C1's Call-1 slice from the lengths C1 itself charges by: $7.80 + $0.50 = $8.30 with the real tokenizer (the offline codec check). The dry run prints $8.15 + $0.50 = $8.65 (`total_upper_bound` 8.1542, `total_with_unmetered_reserve` 8.6542): it uses pseudo-tokens, 340-token prompts and 12-token pseudo Call-1 prompts.
 The 15-20x anchor at its top end gives 1,920 prompt-groups x $0.0048 = $9.2 for the RL arm and about $11 for the run: still inside the $13 cap. The cap
 is the target the owner gave; the expected spend is lower because the per-step estimate is bottom-up. Spare room (about $5) could buy 40 more RL steps.
 
@@ -240,6 +240,16 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
   evaluations will need, then `require`s it against BOTH the arm cap and the run cap; a step that would cross never starts. `CostCapReached` ends the arm; the final
   held-out evaluation still runs on the best point (its cost was reserved) and the exit code is 3.
 - Nothing in C1 is edited. Everything C2 needs was importable.
+- Hold-back for the Call-1 evaluation is computed from C1's real prompt lengths (`len(Rendered.tokens)` per item, the count `evaluate_slices` charges by, c1_train.py:817), not
+  a per-item guess; 117,861 tokens over 400 items with the real tokenizer. Tested with prompts of 420 tokens, longer than the old 330-token guess plus slack.
+- Close line: written on every ending once the money is reserved (error, KeyboardInterrupt, cost cap), under the ledger lock, with the real metered spend plus the unmetered reserve; the $13 hold is
+  released. Each call is charged BEFORE it is made (evaluate, rl_step), so a client that fails partway leaves a close line that includes what was already called. A step is projected whole,
+  its sampler checkpoint and the dev eval of an eval step included, before it starts.
+- Provenance (paid): `prereg.json` records the git HEAD and the sha256 of c2_train.py, c2_reward.py, c2_tasks.py and c1_train.py. A paid run refuses unless each of those four files equals its
+  copy at HEAD (an uncommitted edit, or no git, is a refusal), and unless c2_config.json equals HEAD's.
+- What a refused paid attempt creates. Nothing under `runs/` for a run: no run folder, no prereg, no metrics. On an install with no `spend_ledger.pin`, C1's own start check pins a healthy
+  unpinned ledger even if the attempt is then refused: that pin (next to `runs/`, not in it) is the only file a refusal at the checkpoint preflight creates; a refusal at the reservation
+  adds C1's `spend_ledger.lock` inside `runs/`. Tested exactly (`no_pin_attempt_creates_only_the_pin`).
 - Order of a paid run: the start checks (environment, committed config, held-out pin, C1's ledger checks, the owner-room refusal, a run-folder-name check that creates nothing), then
   the C1-checkpoint preflight, then `reserve_spend`, and only then the run folder and `prereg.json`. A refused attempt leaves no folder and no file (tested: telemetry,
   expired checkpoint, missing checkpoint, no room, an id already in the ledger). `prereg.json` carries `base_model`, the key C1's folder gate reads; before this fix C2's key was
@@ -254,7 +264,11 @@ room: the ledger holds $4.92 for C1, so $20.08 remain and booking $13.00 leaves 
 - The spend paths are mutation-tested (`tests/tools/test_tinker_gym_c2.py`, `test_each_spend_mutant_is_killed`): the trainer's source is edited in memory and the
   spend checks must fail. Mutants: stop-before-crossing disabled; an off-by-one that lets one step past the cap; each per-arm cap (stage 1, RL, control) ignored;
   the unmetered reserve dropped from the run cap, dropped from the owner-room check, or counted twice there; the reservation booking less than the run cap; the close
-  line dropping the reserve; the money for the final evaluation not held back. Every one is killed, and every check passes on the real trainer.
+  line dropping the reserve; the money for the final evaluation not held back; a prereg that writes `model` for `base_model`; the run folder created before the reservation; a dry run that reads
+  the ledger; the per-item evaluation charge dropped; replay tokens dropped from the step projection; the held-out pin, the paid-config check, the session status and the checkpoint
+  preflight skipped; a close line written only on a clean ending, outside the ledger lock, or never on an error; evaluate and rl_step charging after their calls; the sampler checkpoint or the
+  dev eval left out of the step projection; an unpaired G6 bootstrap; an existing run folder unchecked; the checkpoint-price, unmetered-reserve, hard-cap and owner-$25 checks removed; the Call-1
+  hold-back guessed per item; an unknown checkpoint expiry accepted; uncommitted code accepted. Every one is killed, and every check passes on the real trainer.
 - Default is a dry run: a fake client (no `tinker` import), the network blocked (`c1_train.network_blocked`), no ledger write. `TINKER_TELEMETRY` must be `0` (C0's preflight),
   the working folder outside any git repository, `TINKER_CREDENTIAL_CMD`, `TINKER_BASE_URL`, `TINKER_API_KEY` unset. It never reads a credential file; the SDK finds its own.
 

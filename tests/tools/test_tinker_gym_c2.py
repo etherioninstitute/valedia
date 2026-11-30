@@ -594,14 +594,16 @@ class Rig:
         argv = ["--data-dir", str(self.data_dir), "--config", str(self.cfg_path), "--out-dir", str(self.tmp / "out")]
         if paid:
             argv += ["--paid", "--run-id", run_id, "--c1-checkpoint", checkpoint]
-        saved = (self.M.CONFIG_PATH, self.M.committed_config_bytes)
-        # this rig's own config stands in for "the committed c2_config.json" (the real check reads git)
+        saved = (self.M.CONFIG_PATH, self.M.committed_config_bytes, self.M.git_show, self.M.git_head)
+        # this rig's own config stands in for "the committed c2_config.json", and the working copy of each code file for "HEAD's"
+        # (the real checks read git; the tests below exercise them with edited copies)
         self.M.CONFIG_PATH, self.M.committed_config_bytes = self.cfg_path, (lambda: self.cfg_path.read_bytes())
+        self.M.git_show, self.M.git_head = (lambda rel: (GYM / rel).read_bytes()), (lambda: "a" * 40)
         try:
             return self.M.main(argv + list(extra), backend=backend, environ=self.env, cwd=self.tmp,
                                runs_dir=(self.tmp / "runs") if runs is Ellipsis else runs)
         finally:
-            self.M.CONFIG_PATH, self.M.committed_config_bytes = saved
+            self.M.CONFIG_PATH, self.M.committed_config_bytes, self.M.git_show, self.M.git_head = saved
 
 
 @pytest.fixture()
@@ -727,7 +729,7 @@ def test_guarded_meter_refuses_on_either_cap_and_charges_neither_then():
     assert run2.spent == 0.0 and arm2.spent == 0.0
 
 
-def write_ledger(runs: Path, spent: float, run_id: str = "c1-old"):
+def write_ledger(runs: Path, spent: float, run_id: str = "c1-old", pin: bool = True):
     runs.mkdir(parents=True, exist_ok=True)
     led = C1.default_ledger(runs)
     C1.append_ledger(led, {"event": "reserve", "run_id": run_id, "model": C1.PAID_MODEL, "reserved_usd": spent + 0.5,
@@ -736,7 +738,8 @@ def write_ledger(runs: Path, spent: float, run_id: str = "c1-old"):
                            "metered_spent_usd": spent, "unmetered_reserve_usd": 0.5, "recorded_usd": spent + 0.5,
                            "status": "closed", "exit_code": 0})
     C1.backup_ledger(led)
-    C1.write_pin(led)
+    if pin:
+        C1.write_pin(led)
     return led
 
 
@@ -915,8 +918,8 @@ def load_mutant(name, edits):
 
 def rl_run(M, tmp, data_dir, **over):
     # a tiny checkpoint price, so that a step costs more than a save (otherwise the save's own check hides an unchecked step)
-    rig = Rig(tmp, data_dir, M=M, train__rl_max_steps=8, train__eval_every=4, train__early_stop_patience=99,
-              train__checkpoint_usd=0.001, **over)
+    over = {"train__eval_every": 4, **over}
+    rig = Rig(tmp, data_dir, M=M, train__rl_max_steps=8, train__early_stop_patience=99, train__checkpoint_usd=0.001, **over)
     backend = M.FakeBackend(skill=0.5)
     ctx = rig.ctx(backend)
     res = M.run_rl(ctx, stage1_stub())
@@ -1019,6 +1022,9 @@ def chk_two_paid_runs_then_a_c1_preflight(M, tmp, data_dir):
     prereg = json.loads((runs / "c2-test-a" / "prereg.json").read_text())
     assert prereg.get("base_model") == rig.cfg["train"]["base_model"]            # the key C1's folder gate reads
     assert prereg["config_sha256"] == M.rw.config_sha256(rig.cfg_path) and prereg["heldout_pin"] == rig.cfg["heldout_pin"]
+    import hashlib as _h
+    assert prereg["code"]["git_head"] == "a" * 40                                # the HEAD and the hash of each code file it ran
+    assert prereg["code"]["sha256"] == {n: _h.sha256((GYM / n).read_bytes()).hexdigest() for n in ("c2_train.py", "c2_reward.py", "c2_tasks.py", "c1_train.py")}
     assert C1.ledger_missing_reason(runs, ledger) is None                        # C1's own gate sees a closed, booked folder
     assert rig.main(M.FakeBackend(), paid=True, runs=runs, run_id="c2-test-b") == M.EXIT_OK      # a second run on the same folder
     C1.check_ledger_path(ledger)
@@ -1042,6 +1048,9 @@ def chk_refused_attempts_leave_nothing_behind(M, tmp, data_dir):
                        + __import__("datetime").timedelta(hours=1)}
     assert rig.main(soon, paid=True, runs=runs) == M.EXIT_REFUSED
     assert soon.checkpoint_calls == ["tinker://fake/weights/c1"] and not soon.opened and tree(root) == before   # no booking, no folder
+    unknown = M.FakeBackend()                                                    # no expiry reported: unknown is not "never"
+    unknown.checkpoint = {"found": True, "expires_at": None}
+    assert rig.main(unknown, paid=True, runs=runs) == M.EXIT_REFUSED and not unknown.opened and tree(root) == before
     gone = M.FakeBackend()
     gone.checkpoint = {"found": False, "expires_at": None}
     assert rig.main(gone, paid=True, runs=runs) == M.EXIT_REFUSED and not gone.opened and tree(root) == before
@@ -1183,8 +1192,9 @@ def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
     other.write_text(rig.cfg_path.read_text(), encoding="utf-8")                 # same bytes, another path
     argv = ["--data-dir", str(data_dir), "--config", str(other), "--paid", "--run-id", "c2-test-a",
             "--c1-checkpoint", "tinker://fake/weights/c1"]
-    saved = (M.CONFIG_PATH, M.committed_config_bytes)
+    saved = (M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head)
     M.CONFIG_PATH, M.committed_config_bytes = rig.cfg_path, (lambda: rig.cfg_path.read_bytes())
+    M.git_show, M.git_head = (lambda rel: (GYM / rel).read_bytes()), (lambda: "a" * 40)
     try:
         b = M.FakeBackend()
         assert M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED and not b.checkpoint_calls
@@ -1193,7 +1203,7 @@ def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
         M.committed_config_bytes = lambda: None                                  # git cannot say: refused, never assumed
         assert M.main(argv[:3] + [str(rig.cfg_path)] + argv[4:], backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED
     finally:
-        M.CONFIG_PATH, M.committed_config_bytes = saved
+        M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head = saved
     assert not tree(runs.parent)
     off = Rig(sub(tmp, "o"), data_dir, M=M, caps_usd__total=12.5)                # not exactly $13
     b2 = M.FakeBackend()
@@ -1201,6 +1211,261 @@ def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
     assert M.PAID_TOTAL_CAP == 13.0
     fine = M.FakeBackend()
     assert rig.main(fine, paid=True, runs=runs) == M.EXIT_OK                     # the committed file at $13 runs
+
+
+def run_records(rig_or_dir, run_cap_usd, call):
+    """The run-level cost lines of `call` in a metrics.jsonl (each cost is written by the arm meter and by the run meter; the run's has the run cap)."""
+    path = Path(rig_or_dir) / "metrics.jsonl"
+    recs = [json.loads(l) for l in path.read_text().splitlines() if '"cost"' in l]
+    return [r for r in recs if r.get("call") == call and abs(r["cap_usd"] - run_cap_usd) < 1e-9]
+
+
+def closes(runs, run_id):
+    return [json.loads(x) for x in C1.default_ledger(runs).read_text().splitlines() if f'"run_id": "{run_id}"' in x and '"close"' in x]
+
+
+def chk_a_close_line_is_written_whatever_the_ending(M, tmp, data_dir):
+    cases = [("error", dict(fail_step_at=3), None, M.EXIT_ERROR),
+             ("interrupted", dict(interrupt_step_at=3), KeyboardInterrupt, 1),
+             ("cost_cap", dict(inflate_after_open=40), None, M.EXIT_COST_CAP)]
+    for name, backend_kw, exc, want in cases:
+        over = dict(caps_usd__stage1_sft=0.4, caps_usd__rl_arm=0.9, caps_usd__control_arm=0.4) if name == "cost_cap" else {}
+        rig = Rig(sub(tmp, name), data_dir, M=M, **over)
+        runs = sub(tmp, name) / "runs"
+        write_ledger(runs, 1.0)
+        prior = C1.prior_paid_spend(C1.default_ledger(runs))
+        backend = M.FakeBackend(**backend_kw)
+        if exc is KeyboardInterrupt:
+            with pytest.raises(KeyboardInterrupt):
+                rig.main(backend, paid=True, runs=runs)
+        else:
+            assert rig.main(backend, paid=True, runs=runs) == want, name
+        final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+        cl = closes(runs, "c2-test-a")
+        assert len(cl) == 1, name                                                 # exactly one close line, whatever the ending
+        c = cl[0]
+        assert c["metered_spent_usd"] == pytest.approx(final["spent_usd"]) and c["metered_spent_usd"] > 0, name   # the real spend
+        if name != "interrupted":
+            assert c["exit_code"] == want
+        assert c["recorded_usd"] == pytest.approx(c["metered_spent_usd"] + rig.cfg["caps_usd"]["unmetered_reserve"])
+        # the $13 hold is released: the ledger now counts the recorded spend, not the reservation
+        total = C1.prior_paid_spend(C1.default_ledger(runs))
+        assert total == pytest.approx(prior + c["recorded_usd"]) and total < prior + rig.cfg["caps_usd"]["total"] - 1.0, name
+
+
+def chk_charge_precedes_the_calls_of_evaluate(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "e"), data_dir, M=M)
+    backend = M.FakeBackend(fail_sample_at=3)                                    # the client dies on its third call
+    ctx = rig.ctx(backend)
+    with pytest.raises(RuntimeError):
+        M.evaluate(ctx, backend.sampler("fake://sampler/x"), ctx.dev[:6], ctx.meters["rl"], 0.0, "probe")
+    recs = run_records(rig.tmp, ctx.run_meter.cap, "probe")
+    assert backend.sample_attempts == 3 and len(recs) == 3                       # every call attempted was charged first
+    assert ctx.run_meter.spent == pytest.approx(sum(r["usd"] for r in recs))
+
+
+def chk_charge_precedes_the_calls_of_an_rl_step(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "r"), data_dir, M=M, train__rl_max_steps=3, train__eval_every=99)
+    dev_n = rig.cfg["train"]["dev_n"]
+    backend = M.FakeBackend(fail_sample_at=dev_n + 2)                            # dies on the 2nd rollout call of the first step
+    ctx = rig.ctx(backend)
+    with pytest.raises(RuntimeError):
+        M.run_rl(ctx, stage1_stub())
+    recs = run_records(rig.tmp, ctx.run_meter.cap, "rl_step")
+    assert len(recs) == 1                                                        # the step was charged before its first call
+    assert ctx.run_meter.spent >= recs[0]["usd"] > 0
+
+
+def chk_the_step_projection_holds_the_checkpoint_and_the_dev_eval(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "p"), data_dir, M=M)
+    ctx = rig.ctx(M.FakeBackend())
+    meter = ctx.meters["rl"]
+    with_ck = M.step_projection(meter, [10, 20], 3, 50, 7, True)
+    without = M.step_projection(meter, [10, 20], 3, 50, 7, False)
+    ck = rig.cfg["train"]["checkpoint_usd"]
+    assert ck > 0 and with_ck["usd"] - without["usd"] == pytest.approx(ck)       # a sampler save is in the projection
+    assert (with_ck["prefill"], with_ck["sample"], with_ck["train"]) == (without["prefill"], without["sample"], without["train"])
+    # a sweep of arm caps: whenever the arm stops for money, it stops BEFORE the calls of the step it cannot pay (a dev eval of an
+    # eval step included): the sampling calls made are exactly the completed dev evals and completed steps
+    _, _, uctx, _ = rl_run(M, sub(tmp, "u"), data_dir, train__eval_every=2)
+    full = uctx.meters["rl"].spent
+    stops = 0
+    for n in range(12):
+        frac = 0.30 + 0.05 * n
+        r, b, c, res = rl_run(M, sub(tmp, f"s{n}"), data_dir, train__eval_every=2, caps_usd__rl_arm=full * frac)
+        t = r.cfg["train"]
+        assert len(b.sample_calls) == len(res["dev_history"]) * t["dev_n"] + res["steps"] * t["prompts_per_step"], (frac, res["stop"])
+        assert c.meters["rl"].spent + M.final_eval_cost(c, c.meters["rl"]) <= full * frac + 1e-9
+        stops += res["stop"] == "cost_cap_reached"
+    assert stops >= 6                                                             # the sweep really did hit the cap
+
+
+def chk_g6_bootstrap_is_paired(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "b"), data_dir, M=M)
+    items = rig.data["heldout"]
+    rcfg = M.rw.reward_config(rig.cfg["reward"])
+    g = rig.cfg["gates"]
+    const = M.best_constant_rewards(items, rcfg, g["constant_p_grid"])
+    rows = [{"id": i["id"], "reward": const["rewards"][i["id"]] + 0.15} for i in items]    # always exactly 0.15 above the constant
+    r = M.g6_report(rows, items, rcfg, g)
+    assert r["diff_mean"] == pytest.approx(0.15) and r["diff_ci_low"] == pytest.approx(0.15) and r["pass"] is True   # paired: no noise
+    assert r["diff_ci_low"] > g["beats_best_constant_margin"]                    # so a constant 0.15 gain clears the 0.10 margin
+
+
+def chk_an_existing_run_folder_is_refused_before_anything_else(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "x"), data_dir, M=M)
+    root = sub(tmp, "w")
+    runs = root / "runs"
+    write_ledger(runs, 1.0)
+    (runs / "c2-test-a").mkdir()                                                 # the name is taken
+    before = tree(root)
+    b = M.FakeBackend()
+    assert rig.main(b, paid=True, runs=runs) == M.EXIT_REFUSED
+    assert b.checkpoint_calls == [] and not b.opened and tree(root) == before     # refused at the start checks: nothing called or booked
+
+
+def chk_the_close_line_is_written_under_the_ledger_lock(M, tmp, data_dir):
+    import fcntl
+    rig = Rig(sub(tmp, "l"), data_dir, M=M)
+    runs = sub(tmp, "w") / "runs"
+    held = []
+    orig = M.c1.append_ledger
+
+    def probe(ledger, rec):
+        if rec.get("event") == "close":
+            with open(Path(ledger).parent / M.c1.LOCK_NAME, "a") as fh:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)                                           # we could take it: the writer did not hold it
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    held.append(True)
+        return orig(ledger, rec)
+    M.c1.append_ledger = probe
+    try:
+        assert rig.main(M.FakeBackend(), paid=True, runs=runs) == M.EXIT_OK
+    finally:
+        M.c1.append_ledger = orig
+    assert held == [True]
+
+
+def must_raise(fn, text):
+    try:
+        fn()
+    except ValueError as exc:
+        assert text in str(exc), str(exc)
+        return
+    raise AssertionError(f"did not raise: {text}")
+
+
+def chk_c2s_own_money_checks(M, tmp, data_dir):
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "m"), data_dir, M=M)
+    base = rig.cfg
+    must_raise(lambda: M.check_config({**base, "train": {**base["train"], "checkpoint_usd": 0.01}}), "below the guard's minimum")
+    must_raise(lambda: M.check_config({**base, "caps_usd": {**base["caps_usd"], "unmetered_reserve": 0.1}}), "unmetered_reserve")
+    must_raise(lambda: M.check_config({**base, "caps_usd": {**base["caps_usd"], "total": 26.0}}), "hard cap")
+    M.check_config(base)
+    runs = sub(tmp, "full") / "runs"
+    write_ledger(runs, 24.0)
+    err = io.StringIO()
+    b = M.FakeBackend()
+    with contextlib.redirect_stderr(err):
+        assert rig.main(b, paid=True, runs=runs) == M.EXIT_REFUSED
+    assert "prior spend $" in err.getvalue() and "spend ledger: " not in err.getvalue()      # C2's own refusal, not the guard's
+    assert b.checkpoint_calls == []
+
+
+def chk_call1_holdback_comes_from_the_real_prompt_lengths(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "c"), data_dir, M=M)
+    backend = M.FakeBackend(render_len=420)                                      # longer than the old 330-token guess plus slack
+    ctx = rig.ctx(backend)
+    meter = ctx.meters["rl"]
+    n = len(ctx.c1_slices[M.c1.SLICE_B])
+    expected = ctx.run_meter.project(prefill=420 * n, sample=n)
+    assert ctx.state["call1_cost"] == pytest.approx(expected) and n >= 20
+    before = meter.spent
+    M.call1_heldout_ba(ctx, "fake://sampler/x", meter, 0.0)
+    charged = meter.spent - before
+    assert charged == pytest.approx(expected)                                    # what C1's evaluate_slices charges by
+    assert charged <= ctx.state["call1_cost"] + 1e-12 and ctx.state["call1_cost"] > ctx.run_meter.project(prefill=n * 330, sample=n)
+    est = M.estimate(rig.cfg, rig.data, backend.codec("m"), {"tokens": 420 * n, "n": n})
+    est0 = M.estimate(rig.cfg, rig.data, backend.codec("m"), {"tokens": 12 * n, "n": n})
+    assert est["final_eval_each"] > est0["final_eval_each"]                      # the plan's estimate moves with the real lengths
+
+
+def chk_no_pin_refused_attempt_creates_only_the_pin(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "n"), data_dir, M=M)
+    root = sub(tmp, "w")
+    runs = root / "runs"
+    write_ledger(runs, 1.0, pin=False)
+    pin = C1.pin_path(C1.default_ledger(runs))
+    assert not pin.exists()
+    before = tree(root)
+    soon = M.FakeBackend()
+    soon.checkpoint = {"found": False, "expires_at": None}                       # refused at the checkpoint preflight, after C1's checks
+    assert rig.main(soon, paid=True, runs=runs) == M.EXIT_REFUSED
+    after = tree(root)
+    created = sorted(set(after) - set(before))
+    assert created == [str(pin.relative_to(root))], created                      # exactly C1's pin: no lock, no folder, nothing under runs/
+    assert {k: v for k, v in after.items() if k in before} == before             # and nothing it knew changed
+    assert not (runs / "c2-test-a").exists()
+    # the same install, refused AT the reservation (the id is already in the ledger): C1's pin, and C1's lock file (taken by
+    # reserve_spend), nothing else: no run folder, no prereg, no metrics
+    root2 = sub(tmp, "w2")
+    runs2 = root2 / "runs"
+    write_ledger(runs2, 1.0, run_id="c2-test-a", pin=False)
+    pin2 = C1.pin_path(C1.default_ledger(runs2))
+    before2 = tree(root2)
+    assert rig.main(M.FakeBackend(), paid=True, runs=runs2) == M.EXIT_REFUSED
+    created2 = sorted(set(tree(root2)) - set(before2))
+    assert created2 == sorted([str(pin2.relative_to(root2))]), created2          # (tree() hides the lock: checked on disk below)
+    assert (runs2 / C1.LOCK_NAME).exists() and sorted(p.name for p in runs2.iterdir()) == sorted(
+        [C1.LEDGER_NAME, C1.LEDGER_NAME + ".bak", C1.LOCK_NAME]), sorted(p.name for p in runs2.iterdir())
+
+
+def chk_a_paid_run_refuses_uncommitted_code(M, tmp, data_dir):
+    rig = Rig(sub(tmp, "g"), data_dir, M=M)
+    root = sub(tmp, "w")
+    runs = root / "runs"
+    write_ledger(runs, 1.0)
+    before = tree(root)
+    for name in M.CODE_FILES:
+        saved = M.git_show
+        try:
+            def edited(rel, name=name):
+                data = (GYM / rel).read_bytes()
+                return data + b"\n# an uncommitted edit\n" if rel == name else data
+            b = M.FakeBackend()
+            rig.main  # (the rig installs its own git hooks, so call the module directly with ours)
+            argv = ["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--paid", "--run-id", "c2-test-a",
+                    "--c1-checkpoint", "tinker://fake/weights/c1"]
+            saved_all = (M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head)
+            M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head = rig.cfg_path, (lambda: rig.cfg_path.read_bytes()), edited, (lambda: "a" * 40)
+            try:
+                assert M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED, name
+            finally:
+                M.CONFIG_PATH, M.committed_config_bytes, M.git_show, M.git_head = saved_all
+            assert b.checkpoint_calls == [] and not b.opened and tree(root) == before, name
+        finally:
+            M.git_show = saved
+    nohead = M.FakeBackend()
+    saved_head = M.git_head
+    M.git_head = lambda: None
+    try:
+        saved_all = (M.CONFIG_PATH, M.committed_config_bytes, M.git_show)
+        M.CONFIG_PATH, M.committed_config_bytes, M.git_show = rig.cfg_path, (lambda: rig.cfg_path.read_bytes()), (lambda rel: (GYM / rel).read_bytes())
+        try:
+            assert M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--paid", "--run-id", "c2-test-a",
+                           "--c1-checkpoint", "tinker://fake/weights/c1"], backend=nohead, environ=rig.env, cwd=rig.tmp,
+                          runs_dir=runs) == M.EXIT_REFUSED
+        finally:
+            M.CONFIG_PATH, M.committed_config_bytes, M.git_show = saved_all
+    finally:
+        M.git_head = saved_head
+    assert tree(root) == before
+    assert rig.main(M.FakeBackend(), paid=True, runs=runs) == M.EXIT_OK            # the committed code runs
 
 
 SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
@@ -1211,7 +1476,16 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "dry_run_never_opens_runs": chk_dry_run_never_opens_the_runs_folder, "eval_charged_per_item": chk_eval_is_charged_item_by_item,
                 "step_charge_is_the_projection": chk_the_step_charge_is_the_projection_of_what_it_runs,
                 "heldout_pin_enforced": chk_the_heldout_pin_is_enforced, "session_status": chk_the_session_is_closed_with_a_status_the_sdk_accepts,
-                "committed_config_required": chk_a_paid_run_needs_the_committed_config}
+                "committed_config_required": chk_a_paid_run_needs_the_committed_config,
+                "close_line_whatever_the_ending": chk_a_close_line_is_written_whatever_the_ending,
+                "charge_before_call_evaluate": chk_charge_precedes_the_calls_of_evaluate,
+                "charge_before_call_rl_step": chk_charge_precedes_the_calls_of_an_rl_step,
+                "projection_has_checkpoint_and_dev_eval": chk_the_step_projection_holds_the_checkpoint_and_the_dev_eval,
+                "g6_bootstrap_paired": chk_g6_bootstrap_is_paired, "existing_run_folder_refused": chk_an_existing_run_folder_is_refused_before_anything_else,
+                "close_under_lock": chk_the_close_line_is_written_under_the_ledger_lock, "own_money_checks": chk_c2s_own_money_checks,
+                "call1_holdback_real_lengths": chk_call1_holdback_comes_from_the_real_prompt_lengths,
+                "no_pin_attempt_creates_only_the_pin": chk_no_pin_refused_attempt_creates_only_the_pin,
+                "uncommitted_code_refused": chk_a_paid_run_refuses_uncommitted_code}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -1275,6 +1549,56 @@ MUTANTS = [
     ("M16_c1_checkpoint_preflight_skipped",
      [('            why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])\n',
        "            why = None\n")], ["refused_attempts_leave_nothing"]),
+    ("M17_close_line_only_on_a_clean_ending", [("            if reserved:                                             # the CLOSE line: actual spend + the unmetered reserve\n",
+                                                "            if reserved and code == EXIT_OK:\n")], ["close_line_whatever_the_ending"]),
+    ("M18_evaluate_charges_after_the_call",
+     [('        meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)\n'
+       '        kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}\n'
+       '        pending.append((it, sampler.submit(prompt, 1, t["max_tokens"], t["heldout_temperature"], item=it, **kw)))\n',
+       '        kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}\n'
+       '        fut = sampler.submit(prompt, 1, t["max_tokens"], t["heldout_temperature"], item=it, **kw)\n'
+       '        meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)\n'
+       '        pending.append((it, fut))\n')], ["charge_before_call_evaluate"]),
+    ("M19_rl_step_charges_after_its_calls",
+     [('    meter.charge("rl_step", prefill=proj["prefill"], sample=proj["sample"], train=proj["train"])\n', ""),
+      ("    groups = []\n    for it, p, fut in futs:\n",
+       '    meter.charge("rl_step", prefill=proj["prefill"], sample=proj["sample"], train=proj["train"])\n    groups = []\n    for it, p, fut in futs:\n')],
+     ["charge_before_call_rl_step"]),
+    ("M20_projection_without_the_sampler_checkpoint",
+     [("    usd = meter.project(prefill=prefill, sample=sample, train=train) + (meter.run.checkpoint_usd if checkpoint else 0.0)",
+       "    usd = meter.project(prefill=prefill, sample=sample, train=train)")], ["projection_has_checkpoint_and_dev_eval"]),
+    ("M21_step_requirement_without_the_dev_eval",
+     [('                need = proj["usd"] + ((dev_cost + ck) if at_eval else 0.0)', '                need = proj["usd"]')],
+     ["projection_has_checkpoint_and_dev_eval"]),
+    ("M22_g6_bootstrap_unpaired",
+     [('    diffs = [r["reward"] - const["rewards"][r["id"]] for r in rows]',
+       '    diffs = [r["reward"] - const["rewards"][rows[(7 * k + 3) % len(rows)]["id"]] for k, r in enumerate(rows)]')],
+     ["g6_bootstrap_paired"]),
+    ("M23_existing_run_folder_unchecked", [("                if run_dir.exists():", "                if False:")], ["existing_run_folder_refused"]),
+    ("M24_close_line_outside_the_ledger_lock",
+     [("                    with c1.ledger_lock(ledger):\n                        c1.append_ledger(ledger, rec)\n"
+       "                        c1.backup_ledger(ledger)\n                        c1.update_pin(ledger)\n",
+       "                    c1.append_ledger(ledger, rec)\n                    c1.backup_ledger(ledger)\n                    c1.update_pin(ledger)\n")],
+     ["close_under_lock"]),
+    ("M25_checkpoint_price_minimum_unchecked", [('    if t["checkpoint_usd"] < c1.MIN_PAID_CHECKPOINT_USD:', "    if False:")], ["own_money_checks"]),
+    ("M26_unmetered_reserve_minimum_unchecked",
+     [('    if caps["unmetered_reserve"] < c1.MIN_PAID_UNMETERED_RESERVE_USD:', "    if False:")], ["own_money_checks"]),
+    ("M27_hard_cap_unchecked", [('    if caps["total"] > c1.HARD_CAP_USD:', "    if False:")], ["own_money_checks"]),
+    ("M28_total_over_25_unchecked", [('            if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:', "            if False:")], ["own_money_checks"]),
+    ("M29_call1_holdback_guessed_per_item",
+     [('ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["tokens"], sample=c1s["n"])',
+       'ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["n"] * cfg["token_estimates"]["replay"], sample=c1s["n"])')],
+     ["call1_holdback_real_lengths"]),
+    ("M30_unknown_checkpoint_expiry_accepted",
+     [('        return "the C1 checkpoint reports no expiry time (unknown, not \'never\'): refused until the service says when it expires"',
+       "        return None")], ["refused_attempts_leave_nothing"]),
+    ("M31_uncommitted_code_accepted", [('        problems += prov["problems"]\n', "        pass\n")], ["uncommitted_code_refused"]),
+    ("M32_no_pin_attempt_also_creates_the_run_folder",
+     [("            try:                                                    # the reservation: before any client exists\n",
+       "            run_dir.parent.mkdir(parents=True, exist_ok=True)\n            run_dir.mkdir(exist_ok=False)\n"
+       "            try:                                                    # the reservation: before any client exists\n"),
+      ("            run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked\n"
+       "            run_dir.mkdir(exist_ok=False)\n", "")], ["no_pin_attempt_creates_only_the_pin"]),
 ]
 
 
@@ -1457,7 +1781,7 @@ def test_checkpoint_problem_reads_expiry_and_absence():
     from datetime import datetime, timedelta, timezone
     now = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
     assert TR.checkpoint_problem({"found": True, "expires_at": now + timedelta(hours=40)}, 12, now) is None
-    assert TR.checkpoint_problem({"found": True, "expires_at": None}, 12, now) is None                    # never expires
+    assert "no expiry" in TR.checkpoint_problem({"found": True, "expires_at": None}, 12, now)             # unknown is not "never"
     assert "expires in 5.0 h" in TR.checkpoint_problem({"found": True, "expires_at": now + timedelta(hours=5)}, 12, now)
     assert "expires in" in TR.checkpoint_problem({"found": True, "expires_at": now - timedelta(hours=1)}, 12, now)
     assert "not found" in TR.checkpoint_problem({"found": False, "expires_at": None}, 12, now)
