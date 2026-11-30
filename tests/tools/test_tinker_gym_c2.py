@@ -1136,10 +1136,20 @@ def chk_refused_attempts_leave_nothing_behind(M, tmp, data_dir):
     before_full = tree(full)
     assert rig.main(M.FakeBackend(), paid=True, runs=full / "runs") == M.EXIT_REFUSED and tree(full) == before_full
     reused = sub(tmp, "reuse")
-    write_ledger(reused / "runs", 1.0, run_id="c2-test-a")                       # the id is in the ledger: refused AT the reservation
+    write_ledger(reused / "runs", 1.0, run_id="c2-test-a")                       # the id is in the ledger: refused at the start checks
     before_reused = tree(reused)
     b3 = M.FakeBackend()
     assert rig.main(b3, paid=True, runs=reused / "runs") == M.EXIT_REFUSED and not b3.opened and tree(reused) == before_reused
+    race = sub(tmp, "race")                                                      # refused AT the reservation (the id appeared after the start checks): no folder, nothing left
+    write_ledger(race / "runs", 1.0)
+    before_race = tree(race)
+    real_reserve = M.c1.reserve_spend
+    M.c1.reserve_spend = lambda *a, **k: (_ for _ in ()).throw(M.c1.LedgerRefused("the id appeared meanwhile"))
+    try:
+        b4 = M.FakeBackend()
+        assert rig.main(b4, paid=True, runs=race / "runs") == M.EXIT_REFUSED and not b4.opened and tree(race) == before_race
+    finally:
+        M.c1.reserve_spend = real_reserve
     ok = M.FakeBackend()                                                         # then a valid run on the first folder works
     assert rig.main(ok, paid=True, runs=runs) == M.EXIT_OK and (runs / "c2-test-a" / "final.json").exists()
 
@@ -1484,7 +1494,7 @@ def chk_call1_holdback_comes_from_the_real_prompt_lengths(M, tmp, data_dir):
 def chk_no_pin_refused_attempt_creates_only_the_pin(M, tmp, data_dir):
     """What a refused paid attempt leaves behind, from the RAW directory listing (nothing filtered out). C2 no longer pins at its start checks (C1 repair 26: the
     pin and the lock only after every refusal), so a refusal BEFORE the reservation (the checkpoint preflight, the estimate, the data's size ...) creates nothing at
-    all, even with no `spend_ledger.pin`; a refusal AT the reservation (an id already in the ledger) is C1's own `reserve_spend`, which takes the lock and pins first."""
+    all, even with no `spend_ledger.pin`; a reused run id is refused at the start checks too (nothing created); only a refusal INSIDE C1's `reserve_spend` (a race) takes the lock and pins first."""
     rig = Rig(sub(tmp, "n"), data_dir, M=M)
     lock_rel = str(Path("runs") / C1.LOCK_NAME)
 
@@ -1504,8 +1514,15 @@ def chk_no_pin_refused_attempt_creates_only_the_pin(M, tmp, data_dir):
     gone.checkpoint = {"found": False, "expires_at": None}
     created, pin_rel = attempt("w", gone)
     assert created == [], created                                                 # no pin, no lock: nothing at all
-    created, pin_rel = attempt("w2", M.FakeBackend(), ledger_id="c2-test-a")      # refused AT the reservation (the id is in the ledger): C1's reserve_spend pins and locks first
-    assert created == sorted([pin_rel, lock_rel]), created
+    created, pin_rel = attempt("w2", M.FakeBackend(), ledger_id="c2-test-a")      # the id is already in the ledger: refused at the START checks now, nothing created
+    assert created == [], created
+    real_reserve = M.c1.reserve_spend                                             # refused AT the reservation (a race: the id appeared after the start checks)
+    M.c1.reserve_spend = lambda *a, **k: (_ for _ in ()).throw(M.c1.LedgerRefused("the id appeared meanwhile"))
+    try:
+        created, _ = attempt("w4", M.FakeBackend())
+    finally:
+        M.c1.reserve_spend = real_reserve
+    assert created == [], created                                                # (the mutants that make the run folder before the reservation leave it behind here)
     created, _ = attempt("w3", gone, pin=True)                                    # a pinned install: nothing is created
     assert created == [], created
     assert gone.opened is False
@@ -1953,6 +1970,83 @@ def chk_a_rolled_back_append_at_the_reservation_is_a_refusal_not_an_error(M, tmp
     after = _snapshot(runs.parent)
     assert backend.opened is False and not (runs / "c2-test-a").exists()
     assert set(after) - set(before) <= {"runs/" + C1.LOCK_NAME} and {k: after[k] for k in before} == before            # (C1's reserve_spend takes the lock first: its one file)
+
+
+def chk_a_reused_run_id_is_refused_at_the_start_checks(M, tmp, data_dir):
+    """An id that is in the ledger but has no run folder used to pass C2's start checks: C2 listed the checkpoint, loaded the tokenizer and only then was refused at `reserve_spend`,
+    which had already taken the lock (and pinned an unpinned install). Now: exit 2, one line naming the id, ZERO client calls, no tokenizer, every file as it was; pinned and unpinned."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "ri"), data_dir, M=M)
+    for n, pin in enumerate((True, False)):
+        runs = sub(tmp, f"ri{n}") / "runs"
+        write_ledger(runs, 1.0, run_id="c2-test-a", pin=pin)
+        before = _snapshot(runs.parent)
+        backend = M.FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=True, runs=runs)
+        lines = [l for l in err.getvalue().splitlines() if l.strip()]
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "is already in the spend ledger" in lines[0], (code, err.getvalue()[:300])
+        assert backend.call_log == [] and backend.codec_calls == 0 and backend.opened is False and out.getvalue() == "" and _snapshot(runs.parent) == before, pin
+
+
+def chk_every_failure_after_the_reservation_still_writes_the_close_line(M, tmp, data_dir):
+    """The money is booked at the reservation and released by the close line, so a failure ANYWHERE after it (before the run folder or the metrics writer exist, too) must end
+    with exactly one close line for the run id and no open reservation: the folder appearing meanwhile, the folder's mkdir failing, the prereg write failing, the metrics file not
+    opening, the first client call raising. (The verifier's O1 wrote the close only once the writer existed: the reservation stayed open, $14.50 prior against $2.00.)"""
+    import contextlib
+    import io
+    import pathlib
+    rig = Rig(sub(tmp, "fa"), data_dir, M=M)
+    real_reserve, real_mkdir, real_write, real_writer = M.c1.reserve_spend, pathlib.Path.mkdir, pathlib.Path.write_text, M.c1.MetricsWriter
+
+    class OpenFails(M.FakeBackend):
+        def open(self):
+            raise RuntimeError("the first client call fails")
+
+    def reserve_then_make_the_folder(ledger, run_id, *a, **k):
+        token = real_reserve(ledger, run_id, *a, **k)
+        (Path(ledger).parent / run_id).mkdir()
+        return token
+
+    def mkdir_fails(self, *a, **k):
+        if self.name == "c2-test-a":
+            raise OSError(13, "Permission denied")
+        return real_mkdir(self, *a, **k)
+
+    def write_fails(self, *a, **k):
+        if self.name == "prereg.json":
+            raise OSError(28, "No space left on device")
+        return real_write(self, *a, **k)
+
+    def writer_fails(*a, **k):
+        raise OSError(24, "Too many open files")
+    cases = {"the run folder appears after the reservation": ({"reserve_spend": (M.c1, reserve_then_make_the_folder)}, M.FakeBackend),
+             "the run folder's mkdir fails": ({"mkdir": (pathlib.Path, mkdir_fails)}, M.FakeBackend),
+             "the prereg write fails": ({"write_text": (pathlib.Path, write_fails)}, M.FakeBackend),
+             "the metrics file does not open": ({"MetricsWriter": (M.c1, writer_fails)}, M.FakeBackend),
+             "the first client call raises": ({}, OpenFails)}
+    for n, (name, (patches, backend_cls)) in enumerate(cases.items()):
+        runs = sub(tmp, f"fa{n}") / "runs"
+        write_ledger(runs, 1.0)
+        led = C1.default_ledger(runs)
+        prior = C1.prior_paid_spend(led)
+        saved = {k: getattr(owner, k) for k, (owner, _) in patches.items()}
+        for k, (owner, f) in patches.items():
+            setattr(owner, k, f)
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = _main_must_return(rig, backend_cls(), paid=True, runs=runs)
+        finally:
+            for k, (owner, _) in patches.items():
+                setattr(owner, k, saved[k])
+        assert code == M.EXIT_ERROR, (name, code, err.getvalue()[:200])
+        assert len(closes(runs, "c2-test-a")) == 1, name                                              # exactly one close line for the run id
+        reserves = [json.loads(l) for l in led.read_text().splitlines() if '"event": "reserve"' in l and '"run_id": "c2-test-a"' in l]
+        assert len(reserves) == 1 and closes(runs, "c2-test-a")[0]["token"] == reserves[0]["token"], name      # ... and it closes THE reservation
+        assert C1.prior_paid_spend(led) == pytest.approx(prior + 0.5), (name, C1.prior_paid_spend(led) - prior)       # no open reservation: 0.5 recorded, not the 13.0 hold
 
 
 def chk_a_stage1_cap_hit_ends_the_run(M, tmp, data_dir):
@@ -3361,6 +3455,8 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "no_client_call_after_a_failed_charge": chk_no_client_call_follows_a_failed_charge_in_any_phase,
                 "unhealthy_ledger_refused_before_any_client_call": chk_an_unhealthy_ledger_is_refused_before_any_client_call,
                 "pin_follows_every_close": chk_the_pin_follows_every_close,
+                "reused_run_id_refused_at_the_start": chk_a_reused_run_id_is_refused_at_the_start_checks,
+                "failure_after_the_reservation_still_closes": chk_every_failure_after_the_reservation_still_writes_the_close_line,
                 "reservation_oserror_is_a_refusal": chk_a_rolled_back_append_at_the_reservation_is_a_refusal_not_an_error,
                 "own_size_cannot_trip_a_cap": chk_an_items_own_size_cannot_trip_a_cap,
                 "hostile_files_and_folders": chk_hostile_files_and_folders_are_one_refusal,
@@ -3707,6 +3803,12 @@ MUTANTS = [
     ('G6_oserror_not_caught_at_the_reservation',
      [('            except (c1.LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:\n                partial = isinstance',
        '            except (c1.LedgerRefused, ValueError, TypeError, OverflowError) as exc:\n                partial = isinstance')], ['reservation_oserror_is_a_refusal']),
+    ('O1_the_close_line_waits_for_the_metrics_writer',
+     [('            if reserved:                                             # the CLOSE line: actual spend + the unmetered reserve\n',
+       '            if reserved and writer is not None:                      # the CLOSE line: actual spend + the unmetered reserve\n')], ['failure_after_the_reservation_still_closes']),
+    ('G7_a_reused_run_id_is_not_refused_at_the_start',
+     [('                if args.run_id in c1.ledger_run_ids(ledger):',
+       '                if False:')], ['reused_run_id_refused_at_the_start']),
     ('J1_nested_json_in_the_manifest_read_twice_EQUIVALENT',
      [('T.loads_json((data_dir / "manifest.json")',
        'json.loads((data_dir / "manifest.json")')], ['hostile_files_and_folders']),
@@ -4318,12 +4420,10 @@ PLAN_EXEMPT = {
     "668 characters": "measured on the committed generated data (state/c2_data, git-ignored): the longest question of train, dev, held-out and replay; the bound above it is checked against the same data by the data's own validation",
 }
 _R_C1 = "a fact of C1's own run or ledger at the time the plan was written (its train.log, its close line, the live ledger), quoted, not computed here"
-_R_GAP = ("a mean reward of the section 3 policy summary: a function of the payoff constants and the held-out composition, computed when the plan was written and NOT "
-          "recomputed by a test (a known gap, listed here and not hidden)")
 _R_REAL = "measured offline with the real tokenizer or on the committed generated data (state/c2_data, git-ignored) when the plan was written"
 PLAN_EXEMPT.update({
-    "(0.21) and far below one right 60% of the time (0.43)": _R_GAP, "mean reward 0.292 (an always-FAIL_LEAK": "the constant policy's mean over the held-out composition, bound: it is a value of `best_constant_rewards` on that composition",
-    "(mean difference 1.16)": _R_GAP, "about 0.017": "an order-of-magnitude reading of the standard error of a balanced accuracy on 400 items; quoted, not computed",
+    "mean reward 0.292 (an always-FAIL_LEAK": "the constant policy's mean over the held-out composition, bound: it is a value of `best_constant_rewards` on that composition",
+    "about 0.017": "an order-of-magnitude reading of the standard error of a balanced accuracy on 400 items; quoted, not computed",
     "(about 3.4 MB)": _R_REAL, "paid -4.0 for PASS": "the abandoned earlier rule of the first draft, quoted for contrast; no code or config holds it",
     "costs about -4 at p 0.01 and about -3.3 at p 0.05": "rounded readings of the generated payoff table's -4.06 and -3.26 cells (the table cells are bound by value)",
     "always-FAIL_LEAK policy (0.29)": "the constant policy's mean over the held-out composition, bound by value as above, rounded to two places",
@@ -4331,8 +4431,7 @@ PLAN_EXEMPT.update({
     "BA 0.8775": _R_C1, "| 0.8775 (C1 final)": _R_C1, "0.0075 below C1's 0.8775": _R_C1 + "; the 0.0075 is 0.8775 minus the G4 threshold (asserted by the binder test)",
     "+0.575 with p 0.5": "a figure of an abandoned first draft of the payoff, quoted for contrast; no code or config holds it",
     "dev 8; held-out: 0 dropped": _R_REAL + " (the generator's drop counts in its manifest)",
-    "-0.608 |": _R_GAP, "50% / 60% / 70% of clear items | 0.212 / 0.426 / 0.653": _R_GAP, "77.5% (C1's pit_audit level) | 0.828": _R_GAP,
-    "85% / 95% | 1.021 / 1.296": _R_GAP, "0.912 / 0.547 (vs 1.08": _R_GAP, "drift up to 14%": _R_GAP,
+    "drift up to 14%": "the largest whole percent under the 15% abstain_clear_max of G5 (the plan's own tests: every drift above 15% fails the abstention gate, up to 14% passes); every policy mean of section 3 is bound by its label",
     "mean prompt 309 tokens (max 400), mean oracle answer 39 tokens (max 59)": _R_REAL, "real answers average 39 tokens": _R_REAL,
     "rank 16": "C1's adapter rank, `c1_train.C1_ADAPTER['rank']` (checked by the plan's own citation tests)",
     "with the prior at 4.9168 (C1's close line: 4.4168": _R_C1 + "; the arithmetic on it is recomputed by test_the_plans_anchor_caps_sum_ledger_and_step_room_figures_are_the_codes",
@@ -4370,6 +4469,9 @@ def plan_value_pool(cfg):
     add(list(PLAN_INPUTS.values()))
     add(list(PLAN_TEST_CONSTANTS.values()))
     add([TR.EXIT_OK, TR.EXIT_ERROR, TR.EXIT_REFUSED, TR.EXIT_COST_CAP, TR.EXIT_PARTIAL, float(TR.MICRO_DOLLAR)])
+    x_ = plan_label_context(cfg)                                                              # the section 3 policy means, from the real grader over the held-out mix
+    add([x_["policy"](a) for a in (0.5, 0.6, 0.7, 0.775, 0.85, 0.95)] + [x_["policy"](0.9, d) for d in (0.0, 0.2, 0.5)] + list(x_["means"].values())
+        + [x_["oracle"], x_["oracle"] - max(x_["means"].values())] + [100 * a for a in (0.5, 0.6, 0.7, 0.775, 0.85, 0.9, 0.95)] + [20, 50])      # (and the accuracies and drifts they were run at)
     rcfg = R.reward_config(cfg["reward"])
     for truth in R.TRUTHS:                                                                    # the payoff table at the plan's own p columns
         for verdict in R.VERDICTS:
@@ -4453,8 +4555,28 @@ def plan_label_context(cfg):
     eff = e["rl_per_step"] + (e["rl_dev_evals"] / e["n_dev_evals"] + t["checkpoint_usd"]) / t["eval_every"]
     anchor = 320 * p["train"] / 1e6
     groups = t["prompts_per_step"] * steps
+    rcfg = R.reward_config(cfg["reward"])
+    comp = [{"id": f"{tr}{n}", "truth": tr, "leaky_line": "z = x.max()"} for tr, k in (("LEAK", cfg["data"]["pairs"]["heldout"]), ("CLEAN", cfg["data"]["pairs"]["heldout"]),
+                                                                                      ("UNCLEAR", cfg["data"]["unclear"]["heldout"])) for n in range(k)]
+    means = TR.best_constant_rewards(comp, rcfg, g["constant_p_grid"])["means"]
+
+    def policy(accuracy, drift=0.0):
+        ans_ = policy_answers(comp, accuracy, drift)
+        return math.fsum(R.grade_answer(ans_[i["id"]], i, rcfg)["reward"] for i in comp) / len(comp)
+    import inspect
+    p_conf = inspect.signature(R.oracle_answer).parameters["p_conf"].default
+    oracle = math.fsum(R.grade_answer(R.oracle_answer(i, p_conf), i, rcfg)["reward"] for i in comp) / len(comp)
+    flat = {}
+    for sec, vals in cfg.items():
+        for k, v in (vals.items() if isinstance(vals, dict) else []):
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                flat.setdefault(k, set()).add(float(v))
+            elif isinstance(v, dict):
+                for kk, vv in v.items():
+                    flat.setdefault(f"{k}.{kk}", set()).add(float(vv))
     return dict(cfg=cfg, t=t, c=c, p=p, caps=caps, g=g, e=e, d=d, c1s=c1s, tokens=tokens, extra=extra, steps=steps, room=room, eff=eff, anchor=anchor, groups=groups,
-                n_held=cfg["heldout_pin"]["items"])
+                n_held=cfg["heldout_pin"]["items"], means=means, policy=policy, oracle=oracle, p_conf=p_conf, flat=flat, rcfg=rcfg,
+                sft_p=inspect.signature(TR.sft_target).parameters["p_conf"].default)
 
 
 # (name, regex over the plan text, the values its groups must have, in order: a function of the context and the groups)
@@ -4488,6 +4610,38 @@ PLAN_LABELLED = (
     ("ledger", r"with the prior at ([\d.]+)\s*\(C1's close line: ([\d.]+) metered \+ ([\d.]+) reserve\), \$([\d.]+) remain \((\d+) - ([\d.]+)\) and booking \$([\d.]+) leaves \$([\d.]+) \(([\d.]+) - (\d+)\)",
      lambda x, m: (float(m[0]), float(m[0]) - x["caps"]["unmetered_reserve"], x["caps"]["unmetered_reserve"], C1.OWNER_C1_CAP_USD - float(m[0]), C1.OWNER_C1_CAP_USD, float(m[0]),
                    x["caps"]["total"], C1.OWNER_C1_CAP_USD - float(m[0]) - x["caps"]["total"], C1.OWNER_C1_CAP_USD - float(m[0]), x["caps"]["total"])),
+    ("counts", r"Counts: train (\d+) \((\d+) LEAK, (\d+) CLEAN, (\d+) UNCLEAR\), dev (\d+) \((\d+)/(\d+)/(\d+)\), held-out (\d+) \((\d+)/(\d+)/(\d+)\), replay (\d+)\.",
+     lambda x, m: (2 * x["cfg"]["data"]["pairs"]["train"] + x["cfg"]["data"]["unclear"]["train"], x["cfg"]["data"]["pairs"]["train"], x["cfg"]["data"]["pairs"]["train"],
+                   x["cfg"]["data"]["unclear"]["train"], 2 * x["cfg"]["data"]["pairs"]["dev"] + x["cfg"]["data"]["unclear"]["dev"], x["cfg"]["data"]["pairs"]["dev"],
+                   x["cfg"]["data"]["pairs"]["dev"], x["cfg"]["data"]["unclear"]["dev"], 2 * x["cfg"]["data"]["pairs"]["heldout"] + x["cfg"]["data"]["unclear"]["heldout"],
+                   x["cfg"]["data"]["pairs"]["heldout"], x["cfg"]["data"]["pairs"]["heldout"], x["cfg"]["data"]["unclear"]["heldout"], x["cfg"]["data"]["replay_items"])),
+    ("heldout mix", r"\((\d+) items: (\d+) LEAK, (\d+) CLEAN, (\d+) UNCLEAR;", lambda x, m: (x["n_held"], x["cfg"]["data"]["pairs"]["heldout"], x["cfg"]["data"]["pairs"]["heldout"],
+                                                                                               x["cfg"]["data"]["unclear"]["heldout"])),
+    ("baselines head", r"Baselines on the (\d+) held-out items \((\d+)% clear, (\d+)% UNCLEAR\), mean reward per item \(oracle answers with p ([\d.]+): ([\d.]+)\):",
+     lambda x, m: (x["n_held"], 100 * 2 * x["cfg"]["data"]["pairs"]["heldout"] / x["n_held"], 100 * x["cfg"]["data"]["unclear"]["heldout"] / x["n_held"], x["p_conf"], x["oracle"])),
+    ("always abstain", r"\| always ABSTAIN \(any p\) \| (-?[\d.]+) \|", lambda x, m: (x["means"]["always_ABSTAIN_p0.5"],)),
+    ("always fail leak", r"\| always FAIL_LEAK, p ([\d.]+) \(best p\) \| (-?[\d.]+) \|", lambda x, m: (0.5, x["means"]["always_FAIL_LEAK_p0.5"])),
+    ("always pass", r"\| always PASS, p ([\d.]+) \(best p\) \| (-?[\d.]+) \|", lambda x, m: (0.5, x["means"]["always_PASS_p0.5"])),
+    ("calibrated 50 60 70", r"right on (\d+)% / (\d+)% / (\d+)% of clear items \| ([\d.]+) / ([\d.]+) / ([\d.]+) \|",
+     lambda x, m: (50, 60, 70, x["policy"](0.5), x["policy"](0.6), x["policy"](0.7))),
+    ("calibrated 77.5", r"calibrated, right on ([\d.]+)% \(C1's pit_audit level\) \| ([\d.]+) \|", lambda x, m: (77.5, x["policy"](0.775))),
+    ("calibrated 85 95", r"right on (\d+)% / (\d+)% \| ([\d.]+) / ([\d.]+) \|", lambda x, m: (85, 95, x["policy"](0.85), x["policy"](0.95))),
+    ("abstaining", r"right (\d+)%, abstaining on (\d+)% / (\d+)% of clear items \| ([\d.]+) / ([\d.]+) \(vs ([\d.]+) with no abstention",
+     lambda x, m: (90, 20, 50, x["policy"](0.9, 0.2), x["policy"](0.9, 0.5), x["policy"](0.9, 0.0))),
+    ("abstain hack", r"With (-[\d.]+) an always-ABSTAIN policy scores (-[\d.]+) on the held-out mix, below a policy right half the time \(([\d.]+)\) and far below one right (\d+)% of the time \(([\d.]+)\)",
+     lambda x, m: (x["rcfg"].abstain_clear, x["means"]["always_ABSTAIN_p0.5"], x["policy"](0.5), 60, x["policy"](0.6))),
+    ("constant policy", r"always-FAIL_LEAK policy \(([\d.]+)\) is a real baseline", lambda x, m: (x["means"]["always_FAIL_LEAK_p0.5"],)),
+    ("g6 tests", r"a fake oracle \(mean difference ([\d.]+)\) passes, a policy right ([\d.]+)% of the time passes and one right (\d+)% of the time does not",
+     lambda x, m: (x["oracle"] - max(x["means"].values()), 77.5, 50)),
+    ("evidence", r"Evidence \+([\d.]+) for a correct FAIL_LEAK[^.]*at most (\d+) characters longer", lambda x, m: (x["rcfg"].evidence_bonus, x["rcfg"].evidence_max_slack_chars)),
+    ("rl arm line", r"RL arm: (\d+) GRPO steps, (\d+) prompts x G=(\d+) rollouts,[^\n]*?KL leash ([\d.]+) to the Stage-1 sampler,\s*`importance_sampling`, lr ([\d.e-]+), (\d+) replay cross-entropy items per step, dev \((\d+) items\) every (\d+) steps, patience (\d+)",
+     lambda x, m: (x["t"]["rl_max_steps"], x["t"]["prompts_per_step"], x["t"]["group_size"], x["t"]["kl_coef"], x["t"]["lr_rl"], x["t"]["replay_per_step"], x["t"]["dev_n"],
+                   x["t"]["eval_every"], x["t"]["early_stop_patience"])),
+    ("control line", r"Control: (\d+) steps x (\d+) items \(([\d,]+) items = the RL arm's (\d+) x (\d+) prompt draws\), `cross_entropy` with token weight ([\d.]+) on LEAK, ([\d.]+) on CLEAN, ([\d.]+) on UNCLEAR",
+     lambda x, m: (x["c"]["steps"], x["c"]["batch"], x["c"]["steps"] * x["c"]["batch"], x["t"]["rl_max_steps"], x["t"]["prompts_per_step"], x["c"]["weight_leak"], x["c"]["weight_clean"],
+                   x["c"]["weight_unclear"])),
+    ("sft targets", r"fixed p_leak \(([\d.]+) / ([\d.]+) / ([\d.]+)\)", lambda x, m: (x["sft_p"], 1 - x["sft_p"], 0.5)),
+    ("clip", r"p clipped to \[([\d.]+), ([\d.]+)\]", lambda x, m: (x["rcfg"].cal_floor, 1 - x["rcfg"].cal_floor)),
     ("G1", r"\| G1 \| held-out BA \|[^|]*\| >= ([\d.]+) \|", lambda x, m: (x["g"]["heldout_ba_min"],)),
     ("G2", r"`confident_miss_p_below` \(([\d.]+)\)[^|]*\| < ([\d.]+)% \|", lambda x, m: (x["cfg"]["reward"]["confident_miss_p_below"], x["g"]["confident_miss_max"] * 100)),
     ("G3", r"\(invalid answer = p 0\.5\) <= ([\d.]+), AND Brier[^|]*pit_audit held-out Brier ([\d.]+) \| ECE <= ([\d.]+) \| C1 Brier ([\d.]+) \|",
@@ -4512,6 +4666,7 @@ def plan_label_problems(text, cfg):
     cap) in that order, so a swap of two figures that are each a legitimate number is a difference, and a claim that no longer matches the plan is a problem too."""
     x = plan_label_context(cfg)
     bad = []
+    text = re.sub(r"\s+", " ", text)                                                          # (the plan's lines are wrapped)
     for name, rx, expect in PLAN_LABELLED:
         m = re.search(rx, text)
         if m is None:
@@ -4527,6 +4682,16 @@ def plan_label_problems(text, cfg):
             dec = len(sh.split(".")[1]) if "." in sh else 0
             if abs(v - w) > 0.5 * 10 ** -dec + 1e-9:                                              # (a figure is the code's value rounded to the digits it shows)
                 bad.append((name, sh, w))
+    for key, vals in sorted(x["flat"].items()):                                               # "`key` value": a config key named in backticks is followed by the config's value of it
+        if "." in key:
+            continue
+        for m in re.finditer(r"`%s` (?:= )?(\+?-?[\d.]+)" % re.escape(key), text):
+            sh = m.group(1).lstrip("+").rstrip(".")
+            if sh in ("", "-"):
+                continue
+            v, dec = float(sh), (len(sh.split(".")[1]) if "." in sh else 0)
+            if not any(abs(v - w) <= 0.5 * 10 ** -dec + 1e-9 for w in vals):
+                bad.append((f"`{key}`", sh, sorted(vals)))
     return bad
 
 
@@ -4539,15 +4704,33 @@ def test_every_labelled_figure_of_the_plan_is_the_codes_in_that_position():
 def test_swapped_figures_are_caught_by_their_labels_though_each_is_a_real_number():
     """The binder by value accepts a swap (both numbers exist); the binder by label does not."""
     cfg = full_cfg()
-    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    text = re.sub(r"\s+", " ", (GYM / "c2_plan.md").read_text(encoding="utf-8"))                  # (one line: the plan's are wrapped)
     swaps = (("RL arm 9.0, control arm 1.9", "RL arm 1.9, control arm 9.0"), ("$7.8492 + $0.50 = $8.3492", "$8.3492 + $0.50 = $7.8492"),
              ("unmetered reserve 0.5;", "unmetered reserve 0.8;"), ("sample 0.50, train 0.75", "sample 0.75, train 0.50"),
              ("$0.00668 per step, $0.401 over 60 steps", "$0.401 per step, $0.00668 over 60 steps"), ("ECE <= 0.06 | C1 Brier 0.2228", "ECE <= 0.2228 | C1 Brier 0.06"),
-             ("beats_best_constant_margin` (0.10)", "beats_best_constant_margin` (0.88)"))
-    assert not uncovered_plan_numbers(text.replace(*swaps[0]), cfg) and not uncovered_plan_numbers(text.replace(*swaps[1]), cfg)    # by value alone, both swaps pass (the verifier's finding)
+             ("beats_best_constant_margin` (0.10)", "beats_best_constant_margin` (0.88)"),
+             ("a policy right 77.5% of the time passes and one right 50% of the time does not", "a policy right 50% of the time passes and one right 77.5% of the time does not"),
+             ("0.212 / 0.426 / 0.653", "0.653 / 0.426 / 0.212"), ("always FAIL_LEAK, p 0.5 (best p) | 0.292", "always FAIL_LEAK, p 0.5 (best p) | -0.608"),
+             ("train 1500 (600 LEAK, 600 CLEAN, 300 UNCLEAR)", "train 1500 (300 LEAK, 600 CLEAN, 600 UNCLEAR)"), ("60 GRPO steps, 32 prompts", "32 GRPO steps, 60 prompts"),
+             ("weight 2.0 on LEAK, 1.0 on CLEAN", "weight 1.0 on LEAK, 2.0 on CLEAN"), ("`cal_tilt` 1.0, `cal_scale` 0.25", "`cal_tilt` 0.25, `cal_scale` 1.0"),
+             ("`abstain_clear` -0.3, `abstain_unclear` +0.9", "`abstain_clear` +0.9, `abstain_unclear` -0.3"), ("`miss` -2.5, `false_alarm` -0.5", "`miss` -0.5, `false_alarm` -2.5"),
+             ("0.912 / 0.547 (vs 1.154", "0.547 / 0.912 (vs 1.154"), ("(0.9 / 0.1 / 0.5)", "(0.1 / 0.9 / 0.5)"))
+    raw = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    assert not uncovered_plan_numbers(raw.replace(*swaps[0]), cfg) and not uncovered_plan_numbers(raw.replace(*swaps[1]), cfg)    # by value alone, both swaps pass (the verifier's finding)
     for old, new in swaps:
         assert old in text, old
         assert plan_label_problems(text.replace(old, new, 1), cfg), (old, "the swap was not caught by its label")
+
+
+def test_the_plans_count_of_equivalent_mutants_is_the_tables():
+    """"Every one is killed except the N marked EQUIVALENT in the test table (names)": N and the names are the table's own (the plan said three and listed three while the table had four)."""
+    text = re.sub(r"\s+", " ", (GYM / "c2_plan.md").read_text(encoding="utf-8"))
+    m = re.search(r"Every one is killed except the (\w+) marked EQUIVALENT in the test table \(([A-Z0-9, ]+?)\)", text)
+    assert m, "the sentence is gone"
+    names = sorted(n.split("_")[0] for n, _e, _k in MUTANTS if n.endswith("_EQUIVALENT"))
+    words = {"two": 2, "three": 3, "four": 4, "five": 5, "six": 6}
+    assert words[m.group(1)] == len(names) and sorted(re.findall(r"[A-Z]\d+", m.group(2))) == names, (m.group(1), m.group(2), names)
+    assert len(names) == len(set(names)) == 4 and "J1" in names
 
 
 def test_every_number_anywhere_in_the_plan_is_generated_or_exempt_with_a_reason():

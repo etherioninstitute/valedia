@@ -1679,6 +1679,8 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 run_dir = c1.c0().checked_subdir(root, args.run_id)
                 if run_dir.exists():
                     problems.append(f"run folder {args.run_id} already exists")      # args.run_id passed c0().checked_subdir (the run-id pattern) just above
+                if args.run_id in c1.ledger_run_ids(ledger):         # an id is never reused: refused here, before any client call, not at the reservation (which would lock and pin first)
+                    problems.append(f"run id {args.run_id} is already in the spend ledger: an id is never reused")      # (args.run_id: validated by checked_subdir just above)
             except (ValueError, RuntimeError) as exc:
                 problems.append(_exc_text(exc))
     if problems:
