@@ -4708,7 +4708,7 @@ _RUN_ID_OK = "validated against the run-id pattern (checked_subdir / _command_na
 _OPERATOR = "the operator's own command-line value echoed by argparse (parked by the lead as operator input)"
 _NUM = "an argparse-typed number or a count"
 _ALLOW_PAIRS = _entries(
-    ("_clear_checks", ["run_id"], _RUN_ID_OK), ("_adopt_booking", ["run_id"], _RUN_ID_OK), ("_adopt_plan", ["run_id"], _RUN_ID_OK), ("clear_orphan_prereg", ["run_id"], _RUN_ID_OK),
+    ("_clear_checks", ["run_id"], _RUN_ID_OK), ("_same_folder", ["run_id"], _RUN_ID_OK), ("_adopt_booking", ["run_id"], _RUN_ID_OK), ("_adopt_plan", ["run_id"], _RUN_ID_OK), ("clear_orphan_prereg", ["run_id"], _RUN_ID_OK),
     ("main", ["args.run_id", "rid", "args.run_id or make_run_id(root, taken=ledger_run_ids(args.ledger_path))"], _RUN_ID_OK),
     ("_remedy", ["d.name"], "guarded by `not _command_name(d.name): return _OWNER_FOLDER` above: matches the run-id pattern"),
     ("_only_regular", ["what"], "a constant label chosen by check_ledger_path"),
@@ -7404,3 +7404,156 @@ def test_the_verifiers_second_round_of_mutants_have_tests(tmp_path):
     msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
     assert msg and "finished paid run" in msg, msg                                          # "error: " is NOT a pre-open status
     assert c1._final_is_exempt(d) is False
+
+
+# ---- Repair 31 ----
+
+def _on_lock_enter(monkeypatch, action):
+    """Run `action` the moment a command takes the ledger lock: what a concurrent process could do while it waited for the flock."""
+    real = c1.ledger_lock
+
+    @contextlib.contextmanager
+    def lock(ledger):
+        with real(ledger):
+            action()
+            yield
+    monkeypatch.setattr(c1, "ledger_lock", lock)
+
+
+def _spent_folder(case, name="c1-spent", usd=10.0):
+    d = case / "runs" / name
+    d.mkdir()
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 20.0, "unmetered_reserve_usd": 0.5}}))
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": usd}) + "\n")
+    (d / "final.json").write_text(json.dumps({"spent_usd": usd, "unmetered_reserve_usd": 0.5, "status": "done", "steps": 1, "eval_points": 1}))
+    return d
+
+
+def test_adopt_and_clear_recheck_the_run_folder_under_the_lock(tmp_path, monkeypatch, capsys):
+    """Repair 31 (1): the folder the read-only checks saw must be the same real folder under the lock."""
+    def swaps(runs, name, outside):
+        d = runs / name
+        return {
+            "vanished": lambda: shutil.move(str(d), str(outside / "moved")),
+            "replaced by a link": lambda: (shutil.move(str(d), str(outside / "moved")), d.symlink_to(outside / "target")),
+            "replaced by a new folder": lambda: (shutil.move(str(d), str(outside / "moved")), d.mkdir(),
+                                                  (d / "prereg.json").write_text(json.dumps({"base_model": FREE}))),
+            "renamed by case": lambda: d.rename(runs / name.upper()),
+        }
+    for mode in ("adopt", "clear"):
+        for label in ("vanished", "replaced by a link", "replaced by a new folder", "renamed by case"):
+            case = tmp_path / f"{mode}_{label.replace(' ', '_')}"
+            _healthy(case)
+            outside = tmp_path / f"out_{mode}_{label.replace(' ', '_')}"
+            (outside / "target").mkdir(parents=True)
+            (outside / "target" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+            name = "c1-spent" if mode == "adopt" else "c1-orph"
+            if mode == "adopt":
+                _spent_folder(case, name)
+            else:
+                _orphan(case, name)
+            if label == "renamed by case":
+                probe = case / "runs" / name.upper()
+                if os.path.lexists(probe):
+                    pytest.skip("not meaningful here")
+                if not os.path.lexists(case / "runs" / name.upper()):
+                    (case / "runs" / "Probe").mkdir()
+                    insensitive = os.path.lexists(case / "runs" / "probe")
+                    (case / "runs" / "Probe").rmdir()
+                    if not insensitive:
+                        continue                                                           # a case-sensitive file system: no alias
+            ledger = _ledger(case)
+            before = (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes())
+            _on_lock_enter(monkeypatch, swaps(case / "runs", name, outside)[label])
+            capsys.readouterr()
+            code = _adopt(case, name) if mode == "adopt" else _clear(case, name)[0]
+            monkeypatch.undo()
+            err = capsys.readouterr().err
+            assert code == c1.EXIT_REFUSED and "changed while this command waited" in err, (mode, label, code, err)
+            assert (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes()) == before, (mode, label)
+            assert not (outside / "target" / "prereg.json.cleared").exists(), (mode, label)       # nothing was renamed outside runs/
+
+
+def test_restore_and_clear_rerun_their_checks_under_the_lock(tmp_path, monkeypatch, capsys):
+    """Neon's mutants ver30_restore_no_under_lock_recheck / ver30_clear_no_under_lock_recheck: what changes between the read-only
+    check and the lock is seen by the checks that run under it."""
+    case = tmp_path / "clear"
+    _healthy(case)
+    orph = _orphan(case, "c1-target")
+    ledger = _ledger(case)
+    before = (ledger.read_bytes(), _bak(case).read_bytes())
+    _on_lock_enter(monkeypatch, lambda: (orph / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 3.0}) + "\n"))
+    capsys.readouterr()
+    assert _clear(case, "c1-target")[0] == c1.EXIT_REFUSED
+    monkeypatch.undo()
+    assert (ledger.read_bytes(), _bak(case).read_bytes()) == before and (orph / "prereg.json").exists()
+    case = tmp_path / "restore"
+    _healthy(case)
+    _spent_folder(case, "c1-a", 1.0)
+    ledger = _ledger(case)
+    ledger.write_text("")
+    _bak(case).unlink()
+    _on_lock_enter(monkeypatch, lambda: _spent_folder(case, "c1-late", 2.0))
+    assert _restore(case) in (0, c1.EXIT_PARTIAL)
+    monkeypatch.undo()
+    assert {r["run_id"] for r in lines(ledger) if r.get("run_id")} >= {"c1-a", "c1-late"}      # the late folder is booked too
+
+
+def test_an_adopt_refused_for_the_pin_writes_no_lock(tmp_path):
+    """Neon's mutant ver30_adopt_prelock_pin_check_removed: the pin test is made BEFORE the lock."""
+    case = tmp_path / "pin"
+    _healthy(case)
+    _spent_folder(case)
+    first = _ledger(case).read_text().splitlines(keepends=True)[0]
+    _ledger(case).write_text(first)
+    _bak(case).write_text(first)
+    for lock in case.rglob("*.lock"):
+        lock.unlink()
+    assert _adopt(case, "c1-spent") == c1.EXIT_REFUSED and not list(case.rglob("*.lock"))
+
+
+def test_a_run_folder_that_is_a_link_outside_runs_gets_true_words_and_no_useless_advice(tmp_path, capsys):
+    """Repair 31 (2): not 'not a plain run id'; the gate does not advise adopt-folder for it; restore-from-pin does not either."""
+    case = tmp_path / "link"
+    _healthy(case)
+    outside = tmp_path / "outside" / "spent"
+    outside.mkdir(parents=True)
+    (outside / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 20.0, "unmetered_reserve_usd": 0.5}}))
+    (outside / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 3.0}) + "\n")
+    (outside / "final.json").write_text(json.dumps({"spent_usd": 3.0, "unmetered_reserve_usd": 0.5, "status": "done", "steps": 1, "eval_points": 1}))
+    (case / "runs" / "c1-link").symlink_to(outside)
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg and "c1-link" in msg and "adopt-folder --run-id c1-link" not in msg and "move the real folder into runs/" in msg, msg
+    capsys.readouterr()
+    assert _adopt(case, "c1-link") == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "plain run id" not in err and "symbolic link that leads outside runs/" in err, err
+    assert c1.folders_vs_ledger(case / "runs", _ledger(case))                                 # still counted as spend
+    _ledger(case).write_text("")
+    _bak(case).unlink()
+    capsys.readouterr()
+    _restore(case)
+    assert "plain run id" not in capsys.readouterr().err
+    with pytest.raises(c1.LedgerRefused, match="does not exist"):
+        c1._exact_run_folder(case / "runs", "c1-nothing")                                    # and a missing folder is not "a case alias"
+
+
+def test_a_step0_report_with_no_model_and_no_spend_is_a_paid_report_that_books_the_cap(tmp_path):
+    """Neon's mutant ver30_close_evidence_bench_no_model_not_paid."""
+    _case, d = _dir_with(tmp_path, "nomodel", {**_FREE_FILES, "final.json": _ZERO_FINAL, "bench_step0.json": {"spent_usd": 0.0}})
+    assert c1.close_evidence(d, "free")["recorded"] == c1.HARD_CAP_USD
+
+
+def test_the_asking_runs_own_folder_is_skipped_only_while_it_is_fresh(tmp_path):
+    """Survivor fresh_own_ignores_final: a final.json (even a pre-open refusal's) makes the folder a finished one, judged like any other."""
+    case = tmp_path / "fresh"
+    _healthy(case)
+    d = case / "runs" / "c1-x"
+    d.mkdir()
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "prereg", "sha256": "x"}) + "\n")
+    assert c1._fresh_own(d) is True and c1.folders_vs_ledger(case / "runs", _ledger(case), "c1-x") is None
+    (d / "final.json").write_text(json.dumps({"status": "refused: spend ledger: x", "spent_usd": 0.0, "steps": 0, "eval_points": 0}))
+    assert c1._never_spent(d) is True and c1._fresh_own(d) is False                       # (never spent, but no longer fresh)
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case), "c1-x")
+    assert msg and "c1-x" in msg, msg

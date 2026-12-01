@@ -1984,6 +1984,9 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
         return "restore its target (removing the link would hide whatever it led to), then re-run the gate"
     if not _command_name(d.name):
         return _OWNER_FOLDER
+    if os.path.islink(d):
+        return ("it is a symbolic link to a folder outside runs/: no command follows it, so move the real folder into runs/ under its "
+                "own name (this gate never advises removing the link), then re-run the gate")
     kind, _m = _folder_status(d)
     if kind == "unreadable" or _unreadable_files(d):
         return (f"repair it first (restore its permissions or contents; do not remove it), then record it with "
@@ -2082,13 +2085,13 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                 what = "shows a paid run or real spend"
             has = (f"the spend ledger's only line for it is a clearing or a free-model line, which books no paid spend"
                    if d.name in ids else "the spend ledger has no line for it")
-            return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} {what} but {has}: the ledger "
+            return (not nested and _command_name(d.name) and not os.path.islink(d)), (f"run folder {_n(rel)} {what} but {has}: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
                                   + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) else "")
                                   + _remedy(d, ledger))
         if (kind == "paid" and not cleared_ok and (d / "final.json").exists() and d.name not in closed
                 and not _final_is_exempt(d)):
-            return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} shows a finished paid run but the spend ledger has no close line for it: the ledger "
+            return (not nested and _command_name(d.name) and not os.path.islink(d)), (f"run folder {_n(rel)} shows a finished paid run but the spend ledger has no close line for it: the ledger "
                                   f"was cut or replaced. Restore it from its backup or from the run folders' final.json, "
                                   + (f"or record the folder's spend with --mode adopt-folder --run-id {_n(d.name)}" if _command_name(d.name)
                                      else f"or: {_OWNER_FOLDER}"))
@@ -2406,7 +2409,10 @@ def _exact_run_folder(runs_root: Path, run_id: str) -> Path:
     """The run folder named exactly `run_id` directly under runs_root (a symlink, a case alias or a loop is refused)."""
     try:
         folder = c0().checked_subdir(runs_root, run_id)      # the RESOLVED path: a symlink shows as its target
-    except ValueError:                                        # not a plain run id (c0 says why; it never echoes the id)
+    except ValueError:                                        # not a plain run id, or a link that leads outside runs/
+        if _command_name(run_id) and os.path.islink(Path(runs_root) / run_id):
+            raise LedgerRefused(f"run folder {_n(run_id)} is a symbolic link that leads outside runs/: move the real folder into runs/ "
+                                f"under its own name first (this command never follows the link, and the gate stays closed on it)")
         raise LedgerRefused(f"run id {_n(run_id)} is not a plain run id (1 to 64 characters of A-Z a-z 0-9 . _ -, no leading dot): refused")
     except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink ("Symlink loop")
         raise LedgerRefused(f"run id {_n(run_id)} cannot be resolved: {type(exc).__name__}")
@@ -2415,8 +2421,30 @@ def _exact_run_folder(runs_root: Path, run_id: str) -> Path:
     if folder.name != run_id:
         raise LedgerRefused(f"run folder {_n(run_id)} is a symbolic link or an alias of {_n(folder.name)}")
     if run_id not in os.listdir(runs_root):
+        if not os.path.lexists(Path(runs_root) / run_id):
+            raise LedgerRefused(f"run folder {_n(run_id)} does not exist")
         raise LedgerRefused(f"run folder {_n(run_id)} is not listed under exactly that name (a case alias)")
     return folder
+
+
+def _identity(folder: Path) -> tuple:
+    """(device, inode) of a REAL folder (never a link): what the pre-lock check saw, to be compared again under the lock."""
+    st = os.lstat(folder)
+    if not stat.S_ISDIR(st.st_mode):
+        raise LedgerRefused(f"run folder {_n(Path(folder).name)} is not a real folder")
+    return (st.st_dev, st.st_ino)
+
+
+def _same_folder(runs_root: Path, run_id: str, ident: tuple) -> None:
+    """Under the lock: the run folder is still the same real folder the read-only checks looked at (it was not moved, deleted,
+    replaced by a link or renamed while this command waited for the lock). Else nothing is changed."""
+    try:
+        same = _identity(_exact_run_folder(runs_root, run_id)) == ident
+    except (LedgerRefused, OSError):
+        same = False
+    if not same:
+        raise LedgerRefused(f"run folder {run_id} changed while this command waited for the ledger lock (it was moved, deleted, "
+                            f"replaced or renamed): nothing was changed; run the command again")
 
 
 def same_run(runs_root: Path, a: str, b: str) -> bool:
@@ -2585,11 +2613,13 @@ def adopt_folder(runs_root: Path, ledger: Path, run_id: str) -> float:
     existing pin is moved. Refused for a folder that already has a line, or whose evidence cannot be read. Returns the
     amount."""
     folder = _exact_run_folder(runs_root, run_id)
+    ident = _identity(folder)
     problem = pin_problem(ledger)                  # read-only first: a refusal writes no lock and makes no runs/ folder
     if problem:
         raise LedgerRefused(problem)
     _adopt_plan(runs_root, ledger, folder, run_id)
     with ledger_lock(ledger):
+        _same_folder(runs_root, run_id, ident)
         problem = pin_problem(ledger)
         if problem:
             raise LedgerRefused(problem)
@@ -2804,8 +2834,10 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
     cleared (it has no prereg to rename): the command refuses with nothing changed, and the gate stays closed on that
     folder until adopt-folder books it. Returns the model id."""
     folder = _exact_run_folder(runs_root, run_id)
+    ident = _identity(folder)
     _clear_checks(runs_root, ledger, run_id, folder)          # read-only first: a refusal writes no lock and makes no runs/ folder
     with ledger_lock(ledger):
+        _same_folder(runs_root, run_id, ident)
         model = _clear_checks(runs_root, ledger, run_id, folder)             # again under the lock: it can have changed
         prereg, cleared = folder / "prereg.json", folder / "prereg.json.cleared"
         _append_checked(ledger, {"event": "orphan_cleared", "run_id": run_id, "model": model,
