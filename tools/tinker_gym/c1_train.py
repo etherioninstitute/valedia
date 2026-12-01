@@ -1973,7 +1973,7 @@ def _c0_words(folder: Path) -> str:
             "or understood or tied to a free model, so it may hide a paid run")
 
 
-def _remedy(d: Path, ledger: Path | None = None) -> str:
+def _remedy(d: Path, ledger: Path) -> str:
     """The command that actually clears a folder the ledger has no line for. Never clear-orphan unless the ledger is
     healthy and pinned (otherwise a cut reservation looks like an orphan): then adopt-folder, which books the run cap."""
     link = _link_state(d)
@@ -1985,7 +1985,7 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
     if not _command_name(d.name):
         return _OWNER_FOLDER
     if os.path.islink(d):
-        return "it is " + _link_words(_link_kind(d, Path(ledger).parent if ledger is not None else d.parent)) + ", then re-run the gate"
+        return "it is " + _link_words(_link_kind(d, Path(ledger).parent)) + ", then re-run the gate"
     kind, _m = _folder_status(d)
     if kind == "unreadable" or _unreadable_files(d):
         return (f"repair it first (restore its permissions or contents; do not remove it), then record it with "
@@ -2003,7 +2003,7 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
                 f"orphan: record it with --mode adopt-folder --run-id {d.name}, which books its evidence or, with none, the "
                 f"largest run cap ($25: the owner may prefer to decide what it cost)")   # d.name matched the run-id pattern above
     if kind == "paid" and _never_spent(d):
-        if ledger is not None and _pinned_and_healthy(ledger):
+        if _pinned_and_healthy(ledger):
             return (f"it stopped before it reserved: clear it with --mode clear-orphan --run-id {d.name}; if it did spend, "
                     f"record it with --mode adopt-folder --run-id {d.name}")
         return (f"the ledger is not healthy and pinned, so a cut reservation cannot be told from an orphan: record it with "
@@ -2086,7 +2086,7 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                    if d.name in ids else "the spend ledger has no line for it")
             return (not nested and _command_name(d.name) and not os.path.islink(d)), (f"run folder {_n(rel)} {what} but {has}: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
-                                  + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) else "")
+                                  + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) and not os.path.islink(d) else "")
                                   + _remedy(d, ledger))
         if (kind == "paid" and not cleared_ok and (d / "final.json").exists() and d.name not in closed
                 and not _final_is_exempt(d)):
@@ -2106,7 +2106,11 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
             yield (False, rel, d, f"folder {_n(rel)} " + _UNLISTABLE)
             return
         for x in subs:
-            if _holds_run(x):
+            if os.path.islink(x) and _holds_run(x):
+                yield (False, rel + "/" + x.name, x,
+                       f"run folder {_n(rel)} holds {_n(x.name)}, which is " + _link_words(_link_kind(x, root))
+                       + "; what it leads to could hide spend, so it is treated as spend")
+            elif _holds_run(x):
                 yield (False, rel + "/" + x.name, x,
                        f"run folder {_n(rel)} holds a nested folder {_n(x.name)}/ with run files in it (a run folder inside a run "
                        f"folder): its spend could be hidden, so it is treated as spend; "
@@ -2407,12 +2411,17 @@ def _prereg_or_folder_unreadable(folder: Path) -> bool:
 
 
 def _link_kind(link: Path, runs_root: Path) -> str:
-    """Where a symbolic link really leads: "gone" (its target does not exist), "inside" (a place under runs/, or runs/ itself) or
-    "outside" (anywhere else)."""
-    if not os.path.exists(link):
+    """Where a symbolic link really leads, judged by IDENTITY (device and inode, like `_sits_inside`: a case variant or a firmlink
+    spelling still names the same folder): "gone" (its target does not exist or cannot be examined), "inside" (runs/ itself or
+    anything below it) or "outside"."""
+    try:
+        if not os.path.exists(link):
+            return "gone"
+        if os.path.samefile(link, runs_root) or _sits_inside(os.path.realpath(link), runs_root):
+            return "inside"
+    except OSError:
         return "gone"
-    root, real = os.path.realpath(runs_root), os.path.realpath(link)
-    return "inside" if real == root or real.startswith(root + os.sep) else "outside"
+    return "outside"
 
 
 def _link_words(kind: str) -> str:

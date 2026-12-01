@@ -11,7 +11,9 @@ import math
 import os
 import shutil
 import subprocess
+import threading
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -6324,15 +6326,19 @@ def test_a_train_log_that_is_not_a_plain_file_is_unreadable_and_is_never_opened(
     os.mkfifo(d / "train.log")
 
     errors = []
+    ready = threading.Event()
 
     def feeder():
         try:
+            ready.set()                                                                      # (the next line blocks in open())
             with open(d / "train.log", "w") as fh:                                          # blocks until somebody opens the read end
                 fh.write(_c0_line(FREE))
         except BaseException as exc:                                                         # (a reader that opened and closed: BrokenPipe)
             errors.append(exc)
     t = threading.Thread(target=feeder, daemon=True)
     t.start()
+    assert ready.wait(5)
+    time.sleep(0.3)                                                                          # the writer is now parked inside open()
     try:
         assert c1._c0_status(d) == ("unreadable", None)
         msg = c1.folders_vs_ledger(runs, ledger)
@@ -7633,3 +7639,69 @@ def test_a_metrics_line_that_is_no_object_is_worded_as_unreadable(tmp_path):
     assert c1._unreadable_files(d) == ["metrics.jsonl"]
     msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
     assert msg and "cannot be read or understood (metrics.jsonl)" in msg, msg
+
+
+# ---- Repair 33 ----
+
+def test_nested_links_and_case_variant_links_get_only_true_words(tmp_path):
+    """Neon r32 #1-#3: no 'move it back' for a nested link; a link is judged by identity (a case variant is still inside runs/);
+    a run folder that holds a link gets link words and no adopt advice. Also the survivors ver31_*."""
+    (tmp_path / "Aa").mkdir()
+    insensitive = (tmp_path / "aA").exists()
+    case = tmp_path / "n"
+    _healthy(case)
+    runs, ledger = case / "runs", _ledger(case)
+    outside = tmp_path / "outside" / "spent"
+    outside.mkdir(parents=True)
+    (outside / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    zreal = runs / "zreal"
+    zreal.mkdir()
+    (zreal / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (runs / "archive").mkdir()
+    (runs / "archive" / "c1-nl-out").symlink_to(outside)
+    (runs / "archive" / "c1-nl-in").symlink_to(zreal)
+    (runs / "c1-base").mkdir()                                                                  # booked below: a run folder holding a link
+    (runs / "c1-base" / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (runs / "c1-base" / "train.log").write_text(_c0_line(FREE, "c1-base"))
+    (runs / "c1-base" / "c1-held").symlink_to(outside)
+    msgs = {rel: m for _a, rel, _d, m in c1._scan_folders(runs, ledger)}
+    for rel, words in (("archive/c1-nl-out", "outside runs/"), ("archive/c1-nl-in", "inside runs/")):
+        assert rel in msgs and words in msgs[rel] and "Move it back into runs/ first" not in msgs[rel], (rel, msgs.get(rel))
+    held = msgs["c1-base/c1-held"]
+    assert "symbolic link" in held and "adopt-folder --run-id c1-held" not in held and "move it out to its own folder" not in held, held
+    if insensitive:
+        (runs / "c1-case-sub").symlink_to("../RUNS/zreal")
+        (runs / "c1-case-self").symlink_to("../RUNS")
+        assert c1._link_kind(runs / "c1-case-sub", runs) == "inside" and c1._link_kind(runs / "c1-case-self", runs) == "inside"
+        for name in ("c1-case-sub", "c1-case-self"):
+            with pytest.raises(c1.LedgerRefused) as exc:
+                c1._exact_run_folder(runs, name)
+            assert "outside runs/" not in str(exc.value), str(exc.value)
+    # the survivors: identity is (device, inode); a non-command name is not given link words; a finished link is not adoptable
+    real = runs / "zreal"
+    st = os.lstat(real)
+    with pytest.raises(c1.LedgerRefused, match="changed while this command waited"):
+        c1._same_folder(runs, "zreal", (st.st_dev + 1, st.st_ino))
+    with pytest.raises(c1.LedgerRefused, match="changed while this command waited"):
+        c1._same_folder(runs, "zreal", (st.st_dev, st.st_ino + 1))
+    (runs / "bad name").symlink_to(outside)
+    with pytest.raises(c1.LedgerRefused, match="not a plain run id"):
+        c1._exact_run_folder(runs, "bad name")
+    with pytest.raises(TypeError):
+        c1._remedy(runs / "zreal")                                                              # the ledger is required, never guessed
+    flags = {rel: a for a, rel, _d, _m in c1._scan_folders(case / "runs", _ledger(case))}
+    assert flags.get("archive/c1-nl-out") is False and flags.get("archive/c1-nl-in") is False
+
+
+def test_a_finished_link_is_not_adoptable(tmp_path):
+    """Neon's ver31_finished_link_is_adoptable: the finished-run branch marks a link not adoptable."""
+    case = tmp_path / "finished"
+    _seed(case, {**_reserve("c1-link", 10.0), "token": "l" * 32})
+    _pin_seeded(case)
+    out2 = tmp_path / "out2" / "spent"
+    out2.mkdir(parents=True)
+    (out2 / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (out2 / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 3.0, "steps": 1, "eval_points": 1}))
+    (case / "runs" / "c1-link").symlink_to(out2)
+    rows = [(a, m) for a, rel, _d, m in c1._scan_folders(case / "runs", _ledger(case)) if rel == "c1-link"]
+    assert rows and rows[0][0] is False and "finished paid run" in rows[0][1]
