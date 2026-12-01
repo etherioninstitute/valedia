@@ -1582,9 +1582,33 @@ def _post_open_records(folder: Path) -> list[str]:
         except (OSError, ValueError, AttributeError, TypeError, RecursionError):
             pass                                                                  # unreadable: it cannot be shown to be pre-open
         found.append(n)
-    if os.path.lexists(f / "download.json"):
-        found.append("download.json")
+    for n in ("download.json", "samples.jsonl", "metrics.json"):      # C0 (train.py) writes these only after its client sampled and stepped
+        if os.path.lexists(f / n):
+            found.append(n)
     return found
+
+
+def _unreadable_files(folder: Path) -> list[str]:
+    """The money files (metrics.jsonl, final.json, bench_step0.json) of a folder that exist but cannot be read or parsed."""
+    f, bad = Path(folder), []
+    for n in RUN_FOLDER_MONEY_FIELDS:
+        if not os.path.lexists(f / n):
+            continue
+        try:
+            if n == "metrics.jsonl":
+                for line in _read_run_file(f / n).splitlines():
+                    if line.strip():
+                        _loads_strict(line)
+            else:
+                _loads_strict(_read_run_file(f / n))
+        except (OSError, ValueError, TypeError, RecursionError):
+            bad.append(n)
+    return bad
+
+
+def _unreadable_words(folder: Path) -> str | None:
+    bad = _unreadable_files(folder)
+    return f"files that cannot be read or understood ({', '.join(_n(x) for x in bad)})" if bad else None
 
 
 def _shows_money(folder: Path, free: bool = False) -> bool:
@@ -1696,9 +1720,12 @@ def pin_problem(ledger: Path) -> str | None:
         if (isinstance(n, bool) or not isinstance(n, int) or n < 0 or not isinstance(sha, str)
                 or isinstance(floor, bool) or not isinstance(floor, (int, float)) or not math.isfinite(floor)):
             raise ValueError
-        lines = _ledger_lines(ledger)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return f"{_n(pin.name)} cannot be read: {_OWNER_CURE}"
+    try:
+        lines = _ledger_lines(ledger)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return f"the spend ledger {_n(Path(ledger).name)} cannot be read against the pin: restore it from its backup"
     if len(lines) < n:
         return (f"the spend ledger has {len(lines)} lines but {n} were pinned: it was truncated, emptied or replaced. "
                 + _CURE_PINNED)
@@ -1774,10 +1801,17 @@ def ensure_pin(ledger: Path) -> bool:
 
 def _final_status(folder: Path) -> str | None:
     try:
-        st = json.loads(_read_run_file(Path(folder) / "final.json")).get("status")
+        st = _loads_strict(_read_run_file(Path(folder) / "final.json")).get("status")
         return st if isinstance(st, str) else None
     except (OSError, ValueError, AttributeError, RecursionError):
         return None
+
+
+def _final_is_exempt(folder: Path) -> bool:
+    """A final.json that is no sign of a missing close line: the ledger-failure stamp, or the report of a run that stopped BEFORE
+    the open (a refusal or a partly done reservation: its reservation, if any, is open and counts its whole cap)."""
+    st = _final_status(folder)
+    return st == "INVALID_LEDGER" or (st is not None and st.startswith(PRE_OPEN_STATUSES))
 
 
 def _sits_inside(path, folder) -> bool:
@@ -1909,12 +1943,18 @@ def _c0_words(folder: Path) -> str:
     """What the evidence in a folder is, said truthfully, by its reason (see `_c0_evidence`)."""
     why = _c0_evidence(folder)
     if why == "paid":
-        return "C0-style evidence of a paid model (its train.log names one)"
+        return "evidence of a paid model (its train.log names one)"
     if why == "pair":
         return "a tasks.jsonl without its train.log (C0's pair is incomplete, so the model of this folder is unknown)"
     if why == "post_open":
-        return (f"files written only after the paid backend opened ({', '.join(_n(x) for x in _post_open_records(folder))}) "
-                f"that no free train.log vouches for, so it may hide a paid run")
+        records, bad = _post_open_records(folder), _unreadable_files(folder)
+        parts = []
+        if [x for x in records if x not in bad]:
+            parts.append("files written only after the paid backend opened (" + ", ".join(x for x in records if x not in bad)
+                         + ") that no free train.log vouches for")
+        if [x for x in records if x in bad]:
+            parts.append(_unreadable_words(folder) or "")
+        return " and ".join(parts) + ", so it may hide a paid run"
     return ("C0-style evidence (a train.log that cannot be read or understood or tied to a free model) that cannot be read "
             "or understood or tied to a free model, so it may hide a paid run")
 
@@ -1931,12 +1971,12 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
     if not _command_name(d.name):
         return _OWNER_FOLDER
     kind, _m = _folder_status(d)
-    if kind == "unreadable":
+    if kind == "unreadable" or _unreadable_files(d):
         return (f"repair it first (restore its permissions or contents; do not remove it), then record it with "
                 f"--mode adopt-folder --run-id {d.name}")           # d.name matched the run-id pattern (_command_name) above
     if kind == "paid" and os.path.islink(d / "prereg.json"):
         return (f"its prereg.json is a symbolic link, so it cannot be cleared as an orphan: record it with --mode adopt-folder "
-                f"--run-id {d.name}, which books its evidence or its run cap (the owner may prefer to decide)")    # d.name: pattern ok
+                f"--run-id {d.name}, which books what its own files show, or its run cap when they are incomplete (the owner may prefer to decide)")    # d.name: pattern ok
     if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and (d / "prereg.json").is_file() \
             and not (kind == "paid" and _only_a_never_spent_run(d, _m)):
         return (f"it holds {_c0_words(d)} next to its prereg.json, so it cannot "
@@ -1951,7 +1991,7 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
             return (f"it stopped before it reserved: clear it with --mode clear-orphan --run-id {d.name}; if it did spend, "
                     f"record it with --mode adopt-folder --run-id {d.name}")
         return (f"the ledger is not healthy and pinned, so a cut reservation cannot be told from an orphan: record it with "
-                f"--mode adopt-folder --run-id {d.name}, which books its whole run cap (it can only add)")
+                f"--mode adopt-folder --run-id {d.name}, which books what its own files show, or its run cap when they are incomplete (it can only add)")
     return f"record it with --mode adopt-folder --run-id {d.name} (its spend is taken from its own cost evidence, its run cap if that is incomplete)"
 
 
@@ -2020,7 +2060,12 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         cleared_ok = d.name in cleared and d.name not in booked and _only_a_never_spent_run(d, cleared[d.name])
         covered = d.name in booked or cleared_ok               # only a PAID booking (or a clearing of a never-spent run) covers evidence of spend
         if not covered:
-            what = (f"holds {_c0_words(d)}" if c0_paid else "shows a paid run or real spend")
+            if c0_paid:
+                what = f"holds {_c0_words(d)}"
+            elif _unreadable_files(d):
+                what = f"holds {_unreadable_words(d)}"
+            else:
+                what = "shows a paid run or real spend"
             has = (f"the spend ledger's only line for it is a clearing or a free-model line, which books no paid spend"
                    if d.name in ids else "the spend ledger has no line for it")
             return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} {what} but {has}: the ledger "
@@ -2028,7 +2073,7 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                                   + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) else "")
                                   + _remedy(d, ledger))
         if (kind == "paid" and not cleared_ok and (d / "final.json").exists() and d.name not in closed
-                and _final_status(d) != "INVALID_LEDGER"):
+                and not _final_is_exempt(d)):
             return (not nested and _command_name(d.name)), (f"run folder {_n(rel)} shows a finished paid run but the spend ledger has no close line for it: the ledger "
                                   f"was cut or replaced. Restore it from its backup or from the run folders' final.json, "
                                   + (f"or record the folder's spend with --mode adopt-folder --run-id {_n(d.name)}" if _command_name(d.name)
@@ -2145,6 +2190,8 @@ def _why_counted(folder: Path) -> str:
         return f"run folder {name} (or its prereg or log) cannot be read or understood, so it is treated as spend"
     if _c0_evidence(folder) is not None:
         return f"run folder {name} holds {_c0_words(folder)}, so it is treated as spend"
+    if _unreadable_files(folder):
+        return f"run folder {name} holds {_unreadable_words(folder)}, so it is treated as spend"
     return f"run {name} used a paid model or shows spend"
 
 
@@ -2284,6 +2331,8 @@ def _only_a_never_spent_run(folder: Path, model: str) -> bool:
         if os.path.lexists(f / "prereg.json"):
             if os.path.islink(f / "prereg.json") or _folder_status(f) != ("paid", model):
                 return False
+        elif not os.path.lexists(f / "prereg.json.cleared"):          # a paid log and NO prereg is never cleared (nothing was renamed)
+            return False
         if os.path.lexists(f / "train.log"):
             if _c0_status(f)[0] == "unreadable":                     # (a FIFO, a link, a huge or garbled log: never read below)
                 return False
@@ -2320,7 +2369,7 @@ def _folder_status(folder: Path) -> tuple[str, str | None]:
     except OSError:
         return "unreadable", None
     try:
-        m = json.loads(text).get("base_model")
+        m = _loads_strict(text).get("base_model")
     except (ValueError, AttributeError, RecursionError):
         return "unreadable", None
     if isinstance(m, str) and m in PRICES:
@@ -2391,43 +2440,75 @@ def _log_caps(folder: Path) -> tuple[float | None, float | None]:
     return (float(m.group(1)), float(m.group(2))) if m else (None, None)
 
 
+def _amounts_at_any_depth(obj, fields) -> list:
+    """Every value stored under one of `fields`, at any depth of nested objects and lists."""
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in fields:
+                out.append(v)
+            out += _amounts_at_any_depth(v, fields)
+    elif isinstance(obj, list):
+        for v in obj:
+            out += _amounts_at_any_depth(v, fields)
+    return out
+
+
 def close_evidence(folder: Path, kind: str) -> dict | None:
-    """What a REAL close would have recorded for this run folder, and never less when the folder has lost files.
-    metered = the larger of its cost lines and its final.json spend; unmetered = the reserve its final.json, else its
-    prereg, else its train.log first line recorded, else the paid minimum (for a paid run or one that spent anything);
-    recorded = close_recorded_usd(metered, unmetered). A folder the gate counts as spend (a paid prereg, or real spend
-    shown) whose evidence is INCOMPLETE (no final.json: the run did not finish or its record is gone) is booked at no less
-    than its run cap: the prereg's, else the train.log's, else the largest cap the trainer allows. A NaN or infinite
-    amount anywhere is refused (None), as is anything unreadable."""
+    """What a REAL close would have recorded for this run folder, and never less than the gate counts. metered = the largest
+    of its cost lines, any `spent_usd` on a metrics line or in a step-0 report (at any depth), and its final.json spend;
+    unmetered = the reserve its final.json, else its prereg, else its train.log first line recorded, else the paid minimum
+    (for a paid run or one that spent anything); recorded = close_recorded_usd(metered, unmetered). A folder the gate counts
+    as spend (a paid prereg, or real spend shown) whose evidence is INCOMPLETE (no final.json, or one without its spend: the
+    run did not finish or its record is gone) is booked at no less than its run cap: the prereg's, else the train.log's, else
+    the largest cap the trainer allows. A NaN or infinite amount anywhere is refused (None), as is anything unreadable or
+    ambiguous (a duplicate key)."""
     try:
         f = Path(folder)
-        cost = 0.0
+        cost, seen = 0.0, 0.0
         mp = f / "metrics.jsonl"
-        if mp.exists():
+        if os.path.lexists(mp):
             for line in _read_run_file(mp).splitlines():
                 if line.strip():
-                    rec = json.loads(line)
+                    rec = _loads_strict(line)
+                    if not isinstance(rec, dict):
+                        return None
                     if rec.get("kind") == "cost":
                         usd = _num(rec.get("usd", 0.0))
                         if usd is None:
                             return None
                         cost += usd
+                    for amount in _amounts_at_any_depth(rec, ("spent_usd",)):
+                        v = _num(amount)
+                        if v is None:
+                            return None
+                        seen = max(seen, abs(v))
+        bp = f / "bench_step0.json"
+        if os.path.lexists(bp):
+            for amount in _amounts_at_any_depth(_loads_strict(_read_run_file(bp)), ("spent_usd",)):
+                v = _num(amount)
+                if v is None:
+                    return None
+                seen = max(seen, abs(v))
         final_spent, unmetered, complete = 0.0, None, False
         fp = f / "final.json"
-        if fp.exists():
-            fin = json.loads(_read_run_file(fp))
-            final_spent = _num(fin.get("spent_usd", 0))
-            if final_spent is None:
+        if os.path.lexists(fp):
+            fin = _loads_strict(_read_run_file(fp))
+            if not isinstance(fin, dict):
                 return None
+            if "spent_usd" in fin:                      # a final.json without its spend is incomplete, never "spent 0"
+                final_spent = _num(fin["spent_usd"])
+                if final_spent is None:
+                    return None
+                complete = True
             if "unmetered_reserve_usd" in fin:
                 unmetered = _num(fin["unmetered_reserve_usd"])
                 if unmetered is None:
                     return None
-            complete = True
         cap = None
         pp = f / "prereg.json"
-        if pp.exists():
-            caps = json.loads(_read_run_file(pp)).get("caps", {})
+        if os.path.lexists(pp):
+            caps = _loads_strict(_read_run_file(pp)).get("caps", {})
             caps = caps if isinstance(caps, dict) else {}
             if "cost_cap_usd" in caps:
                 cap = _num(caps["cost_cap_usd"])
@@ -2444,7 +2525,7 @@ def close_evidence(folder: Path, kind: str) -> dict | None:
             cap = log_cap
         if unmetered is None:
             unmetered = log_reserve
-        metered = max(cost, final_spent)
+        metered = max(cost, final_spent, seen)
         if unmetered is None:
             unmetered = MIN_PAID_UNMETERED_RESERVE_USD if (kind == "paid" or metered > 0) else 0.0
         recorded = close_recorded_usd(metered, unmetered)
@@ -2551,6 +2632,14 @@ def _adopt_plan(runs_root: Path, ledger: Path, folder: Path, run_id: str) -> dic
         return rec
 
 
+def _restore_again_words(half_line: bool) -> str:
+    """Whether `--mode restore-from-pin` can simply be run again after a partly done restore: not when the ledger ends in a half line."""
+    if half_line:
+        return ("the ledger now ends in a half line that is not a record: restore spend_ledger.jsonl from its backup first, then "
+                "run --mode restore-from-pin again")
+    return "the pin was NOT moved, so --mode restore-from-pin can be run again, and it books only what is still missing"
+
+
 def restore_from_pin(runs_root: Path, ledger: Path) -> dict:
     """The one raise-only cure for a ledger the pin proves was cut, emptied or edited (the pin is a high-water mark of
     what was recorded). Under the lock, only when the pin reads, belongs to this ledger and really disagrees with it, and
@@ -2612,8 +2701,7 @@ def restore_from_pin(runs_root: Path, ledger: Path) -> dict:
             if not written:
                 raise
             raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): appended {', '.join(_n(w) for w in written)} to the ledger "
-                                f"before a step failed ({_exc_text(exc)}); the pin was NOT moved, so --mode restore-from-pin can be "
-                                f"run again, and it books only what is still missing")
+                                f"before a step failed ({_exc_text(exc)}); {_restore_again_words(getattr(exc, 'partial', False))}")
         return {"adopted": adopted, "topped_up": topped, "total": prior_paid_spend(ledger), "pin_usd": pinned_usd,
                 "before": before, "left": folders_vs_ledger(runs_root, ledger)}
 
@@ -2662,13 +2750,15 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
             if not _isdir_or_unknown(other):                        # (symlinked folders are followed, like the gate)
                 continue
             okind, _m = _folder_status(other)
-            if _c0_evidence(other) is not None and other.name not in booked_ids:
+            if _c0_evidence(other) is not None and other.name not in booked_ids and not _adoptable_orphan(other):
                 raise LedgerRefused(f"run folder {_n(other.name)} holds {_c0_words(other)}, which is not booked in the ledger: treated "
                                     f"as spend; nothing is cleared")
             if okind == "unreadable":
                 raise LedgerRefused(f"run folder {_n(other.name)} cannot be read or listed (an unreadable prereg or folder): treated as spend; nothing is cleared")
             if okind in ("none", "free") and _shows_money(other, free=okind == "free"):
-                raise LedgerRefused(f"run folder {_n(other.name)} shows real spend and is not in the ledger: nothing is cleared")
+                bad_words = _unreadable_words(other)
+                raise LedgerRefused(f"run folder {_n(other.name)} " + (f"holds {bad_words}" if bad_words
+                                    else "shows real spend") + " and is not in the ledger: nothing is cleared")
             if okind == "paid" and not _never_spent(other):
                 raise LedgerRefused(f"run {_n(other.name)} used a paid model, shows spend and is not in the ledger: the "
                                     f"ledger looks deleted; nothing is cleared")
@@ -2999,6 +3089,7 @@ def run(args, backend, run_dir: Path, data: dict, slices: dict, git: dict, downl
                 state["status"] = (f"partly done: spend ledger: {_exc_text(exc, 160)}" if isinstance(exc, LedgerPartial)
                                    else f"refused: spend ledger: {_exc_text(exc, 160)}")
                 log.error("%s", state["status"])
+                print(state["status"], file=sys.stderr)
                 code = EXIT_PARTIAL if isinstance(exc, LedgerPartial) else EXIT_REFUSED
                 raise _Early()
         backend.open()
@@ -3331,6 +3422,9 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         run_dir = c0().checked_subdir(root, run_id)
     except (ValueError, RuntimeError) as exc:                 # a bad id, or the 27th automatic id of a day
         print(f"refused: {_exc_text(exc)}", file=sys.stderr)
+        return EXIT_REFUSED
+    if args.mode in ("bench", "train") and is_paid(args.base_model) and run_id in ledger_run_ids(args.ledger_path):
+        print(f"refused: run id {run_id} is already in the spend ledger (a run id is never reused): nothing was written", file=sys.stderr)
         return EXIT_REFUSED
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     try:

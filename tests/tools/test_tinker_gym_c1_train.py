@@ -1937,7 +1937,7 @@ def test_clear_orphan_is_refused_unless_the_ledger_is_healthy_and_pinned_and_the
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-next")
     err = capsys.readouterr().err
     assert code == c1.EXIT_REFUSED and "clear-orphan" not in err and "--mode adopt-folder --run-id c1-orph" in err
-    assert "books its whole run cap" in err
+    assert "books what its own files show" in err
     assert _clear(tmp_path)[0] == c1.EXIT_REFUSED and (orph / "prereg.json").exists()          # no ledger: refused
     _seed(tmp_path, {**_reserve("c1-base", 5.0), "token": "b" * 32}, {**_close("c1-base", 1.0), "token": "b" * 32})
     _bak(tmp_path).write_bytes(_ledger(tmp_path).read_bytes())                                 # a healthy ledger but NO pin
@@ -4742,7 +4742,8 @@ _ALLOW_PAIRS = _entries(
     ("run", ["kind"], "a fixed word chosen in the code (eval or eval_selected)"), ("run", ["prereg_sha"], "a hex digest"),
     ("run", ["run_dir.name"], "the run id, validated by checked_subdir in main"), ("run", ["args.base_model", "args.mode"], "a PRICES key / an argparse choice"),
     ("run", ["state['status']"], "built only from escaped parts (_exc_text, constants)"),
-    ("_post_open_records", ["n"], "a constant file name taken from RUN_FOLDER_WRITES"),
+    ("_c0_words", ["parts"], "sentences built from constants and file names escaped with _n"),
+    ("clear_orphan_prereg", ["bad_words"], "_unreadable_words: constant text and escaped (_n) file names"),
     ("run", ["state['ledger_partial']"], "built from constant text and _exc_text (escaped), logged and written to final.json"),
     ("run", ["anti['failures'][:5]"], "failure strings built from dataset family and label names (constants of the data)"),
     ("run", ["args.lr if args.lr is not None else backend.default_lr(args.base_model) if args.mode == 'train' else None"], "a learning-rate number"),
@@ -4773,7 +4774,9 @@ _ALLOW_PAIRS = _entries(
 )
 _ALLOW = {"pairs": _ALLOW_PAIRS,
           "safe_calls": {"pin_problem": "returns text built from escaped parts", "ledger_missing_reason": "returns text built from escaped parts", "_remedy": "returns text built from escaped parts",
-                         "_why_counted": "returns text built from escaped parts", "_c0_words": "returns constant sentences"},
+                         "_why_counted": "returns text built from escaped parts", "_c0_words": "returns text built from constant sentences and escaped (_n) file names",
+                         "_unreadable_words": "returns constant text and escaped (_n) file names",
+                         "_restore_again_words": "returns one of two constant sentences"},
           "sink_calls": {"_append_checked": "its `what` argument becomes part of the PARTLY DONE message, so every caller's text is checked"},
           "escapers": {"_n", "_exc_text"}, "guards": {"_safe_line", "scrub"}, "exc_names": {"exc", "exc2", "err", "e", "error"}}
 
@@ -5162,12 +5165,12 @@ def test_clear_orphan_refuses_a_hybrid_folder_with_c0_paid_evidence_and_the_gate
     (d / "train.log").write_text(f"2026-11-28 18:36:56,658 INFO run c1-hyb; dry_run=False; model={PAID}; other TINKER_ variable names present: none\n")
     assert c1._folder_status(d) == ("paid", PAID) and c1._c0_status(d) == ("paid", PAID)
     msg = c1.folders_vs_ledger(runs, ledger)
-    assert msg and "clear-orphan" not in msg and "--mode adopt-folder --run-id c1-hyb" in msg and "C0-style evidence" in msg, msg
+    assert msg and "clear-orphan" not in msg and "--mode adopt-folder --run-id c1-hyb" in msg and "evidence of a paid model" in msg, msg
     before = (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes())
     capsys.readouterr()
     assert _clear(tmp_path, "c1-hyb")[0] == c1.EXIT_REFUSED
     err = capsys.readouterr().err
-    assert "holds C0-style evidence of a paid model" in err and "nothing was changed" in err and "adopt-folder" in err, err
+    assert "holds evidence of a paid model" in err and "nothing was changed" in err and "adopt-folder" in err, err
     assert (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes()) == before and (d / "prereg.json").exists()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-next")
     assert code == c1.EXIT_REFUSED and backend.opened == 0                                       # the bench is refused
@@ -5256,7 +5259,8 @@ def test_a_failed_backup_refresh_after_a_clear_says_nothing_needs_restoring_and_
     (case / "runs" / "c1-bare" / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
     d = _orphan(case, "c1-nop")
     (d / "prereg.json").unlink()                                                                 # (it vanished after the status check)
-    monkeypatch.setattr(c1, "_folder_status", lambda f: ("paid", PAID))
+    real_status = c1._folder_status
+    monkeypatch.setattr(c1, "_folder_status", lambda f: ("paid", PAID) if Path(f).name == "c1-nop" else real_status(f))
     capsys.readouterr()
     assert _clear(case, "c1-nop")[0] == c1.EXIT_REFUSED
     err = capsys.readouterr().err
@@ -5486,8 +5490,9 @@ def _expected_refusal(lay):
     booked = lay["booking"] == "paid_line"
     if prereg_bad or lay["nested"]:
         return True
-    cleared_clean = (lay["booking"] == "cleared_line" and log == "paid" and not lay["tasks"] and lay["ckpt"] in ("absent", "anti_alone")
-                     and lay["money"] in ("none", "metrics_prereg", "final_refused") and lay["prereg"] in ("absent", "cleared", "paid"))
+    cleared_clean = (lay["booking"] == "cleared_line" and log in ("absent", "paid") and not lay["tasks"]
+                     and lay["ckpt"] in ("absent", "anti_alone") and lay["money"] in ("none", "metrics_prereg", "final_refused")
+                     and lay["prereg"] in ("cleared", "paid"))                 # (a paid log and NO prereg is never cleared: c1_train.py rule)
     return evidence and not booked and not cleared_clean              # (a clearing covers a clean never-spent run: its own paid log, its prereg line)
 
 
@@ -5525,6 +5530,9 @@ def test_property_no_folder_layout_with_paid_or_unreadable_evidence_opens_the_ba
              dict(ckpt="anti_alone"), dict(money="metrics_prereg"), dict(money="final_refused")]  # EACH signal alone (the last three are exempt) ...
     named += [{**base, **a} for a in alone] + [{**base, **a, "prereg": "planted_free"} for a in alone]    # ... and under a planted free prereg
     named += [{**base, **a, "log": "free"} for a in alone if "tasks" not in a]                            # a free log vouches for all of them
+    named += [dict(prereg=pre, log=lg, tasks=False, ckpt=ck, money=mo, booking="cleared_line", nested=False)    # the clearing layouts
+              for pre, lg in (("paid", "absent"), ("paid", "paid"), ("cleared", "paid"), ("cleared", "absent"), ("absent", "paid"))
+              for ck in ("absent", "anti_alone") for mo in ("none", "metrics_prereg", "final_refused")]
     layouts = [dict(zip(keys, v)) for v in layouts] + named
     layouts += [dict(zip(keys, v)) for v in random.Random(2026).sample(space, 500)]                      # a second sampled pass, another seed
     runs = tmp_path / "runs"
@@ -6977,8 +6985,7 @@ def test_each_reason_for_unbooked_evidence_has_its_own_true_wording_at_every_sit
         (blank / "runs" / "spend_ledger.jsonl").write_text("")
         (blank / "runs" / "spend_ledger.jsonl.bak").unlink()
         why = c1.ledger_missing_reason(blank / "runs", _ledger(blank))
-        want_blank = "cannot be read or understood" if label == "unreadable" else want       # (an unreadable log is named as such first)
-        assert why and want_blank in why and all(w not in why for w in never), (label, why)
+        assert why and want in why and all(w not in why for w in never), (label, why)
         # clear-orphan: the evidence in ANOTHER folder (the loop's wording) ...
         case2 = tmp_path / f"c{n}"
         _healthy(case2)
@@ -7076,3 +7083,161 @@ def test_a_line_without_a_kind_a_dangling_symlink_and_an_unreadable_file_all_cou
     d.mkdir()
     (d / "metrics.jsonl").write_bytes(b'{"kind": "prereg", "x": "\xff\xfe"}\n')
     assert c1._post_open_records(d) == ["metrics.jsonl"]
+
+
+# ---- Repair 29 ----
+
+def test_c0s_samples_and_metrics_files_are_post_open_records(tmp_path):
+    """Finding 8: train.py writes samples.jsonl and metrics.json after its client sampled and stepped."""
+    for name in ("samples.jsonl", "metrics.json"):
+        case, d = _dir_with(tmp_path, name.replace(".", "_"), {name: '{"stepped": true}\n'}, run_id="c0-post")
+        assert c1._post_open_records(d) == [name] and c1._never_spent(d) is False
+        msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+        assert msg and "c0-post" in msg and name in msg, (name, msg)
+        code, backend = _bench_main(case)
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, name
+    case, d = _dir_with(tmp_path, "vouched", {"samples.jsonl": "", "metrics.json": "{}", "train.log": _c0_line(FREE, "c0-post")}, run_id="c0-post")
+    assert c1.folders_vs_ledger(case / "runs", _ledger(case)) is None                     # a free C0 run is fine
+
+
+def test_a_reused_run_id_is_refused_before_anything_is_written_and_a_partial_reservation_is_loud(tmp_path, monkeypatch, capsys):
+    """Finding 1: --run-id already in the ledger -> exit 2 on stderr, nothing written; an open reservation's id is never reused (so no
+    refused final.json can poison the gate); a reservation LedgerPartial prints PARTLY DONE on stderr, exits 4, and the gate does not
+    call that run's final.json a finished paid run with a cut ledger."""
+    base = ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL]
+    case = tmp_path / "reuse"
+    _seed(case, _close("c1-old", 1.0, 0.5))                                             # healthy but UNPINNED: a pin would show
+    before = _tree(case)
+    capsys.readouterr()
+    code, backend, _rd = go(case, base, run_id="c1-old")
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "c1-old" in err and "already in the spend ledger" in err, (code, err)
+    assert _tree(case) == before                                                          # no pin, no lock, no run folder
+    case = tmp_path / "open"
+    _seed(case, {**_reserve("c1-open", 5.0), "token": "o" * 32})
+    _pin_seeded(case)
+    code, backend, _rd = go(case, base, run_id="c1-open")
+    assert code == c1.EXIT_REFUSED and not (case / "runs" / "c1-open").exists()
+    assert c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
+    # a reservation that lands and then fails to refresh its backup
+    case = tmp_path / "partial"
+    _healthy(case)
+    real = c1.backup_ledger
+    monkeypatch.setattr(c1, "backup_ledger", lambda *a, **k: (_ for _ in ()).throw(OSError(5, "I/O error (injected)")))
+    capsys.readouterr()
+    code, backend, run_dir = go(case, base, run_id="c1-part")
+    monkeypatch.setattr(c1, "backup_ledger", real)
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_PARTIAL and "PARTLY DONE" in err and "c1-part" in err, (code, err)
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg is None or "finished paid run" not in msg, msg
+    # a refused final.json beside an OPEN reservation is no sign of a cut ledger either
+    (run_dir / "final.json").write_text(json.dumps({"status": "refused: spend ledger: x", "spent_usd": 0.0, "steps": 0, "eval_points": 0}))
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg is None or "finished paid run" not in msg, msg
+    (run_dir / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 1.0, "steps": 1, "eval_points": 1}))
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg and "finished paid run" in msg                                              # a real finished run without its close still is
+
+
+def test_unreadable_money_files_are_called_unreadable_not_paid_and_the_ledger_is_blamed_when_it_fails(tmp_path, capsys):
+    """Finding 4: cases 1-5 of the verifier."""
+    # 1/2: an unreadable metrics.jsonl under a free log, and with no prereg and no log
+    for label, extra in (("free log", {"train.log": _c0_line(FREE, "c1-x"), "prereg.json": {"base_model": FREE}}), ("nothing else", {})):
+        case, d = _dir_with(tmp_path, label.replace(" ", "_"), {**extra, "metrics.jsonl": "{truncated"})
+        runs, ledger = case / "runs", _ledger(case)
+        gate = c1.folders_vs_ledger(runs, ledger)
+        assert gate and "cannot be read or understood (metrics.jsonl)" in gate and "shows a paid run" not in gate and "after the paid" not in gate, (label, gate)
+        assert "repair it first" in gate and "do not remove it" in gate, (label, gate)
+        blank, _bd = _dir_with(tmp_path, "blank_" + label.replace(" ", "_"), {**extra, "metrics.jsonl": "{truncated"})
+        (blank / "runs" / "spend_ledger.jsonl").write_text("")
+        (blank / "runs" / "spend_ledger.jsonl.bak").unlink()
+        why = c1.ledger_missing_reason(blank / "runs", _ledger(blank))
+        assert why and "cannot be read or understood (metrics.jsonl)" in why and "paid model" not in why, (label, why)
+        other, _od = _dir_with(tmp_path, "clr_" + label.replace(" ", "_"), {**extra, "metrics.jsonl": "{truncated"})
+        _orphan(other, "c1-target")
+        capsys.readouterr()
+        assert _clear(other, "c1-target")[0] == c1.EXIT_REFUSED
+        err = capsys.readouterr().err
+        assert "cannot be read or understood (metrics.jsonl)" in err and "paid backend opened" not in err and "real spend" not in err, (label, err)
+    # 3: an unreadable LEDGER beside a valid pin blames the ledger, not the pin
+    case = tmp_path / "pin"
+    _healthy(case)
+    _ledger(case).write_text("not json\n")
+    problem = c1.pin_problem(_ledger(case))
+    assert problem and "spend ledger" in problem and "spend_ledger.pin cannot be read" not in problem, problem
+    # 4: the remedy text does not promise the whole run cap
+    case = tmp_path / "cap"
+    _healthy(case)
+    _orphan(case, "c1-o")
+    (case / "runs" / "spend_ledger.jsonl.bak").unlink()
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case)) or ""
+    assert "whole run cap" not in msg and "books its whole" not in msg, msg
+
+
+def test_two_real_refused_paid_orphans_can_be_cleared_one_after_the_other(tmp_path, capsys):
+    """Finding 3: a real refused paid run leaves prereg + train.log naming the paid model + a pre-open metrics line + a refused final.json."""
+    _healthy(tmp_path)
+    for rid in ("c1-orph1", "c1-orph2"):
+        d = _orphan(tmp_path, rid)
+        (d / "train.log").write_text(_c0_line(PAID, rid))
+        (d / "anti_gaming.json").write_text(json.dumps({"pass": True}))
+        (d / "final.json").write_text(json.dumps({"status": "refused: spend ledger: killed", "spent_usd": 0.0, "steps": 0, "eval_points": 0}))
+    capsys.readouterr()
+    assert _clear(tmp_path, "c1-orph1")[0] == 0, capsys.readouterr().err
+    assert _clear(tmp_path, "c1-orph2")[0] == 0
+    assert c1.folders_vs_ledger(tmp_path / "runs", _ledger(tmp_path)) is None
+
+
+def test_adopt_folder_books_at_least_what_the_gate_counts(tmp_path):
+    """Finding 2: close_evidence reads bench_step0.json, uses strict JSON, finds money at any depth, counts eval spent_usd lines,
+    and a final.json without its spend is incomplete (booked at the run cap), never 'spent 0'."""
+    free_log = {"train.log": _c0_line(FREE, "c1-x"), "prereg.json": {"base_model": FREE}}
+    cases = {
+        "a step-0 report with spend": ({**free_log, "bench_step0.json": {"model": PAID, "spent_usd": 5.0}, "final.json": {"spent_usd": 0.0, "status": "done"}}, 5.0),
+        "an eval line with spent_usd and a final without spend": ({"metrics.jsonl": json.dumps({"kind": "eval", "step": 0, "spent_usd": 8.0}) + "\n",
+                                                                    "final.json": {"status": "bench done"}}, 8.0),
+        "nested money": ({**free_log, "metrics.jsonl": json.dumps({"kind": "prereg", "cost": {"spent_usd": 6.0}}) + "\n"}, 6.0),
+    }
+    for n, (label, (files, at_least)) in enumerate(cases.items()):
+        case, d = _dir_with(tmp_path, f"a{n}", files, run_id="c1-f2")
+        ev = c1.close_evidence(d, "free" if "train.log" in files else "none")
+        assert ev is not None and ev["recorded"] >= at_least, (label, ev)
+        assert _adopt(case, "c1-f2") == 0 and lines(_ledger(case))[-1]["recorded_usd"] >= at_least, label
+        assert c1.folders_vs_ledger(case / "runs", _ledger(case)) is None, label
+    # duplicate keys are unreadable evidence, in prereg.json and final.json too
+    case, d = _dir_with(tmp_path, "dup", {"prereg.json": '{"base_model": "%s", "base_model": "%s"}' % (PAID, FREE)}, run_id="c1-dup")
+    assert c1._folder_status(d)[0] == "unreadable" and c1.folders_vs_ledger(case / "runs", _ledger(case))
+    code, backend = _bench_main(case)
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    _c, d2 = _dir_with(tmp_path, "dupfinal", {"final.json": '{"status": "done", "status": "INVALID_LEDGER"}'}, run_id="c1-df")
+    assert c1._final_status(d2) is None
+
+
+def test_a_paid_log_with_no_prereg_is_never_covered_by_a_clearing(tmp_path):
+    """Finding 5: c1_train.py's rule: a folder with a non-free model and NO prereg is never cleared."""
+    case, d = _dir_with(tmp_path, "nopre", {"train.log": _c0_line(PAID, "c0-nopre")}, run_id="c0-nopre")
+    with open(_ledger(case), "a") as fh:
+        fh.write(json.dumps({"event": "orphan_cleared", "run_id": "c0-nopre", "model": PAID}) + "\n")
+    _bak(case).write_bytes(_ledger(case).read_bytes())
+    c1.write_pin(_ledger(case), update=True)
+    assert c1._only_a_never_spent_run(d, PAID) is False
+    assert c1.folders_vs_ledger(case / "runs", _ledger(case))
+    code, backend = _bench_main(case)
+    assert code == c1.EXIT_REFUSED and backend.opened == 0
+    (d / "prereg.json.cleared").write_text(json.dumps({"base_model": PAID}))             # with its renamed prereg it IS a cleared orphan
+    assert c1._only_a_never_spent_run(d, PAID) is True and c1.folders_vs_ledger(case / "runs", _ledger(case)) is None
+
+
+def test_the_verifiers_proposed_mutants_have_tests(tmp_path):
+    """Statuses that only a post-open path writes, a final without its spend, duplicate keys through _post_open_records, an unknown model."""
+    pre = {"spent_usd": 0.0, "steps": 0, "eval_points": 0}
+    for status in ("error: boom", "bench done", "done", "cost cap reached"):
+        _c, d = _dir_with(tmp_path, "st_" + status.split()[0].strip(":"), {"final.json": {"status": status, **pre}})
+        assert c1._post_open_records(d) == ["final.json"], status
+    _c, d = _dir_with(tmp_path, "nospend", {"final.json": {"status": "refused: x", "steps": 0, "eval_points": 0}})
+    assert c1._post_open_records(d) == ["final.json"]                                      # no explicit spend: not proof
+    _c, d = _dir_with(tmp_path, "dupmetrics", {"metrics.jsonl": '{"kind": "eval", "kind": "prereg"}\n'})
+    assert c1._post_open_records(d) == ["metrics.jsonl"]
+    _c, d = _dir_with(tmp_path, "unknownmodel", {"train.log": _c0_line(FREE, "c1-x"), "bench_step0.json": {"model": "acme/unknown-paid", "spent_usd": 0.0}})
+    assert c1._shows_money(d, free=True) is True
