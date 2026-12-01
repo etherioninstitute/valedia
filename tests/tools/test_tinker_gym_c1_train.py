@@ -7680,10 +7680,21 @@ def test_nested_links_and_case_variant_links_get_only_true_words(tmp_path):
     # the survivors: identity is (device, inode); a non-command name is not given link words; a finished link is not adoptable
     real = runs / "zreal"
     st = os.lstat(real)
+    assert c1._identity(real) == (st.st_dev, st.st_ino)                                          # (the full pair, not the inode alone)
+    assert c1._same_folder(runs, "zreal", (st.st_dev, st.st_ino)) is None                      # the positive case: the same folder passes
     with pytest.raises(c1.LedgerRefused, match="changed while this command waited"):
         c1._same_folder(runs, "zreal", (st.st_dev + 1, st.st_ino))
     with pytest.raises(c1.LedgerRefused, match="changed while this command waited"):
         c1._same_folder(runs, "zreal", (st.st_dev, st.st_ino + 1))
+    gone_link = tmp_path / "somewhere" / "lnk"                                                  # an unexaminable runs/ root: "gone", never "outside"
+    gone_link.parent.mkdir()
+    gone_link.symlink_to(outside)
+    assert c1._link_kind(gone_link, tmp_path / "no-such-runs-root") == "gone"
+    words = c1._link_words("inside")                                                            # the inside wording never advises removing it
+    assert "leave the link" in words and "never advises removing it" in words and "remove the link" not in words, words
+    (runs / "c1-clean").mkdir()                                                                 # a clean, unlinked, unbooked paid folder IS adoptable
+    (runs / "c1-clean" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    assert {rel: a for a, rel, _d, _m in c1._scan_folders(runs, ledger)}.get("c1-clean") is True
     (runs / "bad name").symlink_to(outside)
     with pytest.raises(c1.LedgerRefused, match="not a plain run id"):
         c1._exact_run_folder(runs, "bad name")
