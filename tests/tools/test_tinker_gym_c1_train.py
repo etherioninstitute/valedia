@@ -3298,8 +3298,8 @@ def _live_layout(tmp_path):
     (paid / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n" + json.dumps({"kind": "cost", "usd": 4.416810749999987}) + "\n")
     (paid / "final.json").write_text(json.dumps({"spent_usd": 4.416810749999987, "status": "done", "unmetered_reserve_usd": 0.5,
                                                  "cost_cap_usd": 10.0, "exit_code": 0}))
-    for f in ("anti_gaming.json", "bench_step0.json"):
-        (paid / f).write_text("{}\n")
+    (paid / "anti_gaming.json").write_text("{}\n")
+    (paid / "bench_step0.json").write_text(json.dumps({"run_id": "c1-20261129a", "model": PAID, "spent_usd": 0.0031570999999999986, "step": 0}) + "\n")   # (a real one names its model and its spend)
     (paid / "train.log").write_text(_c0_line(PAID, "c1-20261129a"))                       # a real log names its model on its first line
     (paid / "checkpoint_path.txt").write_text("tinker://x\n")
     for name in ("c1-20261129free-bench", "c1-20261129free-smoke", "c1-20261129free-smoke2"):
@@ -4708,7 +4708,7 @@ _RUN_ID_OK = "validated against the run-id pattern (checked_subdir / _command_na
 _OPERATOR = "the operator's own command-line value echoed by argparse (parked by the lead as operator input)"
 _NUM = "an argparse-typed number or a count"
 _ALLOW_PAIRS = _entries(
-    ("_adopt_booking", ["run_id"], _RUN_ID_OK), ("_adopt_plan", ["run_id"], _RUN_ID_OK), ("clear_orphan_prereg", ["run_id"], _RUN_ID_OK),
+    ("_clear_checks", ["run_id"], _RUN_ID_OK), ("_adopt_booking", ["run_id"], _RUN_ID_OK), ("_adopt_plan", ["run_id"], _RUN_ID_OK), ("clear_orphan_prereg", ["run_id"], _RUN_ID_OK),
     ("main", ["args.run_id", "rid", "args.run_id or make_run_id(root, taken=ledger_run_ids(args.ledger_path))"], _RUN_ID_OK),
     ("_remedy", ["d.name"], "guarded by `not _command_name(d.name): return _OWNER_FOLDER` above: matches the run-id pattern"),
     ("_only_regular", ["what"], "a constant label chosen by check_ledger_path"),
@@ -4717,7 +4717,7 @@ _ALLOW_PAIRS = _entries(
     ("anti_gaming_report", ["*"], "policy names written in the code, dataset slice names and float metrics"),
     ("append_ledger", ["exc"], "the original exception object carried as .cause: it is escaped by _exc_text where it is printed"),
     ("append_ledger", ["fh.read(1) != b'\\n'"], "a Python bool, not text"),
-    ("clear_orphan_prereg", ["why_other"], "a finding message of _scan_folders, built from escaped parts"),
+    ("_clear_checks", ["why_other"], "a finding message of _scan_folders, built from escaped parts"),
     ("git_info", ["head.stdout.strip() if head.returncode == 0 else 'unknown'"], "a git commit id (hex) or the word unknown, a result field"),
     ("run", ["step"], "an integer step counter"),
     ("backup_ledger", ["_lines_missing(bak, real)"], "a line count (int)"),
@@ -4742,8 +4742,8 @@ _ALLOW_PAIRS = _entries(
     ("run", ["kind"], "a fixed word chosen in the code (eval or eval_selected)"), ("run", ["prereg_sha"], "a hex digest"),
     ("run", ["run_dir.name"], "the run id, validated by checked_subdir in main"), ("run", ["args.base_model", "args.mode"], "a PRICES key / an argparse choice"),
     ("run", ["state['status']"], "built only from escaped parts (_exc_text, constants)"),
-    ("_c0_words", ["parts"], "sentences built from constants and file names escaped with _n"),
-    ("clear_orphan_prereg", ["bad_words"], "_unreadable_words: constant text and escaped (_n) file names"),
+    ("_c0_words", ["parts"], "constant sentences and file names that are TABLE CONSTANTS (the names in RUN_FOLDER_WRITES and C0's fixed list), never directory listings"),
+    ("_clear_checks", ["bad_words"], "_unreadable_words: constant text and escaped (_n) file names"),
     ("run", ["state['ledger_partial']"], "built from constant text and _exc_text (escaped), logged and written to final.json"),
     ("run", ["anti['failures'][:5]"], "failure strings built from dataset family and label names (constants of the data)"),
     ("run", ["args.lr if args.lr is not None else backend.default_lr(args.base_model) if args.mode == 'train' else None"], "a learning-rate number"),
@@ -4774,7 +4774,7 @@ _ALLOW_PAIRS = _entries(
 )
 _ALLOW = {"pairs": _ALLOW_PAIRS,
           "safe_calls": {"pin_problem": "returns text built from escaped parts", "ledger_missing_reason": "returns text built from escaped parts", "_remedy": "returns text built from escaped parts",
-                         "_why_counted": "returns text built from escaped parts", "_c0_words": "returns text built from constant sentences and escaped (_n) file names",
+                         "_why_counted": "returns text built from escaped parts", "_c0_words": "returns constant sentences plus file names that are table constants (_post_open_records returns only RUN_FOLDER_WRITES names and C0's fixed list)",
                          "_unreadable_words": "returns constant text and escaped (_n) file names",
                          "_restore_again_words": "returns one of two constant sentences"},
           "sink_calls": {"_append_checked": "its `what` argument becomes part of the PARTLY DONE message, so every caller's text is checked"},
@@ -7241,3 +7241,166 @@ def test_the_verifiers_proposed_mutants_have_tests(tmp_path):
     assert c1._post_open_records(d) == ["metrics.jsonl"]
     _c, d = _dir_with(tmp_path, "unknownmodel", {"train.log": _c0_line(FREE, "c1-x"), "bench_step0.json": {"model": "acme/unknown-paid", "spent_usd": 0.0}})
     assert c1._shows_money(d, free=True) is True
+
+
+# ---- Repair 30 ----
+
+_ZERO_FINAL = {"status": "done", "spent_usd": 0.0, "steps": 1, "eval_points": 1}
+_FREE_FILES = {"train.log": _c0_line(FREE, "c1-x"), "prereg.json": {"base_model": FREE}}
+
+
+def test_close_evidence_finds_the_same_money_the_gate_finds_and_books_it_exactly(tmp_path):
+    """Finding 1: one money finder. Nested spent_usd in final.json, usd on any metrics line kind, a step-0 report that is no object
+    or names a paid model with no money. Exact amounts, so a weaker finder fails."""
+    D = c1.HARD_CAP_USD
+    layouts = {
+        "nested spend in final.json": ({**_FREE_FILES, "final.json": {**_ZERO_FINAL, "selected": {"spent_usd": 7.5}}}, "metered", 7.5),
+        "nested usd on a prereg line": ({**_FREE_FILES, "final.json": _ZERO_FINAL,
+                                         "metrics.jsonl": json.dumps({"kind": "prereg", "cost": {"usd": 5.0}}) + "\n"}, "metered", 5.0),
+        "usd on an eval line": ({**_FREE_FILES, "final.json": _ZERO_FINAL,
+                                 "metrics.jsonl": json.dumps({"kind": "eval", "step": 0, "usd": 6.0}) + "\n"}, "metered", 6.0),
+        "spent_usd on an eval line": ({**_FREE_FILES, "final.json": _ZERO_FINAL,
+                                       "metrics.jsonl": json.dumps({"kind": "eval", "step": 0, "spent_usd": 8.0}) + "\n"}, "metered", 8.0),
+        "nested spend in a step-0 report": ({**_FREE_FILES, "final.json": _ZERO_FINAL,
+                                             "bench_step0.json": {"model": FREE, "slices": {"a": {"spent_usd": 4.0}}}}, "metered", 4.0),
+        "a paid step-0 report with no money": ({**_FREE_FILES, "final.json": _ZERO_FINAL,
+                                                "bench_step0.json": {"model": PAID, "spent_usd": 0.0}}, "recorded", D),
+        "a final.json without its spend and an eval line": ({"metrics.jsonl": json.dumps({"kind": "eval", "step": 0, "spent_usd": 8.0}) + "\n",
+                                                             "final.json": {"status": "bench done"}}, "recorded", D),
+    }
+    for n, (label, (files, key, want)) in enumerate(layouts.items()):
+        case, d = _dir_with(tmp_path, f"e{n}", files, run_id="c1-x")
+        ev = c1.close_evidence(d, "free" if "train.log" in files else "none")
+        assert ev is not None and ev[key] == pytest.approx(want), (label, ev)
+        assert c1.folders_vs_ledger(case / "runs", _ledger(case)), label                   # the gate counts it too
+        assert _adopt(case, "c1-x") == 0 and lines(_ledger(case))[-1]["recorded_usd"] >= want, label
+        assert c1.folders_vs_ledger(case / "runs", _ledger(case)) is None, label
+    # unreadable evidence is refused, never booked as zero
+    for n, (label, files) in enumerate({
+            "a step-0 report that is no object": {**_FREE_FILES, "final.json": _ZERO_FINAL, "bench_step0.json": "[1, 2]\n"},
+            "a non-numeric nested spend": {**_FREE_FILES, "final.json": {**_ZERO_FINAL, "selected": {"spent_usd": "x"}}},
+            "duplicate keys in final.json": {**_FREE_FILES, "final.json": '{"status": "done", "spent_usd": 10.0, "spent_usd": 0.0}'},
+            "duplicate keys in a step-0 report": {**_FREE_FILES, "final.json": _ZERO_FINAL,
+                                                  "bench_step0.json": '{"model": "%s", "spent_usd": 10.0, "spent_usd": 0.0}' % PAID},
+            "duplicate keys on a metrics line": {**_FREE_FILES, "final.json": _ZERO_FINAL,
+                                                 "metrics.jsonl": '{"kind": "cost", "usd": 9.0, "usd": 0.0}\n'}}.items()):
+        case, d = _dir_with(tmp_path, f"u{n}", files, run_id="c1-x")
+        assert c1.close_evidence(d, "free") is None, label
+        before = _tree(case)
+        assert _adopt(case, "c1-x") == c1.EXIT_REFUSED and _tree(case) == before, label
+        msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+        assert msg and (("cannot be read or understood" in msg and "repair it first" in msg) or "non-numeric" in label), (label, msg)
+    # a bench report with a nested spend inside the gate's own files does not slip past the strict reader either
+    case, d = _dir_with(tmp_path, "nested_bench", {**_FREE_FILES, "final.json": _ZERO_FINAL,
+                                                   "bench_step0.json": {"model": FREE, "a": [{"b": {"spent_usd": 3.0}}]}})
+    assert c1.close_evidence(d, "free")["metered"] == 3.0
+
+
+def test_a_restore_that_fails_with_a_half_line_after_a_first_booking_does_not_say_run_it_again(tmp_path, monkeypatch, capsys):
+    """Finding 2 (case 5 of the verifier): LedgerPartial carries the half-line flag through _append_checked."""
+    _healthy(tmp_path)
+    runs, ledger = tmp_path / "runs", _ledger(tmp_path)
+    for name, usd in (("c1-a", 1.0), ("c1-b", 2.0)):
+        d = runs / name
+        d.mkdir()
+        (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+        (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": usd}) + "\n")
+        (d / "final.json").write_text(json.dumps({"spent_usd": usd, "unmetered_reserve_usd": 0.5, "status": "done", "steps": 1, "eval_points": 1}))
+    ledger.write_text("")
+    _bak(tmp_path).unlink()
+    seen = []
+
+    def hook(stage, path):
+        if stage == "write":
+            seen.append(1)
+        if stage == "fsync" and len(seen) == 2:
+            with open(path, "r+b") as fh:
+                fh.truncate(os.path.getsize(path) - 7)
+            raise OSError(5, "I/O error (injected)")
+    monkeypatch.setattr(c1, "APPEND_TEST_HOOK", hook)
+    monkeypatch.setattr(c1.os, "truncate", lambda *a, **k: (_ for _ in ()).throw(OSError(5, "cannot truncate (injected)")))
+    capsys.readouterr()
+    assert _restore(tmp_path) == c1.EXIT_PARTIAL
+    err = capsys.readouterr().err
+    monkeypatch.undo()
+    assert "half line" in err and "restore spend_ledger.jsonl from its backup first" in err and "can be run again" not in err, err
+    assert _restore(tmp_path) == c1.EXIT_REFUSED                                           # and indeed it cannot simply be run again
+    assert "cannot be read" in capsys.readouterr().err
+    assert c1._restore_again_words(True) != c1._restore_again_words(False)
+
+
+def test_refused_recovery_commands_write_nothing_not_even_a_lock_or_a_runs_folder(tmp_path):
+    """Finding 3."""
+    argv = {"restore": ["--mode", "restore-from-pin"], "clear": ["--mode", "clear-orphan", "--run-id", "c1-orph"],
+            "adopt": ["--mode", "adopt-folder", "--run-id", "c1-bad"]}
+
+    def run(case, which):
+        return c1.main(argv[which], backend=FakeBackend(), environ=ENV, cwd=case, runs_dir=case / "runs", git=GIT)
+    case = tmp_path / "bare"
+    case.mkdir()
+    assert run(case, "restore") == c1.EXIT_REFUSED and not (case / "runs").exists()           # nothing at all, runs/ included
+    case = tmp_path / "unpinned"
+    _seed(case, _close("old", 1.0, 0.5))                                                      # a ledger and no pin, no lock
+    before = _tree(case)
+    assert run(case, "restore") == c1.EXIT_REFUSED and _tree(case) == before
+    case = tmp_path / "clear"
+    d = case / "runs" / "c1-orph"
+    d.mkdir(parents=True)
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    before = _tree(case)
+    assert run(case, "clear") == c1.EXIT_REFUSED and _tree(case) == before and not list(case.rglob("*.lock"))
+    case = tmp_path / "adopt"
+    d = case / "runs" / "c1-bad"
+    d.mkdir(parents=True)
+    (d / "prereg.json").write_text("not json")
+    before = _tree(case)
+    assert run(case, "adopt") == c1.EXIT_REFUSED and _tree(case) == before and not list(case.rglob("*.lock"))
+    case = tmp_path / "adopt2"                                                                # a healthy ledger: the lock may be taken only to book
+    _healthy(case)
+    (case / "runs" / "c1-bad").mkdir()
+    (case / "runs" / "c1-bad" / "prereg.json").write_text("not json")
+    before = _tree(case)
+    assert run(case, "adopt") == c1.EXIT_REFUSED and _tree(case) == before
+
+
+def test_clear_orphan_on_an_unpinned_ledger_does_not_promise_the_whole_run_cap(tmp_path, capsys):
+    """Finding 4: the second site of the claim."""
+    case = tmp_path / "u"
+    _seed(case, _close("old", 1.0, 0.5))
+    _orphan(case, "c1-orph")
+    capsys.readouterr()
+    assert _clear(case, "c1-orph")[0] == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "adopt-folder --run-id c1-orph" in err and "whole cap" not in err and "own files show" in err, err
+
+
+def test_post_open_names_are_table_constants_even_when_the_files_on_disk_are_upper_case(tmp_path):
+    """Finding 5: no directory listing reaches the words; _c0_words prints names from the table only."""
+    d = tmp_path / "c1-x"
+    d.mkdir()
+    (d / "METRICS.JSONL").write_text(json.dumps({"kind": "eval", "step": 0}) + "\n")
+    if not os.path.lexists(d / "metrics.jsonl"):
+        pytest.skip("a case-sensitive file system")
+    names = c1._post_open_records(d)
+    assert names == ["metrics.jsonl"] and set(names) <= set(c1.RUN_FOLDER_WRITES) | {"download.json", "samples.jsonl", "metrics.json"}
+    assert "METRICS" not in c1._c0_words(d) and "metrics.jsonl" in c1._c0_words(d)
+
+
+def test_the_verifiers_second_round_of_mutants_have_tests(tmp_path):
+    """Duplicate keys in metrics.jsonl are worded as unreadable; an errored post-open run without its close line is a cut ledger."""
+    case, d = _dir_with(tmp_path, "dupwords", {**_FREE_FILES, "metrics.jsonl": '{"kind": "cost", "usd": 0, "usd": 9}\n'})
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg and "cannot be read or understood (metrics.jsonl)" in msg and "shows a paid run" not in msg, msg
+    case = tmp_path / "errored"
+    _healthy(case)
+    d = case / "runs" / "c1-e"
+    d.mkdir()
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (d / "final.json").write_text(json.dumps({"status": "error: boom", "spent_usd": 1.0, "steps": 1, "eval_points": 1}))
+    with open(_ledger(case), "a") as fh:
+        fh.write(json.dumps({**_reserve("c1-e", 5.0), "token": "e" * 32}) + "\n")
+    _bak(case).write_bytes(_ledger(case).read_bytes())
+    c1.write_pin(_ledger(case), update=True)
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg and "finished paid run" in msg, msg                                          # "error: " is NOT a pre-open status
+    assert c1._final_is_exempt(d) is False

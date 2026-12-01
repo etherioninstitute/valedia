@@ -40,22 +40,22 @@ T = "train.py"
 EQ = "equiv"
 
 # The first lines of clear_orphan_prereg and adopt_folder are alike; these blocks are unique to each.
-_CO_HEAD = ("    with ledger_lock(ledger):\n        problem = pin_problem(ledger)\n        if problem:\n            raise LedgerRefused(problem)\n"
-            "        bak = Path(ledger).with_name(Path(ledger).name + \".bak\")\n"
-            "        if _blank(ledger) and not _blank(bak):\n"
-            "            raise LedgerRefused(f\"the ledger is missing or empty but {_n(bak.name)} holds records: restore from .bak\")\n"
-            "        if not _blank(ledger) and _lines_missing(bak, ledger):\n"
-            "            raise LedgerRefused(f\"the ledger lacks lines that {_n(bak.name)} holds: restore from .bak\")\n"
-            "        if not _pinned_and_healthy(ledger):\n")
-
-
-_AD_HEAD = ("    folder = _exact_run_folder(runs_root, run_id)\n    with ledger_lock(ledger):\n        problem = pin_problem(ledger)\n"
+_CO_HEAD = ("    problem = pin_problem(ledger)\n    if problem:\n        raise LedgerRefused(problem)\n"
+            "    bak = Path(ledger).with_name(Path(ledger).name + \".bak\")\n"
+            "    if _blank(ledger) and not _blank(bak):\n"
+            "        raise LedgerRefused(f\"the ledger is missing or empty but {_n(bak.name)} holds records: restore from .bak\")\n"
+            "    if not _blank(ledger) and _lines_missing(bak, ledger):\n"
+            "        raise LedgerRefused(f\"the ledger lacks lines that {_n(bak.name)} holds: restore from .bak\")\n"
+            "    if not _pinned_and_healthy(ledger):\n")
+_AD_HEAD = ("    folder = _exact_run_folder(runs_root, run_id)\n    problem = pin_problem(ledger)                  # read-only first: a refusal writes no lock and makes no runs/ folder\n"
+            "    if problem:\n        raise LedgerRefused(problem)\n    _adopt_plan(runs_root, ledger, folder, run_id)\n"
+            "    with ledger_lock(ledger):\n        problem = pin_problem(ledger)\n"
             "        if problem:\n            raise LedgerRefused(problem)\n        return _adopt_booking(runs_root, ledger, folder, run_id)\n")
 
 
 def _ad(old: str, new: str) -> list[tuple[str, str]]:
     assert old in _AD_HEAD
-    return [(_AD_HEAD, _AD_HEAD.replace(old, new, 1))]
+    return [(_AD_HEAD, _AD_HEAD.replace(old, new))]                  # (every occurrence: the pin check is made twice)
 
 
 def _co(old: str, new: str) -> list[tuple[str, str]]:
@@ -204,7 +204,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("folders_lock_not_known", C, [("KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\", LOCK_NAME)", "KNOWN_RUNS_FILES = (LEDGER_NAME, LEDGER_NAME + \".bak\", LEDGER_NAME + \".bak.tmp\")")], ""),
     ("folders_live_symlinks_skipped", C, [("            if is_folder:\n                if d.name == skip and top and _fresh_own(d):", "            if os.path.islink(d):\n                continue\n            if is_folder:\n                if d.name == skip and top and _fresh_own(d):")], ""),
     ("folders_free_money_ignored", C, [("        shows = kind == \"paid\" or c0_paid or (kind in (\"none\", \"free\") and _shows_money(d, free=kind == \"free\"))\n        if not shows:", "        shows = kind == \"paid\" or c0_paid or (kind in (\"none\",) and _shows_money(d, free=kind == \"free\"))\n        if not shows:")], ""),
-    ('folders_none_checkpoint_ignored', C, [('        shows = kind == "paid" or c0_paid or (kind in ("none", "free") and _shows_money(d, free=kind == "free"))\n        if not shows:', '        shows = kind == "paid" or c0_paid or (kind in ("none", "free") and _shows_money(d, free=True))\n        if not shows:')], "equiv: the term only differs for kind 'none' with a post-open record, and then `_c0_evidence` (c1_train.py:2308: kind != 'free' and a post-open record exists -> 'post_open') has already made c0_paid true at c1_train.py:2055, so `shows` (c1_train.py:2056) is true before `_shows_money` is evaluated"),
+    ('folders_none_checkpoint_ignored', C, [('        shows = kind == "paid" or c0_paid or (kind in ("none", "free") and _shows_money(d, free=kind == "free"))\n        if not shows:', '        shows = kind == "paid" or c0_paid or (kind in ("none", "free") and _shows_money(d, free=True))\n        if not shows:')], "equiv: the term only differs for kind 'none' with a post-open record, and then `_c0_evidence` (c1_train.py:2322: kind != 'free' and a post-open record exists -> 'post_open') has already made c0_paid true at c1_train.py:2069, so `shows` (c1_train.py:2070) is true before `_shows_money` is evaluated"),
     ('final_status_fails_open', C, [('    except (OSError, ValueError, AttributeError, RecursionError):\n        return None\n\n\ndef _final_is_exempt', '    except (OSError, ValueError, AttributeError, RecursionError):\n        return "INVALID_LEDGER"\n\n\ndef _final_is_exempt')], ''),
     ("skip_hides_any_folder", C, [("                if d.name == skip and top and _fresh_own(d):", "                if d.name == skip and top:")], ""),
     ("lld_skip_hides_any_folder", C, [("        if d.name == skip and d.is_dir() and _fresh_own(d):", "        if d.name == skip:")], ""),
@@ -222,8 +222,8 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("ce_log_cap_ignored", C, [("        if cap is None:\n            cap = log_cap", "        pass")], ""),
     ("ce_log_reserve_ignored", C, [("        if unmetered is None:\n            unmetered = log_reserve", "        pass")], ""),
     ("ce_counted_paid_only", C, [('        counted = kind == "paid" or _c0_evidence(f) is not None or (kind in ("none", "free") and _shows_money(f, free=kind == "free"))', '        counted = kind == "paid"')], ""),
-    ("ce_complete_never", C, [("            complete = True", "            pass")], ""),
-    ("ce_zero_final_complete_only_if_spent", C, [("            complete = True", "            complete = final_spent > 0")], ""),
+    ("ce_complete_never", C, [("                complete = not paid_bench", "                pass")], ""),
+    ("ce_zero_final_complete_only_if_spent", C, [("                complete = not paid_bench", "                complete = final_spent > 0 and not paid_bench")], ""),
     ("ce_num_no_abs", C, [("    return abs(float(v)) if (not isinstance(v, bool)", "    return float(v) if (not isinstance(v, bool)")], ""),
     ("ce_bad_cost_skipped", C, [("                        if usd is None:\n                            return None\n                        cost += usd", "                        if usd is None:\n                            continue\n                        cost += usd")], ""),
     ('ce_bad_final_spent_zero', C, [('                final_spent = _num(fin["spent_usd"])\n                if final_spent is None:', '                final_spent = _num(fin["spent_usd"]) or 0.0\n                if final_spent is None:')], ''),
@@ -277,11 +277,11 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("adopt_pin_not_updated", C, [("        if move_pin and pin_path(ledger).exists():\n            update_pin(ledger)\n    except (OSError, ValueError) as exc:", "        pass\n    except (OSError, ValueError) as exc:")], ""),
     ("adopt_not_under_lock", C, _ad("    with ledger_lock(ledger):", "    if True:"), ""),
     ("ad_no_pin_check", C, _ad("problem = pin_problem(ledger)", "problem = None"), ""),
-    ("co_not_under_lock", C, _co("    with ledger_lock(ledger):\n        problem", "    if True:\n        problem"), ""),
+    ("co_not_under_lock", C, [("    with ledger_lock(ledger):\n        model = _clear_checks(", "    if True:\n        model = _clear_checks(")], ""),
     ("co_pin_check_removed", C, _co("problem = pin_problem(ledger)", "problem = None"), "equiv: the later `_pinned_and_healthy` check holds the same pin test (pin_problem is None): the same refusal, only its text differs"),
     ("co_blank_with_bak_ok", C, _co("if _blank(ledger) and not _blank(bak):", "if False:"), "equiv: the later `_pinned_and_healthy` check requires ledger_healthy (non-blank, holds all of .bak): the same refusal, only its text differs"),
     ("co_superset_check_removed", C, _co("if not _blank(ledger) and _lines_missing(bak, ledger):", "if False:"), "equiv: the later `_pinned_and_healthy` check requires ledger_healthy (holds all of .bak): the same refusal, only its text differs"),
-    ("co_pinned_healthy_check_removed", C, _co("        if not _pinned_and_healthy(ledger):\n", "        if False:\n"), ""),
+    ("co_pinned_healthy_check_removed", C, _co("    if not _pinned_and_healthy(ledger):\n", "    if False:\n"), ""),
     ("pinned_healthy_no_pin_needed", C, [("        return pin_path(ledger).exists() and ledger_healthy(ledger) and pin_problem(ledger) is None", "        return ledger_healthy(ledger) and pin_problem(ledger) is None")], ""),
     ("pinned_healthy_no_health_needed", C, [("        return pin_path(ledger).exists() and ledger_healthy(ledger) and pin_problem(ledger) is None", "        return pin_path(ledger).exists() and pin_problem(ledger) is None")], ""),
     ("pinned_healthy_no_pin_match_needed", C, [("        return pin_path(ledger).exists() and ledger_healthy(ledger) and pin_problem(ledger) is None", "        return pin_path(ledger).exists() and ledger_healthy(ledger)")], ""),
@@ -290,18 +290,18 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     # ---- F1: restore-from-pin
     ("rf_no_topup", C, [("            if total < pinned_usd:\n                topped", "            if False:\n                topped")], ""),
     ("rf_topup_the_whole_pin", C, [("            topped = pinned_usd - total\n", "            topped = pinned_usd\n")], ""),
-    ("rf_adoptions_skipped", C, [("        todo = [rel for adoptable, rel, _d, _m in _scan_folders(runs_root, ledger) if adoptable]", "        todo = []")], ""),
+    ('rf_adoptions_skipped', C, [('    todo = [rel for adoptable, rel, _d, _m in _scan_folders(runs_root, ledger) if adoptable]', '    todo = []')], ''),
     ("rf_pin_not_moved", C, [("            write_pin(ledger, update=True)\n        except (OSError, ValueError) as exc:\n            if not written:", "            pass\n        except (OSError, ValueError) as exc:\n            if not written:")], ""),
     ("rf_pin_moved_early", C, [("                written.append(rel)\n                backup_ledger(ledger)", "                written.append(rel)\n                backup_ledger(ledger)\n                write_pin(ledger, update=True)")], ""),
     ("rf_no_backup_refresh", C, [("                written.append(\"top-up\")\n                backup_ledger(ledger)", "                written.append(\"top-up\")")], ""),
-    ("rf_bak_check_removed", C, [("        if (_blank(ledger) and not _blank(bak)) or (not _blank(ledger) and _lines_missing(bak, ledger)):", "        if False:")], ""),
-    ("rf_matching_pin_allowed", C, [("        if pin_problem(ledger) is None:\n            raise LedgerRefused(\"the ledger matches its pin", "        if False:\n            raise LedgerRefused(\"the ledger matches its pin")], ""),
-    ("rf_no_pin_allowed", C, [("        if not pin.exists():\n            raise LedgerRefused(\"there is no pin to restore from", "        if False:\n            raise LedgerRefused(\"there is no pin to restore from")], ""),
+    ('rf_bak_check_removed', C, [('    if (_blank(ledger) and not _blank(bak)) or (not _blank(ledger) and _lines_missing(bak, ledger)):', '    if False:')], ''),
+    ('rf_matching_pin_allowed', C, [('    if pin_problem(ledger) is None:\n        raise LedgerRefused("the ledger matches its pin', '    if False:\n        raise LedgerRefused("the ledger matches its pin')], ''),
+    ('rf_no_pin_allowed', C, [('    if not pin.exists():\n        raise LedgerRefused("there is no pin to restore from', '    if False:\n        raise LedgerRefused("there is no pin to restore from')], ''),
     ("rf_pin_nan_ok", C, [("or not isinstance(pinned_usd, (int, float)) or not math.isfinite(pinned_usd) or pinned_usd < 0):", "or not isinstance(pinned_usd, (int, float)) or pinned_usd < 0):")], ""),
     ("rf_pin_negative_ok", C, [("or not math.isfinite(pinned_usd) or pinned_usd < 0):", "or not math.isfinite(pinned_usd)):")], ""),
-    ("rf_pin_bool_ok", C, [("or isinstance(pinned_usd, bool)\n                    or not isinstance", "or not isinstance")], ""),
-    ("rf_other_ledger_pin_ok", C, [("        if not same_path(rec[\"ledger\"], ledger):\n            raise LedgerRefused(f\"the spend ledger is pinned to", "        if False:\n            raise LedgerRefused(f\"the spend ledger is pinned to")], ""),
-    ("rf_not_under_lock", C, [("    with ledger_lock(ledger):\n        pin = pin_path(ledger)\n        if not pin.exists():", "    if True:\n        pin = pin_path(ledger)\n        if not pin.exists():")], ""),
+    ('rf_pin_bool_ok', C, [('or isinstance(pinned_usd, bool)\n                or not isinstance', 'or not isinstance')], ''),
+    ('rf_other_ledger_pin_ok', C, [('    if not same_path(rec["ledger"], ledger):\n        raise LedgerRefused(f"the spend ledger is pinned to', '    if False:\n        raise LedgerRefused(f"the spend ledger is pinned to')], ''),
+    ("rf_not_under_lock", C, [("    with ledger_lock(ledger):\n        pinned_usd, before, plans = _restore_checks(", "    if True:\n        pinned_usd, before, plans = _restore_checks(")], ""),
     ("rf_mode_unwired", C, [('choices=("dry", "bench", "train", "clear-orphan", "adopt-folder", "restore-from-pin")', 'choices=("dry", "bench", "train", "clear-orphan", "adopt-folder")')], ""),
     ("rf_left_not_reported", C, [("        if out[\"left\"]:\n            what = (", "        if False:\n            what = (")], ""),
     ("cure_pinned_no_restore_command", C, [("or run --mode restore-from-pin, \"\n                \"which only adds", "or run --mode restore-from-pin-not, \"\n                \"which only adds")], ""),
@@ -372,9 +372,9 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("owner_folder_text_without_the_dash", C, [("no leading dot and no leading dash, ", "no leading dot, ")], ""),
     # ---- repair 18: every name that reaches a message is escaped
     ("co_other_unreadable_name_raw", C, [("run folder {_n(other.name)} cannot be read or listed", "run folder {other.name} cannot be read or listed")], ""),
-    ('co_other_spend_name_raw', C, [('run folder {_n(other.name)} " + (f"holds {bad_words}" if bad_words\n                                    else "shows real spend")', 'run folder {other.name} " + (f"holds {bad_words}" if bad_words\n                                    else "shows real spend")')], ''),
+    ('co_other_spend_name_raw', C, [('run folder {_n(other.name)} " + (f"holds {bad_words}" if bad_words\n                                else "shows real spend")', 'run folder {other.name} " + (f"holds {bad_words}" if bad_words\n                                else "shows real spend")')], ''),
     ("co_other_paid_name_raw", C, [("run {_n(other.name)} used a paid model, shows spend", "run {other.name} used a paid model, shows spend")], ""),
-    ('co_other_names_all_raw', C, [('run folder {_n(other.name)} cannot be read or listed', 'run folder {other.name} cannot be read or listed'), ('run folder {_n(other.name)} " + (f"holds {bad_words}" if bad_words\n                                    else "shows real spend")', 'run folder {other.name} " + (f"holds {bad_words}" if bad_words\n                                    else "shows real spend")'), ('run {_n(other.name)} used a paid model, shows spend', 'run {other.name} used a paid model, shows spend')], ''),
+    ('co_other_names_all_raw', C, [('run folder {_n(other.name)} cannot be read or listed', 'run folder {other.name} cannot be read or listed'), ('run folder {_n(other.name)} " + (f"holds {bad_words}" if bad_words\n                                else "shows real spend")', 'run folder {other.name} " + (f"holds {bad_words}" if bad_words\n                                else "shows real spend")'), ('run {_n(other.name)} used a paid model, shows spend', 'run {other.name} used a paid model, shows spend')], ''),
     ("safe_line_keeps_control_characters", C, [('    return "".join(c if c.isprintable() else (f"\\\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\\\u{ord(c):04x}") for c in str(text))', '    return str(text)')], ""),
     ("safe_line_not_used_for_problems", C, [('print(f"refused: {_safe_line(p)}", file=sys.stderr)', 'print(f"refused: {p}", file=sys.stderr)')], ""),
     ("safe_line_not_used_for_left", C, [("{_safe_line(scrub(out['left']))}", "{scrub(out['left'])}")], ""),
@@ -396,9 +396,9 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("c0_model_id_pattern_any", C, [('_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,127}")', '_MODEL_ID = re.compile(r".+")')], ""),
     ("c0_model_id_unbounded", C, [("[A-Za-z0-9._/:@+-]{0,127}", "[A-Za-z0-9._/:@+-]*")], ""),
     ("log_run_failed_file_not_escaped", C, [('_safe_line(f"{Path(last.filename).name}:{last.lineno}") if last else "?")', 'f"{Path(last.filename).name}:{last.lineno}" if last else "?")')], ""),
-    ("clear_orphan_no_prereg_check", C, [("        if not prereg.is_file():\n            raise LedgerRefused(f\"run {run_id} has no prereg.json to clear", "        if False:\n            raise LedgerRefused(f\"run {run_id} has no prereg.json to clear")], ""),
-    ("clear_orphan_cleared_exists_ok", C, [("        if os.path.lexists(cleared):", "        if False:")], ""),
-    ("clear_orphan_unwritable_ok", C, [("        if not os.access(folder, os.W_OK | os.X_OK):", "        if False:")], ""),
+    ('clear_orphan_no_prereg_check', C, [('    if not prereg.is_file():\n        raise LedgerRefused(f"run {run_id} has no prereg.json to clear', '    if False:\n        raise LedgerRefused(f"run {run_id} has no prereg.json to clear')], ''),
+    ('clear_orphan_cleared_exists_ok', C, [('    if os.path.lexists(cleared):', '    if False:')], ''),
+    ('clear_orphan_unwritable_ok', C, [('    if not os.access(folder, os.W_OK | os.X_OK):', '    if False:')], ''),
     ("clear_orphan_rename_failure_swallowed", C, [("        if err is not None:\n            seen_now", "        if False:\n            seen_now")], ""),
     ("clear_orphan_no_backup_refresh", C, [("            backup_ledger(ledger)                                # the backup and the pin follow every append, like every writer\n", "            pass\n")], ""),
     ("clear_orphan_no_pin_refresh", C, [("            if pin_path(ledger).exists():\n                update_pin(ledger)\n        except (OSError, ValueError) as exc2:", "            pass\n        except (OSError, ValueError) as exc2:")], ""),
@@ -417,12 +417,12 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("holds_run_uses_plain_is_dir", C, [("for n in names if _isdir_or_unknown(x / n))", "for n in names if (x / n).is_dir())")], ""),
     ("walk_isdir_error_uncaught", C, [("            try:\n                is_folder = d.is_dir()\n            except OSError:", "            try:\n                is_folder = d.is_dir()\n            except ZeroDivisionError:")], ""),
     ("nested_runs_uses_plain_is_dir", C, [("            subs = sorted(x for x in d.iterdir() if _isdir_or_unknown(x))", "            subs = sorted(x for x in d.iterdir() if x.is_dir())")], ""),
-    ('clear_c0_paid_evidence_allowed', C, [('        if _c0_evidence(folder) is not None and not _only_a_never_spent_run(folder, model):   # evidence a clearing would hide', '        if False:   # evidence a clearing would hide')], ''),
+    ('clear_c0_paid_evidence_allowed', C, [('    if _c0_evidence(folder) is not None and not _only_a_never_spent_run(folder, model):   # evidence a clearing would hide', '    if False:   # evidence a clearing would hide')], ''),
     ('remedy_hybrid_advises_clear', C, [('    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and (d / "prereg.json").is_file() \\\n            and not (kind == "paid" and _only_a_never_spent_run(d, _m)):', '    if False:')], ''),
     ("booked_counts_clearings", C, [('r["event"] != "orphan_cleared" and paid_line(r)}   #', 'paid_line(r)}   #')], ""),
     ("adopt_refuses_after_a_clearing", C, [('r["run_id"] and r["event"] != "orphan_cleared" and same_run(runs_root, r["run_id"], run_id)', 'r["run_id"] and same_run(runs_root, r["run_id"], run_id)')], ""),
     ("remedy_symlink_prereg_advises_clear", C, [('    if kind == "paid" and os.path.islink(d / "prereg.json"):', "    if False:")], ""),
-    ("clear_symlink_prereg_allowed", C, [("        if os.path.islink(prereg):                                # every step that can fail", "        if False:                                # every step that can fail")], ""),
+    ('clear_symlink_prereg_allowed', C, [('    if os.path.islink(prereg):                                # every step that can fail', '    if False:                                # every step that can fail')], ''),
     ("clear_symlink_message_says_missing", C, [("has a prereg.json that is a symbolic link, so it cannot be renamed", "has no prereg.json to clear, so it cannot be renamed")], ""),
     ("dry_run_codec_exception_raw", C, [("            why = _exc_text(exc, 120)", 'why = f"{type(exc).__name__}: {str(exc)[:120]}"'.join(["            ", ""]))], ""),
     ("partial_state_prereg_not_observed", C, [("observed now: prereg.json {'present' if os.path.lexists(prereg) else 'absent'}", "observed now: prereg.json {'absent'}")], ""),
@@ -442,11 +442,11 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("judge_c0_evidence_ignored_when_prereg_says_free", C, [('shows = kind == "paid" or c0_paid or (kind in ("none", "free") and', 'shows = kind == "paid" or (kind in ("none", "free") and')], ""),
     ("close_evidence_c0_not_counted", C, [('counted = kind == "paid" or _c0_evidence(f) is not None or (kind in', 'counted = kind == "paid" or (kind in')], ""),
     ("ledger_looks_deleted_c0_ignored", C, [('if kind in ("paid", "unreadable") or _c0_evidence(d) is not None or _shows_money(d, free=kind == "free"):', 'if kind in ("paid", "unreadable") or _shows_money(d, free=kind == "free"):')], ""),
-    ('clear_other_folder_c0_ignored', C, [('            if _c0_evidence(other) is not None and other.name not in booked_ids and not _adoptable_orphan(other):', '            if False:')], ''),
-    ('clear_other_folder_c0_cleared_counts', C, [('other.name not in booked_ids and not _adoptable_orphan(other):', 'other.name not in ids and not _adoptable_orphan(other):')], 'equiv: c1_train.py:2753 is reached only when c1_train.py:2748 did not `continue`, i.e. other.name is not in `ids` (c1_train.py:2736); `booked_ids` (c1_train.py:2737) is a subset of `ids` built from the same records, so `not in booked_ids` and `not in ids` are the same test at that point'),
+    ('clear_other_folder_c0_ignored', C, [('        if _c0_evidence(other) is not None and other.name not in booked_ids and not _adoptable_orphan(other):', '        if False:')], ''),
+    ('clear_other_folder_c0_cleared_counts', C, [('other.name not in booked_ids and not _adoptable_orphan(other):', 'other.name not in ids and not _adoptable_orphan(other):')], 'equiv: c1_train.py:2762 is reached only when c1_train.py:2757 did not `continue`, i.e. other.name is not in `ids` (c1_train.py:2745); `booked_ids` (c1_train.py:2746) is a subset of `ids` built from the same records, so `not in booked_ids` and `not in ids` are the same test at that point'),
     ('c0_evidence_unreadable_dropped', C, [('    if kind == "unreadable":\n        if os.path.lexists', '    if kind == "unreadable" and False:\n        if os.path.lexists')], ''),
     ("judge_c0_paid_only", C, [("c0_paid = _c0_evidence(d) is not None        #", 'c0_paid = _c0_evidence(d) == "paid"        #')], ""),
-    ('clear_c0_paid_only', C, [('        if _c0_evidence(folder) is not None and not _only_a_never_spent_run(folder, model):   # evidence a clearing would hide', '        if _c0_evidence(folder) == "paid" and not _only_a_never_spent_run(folder, model):   # evidence a clearing would hide')], ''),
+    ('clear_c0_paid_only', C, [('    if _c0_evidence(folder) is not None and not _only_a_never_spent_run(folder, model):   # evidence a clearing would hide', '    if _c0_evidence(folder) == "paid" and not _only_a_never_spent_run(folder, model):   # evidence a clearing would hide')], ''),
     ('remedy_hybrid_paid_only', C, [('    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and (d / "prereg.json").is_file() \\\n            and not (kind == "paid" and _only_a_never_spent_run(d, _m)):', '    if kind in ("paid", "free", "none") and _c0_evidence(d) == "paid" and (d / "prereg.json").is_file() \\\n            and not (kind == "paid" and _only_a_never_spent_run(d, _m)):')], ''),
     ("remedy_hybrid_paid_prereg_only", C, [('    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and', '    if kind == "paid" and _c0_evidence(d) is not None and')], ""),
     ('c0_words_always_paid', C, [('    why = _c0_evidence(folder)\n    if why == "paid":', '    why = _c0_evidence(folder)\n    if True:')], ''),
@@ -495,7 +495,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("free_model_line_books_paid_evidence", C, [("    def paid_line(r):                                     # a free-model line books no paid spend (it could be a forged $0 line)\n        return not (r[\"model\"] in PRICES and not is_paid(r[\"model\"]))", "    def paid_line(r):                                     # a free-model line books no paid spend (it could be a forged $0 line)\n        return True")], ""),
     ('paid_prereg_covered_by_any_line', C, [('        covered = d.name in booked or cleared_ok               # only a PAID booking', '        covered = d.name in ids or cleared_ok               # only a PAID booking')], ''),
     ('c0_judged_by_ids', C, [('        covered = d.name in booked or cleared_ok               # only a PAID booking', '        covered = d.name in ids               # only a PAID booking')], ''),
-    ("clear_other_entries_not_scanned", C, [("        for _adoptable, rel, _d, why_other in _scan_folders(runs_root, ledger):", "        for _adoptable, rel, _d, why_other in []:")], ""),
+    ('clear_other_entries_not_scanned', C, [('    for _adoptable, rel, _d, why_other in _scan_folders(runs_root, ledger):', '    for _adoptable, rel, _d, why_other in []:')], ''),
     ('clear_scan_skips_nested_below_target', C, [('if rel != run_id and ("/" in rel or not _adoptable_orphan(_d)):', 'if rel != run_id and not rel.startswith(run_id + "/") and ("/" in rel or not _adoptable_orphan(_d)):')], ''),
     ("partial_reservation_status_says_refused", C, [('                state["status"] = (f"partly done: spend ledger: {_exc_text(exc, 160)}" if isinstance(exc, LedgerPartial)', '                state["status"] = (f"refused: spend ledger: {_exc_text(exc, 160)}" if isinstance(exc, LedgerPartial)')], ""),
     ('pin_created_before_the_refusals', C, [('    run_dir.parent.mkdir(parents=True, exist_ok=True)\n    try:\n        run_dir.mkdir(exist_ok=False)', '    if args.mode in ("bench", "train") and is_paid(args.base_model):\n        ensure_pin(args.ledger_path)\n    run_dir.parent.mkdir(parents=True, exist_ok=True)\n    try:\n        run_dir.mkdir(exist_ok=False)')], ''),
@@ -531,8 +531,8 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ('close_partial_stderr_dropped', C, [('                        print(state["ledger_partial"], file=sys.stderr)\n', '')], ''),
     ('final_before_open_ignores_eval_points', C, [('for k in ("spent_usd", "eval_points", "steps"))', 'for k in ("spent_usd", "steps"))')], ''),
     ('metrics_eval_line_counts_as_pre_open', C, [('    return isinstance(rec, dict) and rec.get("kind") == "prereg"', '    return isinstance(rec, dict) and rec.get("kind") in ("prereg", "eval")')], ''),
-    ('repair28_nested_money_ignored', C, [('        return any((k in fields and _money_field(v)) or _money_at_any_depth(v, fields) for k, v in obj.items())', '        return any(k in fields and _money_field(v) for k, v in obj.items())')], ''),
-    ('repair28_money_in_lists_ignored', C, [('    if isinstance(obj, list):\n        return any(_money_at_any_depth(v, fields) for v in obj)\n', '    if isinstance(obj, list):\n        return False\n')], ''),
+    ('repair28_nested_money_ignored', C, [('            if k in fields:\n                out.append(v)\n            out += _amounts_at_any_depth(v, fields)\n    elif', '            if k in fields:\n                out.append(v)\n    elif')], ''),
+    ('repair28_money_in_lists_ignored', C, [('        for v in obj:\n            out += _amounts_at_any_depth(v, fields)\n    return out', '        for v in obj:\n            pass\n    return out')], ''),
     ('repair28_duplicate_keys_allowed', C, [('    return json.loads(text, object_pairs_hook=_no_duplicate_keys)', '    return json.loads(text)')], ''),
     ('repair28_final_status_not_required', C, [('            and isinstance(rec.get("status"), str) and rec["status"].startswith(PRE_OPEN_STATUSES))', ')')], ''),
     ('repair28_final_missing_counter_ok', C, [('    return (isinstance(rec, dict) and all(k in rec and not _money_field(rec[k]) for k in ("spent_usd", "eval_points", "steps"))', '    return (isinstance(rec, dict) and all(not _money_field(rec.get(k, 0)) for k in ("spent_usd", "eval_points", "steps"))')], ''),
@@ -556,7 +556,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ('repair29_close_evidence_bench_ignored', C, [('        bp = f / "bench_step0.json"\n        if os.path.lexists(bp):', '        bp = f / "bench_step0.json"\n        if False:')], ''),
     ('repair29_close_evidence_missing_spend_is_zero', C, [('            if "spent_usd" in fin:                      # a final.json without its spend is incomplete, never "spent 0"\n                final_spent = _num(fin["spent_usd"])', '            if True:\n                final_spent = _num(fin.get("spent_usd", 0))')], ''),
     ('repair29_close_evidence_eval_spend_ignored', C, [('                        seen = max(seen, abs(v))\n        bp = ', '                        seen = seen\n        bp = ')], ''),
-    ('repair29_close_evidence_top_level_only', C, [('for amount in _amounts_at_any_depth(rec, ("spent_usd",)):', 'for amount in [rec.get("spent_usd", 0)]:')], ''),
+    ('repair29_close_evidence_top_level_only', C, [('for amount in _amounts_at_any_depth(rec, RUN_FOLDER_MONEY_FIELDS["metrics.jsonl"]):', 'for amount in [rec.get("spent_usd", 0.0)]:')], ''),
     ('repair29_close_evidence_non_strict', C, [('                    rec = _loads_strict(line)\n                    if not isinstance(rec, dict):\n                        return None', '                    rec = json.loads(line)\n                    if not isinstance(rec, dict):\n                        return None')], ''),
     ('repair29_prereg_non_strict', C, [('        m = _loads_strict(text).get("base_model")', '        m = json.loads(text).get("base_model")')], ''),
     ('repair29_final_status_non_strict', C, [('        st = _loads_strict(_read_run_file(Path(folder) / "final.json")).get("status")', '        st = json.loads(_read_run_file(Path(folder) / "final.json")).get("status")')], ''),
@@ -567,6 +567,21 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ('ver_post_open_metrics_uses_non_strict_json', C, [('                if all(_line_before_the_open(_loads_strict(line)) for line in _read_run_file(f / n).splitlines() if line.strip()):', '                if all(_line_before_the_open(json.loads(line)) for line in _read_run_file(f / n).splitlines() if line.strip()):')], ''),
     ('ver_bench_step0_allows_unknown_model', C, [('    return _record_shows_money(rec, fields) or (name == "bench_step0.json" and rec.get("model") not in _free_model_ids())', '    return _record_shows_money(rec, fields) or (name == "bench_step0.json" and rec.get("model") in (PAID_MODEL, None))')], ''),
     ('ver_why_counted_drops_prereg_discriminator', C, [('    if kind == "unreadable" and _prereg_or_folder_unreadable(folder):      # (a log or a pair problem is worded by _c0_words below)', '    if kind == "unreadable":      # (a log or a pair problem is worded by _c0_words below)')], ''),
+    ('r30_close_evidence_metrics_usd_ignored', C, [('for amount in _amounts_at_any_depth(rec, RUN_FOLDER_MONEY_FIELDS["metrics.jsonl"]):', 'for amount in _amounts_at_any_depth(rec, ("spent_usd",)):')], ''),
+    ('r30_close_evidence_final_top_level_only', C, [('for amount in _amounts_at_any_depth(fin, RUN_FOLDER_MONEY_FIELDS["final.json"]):', 'for amount in [fin.get("spent_usd", 0.0)]:')], ''),
+    ('r30_close_evidence_bench_not_dict_ok', C, [('            if not isinstance(bench, dict):\n                return None', '            if not isinstance(bench, dict):\n                bench = {}')], ''),
+    ('r30_close_evidence_paid_bench_is_complete', C, [('            paid_bench = bench.get("model") not in _free_model_ids()', '            paid_bench = False')], ''),
+    ('r30_restore_half_line_flag_dropped', C, [('        err.partial = exc.partial', '        err.partial = False')], ''),
+    ('r30_restore_no_read_only_precheck', C, [('    _restore_checks(runs_root, ledger)             # read-only first', '    pass             # read-only first')], ''),
+    ('r30_clear_no_read_only_precheck', C, [('    _clear_checks(runs_root, ledger, run_id, folder)          # read-only first', '    pass          # read-only first')], ''),
+    ('r30_adopt_no_read_only_precheck', C, [('    _adopt_plan(runs_root, ledger, folder, run_id)\n    with ledger_lock(ledger):', '    with ledger_lock(ledger):')], ''),
+    ('r30_unreadable_report_that_is_no_object_ok', C, [('            elif not isinstance(_loads_strict(_read_run_file(f / n)), dict):', '            elif False:')], ''),
+    ('r30_whole_cap_claim_back', C, [('which books what the folder\'s own files show, or its run cap when they are incomplete (it can only add)")', 'which books the run\'s whole cap (it can only add)")')], ''),
+    ('ver29_close_evidence_final_non_strict', C, [('            fin = _loads_strict(_read_run_file(fp))', '            fin = json.loads(_read_run_file(fp))')], ''),
+    ('ver29_close_evidence_bench_non_strict', C, [('            bench = _loads_strict(_read_run_file(bp))', '            bench = json.loads(_read_run_file(bp))')], ''),
+    ('ver29_close_evidence_bench_top_level_only', C, [('for amount in _amounts_at_any_depth(bench, RUN_FOLDER_MONEY_FIELDS["bench_step0.json"]):', 'for amount in [bench.get("spent_usd", 0.0)]:')], ''),
+    ('ver29_unreadable_files_metrics_non_strict', C, [('                    if line.strip() and not isinstance(_loads_strict(line), dict):', '                    if line.strip() and not isinstance(json.loads(line), dict):')], ''),
+    ('ver29_final_is_exempt_allows_error', C, [('    return st == "INVALID_LEDGER" or (st is not None and st.startswith(PRE_OPEN_STATUSES))', '    return st == "INVALID_LEDGER" or (st is not None and st.startswith(PRE_OPEN_STATUSES + ("error: ",)))')], ''),
     # ---- the verifier's seven
     ("verifier_gate_cap_ignored", C, [("                if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:", "                if False:")], ""),
     ("verifier_oldest_open_reservation_dropped", C, [('                total += sum(r["amount"] for r in runs["reserve"][len(runs["close"]):])', '                total += sum(r["amount"] for r in runs["reserve"][len(runs["close"]) + 1:])')], ""),
@@ -580,24 +595,24 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("lld_own_folder_not_skipped", C, [("        if d.name == skip and d.is_dir() and _fresh_own(d):\n            continue\n        if os.path.islink(d) and not d.exists():    # a symlink", "        if os.path.islink(d) and not d.exists():    # a symlink")], ""),
     ('money_cost_ignored', C, [('        return any(_record_shows_money(_loads_strict(line), fields) for line in _read_run_file(path).splitlines() if line.strip())', '        return False')], ''),
     ('money_cost_only_positive', C, [('    return isinstance(v, bool) or not isinstance(v, (int, float)) or v != 0', '    return isinstance(v, bool) or not isinstance(v, (int, float)) or v > 0')], ''),
-    ('money_checkpoint_ignored', C, [('if not free and _post_open_records(folder):', 'if False:')], "equiv: no caller can reach c1_train.py:1619 with a post-open record that decides anything: c1_train.py:1651, 2056 and 2532 evaluate `_c0_evidence` first (c1_train.py:2308: kind 'none' + a post-open record -> 'post_open'; kind 'free' passes free=True), c1_train.py:2342 is reached only after c1_train.py:2329 returned False for any spend record, and the clear loop at c1_train.py:2758 is reached only after c1_train.py:2753 raised for such a folder"),
+    ('money_checkpoint_ignored', C, [('if not free and _post_open_records(folder):', 'if False:')], "equiv: no caller can reach c1_train.py:1633 with a post-open record that decides anything: c1_train.py:1665, 2070 and 2543 evaluate `_c0_evidence` first (c1_train.py:2322: kind 'none' + a post-open record -> 'post_open'; kind 'free' passes free=True), c1_train.py:2356 is reached only after c1_train.py:2343 returned False for any spend record, and the clear loop at c1_train.py:2767 is reached only after c1_train.py:2762 raised for such a folder"),
     ('money_final_ignored', C, [('    return _record_shows_money(rec, fields) or (name == "bench_step0.json"', '    return False or (name == "bench_step0.json"')], ''),
     ("money_unreadable_is_zero", C, [("    except (OSError, ValueError, AttributeError, TypeError, RecursionError):\n        return True\n\n\ndef _fresh_own", "    except (OSError, ValueError, AttributeError, TypeError, RecursionError):\n        return False\n\n\ndef _fresh_own")], ""),
     ("money_free_checkpoint_counts", C, [('_shows_money(d, free=kind == "free"):', "_shows_money(d):")], ""),
     ('folder_status_oserror_as_none', C, [('    except OSError:\n        return "unreadable", None\n    try:\n        m = _loads_strict(text)', '    except OSError:\n        return "none", None\n    try:\n        m = _loads_strict(text)')], ''),
     # ---- clear-orphan
-    ("co_open_reservation_ok", C, [("            if same_run(runs_root, i, run_id):", "            if False:")], ""),
-    ("co_ids_exact_only", C, [("            if same_run(runs_root, i, run_id):", "            if i == run_id:")], ""),
+    ('co_open_reservation_ok', C, [('        if same_run(runs_root, i, run_id):', '        if False:')], ''),
+    ('co_ids_exact_only', C, [('        if same_run(runs_root, i, run_id):', '        if i == run_id:')], ''),
     ("co_not_logged", C, [('        _append_checked(ledger, {"event": "orphan_cleared"', '        (lambda *a: None)(ledger, {"event": "orphan_cleared"')], ""),
-    ("co_spend_check_removed", C, [("        if not _never_spent(folder):", "        if False:")], ""),
-    ("co_other_paid_folder_ignored", C, [('            if okind == "paid" and not _never_spent(other):', "            if False:")], ""),
-    ("co_other_money_ignored", C, [('            if okind in ("none", "free") and _shows_money(other, free=okind == "free"):', "            if False:")], ""),
-    ("co_unreadable_other_ignored", C, [('            if okind == "unreadable":', "            if False:")], ""),
+    ('co_spend_check_removed', C, [('    if not _never_spent(folder):', '    if False:')], ''),
+    ('co_other_paid_folder_ignored', C, [('        if okind == "paid" and not _never_spent(other):', '        if False:')], ''),
+    ('co_other_money_ignored', C, [('        if okind in ("none", "free") and _shows_money(other, free=okind == "free"):', '        if False:')], ''),
+    ('co_unreadable_other_ignored', C, [('        if okind == "unreadable":', '        if False:')], ''),
     ("co_prereg_not_renamed", C, [('            os.replace(prereg, cleared)\n            err = None', "            err = None")], ""),
     ("co_name_clause_removed", C, [("    if folder.name != run_id:\n        raise LedgerRefused", "    if False:\n        raise LedgerRefused")], ""),
     ("co_listing_clause_removed", C, [("    if run_id not in os.listdir(runs_root):\n        raise LedgerRefused", "    if False:\n        raise LedgerRefused")], ""),
     ("co_loop_catch_removed", C, [("    except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink", "    except ZeroDivisionError as exc:                    # e.g. a self-looping symlink")], ""),
-    ("co_target_must_be_paid_removed", C, [('        if kind != "paid":', "        if False:")], ""),
+    ('co_target_must_be_paid_removed', C, [('    if kind != "paid":', '    if False:')], ''),
     ("same_run_casefold_removed", C, [("    if a == b or a.casefold() == b.casefold():", "    if a == b:")], ""),
     ("same_run_inode_removed", C, [("        return pa.exists() and pb.exists() and os.path.samefile(pa, pb)", "        return False")], ""),
     ("same_path_casefold_removed", C, [("    if ra == rb or ra.casefold() == rb.casefold():", "    if ra == rb:")], ""),
