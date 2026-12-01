@@ -20,7 +20,8 @@ Default is a dry run with a fake client and the network blocked. TINKER_TELEMETR
     env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/bin:/bin" TINKER_TELEMETRY=0 \\
         <gym venv python> <worktree>/tools/tinker_gym/c2_train.py --data-dir <dir> [--paid --run-id c2-... --c1-checkpoint tinker://...]
 
-Exit codes as C1: 0 done; 1 error; 2 refused; 3 cost cap reached (final state written).
+Exit codes as C1: 0 done; 1 error; 2 refused; 3 cost cap reached (final state written); 4 partly done (a spend-ledger line
+landed or half-landed, or could not be rolled back: the ledger must be checked by hand before anything else runs).
 """
 from __future__ import annotations
 
@@ -1582,6 +1583,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "arms": args.arms,
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "caps_usd": cfg["caps_usd"],
+            "caps": {"cost_cap_usd": cfg["caps_usd"]["total"], "unmetered_reserve_usd": cfg["caps_usd"]["unmetered_reserve"]},      # C1's shape (close_evidence reads it), beside C2's own caps_usd
             "estimate": est, "reward": cfg["reward"], "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
@@ -1637,8 +1639,8 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         print(_safe_line(f"refused: {_exc_text(exc)}"), file=sys.stderr)
         return EXIT_REFUSED
     arms = tuple(a for a in args.arms.split(",") if a)
-    if not arms or set(arms) - {"rl", "control"}:
-        problems.append("--arms is a comma list of rl, control")
+    if not arms or set(arms) - {"rl", "control"} or len(set(arms)) != len(arms):
+        problems.append("--arms is a comma list of rl, control, each at most once")
     prov = None
     if args.paid and args.spend_ledger:
         problems.append("a paid run always uses the default spend ledger: --spend-ledger is refused")
@@ -1662,26 +1664,28 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     if args.paid:
         root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
         ledger = c1.default_ledger(root)
+        ledger_ok = False                                        # the run-id checks below touch the runs folder and read the ledger: only a ledger that passed its own checks
         try:                                                     # C1's start checks, the same functions in the same order
             c1.check_ledger_path(ledger)                         # (no `ensure_pin` here: C1 repair 26 pins only after every refusal; `reserve_spend` pins a healthy unpinned ledger itself)
             why = c1.ledger_missing_reason(root, ledger)
             if why:
                 problems.append(why)
             prior = c1.prior_paid_spend(ledger)
+            ledger_ok = not why
         except (OSError, ValueError, TypeError, OverflowError, c1.LedgerRefused) as exc:
             problems.append(f"the spend ledger cannot be used: {_exc_text(exc)}")
         else:
             if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:
                 problems.append(f"prior spend ${prior:.4f} + this cap ${cfg['caps_usd']['total']:.2f} is over the owner's "
                                 f"${c1.OWNER_C1_CAP_USD:g} for C1. " + c1._OWNER_DECIDES)
-        if args.run_id:
+        if args.run_id and ledger_ok:                            # (a ledger problem is already one refusal line: the folder is not touched and the ledger not read again)
             try:                                                 # a name check only: nothing is created before the reservation
                 run_dir = c1.c0().checked_subdir(root, args.run_id)
                 if run_dir.exists():
                     problems.append(f"run folder {args.run_id} already exists")      # args.run_id passed c0().checked_subdir (the run-id pattern) just above
                 if args.run_id in c1.ledger_run_ids(ledger):         # an id is never reused: refused here, before any client call, not at the reservation (which would lock and pin first)
                     problems.append(f"run id {args.run_id} is already in the spend ledger: an id is never reused")      # (args.run_id: validated by checked_subdir just above)
-            except (ValueError, RuntimeError) as exc:
+            except (ValueError, RuntimeError, OSError) as exc:         # OSError: e.g. an unsearchable runs folder (C1 exits 2 there too)
                 problems.append(_exc_text(exc))
     if problems:
         for p in problems:
@@ -1786,8 +1790,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             run_dir.mkdir(parents=True, exist_ok=True)
         writer = c1.MetricsWriter(run_dir / "metrics.jsonl")
         run_meter.sink = writer.write
-        for m in meters.values():
-            m.arm.sink = writer.write
+        # (the arm meters have no sink: every charge goes through GuardedMeter to the run meter too, so each cost is ONE line, which C1's close_evidence sums)
         prereg = _prereg(args, cfg, data, est, c1_state, run_id, prov)
         (run_dir / "prereg.json").write_text(json.dumps(prereg, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
         state["prereg_sha256"] = c1.sha256_file(run_dir / "prereg.json")
@@ -1854,7 +1857,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                         print(_safe_line("the spend ledger CLOSE line could not be written: " + _exc_text(exc, 120)),
                               file=sys.stderr)
             if writer is not None:                                   # a refusal before the reservation wrote no folder at all
-                final = _final(run_dir, args, state, result, run_meter, meters, code)
+                final = _final(run_dir, args, state, result, run_meter, meters, code, caps["unmetered_reserve"])
                 print(json.dumps({k: final.get(k) for k in ("status", "paid", "spent_usd", "verdict", "exit_code")}))
         except Exception as exc:  # noqa: BLE001
             code = EXIT_ERROR
@@ -1875,8 +1878,9 @@ class _Stop(Exception):
     """An early, orderly end (a refusal before any money moved)."""
 
 
-def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, code: int) -> dict:
-    final = {**state, "exit_code": code, "spent_usd": run_meter.spent, "spent_by_phase": {k: m.spent for k, m in meters.items()},
+def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, code: int, unmetered_reserve: float) -> dict:
+    final = {**state, "exit_code": code, "spent_usd": run_meter.spent, "unmetered_reserve_usd": unmetered_reserve,       # (C1's close_evidence reads both)
+             "spent_by_phase": {k: m.spent for k, m in meters.items()},
              "checkpoints": run_meter.checkpoints}
     if state.get("ledger_partial"):                           # PARTLY DONE wins: the process exits 4 and final.json says 4, with the run's own ending beside it
         final.update({"exit_code": EXIT_PARTIAL, "run_exit_code": code, "cap_hit": code == EXIT_COST_CAP})
