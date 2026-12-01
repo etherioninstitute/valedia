@@ -1985,8 +1985,7 @@ def _remedy(d: Path, ledger: Path | None = None) -> str:
     if not _command_name(d.name):
         return _OWNER_FOLDER
     if os.path.islink(d):
-        return ("it is a symbolic link to a folder outside runs/: no command follows it, so move the real folder into runs/ under its "
-                "own name (this gate never advises removing the link), then re-run the gate")
+        return "it is " + _link_words(_link_kind(d, Path(ledger).parent if ledger is not None else d.parent)) + ", then re-run the gate"
     kind, _m = _folder_status(d)
     if kind == "unreadable" or _unreadable_files(d):
         return (f"repair it first (restore its permissions or contents; do not remove it), then record it with "
@@ -2093,8 +2092,10 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                 and not _final_is_exempt(d)):
             return (not nested and _command_name(d.name) and not os.path.islink(d)), (f"run folder {_n(rel)} shows a finished paid run but the spend ledger has no close line for it: the ledger "
                                   f"was cut or replaced. Restore it from its backup or from the run folders' final.json, "
-                                  + (f"or record the folder's spend with --mode adopt-folder --run-id {_n(d.name)}" if _command_name(d.name)
-                                     else f"or: {_OWNER_FOLDER}"))
+                                  + (("or: " + _remedy(d, ledger)) if (os.path.islink(d) or not _command_name(d.name))
+                                     else ("or move it back into runs/ first, then record its spend with --mode adopt-folder --run-id "
+                                           + _n(d.name)) if nested
+                                     else f"or record the folder's spend with --mode adopt-folder --run-id {_n(d.name)}"))
         return None
 
     def nested_runs(d: Path, rel: str):
@@ -2405,14 +2406,33 @@ def _prereg_or_folder_unreadable(folder: Path) -> bool:
     return os.path.lexists(Path(folder) / "prereg.json")
 
 
+def _link_kind(link: Path, runs_root: Path) -> str:
+    """Where a symbolic link really leads: "gone" (its target does not exist), "inside" (a place under runs/, or runs/ itself) or
+    "outside" (anywhere else)."""
+    if not os.path.exists(link):
+        return "gone"
+    root, real = os.path.realpath(runs_root), os.path.realpath(link)
+    return "inside" if real == root or real.startswith(root + os.sep) else "outside"
+
+
+def _link_words(kind: str) -> str:
+    """The true sentence about a run folder that is a link (no command follows it; the gate stays closed on it)."""
+    if kind == "gone":
+        return "a symbolic link whose target is gone: restore its target (no command follows the link; removing it would hide what it led to)"
+    if kind == "inside":
+        return ("a symbolic link to another place inside runs/ (a sibling, a subfolder or runs/ itself): no command follows it, so "
+                "address the real folder by its own name and leave the link (this gate never advises removing it)")
+    return ("a symbolic link to a folder outside runs/: no command follows it, so move the real folder into runs/ under its own name "
+            "(this gate never advises removing the link)")
+
+
 def _exact_run_folder(runs_root: Path, run_id: str) -> Path:
     """The run folder named exactly `run_id` directly under runs_root (a symlink, a case alias or a loop is refused)."""
     try:
         folder = c0().checked_subdir(runs_root, run_id)      # the RESOLVED path: a symlink shows as its target
     except ValueError:                                        # not a plain run id, or a link that leads outside runs/
         if _command_name(run_id) and os.path.islink(Path(runs_root) / run_id):
-            raise LedgerRefused(f"run folder {_n(run_id)} is a symbolic link that leads outside runs/: move the real folder into runs/ "
-                                f"under its own name first (this command never follows the link, and the gate stays closed on it)")
+            raise LedgerRefused(f"run folder {_n(run_id)} is " + _link_words(_link_kind(Path(runs_root) / run_id, runs_root)))
         raise LedgerRefused(f"run id {_n(run_id)} is not a plain run id (1 to 64 characters of A-Z a-z 0-9 . _ -, no leading dot): refused")
     except (RuntimeError, OSError) as exc:                    # e.g. a self-looping symlink ("Symlink loop")
         raise LedgerRefused(f"run id {_n(run_id)} cannot be resolved: {type(exc).__name__}")

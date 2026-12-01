@@ -4776,6 +4776,7 @@ _ALLOW = {"pairs": _ALLOW_PAIRS,
           "safe_calls": {"pin_problem": "returns text built from escaped parts", "ledger_missing_reason": "returns text built from escaped parts", "_remedy": "returns text built from escaped parts",
                          "_why_counted": "returns text built from escaped parts", "_c0_words": "returns constant sentences plus file names that are table constants (_post_open_records returns only RUN_FOLDER_WRITES names and C0's fixed list)",
                          "_unreadable_words": "returns constant text and escaped (_n) file names",
+                         "_link_words": "returns one of three constant sentences about a link",
                          "_restore_again_words": "returns one of two constant sentences"},
           "sink_calls": {"_append_checked": "its `what` argument becomes part of the PARTLY DONE message, so every caller's text is checked"},
           "escapers": {"_n", "_exc_text"}, "guards": {"_safe_line", "scrub"}, "exc_names": {"exc", "exc2", "err", "e", "error"}}
@@ -6322,15 +6323,22 @@ def test_a_train_log_that_is_not_a_plain_file_is_unreadable_and_is_never_opened(
     (d / "tasks.jsonl").write_text("{}\n")
     os.mkfifo(d / "train.log")
 
+    errors = []
+
     def feeder():
-        with open(d / "train.log", "w") as fh:                                              # blocks until somebody opens the read end
-            fh.write(_c0_line(FREE))
+        try:
+            with open(d / "train.log", "w") as fh:                                          # blocks until somebody opens the read end
+                fh.write(_c0_line(FREE))
+        except BaseException as exc:                                                         # (a reader that opened and closed: BrokenPipe)
+            errors.append(exc)
     t = threading.Thread(target=feeder, daemon=True)
     t.start()
     try:
         assert c1._c0_status(d) == ("unreadable", None)
         msg = c1.folders_vs_ledger(runs, ledger)
         assert msg and "c0-fifo" in msg, msg
+        t.join(0.5)
+        assert t.is_alive() and not errors, ("the log was opened (a waiting writer was released or broken)", errors)
     finally:
         fd = os.open(d / "train.log", os.O_RDONLY | os.O_NONBLOCK)                           # release the feeder if nothing opened it
         t.join(10)
@@ -7430,7 +7438,12 @@ def _spent_folder(case, name="c1-spent", usd=10.0):
 
 
 def test_adopt_and_clear_recheck_the_run_folder_under_the_lock(tmp_path, monkeypatch, capsys):
-    """Repair 31 (1): the folder the read-only checks saw must be the same real folder under the lock."""
+    """Repair 31 (1) / 32 (1): the folder the read-only checks saw must be the same real folder under the lock, for BOTH commands.
+    Nothing is skipped wholesale: only the case-rename case is left out on a case-sensitive file system (it has no alias)."""
+    (tmp_path / "Aa").mkdir()
+    insensitive = (tmp_path / "aA").exists()                                                  # APFS folds case
+    ran = set()
+
     def swaps(runs, name, outside):
         d = runs / name
         return {
@@ -7442,6 +7455,8 @@ def test_adopt_and_clear_recheck_the_run_folder_under_the_lock(tmp_path, monkeyp
         }
     for mode in ("adopt", "clear"):
         for label in ("vanished", "replaced by a link", "replaced by a new folder", "renamed by case"):
+            if label == "renamed by case" and not insensitive:
+                continue
             case = tmp_path / f"{mode}_{label.replace(' ', '_')}"
             _healthy(case)
             outside = tmp_path / f"out_{mode}_{label.replace(' ', '_')}"
@@ -7452,16 +7467,6 @@ def test_adopt_and_clear_recheck_the_run_folder_under_the_lock(tmp_path, monkeyp
                 _spent_folder(case, name)
             else:
                 _orphan(case, name)
-            if label == "renamed by case":
-                probe = case / "runs" / name.upper()
-                if os.path.lexists(probe):
-                    pytest.skip("not meaningful here")
-                if not os.path.lexists(case / "runs" / name.upper()):
-                    (case / "runs" / "Probe").mkdir()
-                    insensitive = os.path.lexists(case / "runs" / "probe")
-                    (case / "runs" / "Probe").rmdir()
-                    if not insensitive:
-                        continue                                                           # a case-sensitive file system: no alias
             ledger = _ledger(case)
             before = (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes())
             _on_lock_enter(monkeypatch, swaps(case / "runs", name, outside)[label])
@@ -7472,6 +7477,8 @@ def test_adopt_and_clear_recheck_the_run_folder_under_the_lock(tmp_path, monkeyp
             assert code == c1.EXIT_REFUSED and "changed while this command waited" in err, (mode, label, code, err)
             assert (ledger.read_bytes(), _bak(case).read_bytes(), c1.pin_path(ledger).read_bytes()) == before, (mode, label)
             assert not (outside / "target" / "prereg.json.cleared").exists(), (mode, label)       # nothing was renamed outside runs/
+            ran.add((mode, label))
+    assert {m for m, _l in ran} == {"adopt", "clear"} and len(ran) >= 6, ran
 
 
 def test_restore_and_clear_rerun_their_checks_under_the_lock(tmp_path, monkeypatch, capsys):
@@ -7527,13 +7534,16 @@ def test_a_run_folder_that_is_a_link_outside_runs_gets_true_words_and_no_useless
     capsys.readouterr()
     assert _adopt(case, "c1-link") == c1.EXIT_REFUSED
     err = capsys.readouterr().err
-    assert "plain run id" not in err and "symbolic link that leads outside runs/" in err, err
+    assert "plain run id" not in err and "symbolic link to a folder outside runs/" in err, err
     assert c1.folders_vs_ledger(case / "runs", _ledger(case))                                 # still counted as spend
     _ledger(case).write_text("")
     _bak(case).unlink()
     capsys.readouterr()
-    _restore(case)
-    assert "plain run id" not in capsys.readouterr().err
+    assert _restore(case) == c1.EXIT_PARTIAL                       # the top-up is booked; the link is NOT adopted (that would refuse: exit 2)
+    err = capsys.readouterr().err
+    assert "plain run id" not in err and "adopt-folder --run-id c1-link" not in err, err
+    with pytest.raises(c1.LedgerRefused, match="is not a real folder"):
+        c1._identity(case / "runs" / "c1-link")
     with pytest.raises(c1.LedgerRefused, match="does not exist"):
         c1._exact_run_folder(case / "runs", "c1-nothing")                                    # and a missing folder is not "a case alias"
 
@@ -7557,3 +7567,69 @@ def test_the_asking_runs_own_folder_is_skipped_only_while_it_is_fresh(tmp_path):
     assert c1._never_spent(d) is True and c1._fresh_own(d) is False                       # (never spent, but no longer fresh)
     msg = c1.folders_vs_ledger(case / "runs", _ledger(case), "c1-x")
     assert msg and "c1-x" in msg, msg
+
+
+# ---- Repair 32 ----
+
+def test_every_kind_of_link_gets_only_true_words_and_the_finished_run_advice_follows_the_same_rules(tmp_path, capsys):
+    """Findings 2 and 4: where a link really leads decides the words (outside / inside runs/ / nowhere); the finished-run branch of the
+    gate goes through the same advice and never advises adopt-folder for a link or a nested folder without 'move it back'."""
+    case = tmp_path / "links"
+    _healthy(case)
+    runs, ledger = case / "runs", _ledger(case)
+    real = runs / "c1-real"
+    real.mkdir()
+    (real / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (real / "train.log").write_text(_c0_line(FREE, "c1-real"))
+    (runs / "zarchive").mkdir()
+    sub = runs / "zarchive" / "c1-deep"
+    sub.mkdir()
+    (sub / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (sub / "train.log").write_text(_c0_line(FREE, "c1-deep"))
+    (runs / "c1-a").symlink_to(real)                                  # a sibling link
+    (runs / "c1-sub").symlink_to(sub)                                 # a link into a subfolder
+    (runs / "c1-self").symlink_to(runs)                               # a link to runs/ itself
+    (runs / "c1-dang").symlink_to(tmp_path / "nowhere")               # a dangling link
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (runs / "c1-out").symlink_to(outside)                             # a link that really leads outside
+    want = {"c1-sub": "inside runs/", "c1-self": "inside runs/", "c1-dang": "target is gone", "c1-out": "outside runs/"}
+    for name, words in want.items():
+        with pytest.raises(c1.LedgerRefused) as exc:
+            c1._exact_run_folder(runs, name)
+        assert words in str(exc.value) and (name == "c1-out" or "outside runs/" not in str(exc.value)), (name, str(exc.value))
+        assert c1._link_kind(runs / name, runs) == {"inside runs/": "inside", "target is gone": "gone", "outside runs/": "outside"}[words]
+    allmsgs = {rel: m for _a, rel, _d, m in c1._scan_folders(runs, ledger)}
+    assert "outside runs/" in allmsgs["c1-out"]                      # only the one that really leads outside says so
+    assert all("outside runs/" not in m for rel, m in allmsgs.items() if rel != "c1-out"), allmsgs
+    for name in ("c1-sub", "c1-self", "c1-a"):
+        words = c1._remedy(runs / name, ledger)
+        assert "outside runs/" not in words and "inside runs/" in words, (name, words)
+    assert "outside runs/" in c1._remedy(runs / "c1-out", ledger)
+    # the finished-run branch: an open reservation, a final.json, no close line, for a link and for a nested folder
+    case = tmp_path / "finished"
+    _seed(case, {**_reserve("c1-link", 10.0), "token": "l" * 32}, {**_reserve("c1-nest", 10.0), "token": "n" * 32})
+    _pin_seeded(case)
+    out2 = tmp_path / "out2" / "spent"
+    out2.mkdir(parents=True)
+    (out2 / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (out2 / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 3.0, "steps": 1, "eval_points": 1}))
+    (case / "runs" / "c1-link").symlink_to(out2)
+    nest = case / "runs" / "archive" / "c1-nest"
+    nest.mkdir(parents=True)
+    (nest / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    (nest / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 3.0, "steps": 1, "eval_points": 1}))
+    msgs = {rel: m for _a, rel, _d, m in c1._scan_folders(case / "runs", _ledger(case))}
+    link_msg, nest_msg = msgs["c1-link"], msgs["archive/c1-nest"]
+    assert "finished paid run" in link_msg and "finished paid run" in nest_msg
+    assert "adopt-folder --run-id c1-link" not in link_msg and "move the real folder into runs/" in link_msg, link_msg
+    assert "move it back into runs/ first" in nest_msg, nest_msg
+
+
+def test_a_metrics_line_that_is_no_object_is_worded_as_unreadable(tmp_path):
+    """Neon's mutant ver30_unreadable_files_metrics_nondict_ok."""
+    case, d = _dir_with(tmp_path, "nonobj", {**_FREE_FILES, "metrics.jsonl": "[1, 2]\n"})
+    assert c1._unreadable_files(d) == ["metrics.jsonl"]
+    msg = c1.folders_vs_ledger(case / "runs", _ledger(case))
+    assert msg and "cannot be read or understood (metrics.jsonl)" in msg, msg
