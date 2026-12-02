@@ -1304,7 +1304,7 @@ def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
 
 
 def run_records(rig_or_dir, run_cap_usd, call):
-    """The run-level cost lines of `call` in a metrics.jsonl (each cost is written by the arm meter and by the run meter; the run's has the run cap)."""
+    """The run-level cost lines of `call` in a metrics.jsonl (each cost is ONE line, written by the run meter, which has the run cap; the arm meters have no sink)."""
     path = Path(rig_or_dir) / "metrics.jsonl"
     recs = [json.loads(l) for l in path.read_text().splitlines() if '"cost"' in l]
     return [r for r in recs if r.get("call") == call and abs(r["cap_usd"] - run_cap_usd) < 1e-9]
@@ -2801,14 +2801,40 @@ def chk_zero_learning_rates_and_a_kl_coefficient_at_its_top_are_refused(M, tmp, 
         assert code == M.EXIT_REFUSED and len(lines) == 1 and "out of range" in lines[0].replace("\\x20", " ") and not backend.opened and backend.call_log == [], (over, code, lines[:2])
 
 
-def _run_entry_point(M, tmp, name, argv, stdout_broken=False, stderr_broken=False, env_extra=None):
-    """The exit code of the trainer started as a command (`python c2_train.py ...`, buffered streams as a person gets them: no -u), run from M's own source, with stdout and/or stderr a pipe whose reading
-    end is closed, and the bytes it wrote to the streams that were not broken. The code of a mutant is run from its own source text."""
+_ENTRY_LAUNCHER = """
+import os, stat, sys
+src, real, mode = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.argv = [real] + sys.argv[4:]
+code = compile(open(src).read(), real, 'exec')
+if mode == 'entry':                                        # the command as a person starts it: `python c2_train.py ...`
+    exec(code, {'__name__': '__main__', '__file__': real})
+else:
+    import types
+    mod = types.ModuleType('c2_entry')
+    mod.__file__ = real
+    sys.modules['c2_entry'] = mod                           # (the source defines dataclasses: they look their module up)
+    g = mod.__dict__
+    exec(code, g)
+    if mode == 'interrupt':                                # the same entry, the client's open interrupted (Ctrl-C)
+        def boom(self):
+            raise KeyboardInterrupt()
+        g['FakeBackend'].open = boom
+        g['_entry']()
+    elif mode == 'null_eq_fd':                             # descriptor 1 closed under a stream that still holds bytes: the null device takes its number
+        sys.stdout.write('pending')
+        os.close(1)
+        g['_settle_std_streams']()
+        os.write(2, b'OK' if stat.S_ISCHR(os.fstat(1).st_mode) else b'NOT-NULL')
+"""
+
+
+def _run_entry_point(M, tmp, name, argv, stdout_broken=False, stderr_broken=False, close_stdout=False, close_stderr=False, mode="entry"):
+    """(exit code, stdout bytes or None, stderr bytes or None) of the trainer started as a command (`python c2_train.py ...`, buffered streams as a person gets them: no -u), run from M's own source (a mutant's
+    text for a mutant), with stdout and/or stderr a pipe whose reading end is closed (`*_broken`) or closed outright (`1>&-`, `2>&-`)."""
     import subprocess
     src = Path(sub(tmp, name)) / "c2_entry.py"
     src.write_text(getattr(M, "__mutant_source__", None) or (GYM / "c2_train.py").read_text(encoding="utf-8"), encoding="utf-8")
-    launcher = "import sys; src, real = sys.argv[1], sys.argv[2]; sys.argv = [real] + sys.argv[3:]; exec(compile(open(src).read(), real, 'exec'), {'__name__': '__main__', '__file__': real})"
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path(tmp) / name), "TINKER_TELEMETRY": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(GYM.parents[1]), **(env_extra or {})}
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path(tmp) / name), "TINKER_TELEMETRY": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(GYM.parents[1])}
     pipes = []
     for broken in (stdout_broken, stderr_broken):
         if broken:
@@ -2817,8 +2843,10 @@ def _run_entry_point(M, tmp, name, argv, stdout_broken=False, stderr_broken=Fals
             pipes.append(w)
         else:
             pipes.append(subprocess.PIPE)
+    closing = tuple(fd for fd, flag in ((1, close_stdout), (2, close_stderr)) if flag)
     work = sub(tmp, name + "_cwd")
-    proc = subprocess.Popen([sys.executable, "-B", "-c", launcher, str(src), str(GYM / "c2_train.py"), *argv], stdout=pipes[0], stderr=pipes[1], cwd=work, env=env)
+    proc = subprocess.Popen([sys.executable, "-B", "-c", _ENTRY_LAUNCHER, str(src), str(GYM / "c2_train.py"), mode, *argv], stdout=pipes[0], stderr=pipes[1], cwd=work, env=env,
+                            preexec_fn=(lambda: [os.close(fd) for fd in closing]) if closing else None)
     for p_ in pipes:
         if p_ != subprocess.PIPE:
             os.close(p_)                                                                   # (the write end the child holds is the only one left)
@@ -2827,20 +2855,77 @@ def _run_entry_point(M, tmp, name, argv, stdout_broken=False, stderr_broken=Fals
 
 
 def chk_the_exit_code_main_returned_survives_a_broken_stdout_or_stderr_pipe(M, tmp, data_dir):
-    """Started as a command, with buffered streams, a stdout or a stderr pipe nobody reads must not turn the exit code into 120 (the interpreter's own flush at exit failing): a clean dry run (0), a refusal
-    after the plan line was printed (2), a refusal before it (2), each with stdout broken, stderr broken and both (AX15, AX16)."""
+    """Started as a command, with buffered streams, a stdout or a stderr pipe nobody reads, or one that does not exist (`1>&-`, `2>&-`), keeps the exit code the run means: a clean dry run (0), a refusal after the
+    plan line was printed (2), a refusal before it (2), `--help` (0), an argument error (2), an interrupt (the same code as with healthy streams, not 120); argparse's text never goes to the other stream
+    (AX15, AX16, AX20)."""
     rig = Rig(sub(tmp, "ep"), data_dir, M=M)
     over_cap = Rig(sub(tmp, "ep_cap"), data_dir, M=M, caps_usd__rl_arm=0.1)
     base = ["--data-dir", str(data_dir)]
     cases = (("clean_dry_run", base + ["--config", str(rig.cfg_path), "--out-dir", str(sub(tmp, "ep_out") / "o")], 0),
              ("refusal_after_the_plan_line", base + ["--config", str(over_cap.cfg_path), "--out-dir", str(sub(tmp, "ep_out2") / "o")], 2),
-             ("refusal_before_the_plan_line", base + ["--config", str(Path(tmp) / "no_such_config.json")], 2))
+             ("refusal_before_the_plan_line", base + ["--config", str(Path(tmp) / "no_such_config.json")], 2),
+             ("help", ["--help"], 0),
+             ("missing_argument", [], 2),
+             ("unknown_argument", ["--no-such-flag"], 2),
+             ("bad_skill", base + ["--skill", "bad"], 2))
     for name, argv, want in cases:
         code, out, err = _run_entry_point(M, tmp, f"ep_{name}_ref", argv)                    # healthy streams: the code the run intends
         assert code == want, (name, "healthy", code, err[-300:])
-        for label, sb, eb in (("stdout broken", True, False), ("stderr broken", False, True), ("both broken", True, True)):
-            code, out, err = _run_entry_point(M, tmp, f"ep_{name}_{label.replace(' ', '_')}", argv, stdout_broken=sb, stderr_broken=eb)
-            assert code == want, (name, label, code, (err or b"")[-300:] if err else b"")
+        for label, kw in (("stdout broken", dict(stdout_broken=True)), ("stderr broken", dict(stderr_broken=True)), ("both broken", dict(stdout_broken=True, stderr_broken=True)),
+                          ("stdout closed", dict(close_stdout=True)), ("stderr closed", dict(close_stderr=True)), ("both closed", dict(close_stdout=True, close_stderr=True))):
+            code, out, err = _run_entry_point(M, tmp, f"ep_{name}_{label.replace(' ', '_')}", argv, **kw)
+            assert code == want, (name, label, code, (err or b"")[-300:])
+            if kw.get("close_stderr") and not kw.get("close_stdout") and name in ("missing_argument", "unknown_argument", "bad_skill"):
+                assert out == b"", (name, "an argument error with no stderr wrote to stdout instead", out[:120])
+    ref_code, _o, _e = _run_entry_point(M, tmp, "ep_interrupt_ref", base + ["--config", str(rig.cfg_path), "--out-dir", str(sub(tmp, "ep_out3") / "o")], mode="interrupt")
+    assert ref_code in (-2, 130), ref_code                                                  # (an interrupt ends the process by the signal: the code Python gives it, -2 as a child's status)
+    for label, kw in (("stdout broken", dict(stdout_broken=True)), ("stdout closed", dict(close_stdout=True))):
+        code, _o, _e = _run_entry_point(M, tmp, f"ep_interrupt_{label.replace(' ', '_')}", base + ["--config", str(rig.cfg_path), "--out-dir", str(sub(tmp, "ep_out4") / "o")],
+                                        mode="interrupt", **kw)
+        assert code == ref_code and code != 120, (label, code, ref_code)
+
+
+def chk_settling_the_std_streams_repoints_only_the_processs_own_descriptors(M, tmp, data_dir):
+    """`_settle_std_streams` never repoints descriptor 1 or 2 for a stream a caller redirected `sys.stdout` / `sys.stderr` to (a closed StringIO, a pipe on another descriptor): the caller's own descriptors stay
+    what they were (AX18); and when the descriptor was closed under a stream that still holds bytes and the null device takes its number, that number is left open on the null device, not closed again (AX19)."""
+    import contextlib
+    import io
+    import stat
+    class SameDescriptor(io.TextIOBase):                                                  # a stream that names descriptor `fd` as its own and cannot be flushed, but is not the process's stream
+        def __init__(self, fd):
+            self._fd = fd
+
+        def fileno(self):
+            return self._fd
+
+        def write(self, text):
+            return len(text)
+
+        def flush(self):
+            raise OSError(32, "Broken pipe")
+    saved = {fd: os.dup(fd) for fd in (1, 2)}
+    before = {fd: (os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in (1, 2)}
+    try:
+        closed = io.StringIO()
+        closed.close()
+        r, w = os.pipe()
+        os.close(r)
+        broken = io.TextIOWrapper(io.BufferedWriter(io.FileIO(w, "w")), encoding="utf-8")
+        broken.write("pending bytes")
+        for out_stream, err_stream in ((closed, closed), (broken, broken), (SameDescriptor(1), SameDescriptor(2))):
+            with contextlib.redirect_stdout(out_stream), contextlib.redirect_stderr(err_stream):
+                M._settle_std_streams()
+            assert {fd: (os.fstat(fd).st_dev, os.fstat(fd).st_ino) for fd in (1, 2)} == before, "a descriptor of the caller was repointed"
+        try:
+            broken.close()
+        except OSError:
+            pass
+    finally:
+        for fd, dup in saved.items():
+            os.dup2(dup, fd)
+            os.close(dup)
+    code, out, err = _run_entry_point(M, tmp, "null_eq_fd", [], mode="null_eq_fd")
+    assert code == 0 and err == b"OK", (code, err[-200:])
 
 
 def chk_a_message_that_cannot_land_is_not_written_elsewhere_and_a_strict_ascii_stream_still_gets_it(M, tmp, data_dir):
@@ -2977,6 +3062,92 @@ def chk_an_unknown_loss_function_and_a_boolean_in_a_number_are_refused(M, tmp, d
         rig = Rig(sub(tmp, f"lf{n}"), data_dir, M=M, **over)
         code, lines, out, backend = _refusal_through_main(M, rig)
         assert code == M.EXIT_REFUSED and len(lines) == 1 and text in lines[0] and not backend.opened and backend.call_log == [], (over, code, lines[:2])
+
+
+def chk_gate_g3_needs_the_brier_below_the_reference_and_below_c1s(M, tmp, data_dir):
+    """G3's calibration gate has two Brier clauses and each binds alone: a Brier below C1's bound but not below the Stage-1 reference's fails it (P35), one below the reference's but not below C1's fails it (P36)
+    (the earlier cases failed both clauses at once, so dropping either clause passed them)."""
+    g = full_cfg()["gates"]
+    good = {"balanced_accuracy": 0.9, "confident_miss_rate": 0.01, "ece": 0.04, "brier": 0.1, "abstain_unclear": 0.8, "abstain_clear": 0.1}
+    g6 = {"pass": True, "diff_mean": 0.5, "diff_ci_low": 0.4, "best_constant": "always_FAIL_LEAK_p0.5"}
+    c1_bound = g["c1_pit_audit_heldout_brier"]
+    assert M.compute_gates({**good, "brier": c1_bound - 0.02}, {"brier": c1_bound + 0.1}, 0.88, g, g6)["gates"]["calibration"]["pass"] is True          # below both: passes
+    below_c1_not_ref = M.compute_gates({**good, "brier": c1_bound - 0.01}, {"brier": c1_bound - 0.02}, 0.88, g, g6)
+    assert below_c1_not_ref["gates"]["calibration"]["pass"] is False and not below_c1_not_ref["all_pass"]
+    below_ref_not_c1 = M.compute_gates({**good, "brier": c1_bound + 0.01}, {"brier": c1_bound + 0.1}, 0.88, g, g6)
+    assert below_ref_not_c1["gates"]["calibration"]["pass"] is False and not below_ref_not_c1["all_pass"]
+
+
+def chk_an_errored_run_is_marked_invalid_in_its_report_and_summary(M, tmp, data_dir):
+    """A run that errors after its folder exists (the client fails at the second optimizer step) is `INVALID: run errored or refused` in final.json and on the summary line, whatever the arms had done (P31)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "ev"), data_dir, M=M)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, M.FakeBackend(fail_step_at=2))
+    final = json.loads((rig.tmp / "out" / "final.json").read_text())
+    summary = json.loads(out.getvalue().splitlines()[-1])
+    assert code == M.EXIT_ERROR and final["verdict"] == "INVALID: run errored or refused" and summary["verdict"] == final["verdict"], (code, final["verdict"])
+
+
+def chk_a_diverged_step_metric_stops_the_rl_arm_before_the_next_paid_step(M, tmp, data_dir):
+    """A non-finite loss from the RL optimizer step ends the run at once (the trainer's divergence guard, exit 1) and the replay step that would follow it is never submitted (P32)."""
+    import contextlib
+    import io
+
+    class Diverging(M.FakeBackend):
+        def trainer_from_state(self, state_path, ttl_seconds):
+            trainer = super().trainer_from_state(state_path, ttl_seconds)
+            real_step = trainer.step
+
+            def step(datums, loss_fn, lr):
+                out = real_step(datums, loss_fn, lr)
+                return {**out, "loss": float("nan")} if loss_fn != "cross_entropy" else out
+            trainer.step = step
+            return trainer
+    rig = Rig(sub(tmp, "dv32"), data_dir, M=M)
+    backend = Diverging()
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, backend)
+    steps = [e for e in backend.call_log if e[0] == "step"]
+    last_rl = max(i for i, e in enumerate(steps) if e[1] != "cross_entropy")
+    assert code == M.EXIT_ERROR and last_rl == len(steps) - 1, (code, [e[1] for e in steps][-4:])        # nothing was submitted after the diverged RL step
+
+
+def chk_sampler_saves_follow_sampler_refresh_every_so_an_admitted_run_stays_inside_its_cap(M, tmp, data_dir):
+    """`train.sampler_refresh_every` is how often the RL arm saves a sampler (and `worst_case_costs` budgets exactly that): with a value above 1 and the RL arm's cap set to that worst case, the run is admitted and
+    completes, not stopped by the cost cap because it saved on every step (P33)."""
+    import contextlib
+    import io
+    over = dict(train__sampler_refresh_every=2, train__eval_every=4, train__early_stop_patience=99)
+    probe = Rig(sub(tmp, "sr0"), data_dir, M=M, **over)
+    codec = M.FakeBackend().codec("m")
+    worst = M.worst_case_costs(probe.cfg, probe.data, codec, M.build_c1_call1(probe.cfg, codec))["rl"]
+    est = M.estimate(probe.cfg, probe.data, codec, M.build_c1_call1(probe.cfg, codec))["rl_arm"]
+    cap = math.ceil(max(worst, est) * 1e6) / 1e6
+    rig = Rig(sub(tmp, "sr1"), data_dir, M=M, caps_usd__rl_arm=cap, **over)
+    backend = M.FakeBackend()
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, backend)
+    saves = [e for e in backend.call_log if e[0] == "save_sampler" and "rl" in e[1]]
+    assert code == M.EXIT_OK and 0 < len(saves) < probe.cfg["train"]["rl_max_steps"], (code, len(saves))
+
+
+def chk_a_loaded_code_file_that_cannot_be_read_is_a_provenance_problem(M, tmp, data_dir):
+    """A code file the run loaded but that cannot be read is a provenance problem (a paid run refuses), not a file silently left out of the recorded hashes (P34)."""
+    rig = Rig(sub(tmp, "pv"), data_dir, M=M)
+    ghost = str(GYM / "no_such_loaded_file.py")
+    with stubbed_git(M, rig.cfg_path):
+        real = M.loaded_repo_files
+        M.loaded_repo_files = lambda root: [str(GYM / "c2_train.py"), ghost]
+        try:
+            prov = M.code_provenance()
+        finally:
+            M.loaded_repo_files = real
+    assert any("could not be read" in p for p in prov["problems"]) and "no_such_loaded_file.py" not in " ".join(prov["files"]), prov["problems"]
 
 
 def chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_check(M, tmp, data_dir):
@@ -4200,7 +4371,7 @@ def chk_the_exception_text_guard_holds_on_this_source(M, tmp, data_dir):
     assert _c2_unescaped_interpolations(source) == [] and _c2_stderr_prints_not_through_safe_line(source) == []
 
 
-# ---- the money held back for the final evaluation: every charge says how much, and the table below is the plan's (and the code's)
+# ---- the money held back for the final evaluation: every charge says how much, and the table below is the code's
 
 RESERVE_TABLE = {                                  # (arm, call) -> what that call holds back (R = final_eval_cost, ck = the checkpoint price)
     ("stage1", "stage1_step"): "R", ("stage1", "save_state"): "R - 2 ck", ("stage1", "save_sampler"): "R - 2 ck",
@@ -4510,6 +4681,12 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "full_disk_at_the_metrics_file": chk_a_full_disk_at_the_metrics_file_never_leaves_main,
                 "long_late_item_refused_by_size_check": chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_check,
                 "exit_code_survives_broken_pipes": chk_the_exit_code_main_returned_survives_a_broken_stdout_or_stderr_pipe,
+                "settle_repoints_only_own_descriptors": chk_settling_the_std_streams_repoints_only_the_processs_own_descriptors,
+                "g3_both_brier_clauses": chk_gate_g3_needs_the_brier_below_the_reference_and_below_c1s,
+                "errored_run_is_invalid": chk_an_errored_run_is_marked_invalid_in_its_report_and_summary,
+                "diverged_step_stops_the_rl_arm": chk_a_diverged_step_metric_stops_the_rl_arm_before_the_next_paid_step,
+                "sampler_refresh_every": chk_sampler_saves_follow_sampler_refresh_every_so_an_admitted_run_stays_inside_its_cap,
+                "unreadable_loaded_file": chk_a_loaded_code_file_that_cannot_be_read_is_a_provenance_problem,
                 "say_rules": chk_a_message_that_cannot_land_is_not_written_elsewhere_and_a_strict_ascii_stream_still_gets_it,
                 "run_id_case_in_ledger": chk_a_run_id_that_differs_from_one_in_the_ledger_only_in_case_is_refused,
                 "state_wiring_exit_4": chk_the_run_states_exit_4_survives_an_error_that_leaves_run,
@@ -5019,12 +5196,30 @@ MUTANTS = [
      [('        print(_ascii(_safe_line(message)), file=sys.stderr)\n    except (OSError, ValueError):', '        print(_safe_line(message), file=sys.stderr)\n    except (OSError, ValueError):')], ['say_rules']),
     ('AX13_a_stdout_line_with_a_character_a_strict_ascii_stdout_cannot_hold_is_dropped',
      [('        print(_ascii(line))\n    except (OSError, ValueError):', '        print(line)\n    except (OSError, ValueError):')], ['say_rules']),
-    ('AX15_the_std_streams_are_not_settled_before_the_interpreter_exits',
-     [('@_settled\ndef main(', 'def main(')], ['exit_code_survives_broken_pipes']),
+    ('AX15_the_std_streams_are_not_settled_before_the_command_exits',
+     [('    try:\n        code = main()\n    finally:\n        _settle_std_streams()\n    sys.exit(code)', '    code = main()\n    sys.exit(code)')], ['exit_code_survives_broken_pipes']),
     ('AX16_a_stream_that_cannot_be_flushed_is_not_pointed_at_the_null_device',
      [('                    os.dup2(null, fd)\n', '                    pass\n')], ['exit_code_survives_broken_pipes']),
     ('AX17_a_ledger_run_id_is_compared_case_sensitively',
      [('args.run_id.casefold() in {i.casefold() for i in c1.ledger_run_ids(ledger)}', 'args.run_id in c1.ledger_run_ids(ledger)')], ['run_id_case_in_ledger']),
+    ('AX18_a_stream_that_is_not_the_processs_own_gets_its_descriptor_repointed',
+     [('        if stream is None or stream is not original:\n', '        if stream is None:\n')], ['settle_repoints_only_own_descriptors']),
+    ('AX19_the_null_device_that_took_the_descriptors_number_is_closed_again',
+     [('                if null != fd:\n                    try:\n                        os.dup2(null, fd)\n                    finally:\n                        os.close(null)\n', '                try:\n                    os.dup2(null, fd)\n                finally:\n                    os.close(null)\n')], ['settle_repoints_only_own_descriptors']),
+    ('AX20_argparse_prints_its_own_messages',
+     [('    ap = _GuardedParser(description=', '    ap = argparse.ArgumentParser(description=')], ['exit_code_survives_broken_pipes']),
+    ('P31_an_errored_run_is_not_marked_invalid',
+     [('    elif code not in (EXIT_OK, EXIT_COST_CAP):\n', '    elif False:\n')], ['errored_run_is_invalid']),
+    ('P32_the_rl_step_divergence_guard_is_skipped',
+     [('        c1.check_step_metrics(out) if out else None\n', '        pass\n')], ['diverged_step_stops_the_rl_arm']),
+    ('P33_the_sampler_refresh_every_setting_is_ignored',
+     [('            refresh = sampler is None or at_eval or step % t["sampler_refresh_every"] == 0\n', '            refresh = True\n')], ['sampler_refresh_every']),
+    ('P34_an_unreadable_loaded_file_is_skipped_silently',
+     [('        except OSError:\n            problems.append(f"{_n(rel)} could not be read")\n            continue\n', '        except OSError:\n            continue\n')], ['unreadable_loaded_file']),
+    ('P35_gate_g3_does_not_compare_with_the_reference_brier',
+     [('                                 and num(reference.get("brier")) and heldout["brier"] < reference["brier"]\n', '                                 and num(reference.get("brier"))\n')], ['g3_both_brier_clauses']),
+    ('P36_gate_g3_does_not_compare_with_c1s_brier',
+     [('                                 and heldout["brier"] < g["c1_pit_audit_heldout_brier"]),\n', '                                 ),\n')], ['g3_both_brier_clauses']),
     ('J1_nested_json_in_the_manifest_read_twice_EQUIVALENT',
      [('T.loads_json((data_dir / "manifest.json")',
        'json.loads((data_dir / "manifest.json")')], ['hostile_files_and_folders']),
@@ -5619,7 +5814,7 @@ def test_the_plan_states_the_booking_inside_the_owner_cap_and_points_to_the_test
 
 
 def test_mutant_short_names_are_unique():
-    """Every mutant is named by the letter and number before its first underscore (G1, P4, ...), in the plan and in reports: no two share one (G1, G2 and T1 were each two mutants)."""
+    """Every mutant is named by the letter and number before its first underscore (G1, P4, ...), in reports: no two share one (G1, G2 and T1 were each two mutants)."""
     heads = [n.split("_")[0] for n, _e, _k in MUTANTS]
     assert len(heads) == len(set(heads)), sorted(h for h in set(heads) if heads.count(h) > 1)
 
@@ -5731,13 +5926,15 @@ _C2_PAIRS = {
     ("<module>", "field(default_factory=dict)"): "a dataclass field's default: an empty dict (no text at all)",
     ("_run", "_final(run_dir, args, state, result, run_meter, meters, code, caps['unmetered_reserve'])"):
         "the final report `_final` returns: its own assignments into `final` are checked as sinks, key by key, inside `_final`",
-    ("run_stage1", "trainer.save_state('c2-stage1')"): "a local named `state` that holds the trainer's checkpoint path (not the run's state dict): never printed, never written into the report",
-    ("run_control", "trainer.save_state('c2-control')"): "a local named `state` that holds the trainer's checkpoint path (not the run's state dict): never printed, never written into the report",
+    ("run_stage1", "trainer.save_state('c2-stage1')"): "a local named `state` that holds the checkpoint path the trainer returned (not the run's state dict): it is written into final.json and metrics.jsonl as a JSON string "
+                                                       "(json.dumps with ensure_ascii: every control character and non-ASCII character escaped, no NaN) and never printed (the summary line picks only status, paid, spent_usd, verdict, exit_code)",
+    ("run_control", "trainer.save_state('c2-control')"): "a local named `state` that holds the checkpoint path the trainer returned (not the run's state dict): it is written into final.json and metrics.jsonl as a JSON string "
+                                                        "(json.dumps with ensure_ascii: every control character and non-ASCII character escaped, no NaN) and never printed (the summary line picks only status, paid, spent_usd, verdict, exit_code)",
     ("main", "type(exc).__name__"): "an exception CLASS name",
     ("_say", "message"): "the helper's parameter: every caller's argument is a sink checked at the call (`_say` is a sink call)",
     ("_out", "line"): "the helper's parameter: every caller's argument is a sink checked at the call (`_out` is a sink call)",
     ("_run", "frame.lineno"): "a traceback frame's line number (an int); the frame's file and function names go through `_n`",
-    ("_run", "state['status']"): "built only from escaped parts (_exc_text, _n, constants) at each of its assignments, which are guarded where made",
+    ("_run", "state['status']"): "built only from escaped parts (_exc_text, _n, constants) at each of its assignments, which are guarded where made, or from the dicts of booleans (`est['fits']`, `worst['fits']`) the estimate refusals print",
     ("_run", "est['fits']"): "a dict of booleans computed by estimate()",
     ("_final", "code"): "the exit code, an int: one of the EXIT_* constants of this file (final.json's `exit_code`, printed as a number by the summary line)",
     ("_final", "run_meter.spent"): "the run meter's spend, a float (final.json's `spent_usd`, printed as a number by the summary line)",
@@ -5749,8 +5946,8 @@ _C2_PAIRS = {
         "`json.dumps` (default `ensure_ascii`) writes a quote and a backslash with a backslash, backspace, tab, newline, form feed and carriage return as \\b \\t \\n \\f \\r, and every other control character, DEL (0x7f) and every non-ASCII character as a \\uXXXX escape: its output is printable ASCII on one line",
     ("_run", "json.dumps({k: final.get(k) for k in ('status', 'paid', 'spent_usd', 'verdict', 'exit_code')})"):
         "the summary line (the other site, `_out(json.dumps({k: final.get(k) ...}))`, after the final report): `status` and `verdict` hold OUTSIDE text, built only from `_exc_text`, `_n`, constants and the stage and arm names; "
-        "this test checks EVERY assignment into `state[...]` and `final[...]` of a key the summary line picks (status, paid, spent_usd, verdict, exit_code: found in the source) as a message sink, "
-        "so a raw exception or name built into `final['verdict']` is flagged; `paid`, `spent_usd` and `exit_code` are a boolean and numbers; and "
+        "the guard test seeds the shapes listed in `_SINK_SEEDS` (assignments, updates and rebuilds of `state[...]`, `final[...]`, `args.c2_state`, `ctx.state` under a key the summary line picks: status, paid, spent_usd, verdict, exit_code, "
+        "found in the source) and requires a raw exception built into any of them to be flagged, so one built into `final['verdict']` is; `paid`, `spent_usd` and `exit_code` are a boolean and numbers; and "
         "`json.dumps` (default `ensure_ascii`) writes a quote and a backslash with a backslash, backspace, tab, newline, form feed and carriage return as \\b \\t \\n \\f \\r, and every other control character, DEL (0x7f) and every non-ASCII character as a \\uXXXX escape: its output is printable ASCII on one line",
     ("_run", "prov['problems']"): "the provenance problem strings: code_provenance builds each from constants and `_n` of every file name",
     ("_audit_item_problem", "_FIELD_MAX['leaky_line']"): "an int from the length table of this file",
@@ -5769,7 +5966,7 @@ _C2_PAIRS = {
     ("main", "prov['problems']"): "the provenance problem strings: code_provenance builds each from constants and `_n` of every file name",
     ("load_config", "problems[:6]"): "the problem strings `config_type_problems` and `config_range_problems` build: the committed file's own key names, its range table and type names, and `_n` of any other key or text",
     ("load_data", "n"): "the counter of an enumerate over the items (an int)",
-    ("load_data", "name"): "the loop variable over the literal tuples ('train', 'dev', 'replay') and ('train', 'dev', 'heldout')",
+    ("load_data", "name"): "the loop variable over the literal tuples ('train', 'dev', 'replay'), ('train', 'dev', 'heldout') and ('train', 'dev', 'heldout', 'replay')",
     ("main", "args.run_id"): "validated by c0().checked_subdir (the run-id pattern) a few lines before it is printed",
     ("main", "c1._OWNER_DECIDES"): "C1's own constant sentence",
     ("main", "p"): "an entry of `problems`: a constant, a message built from escaped parts at its `problems.append` (itself a guarded sink), or one of C0's preflight texts, each escaped by `_n` as it enters the list",
@@ -5819,7 +6016,7 @@ def _c2_printed_keys(tree) -> set:
 
 
 def _c2_assignments_as_sinks(source: str) -> str:
-    """The source with every way of putting a value into the run's state or final report that could reach a print or final.json ADDED, beside the original statement (which stays as it is: the shared guard still
+    """The source with the ways listed below of putting a value into the run's state or final report that could reach a print or final.json ADDED, beside the original statement (which stays as it is: the shared guard still
     sees every f-string and every bare exception in it), as an assignment of `state["status"]` at the end of the function it sits in (the one subscript the shared guard treats as a sink). The maps are `final`,
     `state` and any attribute that holds the run's state (`args.c2_state`, `ctx.state`, `self.state`). A KEY that reaches a print is one the summary line picks (status, verdict, the numbers); a value stored under
     a key the source does not spell out (a variable, a spread, a call, a comprehension, a pair list) is checked whole, so is anything that cannot be taken apart. Shapes: `m[K] = v`, `m[K]: T = v`, `m[K] += v`,
@@ -5889,7 +6086,7 @@ def _c2_assignments_as_sinks(source: str) -> str:
             return parts(target.value, value)
         return [(target, value)]
 
-    def stored(target, value, aug=False):
+    def stored(target, value):
         out = []
         for el, v in parts(target, value):
             if isinstance(el, ast.Subscript):
@@ -5898,8 +6095,6 @@ def _c2_assignments_as_sinks(source: str) -> str:
                     out.append(v)
                 elif isinstance(el.value, ast.Name) and isinstance(key, ast.Constant) and key.value in printed:      # a local dict filled before it is put into a map
                     out.append(v)
-            elif is_map(el) and not aug:
-                out += values_of(v)
             elif is_map(el):
                 out += values_of(v)
         return out
@@ -5920,7 +6115,7 @@ def _c2_assignments_as_sinks(source: str) -> str:
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
             found.append((node, [sink(v) for v in stored(node.target, node.value)]))
         elif isinstance(node, ast.AugAssign):
-            found.append((node, [sink(v) for v in stored(node.target, node.value, aug=True)]))
+            found.append((node, [sink(v) for v in stored(node.target, node.value)]))
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and is_map(node.func.value):
             vals = []
             if node.func.attr == "update":
@@ -5973,9 +6168,19 @@ def _replace_node(source: str, node, text: str) -> str:
     return (raw[:a] + text.encode("utf-8") + raw[b:]).decode("utf-8")
 
 
+import ast as _ast_mod
+
+
+def _ast_walk(source):
+    return _ast_mod.walk(_ast_mod.parse(source))
+
+
+_Call, _Name = _ast_mod.Call, _ast_mod.Name
+
+
 def _c2_escape_sites(source: str):
-    """(node, inner-argument text) of every `_n(...)` that sits inside a message f-string, and of every `_safe_line(...)` that is the
-    first argument of a stderr print: the sites whose removal the guard must notice."""
+    """(node, inner-argument text) of every `_n(...)` call of the source, and of every `_safe_line(...)` that is the first argument of a stderr print: the sites whose removal must not go unnoticed
+    (by the guard, or by a behavioural mutant: see the two-way 2 of the message test)."""
     import ast
     tree = ast.parse(source)
     parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
@@ -5989,7 +6194,7 @@ def _c2_escape_sites(source: str):
         in_fstring = isinstance(up, ast.FormattedValue)
         is_print_arg = (isinstance(up, ast.Call) and isinstance(up.func, ast.Name) and up.func.id == "print"
                         and any(k.arg == "file" for k in up.keywords) and up.args and up.args[0] is top)
-        if (node.func.id == "_n" and in_fstring) or (node.func.id == "_safe_line" and is_print_arg):
+        if node.func.id == "_n" or (node.func.id == "_safe_line" and is_print_arg):                              # every `_n(...)`, wherever it sits (an f-string, a comprehension, a conditional)
             out.append((node, ast.get_source_segment(source, node.args[0])))
     return out
 
@@ -5999,7 +6204,7 @@ _SINK_SEEDS = {                                                                 
     "final[K] += v": 'def _final(exc):\n    final["verdict"] += str(exc)\n',
     "final[K] |= v": 'def _final(exc):\n    final["verdict"] |= str(exc)\n',
     "final[K]: str = v": 'def _final(exc):\n    final["verdict"]: str = str(exc)\n',
-    "state[K] = f-string": 'def _run(exc):\n    state["status"] = f"error: {exc}"\n',
+    "state[K] = text": 'def _run(exc):\n    state["verdict"] = "error: " + str(exc)\n',
     "final = {K: v}": 'def _final(exc):\n    final = {"verdict": str(exc)}\n',
     "state: dict = {K: v}": 'def _run(exc):\n    state: dict = {"status": str(exc)}\n',
     "final = {**state, K: v}": 'def _final(exc):\n    final = {**state, "verdict": str(exc)}\n',
@@ -6015,8 +6220,8 @@ _SINK_SEEDS = {                                                                 
     "final.setdefault(K, v)": 'def _final(exc):\n    final.setdefault("verdict", str(exc))\n',
     "state.update({K: v})": 'def _run(exc):\n    state.update({"status": str(exc)})\n',
     "args.c2_state.update({K: v})": 'def _run(exc):\n    args.c2_state.update({"status": str(exc)})\n',
-    "args.c2_state[K] = v": 'def _run(exc):\n    args.c2_state["status"] = f"error: {exc}"\n',
-    "ctx.state[K] = v": 'def _run(exc):\n    ctx.state["status"] = str(exc)\n',
+    "args.c2_state[K] = v": 'def _run(exc):\n    args.c2_state["verdict"] = "error: " + str(exc)\n',
+    "ctx.state[K] = v": 'def _run(exc):\n    ctx.state["verdict"] = str(exc)\n',
     "state, code = {**state, K: v}, 1": 'def _run(exc):\n    state, code = {**state, "status": str(exc)}, 1\n',
     "final, code = {K: v}, 1": 'def _final(exc):\n    final, code = {"verdict": str(exc)}, 1\n',
     "[final[K], x] = [v, 1]": 'def _final(exc):\n    [final["verdict"], x] = [str(exc), 1]\n',
@@ -6029,14 +6234,16 @@ _SINK_SEEDS = {                                                                 
     "v = final.setdefault(K, v)": 'def _final(exc):\n    v = final.setdefault("verdict", str(exc))\n',
     "cond and final.update({K: v})": 'def _final(exc):\n    cond and final.update({"verdict": str(exc)})\n',
     "a local dict filled, then put into final": 'def _final(exc):\n    d = {}\n    d["verdict"] = str(exc)\n    final.update(d)\n',
-    "problems = [message]": 'def main(exc):\n    problems = [f"bad cwd: {exc}"]\n',
+    "problems = [message]": 'def main(exc):\n    problems = ["bad cwd: " + str(exc)]\n',
 }
 
 
-def test_every_way_of_putting_text_into_final_or_state_is_a_sink_the_guard_catches():
-    """F6: a raw exception stored in `final` or `state` by ANY of these shapes is flagged (and the same text through `_n`/`_exc_text` is not); the rewrite adds sinks and never deletes a live statement."""
+def test_the_listed_ways_of_putting_text_into_final_or_state_are_sinks_the_guard_catches():
+    """A raw exception stored in `final`, `state`, `args.c2_state` or `ctx.state` by one of the shapes in `_SINK_SEEDS` (and only those: the guard is a lint, not a proof over all code) is flagged, and the same text
+    through `_exc_text` is not; each seed needs the sink rewrite (the shared guard alone passes it); the rewrite adds sinks and never deletes a live statement."""
     import ast
     for name, seed in _SINK_SEEDS.items():
+        assert _mg.unescaped_interpolations(seed, _c2_allow(seed)) == [], (name, "this seed is caught by the shared guard alone: it proves nothing about the rewrite")
         assert _c2_unescaped_interpolations(seed), name
         safe = seed.replace("str(exc)", "_exc_text(exc)").replace("{exc}", "{_exc_text(exc)}").replace("make_fields(exc)", "{}")
         assert _c2_unescaped_interpolations(safe) == [], (name, _c2_unescaped_interpolations(safe))
@@ -6132,10 +6339,17 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
         assert _c2_unescaped_interpolations(code, {}) == [], (label, _c2_unescaped_interpolations(code, {}))
     # two-way 2: the real source with ONE _n or _safe_line removed (each site in turn) is flagged by one of the two checks
     sites = _c2_escape_sites(source)
-    assert len(sites) >= 20
+    assert len(sites) == sum(1 for n in _ast_walk(source) if isinstance(n, _Call) and isinstance(n.func, _Name) and n.func.id == "_n") + 1       # every `_n(...)` of the source, and the one `_safe_line` print site of `_say`
+    mutant_texts = {}                                                                                  # what each behavioural mutant turns the source into
+    for _name, _edits, _killers in MUTANTS:
+        text = source
+        for _old, _new in _edits:
+            text = text.replace(_old, _new, 1)
+        mutant_texts[text] = _name
     for node, inner in sites:
         mutated = _replace_node(source, node, inner)
-        assert _c2_unescaped_interpolations(mutated) or _c2_stderr_prints_not_through_safe_line(mutated), (node.func.id, inner, "went unnoticed")
+        noticed_by_guard = bool(_c2_unescaped_interpolations(mutated) or _c2_stderr_prints_not_through_safe_line(mutated))
+        assert noticed_by_guard or mutated in mutant_texts, (node.func.id, node.lineno, inner, "went unnoticed by the guard and no behavioural mutant removes exactly this escape")
     # two-way 3: each `_exc_text(...)` site reverted to a raw exception shape is flagged (every one of them, not a sample)
     import ast as _ast
     exc_sites = list(_re.finditer(r"_exc_text\(([A-Za-z_][\w.]*)(?:, \d+)?\)", source))             # (a name or an attribute: `exc`, `err`, `exc.cause`)

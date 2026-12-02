@@ -89,32 +89,26 @@ def _out(line: str) -> None:
 
 
 def _settle_std_streams() -> None:
-    """After `main` has returned: flush both streams, and where a flush fails (a closed pipe, a full disk) point that descriptor at the null device, so the interpreter's own flush at exit cannot turn the
-    exit code `main` returned into 120."""
-    for stream, fd in ((sys.stdout, 1), (sys.stderr, 2)):
-        if stream is None:
+    """At the end of the command (`_entry`): flush the process's own stdout and stderr, and where a flush fails (a closed pipe, a full disk) point that descriptor at the null device, so the interpreter's own
+    flush at exit cannot turn the exit code into 120. A stream is settled only if it IS `sys.__stdout__` / `sys.__stderr__` and its `fileno()` is the descriptor: a stream a caller redirected `sys.stdout`
+    or `sys.stderr` to (a test's, a log's) is not this process's own and never has its descriptor 1 or 2 repointed. If the descriptor was closed and the null device took its number, it stays."""
+    for stream, original, fd in ((sys.stdout, sys.__stdout__, 1), (sys.stderr, sys.__stderr__, 2)):
+        if stream is None or stream is not original:
             continue
         try:
             stream.flush()
         except (OSError, ValueError):
             try:
+                if stream.fileno() != fd:
+                    continue
                 null = os.open(os.devnull, os.O_WRONLY)
-                try:
-                    os.dup2(null, fd)
-                finally:
-                    os.close(null)
-            except OSError:
+                if null != fd:
+                    try:
+                        os.dup2(null, fd)
+                    finally:
+                        os.close(null)
+            except (OSError, ValueError):
                 pass
-
-
-def _settled(fn):
-    """A command-line entry point that returns the exit code `fn` returned, with both std streams settled first (see `_settle_std_streams`), whoever calls it and however the streams end."""
-    def wrapper(*args, **kwargs):
-        code = fn(*args, **kwargs)
-        _settle_std_streams()
-        return code
-    wrapper.__name__, wrapper.__doc__ = fn.__name__, fn.__doc__
-    return wrapper
 
 
 _TASKS = None
@@ -1531,7 +1525,7 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     `_batch_order` and `replay_batch` are deterministic), assuming every sample runs to `max_tokens`, every dev evaluation improves (a state save each) and
     nothing stops early: the same upper bound the run charges. Each arm's total includes the final-evaluation money the run holds back (`final_eval_cost`).
     `fits` is whether each arm stays inside its cap, the final evaluation inside `final_heldout_eval_each` and the whole inside the total: data that
-    passes this can never trip a cap because of its own size (the `estimate` above uses a mean over 200 train items, which one long item can break)."""
+    passes this can never trip a cap because of its own size (the `estimate` below uses a mean over 200 train items, which one long item can break)."""
     t, c, caps = cfg["train"], cfg["control"], cfg["caps_usd"]
     run_meter, meters = build_meters(cfg)
     ctx = make_ctx(cfg, data, None, codec, run_meter, meters, None, None, {}, c1s)
@@ -1619,8 +1613,29 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
     return out
 
 
+class _GuardedParser(argparse.ArgumentParser):
+    """argparse with every message it prints written through a guard: a write that fails (a full disk, a closed pipe) or a stream that does not exist (`2>&-`, `1>&-`) never raises and never sends the message
+    to the other stream, so `--help` keeps exit 0 and an argument error exit 2; the text is ASCII."""
+
+    def _print_message(self, message, file=None):
+        if message and file is not None:
+            try:
+                file.write(_ascii(message))
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    def error(self, message):
+        self._print_message(self.format_usage(), sys.stderr)              # (argparse's own `error` sends the usage to STDOUT when stderr does not exist)
+        self.exit(2, f"{self.prog}: error: {message}\n")
+
+    def exit(self, status=0, message=None):
+        if message:
+            self._print_message(message, sys.stderr)
+        sys.exit(status)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="C2: RL for the look-ahead auditor (dry run by default)")
+    ap = _GuardedParser(description="C2: RL for the look-ahead auditor (dry run by default)")
     ap.add_argument("--data-dir", required=True, help="the folder c2_tasks.py wrote (train, dev, locked held-out, replay)")
     ap.add_argument("--paid", action="store_true", help="a paid run: through C1's spend guard, real Tinker calls")
     ap.add_argument("--run-id", default=None)
@@ -1681,7 +1696,6 @@ def _setup_c1_slices(ctx: Ctx, cfg: dict, backend, model: str, c1s: dict | None 
     ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["tokens"], sample=c1s["n"])   # the slack is final_eval_cost's
 
 
-@_settled
 def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path | None = None,
          runs_dir: Path | None = None) -> int:
     args = build_parser().parse_args(argv)
@@ -1743,7 +1757,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                     problems.append(f"run id {args.run_id} is a file name of the runs folder")
                 if run_dir.exists():
                     problems.append(f"run folder {args.run_id} already exists")      # args.run_id passed c0().checked_subdir (the run-id pattern) just above
-                if args.run_id.casefold() in {i.casefold() for i in c1.ledger_run_ids(ledger)}:         # an id is never reused (C1 compares ids case-insensitively too): refused here, before any client call, not at the reservation (which would lock and pin first)
+                if args.run_id.casefold() in {i.casefold() for i in c1.ledger_run_ids(ledger)}:         # an id is never reused, in any case (C1's recovery commands compare ids case-insensitively; its reservation compares exactly): refused here, before any client call, not at the reservation (which would lock and pin first)
                     problems.append(f"run id {args.run_id} is already in the spend ledger: an id is never reused")      # (args.run_id: validated by checked_subdir just above)
             except (ValueError, RuntimeError, OSError) as exc:         # OSError: e.g. an unsearchable runs folder (C1 exits 2 there too)
                 problems.append(_exc_text(exc))
@@ -1994,5 +2008,14 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
     return final
 
 
+def _entry() -> None:
+    """The command: `main`'s exit code, with the std streams settled whatever way `main` ends (a return, `SystemExit` from argparse, an interrupt)."""
+    try:
+        code = main()
+    finally:
+        _settle_std_streams()
+    sys.exit(code)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    _entry()
