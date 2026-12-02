@@ -1903,7 +1903,8 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
         prefix = "DRY RUN (fake client): no gate means anything. " if not args.paid else ""
         if code == EXIT_COST_CAP:
             finished = (["stage1"] if result.get("stage1") else []) + (["reference_eval"] if result.get("reference") else []) + sorted(done)
-            final["verdict"] = (f"{prefix}COST CAP in {result.get('stopped_at') or 'an unknown stage'}: finished {', '.join(finished) or 'nothing'}; "
+            stage = _n(result["stopped_at"]) if result.get("stopped_at") else "an unknown stage"          # (stage and arm names are the run's own words; escaped anyway: this line is printed)
+            final["verdict"] = (f"{prefix}COST CAP in {stage}: finished {', '.join(_n(f) for f in finished) or 'nothing'}; "
                                 f"no gate verdict counts [stopped at a cost cap]")
         else:
             passed = {k: v["final"].get("all_pass") for k, v in done.items()}

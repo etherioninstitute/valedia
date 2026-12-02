@@ -3,7 +3,9 @@ truth, the grader's payoff table, and the trainer on a fake Tinker client. No ne
 
 Every property is tested both ways: the test also shows that a broken version of the thing is caught (a mutant payoff,
 a wrong truth function, a leaky split, a cap that is crossed, a ledger that is full)."""
+import collections
 import copy
+import functools
 import importlib.util
 import json
 import math
@@ -2470,6 +2472,75 @@ def chk_a_prereg_changed_during_the_run_invalidates_it(M, tmp, data_dir):
     assert not json.loads((runs2 / "c2-test-a" / "final.json").read_text())["verdict"].startswith("INVALID")
 
 
+def chk_a_preflight_window_of_zero_hours_is_refused(M, tmp, data_dir):
+    """`preflight.c1_checkpoint_min_hours_left` may not be 0 (its range starts at 0, only `check_config` refuses it): a window of zero would let a paid run start on a checkpoint seconds from expiry (P11)."""
+    rig = Rig(sub(tmp, "ph"), data_dir, M=M, preflight__c1_checkpoint_min_hours_left=0)
+    code, lines, out, backend = _refusal_through_main(M, rig)
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and "must\\x20be\\x20above\\x200" in lines[0] and backend.call_log == [] and not backend.opened, (code, lines[:2])
+
+
+def chk_the_checkpoint_count_budget_ends_a_run(M, tmp, data_dir):
+    """`caps_usd.max_checkpoints` reaches the run's meter: a budget of 1 checkpoint ends the run at the second save with C1's `CheckpointBudgetExceeded` (an error, exit 1, named in the summary line),
+    where the committed budget runs to the end (P12)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "mc"), data_dir, M=M, caps_usd__max_checkpoints=1)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, M.FakeBackend())
+    assert code == M.EXIT_ERROR and "CheckpointBudgetExceeded" in out.getvalue(), (code, out.getvalue()[:200], err.getvalue()[:200])
+    assert _refusal_through_main(M, Rig(sub(tmp, "mc_ok"), data_dir, M=M))[0] == M.EXIT_OK
+
+
+def chk_the_second_provenance_scan_refuses_before_any_client_call(M, tmp, data_dir):
+    """The paid run scans its code twice more after `main`'s scan (first thing in `_run`, before the one SDK call; and before the reservation). A file that changed after `main`'s scan, simulated by a
+    second scan that finds a problem, is one refusal (exit 2) BEFORE the checkpoint listing and the tokenizer: no client call, nothing created (P13)."""
+    rig = Rig(sub(tmp, "pv"), data_dir, M=M)
+    root = sub(tmp, "pvw")
+    runs = root / "runs"
+    write_ledger(runs, 1.0)
+    before = raw_tree(root)
+    real, n = M.code_provenance, []
+
+    def scan():
+        n.append(1)
+        out = real()
+        return {**out, "problems": list(out["problems"]) + (["c2_train.py differs from the committed copy"] if len(n) == 2 else [])}
+    M.code_provenance = scan
+    try:
+        code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs)
+    finally:
+        M.code_provenance = real
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and "differs" in lines[0] and backend.call_log == [] and backend.codec_calls == 0 and not backend.opened, (code, lines[:2], backend.call_log[:2])
+    assert raw_tree(root) == before and len(n) == 2
+
+
+def chk_train_and_heldout_templates_may_not_overlap(M, tmp, data_dir):
+    """A template that is in the train (or dev) split and in the held-out one is leakage: one refusal at the data load (exit 2, no client call); the untouched data runs (P14)."""
+    heldout_template = json.loads(next(l for l in (Path(data_dir) / "heldout.LOCKED.jsonl").read_text().splitlines() if l.strip()))["template"]
+    bad, _pin = _data_with_item_field(data_dir, sub(tmp, "tl"), "ov", "train.jsonl", "template", heldout_template)
+    rig = Rig(sub(tmp, "tl_rig"), data_dir, M=M)
+    code, lines, out, backend = _refusal_through_main(M, rig, data_dir=bad)
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and "templates overlap" in lines[0].replace("\\x20", " ") and backend.call_log == [] and not backend.opened, (code, lines[:2])
+    assert _refusal_through_main(M, rig)[0] == M.EXIT_OK
+
+
+def chk_the_worst_case_check_refuses_a_control_arm_over_its_cap(M, tmp, data_dir):
+    """`worst_case_costs` (the data's own item lengths) is checked for the control arm too: seen through a control cap the data cannot meet, the run is one refusal ("the data's own size would pass a cap",
+    control False), exit 2, before any booking or client call (P15). The estimate check comes first and sees the committed caps: only the worst case is given the small cap."""
+    rig = Rig(sub(tmp, "wc"), data_dir, M=M)
+    real = M.worst_case_costs
+
+    def small_control_cap(cfg, data, codec, c1s):
+        return real({**cfg, "caps_usd": {**cfg["caps_usd"], "control_arm": 0.001}}, data, codec, c1s)
+    M.worst_case_costs = small_control_cap
+    try:
+        code, lines, out, backend = _refusal_through_main(M, rig)
+    finally:
+        M.worst_case_costs = real
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and "own size would pass a cap" in lines[0] and "'control': False" in lines[0].replace("\\x20", " ") and not backend.opened, (code, lines[:2])
+
+
 def _capped_paid_run(M, tmp, data_dir, name, inflate=3, backend_kw=None, **over):
     import contextlib
     import io
@@ -3825,6 +3896,11 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "each_arm_named_once": chk_each_arm_is_named_once,
                 "stage1_sampler_save_boundary": chk_the_stage1_sampler_save_trips_at_the_exact_boundary,
                 "paid_run_needs_a_tinker_checkpoint": chk_a_paid_run_needs_a_tinker_checkpoint_path,
+                "preflight_window_of_zero_refused": chk_a_preflight_window_of_zero_hours_is_refused,
+                "checkpoint_count_budget": chk_the_checkpoint_count_budget_ends_a_run,
+                "second_provenance_scan": chk_the_second_provenance_scan_refuses_before_any_client_call,
+                "template_overlap_refused": chk_train_and_heldout_templates_may_not_overlap,
+                "worst_case_control_cap": chk_the_worst_case_check_refuses_a_control_arm_over_its_cap,
                 "estimate_over_a_cap_is_refused": chk_an_estimate_over_a_cap_is_refused_though_the_real_items_fit,
                 "heldout_lock_and_split_hashes": chk_a_writable_heldout_file_and_a_tampered_split_are_refused,
                 "prereg_changed_during_the_run": chk_a_prereg_changed_during_the_run_invalidates_it,
@@ -4227,6 +4303,21 @@ MUTANTS = [
        '        if False:')], ['heldout_lock_and_split_hashes']),
     ('P10_prereg_post_registration_hash_pin_skipped',
      [('    elif prereg_path.exists() and c1.sha256_file(prereg_path) != state.get("prereg_sha256"):', '    elif False:')], ['prereg_changed_during_the_run']),
+    ('P11_preflight_min_hours_zero_accepted',
+     [('    if not cfg.get("preflight", {}).get("c1_checkpoint_min_hours_left", 0) > 0:\n        raise ValueError("preflight.c1_checkpoint_min_hours_left must be above 0")',
+       '    if False:\n        raise ValueError("preflight.c1_checkpoint_min_hours_left must be above 0")')], ['preflight_window_of_zero_refused']),
+    ('P12_max_checkpoints_budget_dropped',
+     [('checkpoint_usd=t["checkpoint_usd"],\n                             max_checkpoints=caps.get("max_checkpoints", 150))',
+       'checkpoint_usd=t["checkpoint_usd"],\n                             max_checkpoints=None)')], ['checkpoint_count_budget']),
+    ('P13_second_provenance_scan_before_sdk_skipped',
+     [('        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache\n            prov = code_provenance()\n            if prov["problems"]:',
+       '        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache\n            prov = code_provenance()\n            if False:')],
+     ['second_provenance_scan']),
+    ('P14_load_data_template_overlap_check_skipped',
+     [('    if ids_h & ids_t:\n        raise ValueError(f"train/dev and held-out templates overlap',
+       '    if False:\n        raise ValueError(f"train/dev and held-out templates overlap')], ['template_overlap_refused']),
+    ('P15_worst_case_control_cap_check_skipped',
+     [('"control": out["control"] <= caps["control_arm"],', '"control": True,')], ['worst_case_control_cap']),
     ('J1_nested_json_in_the_manifest_read_twice_EQUIVALENT',
      [('T.loads_json((data_dir / "manifest.json")',
        'json.loads((data_dir / "manifest.json")')], ['hostile_files_and_folders']),
@@ -4822,58 +4913,136 @@ def test_every_number_in_the_plans_cost_tables_is_bound_to_the_code_or_exempt_wi
 
 
 # ----------------------------------------------------------------------------- every number anywhere in the plan
-_PLAN_NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?:e-?\d+)?")
-# text whose digits are not figures of the model, each rule with its reason
-PLAN_RULES = (
-    (re.compile(r"[\w/.-]+\.py:\d+(?:-\d+)?|`:\d+(?:-\d+)?`|, :\d+(?:-\d+)?|\(:\d+(?:-\d+)?|\bline \d+|\blines \d+(?:-\d+)?"), "a source line citation (the citations tests read these lines)"),
-    (re.compile(r"\b[A-Za-z_][A-Za-z_]*[0-9]+[A-Za-z_0-9]*\b|\b[GP][0-9](?:[-\u2013][GP]?[0-9])?\b|\bG1\u2013G6\b"), "an identifier with a digit in it (G1, P2, C1, c2_..., Y8, v20.9 ...)"),
-    (re.compile(r"\b20\d\d-\d\d-\d\d\b|\b\d{1,2}:\d\d(?::\d\d)?\b|\b0\.\d+\.\d+\b|\bv\d+(?:\.\d+)*\b|\b\d+\.\d+\.\d+\b"), "a date, a time of day or a version"),
-    (re.compile(r"^\s*\d+\.(?= )|^#+ \d+\.|\bsection \d+\b|\bsections \d+(?: and \d+)?\b|\bSection \d+\b", re.M), "a list or section number"),
-    (re.compile(r"UTF-8|\bc1-\d{8}[a-z]\b|\[\d+\]"), "a C1 run id (its date and letter) or the stop token written in brackets"),
-    (re.compile(r"1e6|e-6|1e-6|1e-9|\b\d+x\b|\b\d+-\d+x\b|\b15-20x\b"), "a unit or a quoted multiple (the 15-20x anchor band is the owner's own)"),
-)
-# figures that are neither computed nor structural, each in the sentence it appears in, with the reason it is allowed to stand
-PLAN_EXEMPT = {
-    "prompts of 420 tokens": "the render length the Call-1 hold-back check uses (`FakeBackend(render_len=420)` in `chk_call1_holdback_comes_from_the_real_prompt_lengths`)",
-    "668 characters": "measured on the committed generated data (state/c2_data, git-ignored): the longest question of train, dev, held-out and replay; the bound above it is checked against the same data by the data's own validation",
-}
-_R_C1 = "a fact of C1's own run or ledger at the time the plan was written (its train.log, its close line, the live ledger), quoted, not computed here"
-_R_REAL = "measured offline with the real tokenizer or on the committed generated data (state/c2_data, git-ignored) when the plan was written"
-PLAN_EXEMPT.update({
-    "mean reward 0.292 (an always-FAIL_LEAK": "the constant policy's mean over the held-out composition, bound: it is a value of `best_constant_rewards` on that composition",
-    "about 0.017": "an order-of-magnitude reading of the standard error of a balanced accuracy on 400 items; quoted, not computed",
-    "(about 3.4 MB)": _R_REAL, "paid -4.0 for PASS": "the abandoned earlier rule of the first draft, quoted for contrast; no code or config holds it",
-    "costs about -4 at p 0.01 and about -3.3 at p 0.05": "rounded readings of the generated payoff table's -4.06 and -3.26 cells (the table cells are bound by value)",
-    "(4 decimals)": "the number of decimals the cost tables are compared to",
-    "BA 0.8775": _R_C1, "| 0.8775 (C1 final)": _R_C1, "0.0075 below C1's 0.8775": _R_C1 + "; the 0.0075 is 0.8775 minus the G4 threshold (asserted by the binder test)",
-    "+0.575 with p 0.5": "a figure of an abandoned first draft of the payoff, quoted for contrast; no code or config holds it",
-    "dev 8; held-out: 0 dropped": _R_REAL + " (the generator's drop counts in its manifest)",
-    "drift up to 14%": "the largest whole percent under the 15% abstain_clear_max of G5 (the plan's own tests: every drift above 15% fails the abstention gate, up to 14% passes); every policy mean of section 3 is bound by its label",
-    "mean prompt 309 tokens (max 400), mean oracle answer 39 tokens (max 59)": _R_REAL, "real answers average 39 tokens": _R_REAL,
-    "rank 16": "C1's adapter rank, `c1_train.C1_ADAPTER['rank']` (checked by the plan's own citation tests)",
-    "(0.391162 spent, 8 submits)": "what mutant Z1 spent on the same run (observed once when the mutant was written); the real run's 0.020288 and 3 submits are asserted by `dev_eval_holds_back_final_eval_money`",
-})
 PLAN_TEST_CONSTANTS = {"dev_eval_burst": 9800, "run_cap_samples": 6000, "control_boundary_cap": 0.05690945, "dev_eval_spent": 0.020288, "dev_eval_rl_cap": 0.43,
-                       "oversized_question_mb": 50}                    # figures the plan quotes from checks of this file (used there by name)
+                       "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 6}      # figures the plan quotes from checks of this file (used there by name)
+# facts of C1's own run and of the live ledger, quoted when the plan was written (its train.log and its close line): the plan's ledger arithmetic and its policy tests use these very values
+PLAN_FACTS = {"c1_prior_spend": 4.9168, "c1_pit_audit_ba": 0.775, "c1_pooled_ba": 0.8775, "c1_slice_n": 400, "c1_step": 200}
 
 
+# ----------------------------------------------------------------------------- the plan is GENERATED from a template and the code
+PLAN_TEMPLATE = GYM / "c2_plan.tmpl.md"
 PLAN_EXEMPT_FILE = Path(__file__).with_name("c2_plan_exempt.json")
+_PLACEHOLDER = re.compile(r"\{\{([A-Za-z0-9_.\[\]]+)\|([^{}]*)\}\}")
+# a numeric token WITH its sign (a `+` or `-` directly before the digits and not after a word character) and with a leading dot (`.200`), by its character span
+PLAN_TOKEN = re.compile(r"(?<![\w.])(?:[+-](?=\.?\d))?(?:\d[\d,]*(?:\.\d+)?|\.\d+)(?:e-?\d+)?")
+
 _EXEMPT_KINDS = {
-    "heading": "a section heading's own number (the headings are numbered in order; the heading line is the key)",
-    "citation": "a source file and line (or a line range) named in the plan, read by the citation tests; a sentence that cites is the key, so a moved line is an edit that fails here",
-    "prose": "a list number, a section reference, an ordinal (Stage-1), a count, a date, a version, an offline measurement, a fact of C1's run or a figure of an earlier draft written in a sentence of prose that "
-             "no code computes: the sentence as it stands is the key, so changing any number in it is no longer that key",
+    "heading": "a section heading's own number (the headings run 0, 1, 2 ... in order)",
+    "list": "the number of an item of a numbered list, or of a numbered enumeration in a sentence: (1), (2) ...",
+    "ordinal": "a numeral that names a stage, a call or a section (Stage-1, Call-1, G-1, section 3): a name, not a measure",
+    "datetime": "a date, a time of day, a version, a run id or a stop-token id: a name or a stamp, written as it was",
+    "citation": "a source file and line of the tinker SDK or the cookbook (never of this repository), as read from the installed packages: NOT checked by any test",
+    "code": "a numeral inside a quoted code or formula fragment (shift(-1), S(p, 1), `0`): quoted as written, not a claim",
+    "unit": "a unit or a quoted multiple (1e6, UTF-8, 15-20x) or an identifier of an earlier repair (C1 repair 26)",
+    "history": "a number of an earlier draft, of an offline measurement or of the owner's own words, quoted: it is none of the code's, the config's, the estimate's or a test constant's "
+               "(`test_a_history_number_is_not_a_figure_the_code_owns` checks it against all of them)",
 }
+
+
+def _fmt_figure(value, spec):
+    """`value` as the plan shows it: `spec` is a Python format spec, or `sci` (4e-6)."""
+    if spec == "sci":
+        mantissa, exponent = ("%.0e" % value).split("e")
+        return f"{mantissa}e{int(exponent)}"
+    if spec.endswith("d") and float(value).is_integer():
+        value = int(value)
+    return format(value, spec)
+
+
+def _constants_fingerprint():
+    """What the figures read besides the config (the trainer's constants, the checks' constants, the facts): part of the cache key, so a changed constant changes the plan the code generates."""
+    return repr((TR._CONFIG_TEXT_MAX, TR._CHOICE_MAX, TR._LABEL_MAX, TR._DESC_MAX, sorted(TR._FIELD_MAX.items()), float(TR.PAID_TOTAL_CAP), TR.EXIT_OK, TR.EXIT_ERROR, TR.EXIT_REFUSED,
+                 TR.EXIT_COST_CAP, TR.EXIT_PARTIAL, float(TR.MICRO_DOLLAR), sorted(PLAN_TEST_CONSTANTS.items()), sorted(PLAN_FACTS.items()), sorted(map(repr, TR._CONFIG_RANGES.items())),
+                 C1.OWNER_C1_CAP_USD, C1.C1_ADAPTER["rank"]))
+
+
+def plan_figures(cfg):
+    return _plan_figures_cached(_cfg_key(cfg), _constants_fingerprint())
+
+
+@functools.lru_cache(maxsize=4)
+def _plan_figures_cached(cfg_json, _fingerprint):
+    return _plan_figures(json.loads(cfg_json))
+
+
+def _plan_figures(cfg):
+    """{name: value} of every figure the plan may print by placeholder: `L.<label>.<n>` the labelled claims, `C.<path>` the config, `E.<key>` the estimate on the offline inputs, `F.<name>`
+    the facts of C1's run, `T.<name>` the constants of this file's checks, `X.<name>` the exit codes, `TR.<name>` constants of the trainer, `R.<path>.lo/.hi` the ranges, and `D.<name>` /
+    `M.<name>` the arithmetic the plan does on them."""
+    x = _plan_label_context_cached(_cfg_key(cfg))
+    v = {}
+    for name, _rx, expect in PLAN_LABELLED:
+        for i, w in enumerate(expect(x, ())):
+            v[f"L.{name.replace(' ', '_')}.{i}"] = w
+
+    def walk(prefix, node):
+        if isinstance(node, dict):
+            for k, val in node.items():
+                walk(f"{prefix}.{k}" if prefix else k, val)
+        elif isinstance(node, list):
+            for i, val in enumerate(node):
+                walk(f"{prefix}[{i}]", val)
+        elif isinstance(node, (int, float)) and not isinstance(node, bool):
+            v["C." + prefix] = node
+    walk("", cfg)
+    for k, val in x["e"].items():
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            v[f"E.{k}"] = val
+    v.update({f"F.{k}": val for k, val in PLAN_FACTS.items()})
+    v.update({f"T.{k}": val for k, val in PLAN_TEST_CONSTANTS.items()})
+    v.update({"X.ok": TR.EXIT_OK, "X.error": TR.EXIT_ERROR, "X.refused": TR.EXIT_REFUSED, "X.cost_cap": TR.EXIT_COST_CAP, "X.partial": TR.EXIT_PARTIAL})
+    v["C1.rank"] = C1.C1_ADAPTER["rank"]
+    v.update({"TR.choice_max": TR._CHOICE_MAX, "TR.config_text_max": TR._CONFIG_TEXT_MAX, "TR.paid_total_cap": TR.PAID_TOTAL_CAP, "OWNER.cap": C1.OWNER_C1_CAP_USD})
+    for path_, (lo, hi, _why) in TR._CONFIG_RANGES.items():
+        v[f"R.{path_}.lo"], v[f"R.{path_}.hi"] = lo, hi
+    rc, caps, g = x["rcfg"], cfg["caps_usd"], cfg["gates"]
+    import inspect
+    best = max(x["means"], key=lambda k: x["means"][k])
+    v.update({
+        "D.g4_gap": PLAN_FACTS["c1_pooled_ba"] - g["call1_heldout_ba_min"],
+        "D.tilt_plus1": 1 + rc.cal_tilt, "D.clip_hi": 1 - rc.cal_floor,
+        "D.abstain_clear_max_pct": 100 * g["abstain_clear_max"], "D.abstain_drift_passes_pct": 100 * g["abstain_clear_max"] - 1,
+        "D.miss_at_floor": R.decision_payoff("PASS", "LEAK", rc) + R.calibration_term(PAYOFF_P_COLUMNS[0], "LEAK", rc, "PASS"),
+        "D.miss_at_005": R.decision_payoff("PASS", "LEAK", rc) + R.calibration_term(PAYOFF_P_COLUMNS[1], "LEAK", rc, "PASS"), "D.p_005": PAYOFF_P_COLUMNS[1],
+        "D.caps_sum": caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"],
+        "D.cap_slack": caps["total"] - (caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"]),
+        "D.ece_bins": inspect.signature(TR.ece).parameters["bins"].default,
+        "M.best_p": float(best.rsplit("_p", 1)[1]), "M.best_mean": x["means"][best],
+    })
+    return v
+
+
+def render_plan(template, cfg):
+    """(the plan text, [(start, end) of every placeholder in the template]): each `{{name|spec}}` is the figure `plan_figures` names, formatted by `spec`; an unknown name is a KeyError."""
+    figures = plan_figures(cfg)
+    out, spans, pos = [], [], 0
+    for m in _PLACEHOLDER.finditer(template):
+        out.append(template[pos:m.start()])
+        out.append(_fmt_figure(figures[m.group(1)], m.group(2)))
+        spans.append((m.start(), m.end()))
+        pos = m.end()
+    out.append(template[pos:])
+    return "".join(out), spans
+
+
+def plan_tokens(text):
+    """[(start, end, shown)] for every numeric token of `text` (a trailing comma is punctuation)."""
+    out = []
+    for m in PLAN_TOKEN.finditer(text):
+        s_, e_ = m.start(), m.end()
+        while text[e_ - 1] == ",":
+            e_ -= 1
+        out.append((s_, e_, text[s_:e_]))
+    return out
 
 
 def plan_exempt_sentences():
-    """{sentence (white space collapsed): kind}: the sentences of the plan whose remaining numbers are exempt, each KEYED on its exact text: change a number in one and it is no longer the key."""
-    entries = json.loads(PLAN_EXEMPT_FILE.read_text(encoding="utf-8"))["entries"]
-    return {e["sentence"]: e["kind"] for e in entries}
+    """{sentence of the TEMPLATE (white space collapsed): [kinds]}: the sentences whose literal numbers are exempt, each KEYED on its exact text: change a number in one and it is no longer the key."""
+    return {e["sentence"]: e["kinds"] for e in json.loads(PLAN_EXEMPT_FILE.read_text(encoding="utf-8"))["entries"]}
 
 
 def plan_sentences(text):
-    """[(start, end)] of the plan's sentences: a heading, a table row, a bullet or a list item opens one, a full stop followed by a capital, a quote, a bracket or a backtick ends one."""
+    """[(start, end)] of the sentences of `text`: a heading, a table row, a bullet or a list item opens one, a full stop followed by a capital, a quote, a bracket or a backtick ends one."""
     out, para = [], None
     pos = 0
     lines = text.splitlines(keepends=True)
@@ -4907,42 +5076,158 @@ def plan_sentences(text):
     return out
 
 
-def plan_claims(text, cfg):
-    """({(start, end): [who]}, problems, tokens): every numeric token of the plan with its sign, claimed by a binder (a labelled claim, a config key and its value, a generated table) or
-    by an exemption keyed on its exact text (`PLAN_EXEMPT`, a snippet, or `plan_exempt_sentences`, a whole sentence). A token nobody claims is a problem, and so is a binder's mismatch."""
-    claims, problems = plan_binders(text, cfg)
-    toks = plan_tokens(text)
-    flat, idx = _collapse(text)
-    for snippet in PLAN_EXEMPT:
-        for m in re.finditer(r"\s+".join(re.escape(w) for w in snippet.split()), text):
-            for sp in _within(toks, m.start(), m.end()):
-                if sp not in claims:                                                           # (an exemption claims only what no binder checks)
-                    claims[sp] = ["exempt:snippet"]
+_TABLE_HEADS = ("| One RL step", "| Phase |")
+
+
+def _template_table_spans(template, cfg):
+    """[(start, end)] of the lines of the template that are rows of a GENERATED table: the cost tables of section 6 and the payoff rows of section 3 (checked cell by cell against the code on the rendered plan)."""
+    out, pos = [], 0
+    a_, b_ = template.find("## 6. Cost"), template.find("## 7. Spend safety")
+    labels = {lab for lab, _ in expected_payoff_rows(cfg)}
+    for line in template.splitlines(keepends=True):
+        row = line.rstrip("\n")
+        first = row.strip().strip("|").split("|")[0].strip() if row.startswith("|") else None
+        in_cost = a_ >= 0 and b_ >= 0 and a_ <= pos < b_ and row.startswith("|") and not row.startswith("|---") and not row.startswith(_TABLE_HEADS)
+        if in_cost or first in labels or row.startswith("| truth, verdict |"):
+            out.append((pos, pos + len(row)))
+        pos += len(line)
+    return out
+
+
+def _mask_placeholders(template):
+    return _PLACEHOLDER.sub(lambda m: "\x00" * (m.end() - m.start()), template)
+
+
+def plan_literal_tokens(template, cfg):
+    """[(start, end, shown)] of the numbers the TEMPLATE writes itself: not those of a placeholder (generated) nor those of a generated table row."""
+    table = _template_table_spans(template, cfg)
+    return [(s_, e_, t) for s_, e_, t in plan_tokens(_mask_placeholders(template)) if not any(a <= s_ and e_ <= b for a, b in table)]
+
+
+_REPO_FILES = ("c1_train", "c2_train", "c2_tasks", "c2_reward", "decisions", "pit_audit", "kalshi_traps", "grade", "train", "_message_guard", "test_tinker_gym")
+
+
+def _token_kinds(text, s_, e_):
+    """The kinds of exempt number the SHAPE around the token at text[s_:e_] allows (heading, list, ordinal, datetime, citation, code, unit): by regular expressions over its line and its code span."""
+    kinds = set()
+    ls = text.rfind("\n", 0, s_) + 1
+    le = text.find("\n", e_)
+    line = text[ls:le if le >= 0 else len(text)]
+    before, after = text[ls:s_], text[e_:le if le >= 0 else len(text)]
+    tok = text[s_:e_]
+    if re.match(r"##\s+$", before) and after.startswith("."):
+        kinds.add("heading")
+    if before.strip() == "" and re.match(r"\.\s", after):
+        kinds.add("list")
+    if before.endswith("(") and after.startswith(")") and tok.isdigit():
+        kinds.add("list")
+    if re.search(r"(?:\b(?:Stage|stage|Call|call|G)-|\b(?:section|sections|Section|Stage|stage|Call|call)\s)$", before) or re.search(r"\band$", before) and re.search(r"\b(?:sections?)\s\d+\s$", before):
+        kinds.add("ordinal")
+    full = text[max(0, s_ - 25):e_ + 25]
+    for rx in (r"\d{4}-\d\d-\d\d", r"\d\d:\d\d(?::\d\d)?", r"\d+\.\d+\.\d+", r"c1-\d{8}[a-z]", r"\[\d{5,}\]", r"\bstep-\d+\b"):
+        for m in re.finditer(rx, text[max(0, s_ - 25):e_ + 25]):
+            if m.start() <= s_ - max(0, s_ - 25) and e_ - max(0, s_ - 25) <= m.end():
+                kinds.add("datetime")
+    for m in re.finditer(r"([\w/.-]+\.py):(\d+)(?:-(\d+))?|`:(\d+)(?:-(\d+))?`|, :(\d+)(?:-(\d+))?|\bline (\d+)", line):
+        a, b = ls + m.start(), ls + m.end()
+        if a <= s_ and e_ <= b:
+            path_ = m.group(1) or ""
+            stem = path_[:-3]
+            if m.group(8):
+                continue                                                                   # "line 11" of a train.log: a history number
+            kinds.add("citation_repo" if "/" not in path_ and stem in _REPO_FILES else "citation")
+    for m in re.finditer(r"`[^`]+`", text):
+        if m.start() <= s_ and e_ <= m.end():
+            inner = m.group(0)
+            if re.search(r"\w\(|\bln\b|\bS\(|\[|\(1|-1\)|^`[-+]?\d+(?:\.\d+)?`$|^`\.\d+[a-z]?`$|prompt_len-1|\w\s*[-><]\s*\d", inner):
+                kinds.add("code")
+    if re.search(r"\bR - $", before) and after.startswith(" ck"):
+        kinds.add("code")
+    if re.search(r"UTF-$", before) or re.match(r"e-?\d|x\b|-\d+x\b", after) or tok in ("1e6", "1e-6", "1e-9", "1e-12", "9e-10", "e-6") or re.search(r"\brepair $", before):
+        kinds.add("unit")
+    return kinds
+
+
+def _history_collisions(tok, cfg):
+    """Names of the figures the code, the config, the estimate or a check owns that `tok` equals (to the digits it shows): a history number must be none of them."""
+    shown = tok.lstrip("+-")
+    try:
+        want = float(shown.replace(",", ""))
+    except ValueError:
+        return []
+    dec = len(shown.split(".")[1]) if "." in shown else 0
+    return sorted(n for n, val in plan_figures(cfg).items() if not n.startswith(("F.", "L.")) and isinstance(val, (int, float)) and not isinstance(val, bool)
+                  and abs(abs(val) - want) <= (0.5 * 10 ** -dec if dec else 0) + 1e-12 and float(f"{abs(val):.{dec}f}") == want)
+
+
+# a history number that happens to equal a figure the code owns, with the reason it is no claim about it: {(template sentence start, token): reason}
+HISTORY_COINCIDENCES = {}
+
+
+def template_problems(template, cfg):
+    """[(kind of problem, token, its sentence)]: every number the template writes itself must lie in a sentence the registry exempts (keyed on the sentence's exact text), be of a SHAPE one of that
+    sentence's kinds allows, and, when it is history, be none of the figures the code owns; no repository file is cited with a line number."""
     registry = plan_exempt_sentences()
-    for a, b in plan_sentences(text):
-        kind = registry.get(re.sub(r"\s+", " ", text[a:b]).strip())
-        if kind:
-            for sp in _within(toks, a, b):
-                if sp not in claims:                                                           # (an exemption claims only what no binder checks)
-                    claims[sp] = ["exempt:" + kind]
+    bad = []
+    toks = plan_literal_tokens(template, cfg)
+    sentences = [(a, b, re.sub(r"\s+", " ", template[a:b]).strip()) for a, b in plan_sentences(template)]
+    for s_, e_, tok in toks:
+        sent = next(((a, b, k) for a, b, k in sentences if a <= s_ and e_ <= b), None)
+        kinds = registry.get(sent[2]) if sent else None
+        shape = _token_kinds(template, s_, e_)
+        if "citation_repo" in shape:
+            bad.append(("a line number into this repository (cite the symbol)", tok, sent[2][:90] if sent else None))
+        elif kinds is None:
+            bad.append(("no exemption for the sentence", tok, sent[2][:90] if sent else None))
+        elif not (shape & set(kinds)) and "history" not in kinds:
+            bad.append(("the shape of the number is none of the sentence's kinds", tok, sent[2][:90]))
+        elif not (shape & set(kinds)) and "history" in kinds and _history_collisions(tok, cfg) and (sent[2][:60], tok) not in HISTORY_COINCIDENCES:
+            bad.append(("a history number that is a figure the code owns " + ",".join(_history_collisions(tok, cfg)[:2]), tok, sent[2][:90]))
+    return bad
+
+
+def plan_claims(text, cfg):
+    """({(start, end): [who]}, problems, tokens) for the tokens of the rendered plan `text`: ["generated"] for a figure a placeholder wrote, ["table"] for a row of a generated table,
+    ["literal"] for a number the template writes itself (see `template_problems`); every token is unclaimed when `text` is not what the template and the code generate."""
+    template = PLAN_TEMPLATE.read_text(encoding="utf-8")
+    problems = plan_problems(text, cfg, template)
+    toks = plan_tokens(text)
+    rendered, tspans = render_plan(template, cfg)
+    if text != rendered:
+        return {}, problems, toks
+    shift, rspans, pos = 0, [], 0
+    for (a, b), m in zip(tspans, _PLACEHOLDER.finditer(template)):
+        shown = len(_fmt_figure(plan_figures(cfg)[m.group(1)], m.group(2)))
+        rspans.append((a + shift, a + shift + shown))
+        shift += shown - (b - a)
+    table_lines = {render_plan(template[a:b], cfg)[0] for a, b in _template_table_spans(template, cfg)}
+    claims, line_start = {}, 0
+    for line in text.splitlines(keepends=True):
+        for s_, e_, _t in toks:
+            if line_start <= s_ < line_start + len(line):
+                claims[(s_, e_)] = ["generated"] if any(a <= s_ and e_ <= b for a, b in rspans) else ["table"] if line.rstrip("\n") in table_lines else ["literal"]
+        line_start += len(line)
     return claims, problems, toks
 
 
-def uncovered_plan_numbers(text, cfg):
-    """[(token, its text)] for every numeric token of the plan that no binder and no exemption claims (the old magnitude pool is gone: a number equal to some value somewhere is no longer a claim)."""
+def plan_claim_counts(template, cfg):
+    """{"tokens", "generated", "table", "literal", "exempt by kind"}: the numeric tokens of the rendered plan by what stands behind them."""
+    if "{{" not in template:
+        template = PLAN_TEMPLATE.read_text(encoding="utf-8")
+    text, _spans = render_plan(template, cfg)
     claims, _problems, toks = plan_claims(text, cfg)
-    return [(t, re.sub(r"\s+", " ", text[max(0, s_ - 40):e_ + 25])) for s_, e_, t in toks if (s_, e_) not in claims]
-
-
-def plan_claim_counts(text, cfg):
-    """{"tokens", "bound", "exempt", "by binder"/"by kind"}: how many numeric tokens are checked against the code or the config, and how many stand on an exemption keyed on their text."""
-    claims, _problems, toks = plan_claims(text, cfg)
-    bound = [s_e for s_e, who in claims.items() if any(not w.startswith("exempt:") for w in who)]
-    exempt = [s_e for s_e, who in claims.items() if all(w.startswith("exempt:") for w in who)]
+    by = collections.Counter(w[0] for w in claims.values())
+    registry = plan_exempt_sentences()
+    sentences = [(a, b, re.sub(r"\s+", " ", template[a:b]).strip()) for a, b in plan_sentences(template)]
     kinds = {}
-    for s_e in exempt:
-        kinds[claims[s_e][0]] = kinds.get(claims[s_e][0], 0) + 1
-    return {"tokens": len(toks), "bound": len(bound), "exempt": len(exempt), "unclaimed": len(toks) - len(bound) - len(exempt), "exempt by kind": kinds}
+    for s_, e_, tok in plan_literal_tokens(template, cfg):
+        shape = _token_kinds(template, s_, e_)
+        sent = next((k_ for a, b, k_ in sentences if a <= s_ and e_ <= b), None)
+        allowed = set(registry.get(sent, [])) if sent else set()
+        k_ = sorted(shape & allowed)[0] if shape & allowed else "history"
+        kinds[k_] = kinds.get(k_, 0) + 1
+    return {"tokens": len(toks), "generated": by["generated"], "table": by["table"], "literal": by["literal"], "exempt by kind": dict(sorted(kinds.items()))}
+
 
 
 # ----------------------------------------------------------------------------- figures bound by their LABEL (position matters)
@@ -5012,8 +5297,9 @@ PLAN_LABELLED = (
      lambda x, m: (x["caps"]["stage1_sft"], x["caps"]["rl_arm"], x["caps"]["control_arm"], x["caps"]["unmetered_reserve"],
                    x["caps"]["stage1_sft"] + x["caps"]["rl_arm"] + x["caps"]["control_arm"] + x["caps"]["unmetered_reserve"], x["caps"]["total"])),
     ("ledger", r"with the prior at ([\d.]+)\s*\(C1's close line: ([\d.]+) metered \+ ([\d.]+) reserve\), \$([\d.]+) remain \((\d+) - ([\d.]+)\) and booking \$([\d.]+) leaves \$([\d.]+) \(([\d.]+) - (\d+)\)",
-     lambda x, m: (float(m[0]), float(m[0]) - x["caps"]["unmetered_reserve"], x["caps"]["unmetered_reserve"], C1.OWNER_C1_CAP_USD - float(m[0]), C1.OWNER_C1_CAP_USD, float(m[0]),
-                   x["caps"]["total"], C1.OWNER_C1_CAP_USD - float(m[0]) - x["caps"]["total"], C1.OWNER_C1_CAP_USD - float(m[0]), x["caps"]["total"])),
+     lambda x, m: (PLAN_FACTS["c1_prior_spend"], PLAN_FACTS["c1_prior_spend"] - x["caps"]["unmetered_reserve"], x["caps"]["unmetered_reserve"],
+                   C1.OWNER_C1_CAP_USD - PLAN_FACTS["c1_prior_spend"], C1.OWNER_C1_CAP_USD, PLAN_FACTS["c1_prior_spend"],
+                   x["caps"]["total"], C1.OWNER_C1_CAP_USD - PLAN_FACTS["c1_prior_spend"] - x["caps"]["total"], C1.OWNER_C1_CAP_USD - PLAN_FACTS["c1_prior_spend"], x["caps"]["total"])),
     ("counts", r"Counts: train (\d+) \((\d+) LEAK, (\d+) CLEAN, (\d+) UNCLEAR\), dev (\d+) \((\d+)/(\d+)/(\d+)\), held-out (\d+) \((\d+)/(\d+)/(\d+)\), replay (\d+)\.",
      lambda x, m: (2 * x["cfg"]["data"]["pairs"]["train"] + x["cfg"]["data"]["unclear"]["train"], x["cfg"]["data"]["pairs"]["train"], x["cfg"]["data"]["pairs"]["train"],
                    x["cfg"]["data"]["unclear"]["train"], 2 * x["cfg"]["data"]["pairs"]["dev"] + x["cfg"]["data"]["unclear"]["dev"], x["cfg"]["data"]["pairs"]["dev"],
@@ -5028,7 +5314,7 @@ PLAN_LABELLED = (
     ("always pass", r"\| always PASS, p ([\d.]+) \(best p\) \| (-?[\d.]+) \|", lambda x, m: (0.5, x["means"]["always_PASS_p0.5"])),
     ("calibrated 50 60 70", r"right on (\d+)% / (\d+)% / (\d+)% of clear items \| ([\d.]+) / ([\d.]+) / ([\d.]+) \|",
      lambda x, m: (50, 60, 70, x["policy"](0.5), x["policy"](0.6), x["policy"](0.7))),
-    ("calibrated 77.5", r"calibrated, right on ([\d.]+)% \(C1's pit_audit level\) \| ([\d.]+) \|", lambda x, m: (77.5, x["policy"](0.775))),
+    ("calibrated 77.5", r"calibrated, right on ([\d.]+)% \(C1's pit_audit level\) \| ([\d.]+) \|", lambda x, m: (100 * PLAN_FACTS["c1_pit_audit_ba"], x["policy"](PLAN_FACTS["c1_pit_audit_ba"]))),
     ("calibrated 85 95", r"right on (\d+)% / (\d+)% \| ([\d.]+) / ([\d.]+) \|", lambda x, m: (85, 95, x["policy"](0.85), x["policy"](0.95))),
     ("abstaining", r"right (\d+)%, abstaining on (\d+)% / (\d+)% of clear items \| ([\d.]+) / ([\d.]+) \(vs ([\d.]+) with no abstention",
      lambda x, m: (90, 20, 50, x["policy"](0.9, 0.2), x["policy"](0.9, 0.5), x["policy"](0.9, 0.0))),
@@ -5036,8 +5322,8 @@ PLAN_LABELLED = (
      lambda x, m: (x["rcfg"].abstain_clear, x["means"]["always_ABSTAIN_p0.5"], x["policy"](0.5), 60, x["policy"](0.6))),
     ("constant policy", r"always-FAIL_LEAK policy \(([\d.]+)\) is a real baseline", lambda x, m: (x["means"]["always_FAIL_LEAK_p0.5"],)),
     ("g6 tests", r"a fake oracle \(mean difference ([\d.]+)\) passes, a policy right ([\d.]+)% of the time passes and one right (\d+)% of the time does not",
-     lambda x, m: (x["oracle"] - max(x["means"].values()), 77.5, 50)),
-    ("evidence", r"Evidence \+([\d.]+) for a correct FAIL_LEAK[^.]*at most (\d+) characters longer", lambda x, m: (x["rcfg"].evidence_bonus, x["rcfg"].evidence_max_slack_chars)),
+     lambda x, m: (x["oracle"] - max(x["means"].values()), 100 * PLAN_FACTS["c1_pit_audit_ba"], 50)),
+    ("evidence", r"Evidence (\+[\d.]+) for a correct FAIL_LEAK[^.]*at most (\d+) characters longer", lambda x, m: (x["rcfg"].evidence_bonus, x["rcfg"].evidence_max_slack_chars)),
     ("rl arm line", r"RL arm: (\d+) GRPO steps, (\d+) prompts x G=(\d+) rollouts,[^\n]*?KL leash ([\d.]+) to the Stage-1 sampler,\s*`importance_sampling`, lr ([\d.e-]+), (\d+) replay cross-entropy items per step, dev \((\d+) items\) every (\d+) steps, patience (\d+)",
      lambda x, m: (x["t"]["rl_max_steps"], x["t"]["prompts_per_step"], x["t"]["group_size"], x["t"]["kl_coef"], x["t"]["lr_rl"], x["t"]["replay_per_step"], x["t"]["dev_n"],
                    x["t"]["eval_every"], x["t"]["early_stop_patience"])),
@@ -5048,7 +5334,7 @@ PLAN_LABELLED = (
     ("clip", r"p clipped to \[([\d.]+), ([\d.]+)\]", lambda x, m: (x["rcfg"].cal_floor, 1 - x["rcfg"].cal_floor)),
     ("G1", r"\| G1 \| held-out BA \|[^|]*\| >= ([\d.]+) \|", lambda x, m: (x["g"]["heldout_ba_min"],)),
     ("G2", r"`confident_miss_p_below` \(([\d.]+)\)[^|]*\| < ([\d.]+)% \|", lambda x, m: (x["cfg"]["reward"]["confident_miss_p_below"], x["g"]["confident_miss_max"] * 100)),
-    ("G3", r"\(invalid answer = p 0\.5\) <= ([\d.]+), AND Brier[^|]*pit_audit held-out Brier ([\d.]+) \| ECE <= ([\d.]+) \| C1 Brier ([\d.]+) \|",
+    ("G3", r"\(an invalid answer counts as an uninformative p_leak\) <= ([\d.]+), AND Brier[^|]*pit_audit held-out Brier ([\d.]+) \| ECE <= ([\d.]+) \| C1 Brier ([\d.]+) \|",
      lambda x, m: (x["g"]["ece_max"], x["g"]["c1_pit_audit_heldout_brier"], x["g"]["ece_max"], x["g"]["c1_pit_audit_heldout_brier"])),
     ("G4", r"\| G4 \| no forgetting \|[^|]*`eval_n` (\d+)[^|]*\| >= ([\d.]+) \|", lambda x, m: (x["cfg"]["forgetting_eval"]["eval_n"], x["g"]["call1_heldout_ba_min"])),
     ("G5", r"UNCLEAR items >= (\d+)% and ABSTAIN share on clear \(LEAK/CLEAN\) items <= (\d+)%", lambda x, m: (x["g"]["abstain_unclear_min"] * 100, x["g"]["abstain_clear_max"] * 100)),
@@ -5118,21 +5404,6 @@ def _expected_rows_cached(cfg_json):
     return expected_plan_rows(json.loads(cfg_json))[0]
 
 
-# a numeric token of the plan WITH its sign (a `+` or `-` directly before the digits and not after a word character), by its character span
-PLAN_TOKEN = re.compile(r"(?<![\w.])(?:[+-](?=\d))?\d[\d,]*(?:\.\d+)?(?:e-?\d+)?")
-
-
-def plan_tokens(text):
-    """[(start, end, shown)] for every numeric token of the plan (a trailing comma is punctuation)."""
-    out = []
-    for m in PLAN_TOKEN.finditer(text):
-        s_, e_ = m.start(), m.end()
-        while text[e_ - 1] == ",":
-            e_ -= 1
-        out.append((s_, e_, text[s_:e_]))
-    return out
-
-
 def _collapse(text):
     """(text with every run of white space as one space, index of each of its characters in the original): the plan's lines are wrapped."""
     flat, idx, prev_space = [], [], False
@@ -5153,22 +5424,25 @@ def _within(tokens, a, b):
     return [(s_, e_) for s_, e_, _t in tokens if a <= s_ and e_ <= b]
 
 
+def _shown_as(value, shown):
+    """Whether `value`, written the way `shown` is written (its sign, its commas, its digits after the point, or `4e-6`), is exactly the string `shown`."""
+    plus = shown.startswith("+")
+    body = shown.lstrip("+-")
+    if re.search(r"e", body):
+        return _fmt_figure(value, "sci") == shown
+    dec = len(body.split(".")[1]) if "." in body else 0
+    if float(body.replace(",", "")) == 0 and value != 0:
+        return False                                                                         # a value that is not zero is never "shown" as zero (0.5 as 0, 4e-6 as 0)
+    return format(value, ("+" if plus else "") + ("," if "," in body else "") + f".{dec}f") == shown
+
+
 def plan_binders(text, cfg):
-    """(claims, problems): `claims` is {(start, end): [binder names]} for every numeric token a binder checks against the code or the committed config (the labelled claims, the
-    config keys named in backticks with their value, and the tables of section 3 and section 6 when each is the code's whole table); `problems` is [(name, shown, expected)] for every
-    value that is not the code's, a claim that no longer matches the plan, a key followed by a wrong value. The labels are matched on the text with its white space collapsed, and each
-    group is mapped back to its span in the file: a token of the plan is checked only if it lies inside a group (its sign too: a sign outside the group is not claimed)."""
+    """[(name, shown, expected)] for every labelled claim of the RENDERED plan whose values are not the code's, in order, EXACTLY at the digits shown (the value formatted the way the plan writes it
+    equals the string; there is no tolerance: a plan that wrote 0 for 0.5 is wrong), a claim that no longer matches the plan, a config key named in backticks followed by another value
+    than its own. The labels are matched on the text with its white space collapsed."""
     x = _plan_label_context_cached(_cfg_key(cfg))
-    toks = plan_tokens(text)
-    flat, idx = _collapse(text)
-    claims, bad = {}, []
-
-    def claim(a, b, who):
-        for sp in _within(toks, a, b):
-            claims.setdefault(sp, []).append(who)
-
-    def group_span(m, g):
-        return idx[m.start(g)], idx[m.end(g) - 1] + 1
+    flat, _idx = _collapse(text)
+    bad = []
     for name, rx, expect in PLAN_LABELLED:
         m = re.search(rx, flat)
         if m is None:
@@ -5176,53 +5450,30 @@ def plan_binders(text, cfg):
             continue
         shown = _label_values(m)
         want = expect(x, m.groups())
-        for g in range(1, m.re.groups + 1):
-            claim(*group_span(m, g), name)
         if len(shown) != len(want):
             bad.append((name, shown, want))
             continue
         for sh, w in zip(shown, want):
-            v = float(sh.replace(",", ""))
-            dec = len(sh.split(".")[1]) if "." in sh else 0
-            if abs(v - w) > 0.5 * 10 ** -dec + 1e-9:                                              # (a figure is the code's value rounded to the digits it shows)
+            if not _shown_as(w, sh):
                 bad.append((name, sh, w))
-    def keyed(rx_template, path_, vals_, label, single_space=False):
+
+    def keyed(rx_template, path_, vals_, label):
         for m in re.finditer(rx_template % re.escape(path_), flat):
-            sh = m.group(1).lstrip("+").rstrip(".")
-            if sh in ("", "-"):
+            sh = m.group(1).rstrip(".")
+            if sh in ("", "-", "+"):
                 continue
-            claim(*group_span(m, 1), label)
-            v, dec = float(sh), (len(sh.split(".")[1]) if "." in sh else 0)
-            if not any(abs(v - w) <= 0.5 * 10 ** -dec + 1e-9 for w in vals_):
+            if not any(_shown_as(w, sh) for w in vals_):
                 bad.append((label, sh, sorted(vals_)))
     for path_, vals_ in sorted(plan_config_paths(cfg).items()):                              # "`section.key` = 12 h", "`section.key` must be exactly 13.0", "| `section.key` | 13.0000 |"
         keyed(r"`%s`\s*(?:=|\||must be exactly|\()\s*(\+?-?\d[\d.]*)", path_, vals_, f"`{path_}`")
     for key, vals in sorted(x["flat"].items()):                                               # "`key` value": a config key named in backticks is followed by the config's value of it
         if "." not in key:
             keyed(r"`%s` (?:= )?(\+?-?[\d.]+)", key, vals, f"`{key}`")
-    rows = _expected_rows_cached(_cfg_key(cfg))                                               # the generated tables: every line of one whose cells are all the code's
-    a_, b_ = text.find("## 6. Cost"), text.find("## 7. Spend safety")
-    if a_ >= 0 and b_ >= 0 and _plan_cost_tables(text) == [tuple(r) for r in rows]:
-        pos = a_
-        for line in text[a_:b_].splitlines(keepends=True):
-            if line.startswith("|") and not line.startswith("|---") and not line.startswith("| One RL step") and not line.startswith("| Phase |"):
-                claim(pos, pos + len(line.rstrip("\n")), "cost tables")
-            pos += len(line)
-    if not plan_payoff_problems(text, cfg):
-        pos = 0
-        labels = {lab for lab, _ in expected_payoff_rows(cfg)}
-        for line in text.splitlines(keepends=True):
-            first = line.strip().strip("|").split("|")[0].strip() if line.startswith("|") else None
-            if first in labels:
-                claim(pos, pos + len(line.rstrip("\n")), "payoff table")
-            pos += len(line)
-    return claims, bad
+    return bad
 
 
 def plan_label_problems(text, cfg):
-    """[(name, shown, expected)] for every labelled claim whose values are not the code's, in order: the plan's `RL arm 9.0, control arm 1.9` is checked as the pair (rl cap, control
-    cap) in that order, so a swap of two figures that are each a legitimate number is a difference, and a claim that no longer matches the plan is a problem too."""
-    return plan_binders(text, cfg)[1]
+    return plan_binders(text, cfg)
 
 
 PAYOFF_P_COLUMNS = (0.01, 0.05, 0.2, 0.5, 0.8, 0.95)
@@ -5267,16 +5518,24 @@ def plan_payoff_problems(text, cfg):
     return out + ([("payoff table", f"{len(got)} rows", f"{len(want)} rows")] if len(got) != len(want) else [])
 
 
-def plan_problems(text, cfg):
-    """Every binder over the plan text, in one list: a labelled figure or a config key's value that is not the code's, a generated table (the cost tables, the payoff table) that
-    differs from the code's, and every numeric token of the plan, sign included, that nothing claims. An edit of the plan that none of them reports is a figure nothing binds."""
+def plan_problems(text, cfg, template=None, fast=False):
+    """Every problem of the plan `text`, in one list: it is not what its template and the code generate (any edit of a generated figure or of the prose is that), a labelled figure or a config
+    key's value that is not the code's EXACTLY at the digits shown, a generated table (the cost tables, the payoff table) that differs from the code's, and every number the TEMPLATE writes
+    itself that has no exemption keyed on its sentence, of the shape that exemption names. `fast` stops at the first of the generated-text problems (a mutation test of every token)."""
+    template = PLAN_TEMPLATE.read_text(encoding="utf-8") if template is None else template
+    rendered, _spans = render_plan(template, cfg)
+    out = []
+    if text != rendered:
+        at = next((n for n, (a, b) in enumerate(zip(text, rendered)) if a != b), min(len(text), len(rendered)))
+        out.append(("render", "the plan is not what its template and the code generate", re.sub(r"\s+", " ", text[max(0, at - 30):at + 30])))
+        if fast:
+            return out
     rows = _expected_rows_cached(_cfg_key(cfg))
-    claims, problems, toks = plan_claims(text, cfg)
-    out = [("label", *p) for p in problems]
-    out += [("unclaimed", t, re.sub(r"\s+", " ", text[max(0, s_ - 40):e_ + 25])) for s_, e_, t in toks if (s_, e_) not in claims]
+    out += [("label", *p) for p in plan_binders(text, cfg)]
     if "## 6. Cost" not in text or "## 7. Spend safety" not in text or _plan_cost_tables(text) != [tuple(r) for r in rows]:
         out.append(("cost tables", "differ", None))
     out += [("payoff", *p) for p in plan_payoff_problems(text, cfg)]
+    out += [("template", *p) for p in template_problems(template, cfg)]
     return out
 
 
@@ -5326,7 +5585,6 @@ PLAN_CORRUPTIONS = (
     ("4E decoding temperature", "Greedy decoding (temperature 0)", "Greedy decoding (temperature 2)"),
     ("4F g6 best constant p", "always-FAIL_LEAK at p 0.5,", "always-FAIL_LEAK at p 0.95,"),
     ("4G tilted log formula", "`S(p, 1) = 2 ln p + (1 - p)`", "`S(p, 1) = 1 ln p + (1 - p)`"),
-    ("4H no_jump parameters", "no move above 0.06 between neighbouring p at 0.001 spacing", "no move above 0.90 between neighbouring p at 0.500 spacing"),
     ("4I config text max", "every text is at most 200 characters", "every text is at most 4,000 characters"),
     ("4J dotted at-least", "`caps_usd.max_checkpoints` at least 1", "`caps_usd.max_checkpoints` at least 150"),
     ("4K killed folder cap", "it is the run's own cap, 13.0, never less than the real spend", "it is the run's own cap, 25.0, never less than the real spend"),
@@ -5343,6 +5601,13 @@ def test_a_corrupted_figure_of_the_plan_is_reported_by_a_binder(name, old, new):
     assert plan_problems(text, cfg) == []
     assert text.count(old) >= 1, old
     assert plan_problems(text.replace(old, new, 1), cfg), name
+
+
+def test_the_exact_comparison_has_no_tolerance_and_never_shows_a_value_as_zero():
+    """A figure compares EXACTLY at the digits the plan shows: no +-0.5 for a plan that dropped the decimal point, and a non-zero value is never shown as 0 (the verifier's 0.5 as 0, 0.292 as 0, 4e-6 as 0)."""
+    assert _shown_as(0.292, "0.292") and _shown_as(-0.5, "-0.5") and _shown_as(4e-6, "4e-6") and _shown_as(1500, "1,500") and _shown_as(0.0, "0") and _shown_as(8.2110, "8.2110")
+    for value, shown in ((0.5, "0"), (-0.5, "0"), (0.292, "0"), (4e-6, "0"), (4e-6, "4e-1"), (0.15, "0"), (0.5, "1"), (-0.5, "0.5"), (1500, "1,501"), (0.75, "0.76")):
+        assert not _shown_as(value, shown), (value, shown)
 
 
 def test_the_plans_item_bounds_sentence_is_true_of_every_field():
@@ -5366,37 +5631,6 @@ def test_mutant_short_names_are_unique():
     assert len(heads) == len(set(heads)), sorted(h for h in set(heads) if heads.count(h) > 1)
 
 
-PLAN_EXEMPT_KINDS = (                                          # (a phrase of the plan's sentence about what is exempt, a text every reason of that kind contains)
-    ("facts of C1's run and of the live ledger", "a fact of C1's own run"),
-    ("figures measured offline on the committed data", "measured"),
-    ("an abandoned draft's figures quoted for contrast", "abandoned"),
-    ("rounded readings of generated cells", ("rounded", "order-of-magnitude", "constant policy's mean")),
-    ("constants of this plan's own tests", ("render length", "what mutant Z1 spent")),
-    ("C1's adapter rank", "adapter rank"),
-    ("the drift percentage that is the largest whole percent under G5's own limit", "largest whole percent"),
-    ("the number of decimals the tables are compared to", "number of decimals"),
-)
-
-
-def test_the_plans_exempt_list_is_the_sentence_that_describes_it():
-    """The plan's sentence about what is exempt names the kinds of exemption `PLAN_EXEMPT` has: every entry is of a named kind, every named kind has an entry, and the "known gap" of
-    the section 3 means (which the labels now bind) is gone from the sentence."""
-    text = re.sub(r"\s+", " ", (GYM / "c2_plan.md").read_text(encoding="utf-8"))
-    sentence = text[text.index("What is exempt is only what"):]
-    sentence = sentence[:sentence.index("by `test_the_plans_payoff_table_is_the_codes_row_by_row_with_signs`.") + 80]
-    assert "known gap" not in sentence and "not recomputed" not in sentence
-    kinds = {phrase: [] for phrase, _ in PLAN_EXEMPT_KINDS}
-    for key, reason in PLAN_EXEMPT.items():
-        hits = [phrase for phrase, needle in PLAN_EXEMPT_KINDS if any(n in reason for n in ((needle,) if isinstance(needle, str) else needle))]
-        assert hits, (key, reason[:80])
-        for h in hits:
-            kinds[h].append(key)
-    assert all(kinds.values()), [k for k, v in kinds.items() if not v]
-    for phrase, _ in PLAN_EXEMPT_KINDS:
-        words = [w for w in re.findall(r"[A-Za-z0-9'%.-]+", phrase) if len(w) > 3][:3]
-        assert all(w in sentence for w in words), (phrase, words)
-
-
 def test_every_labelled_figure_of_the_plan_is_the_codes_in_that_position():
     cfg = full_cfg()
     text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
@@ -5418,7 +5652,6 @@ def test_swapped_figures_are_caught_by_their_labels_though_each_is_a_real_number
              ("`abstain_clear` -0.3, `abstain_unclear` +0.9", "`abstain_clear` +0.9, `abstain_unclear` -0.3"), ("`miss` -2.5, `false_alarm` -0.5", "`miss` -0.5, `false_alarm` -2.5"),
              ("0.912 / 0.547 (vs 1.154", "0.547 / 0.912 (vs 1.154"), ("(0.9 / 0.1 / 0.5)", "(0.1 / 0.9 / 0.5)"))
     raw = (GYM / "c2_plan.md").read_text(encoding="utf-8")
-    assert uncovered_plan_numbers(raw, cfg) == []                                                    # (no number of the plan is claimed by its VALUE any more: each stands on a label or on its own text)
     for old, new in swaps:
         assert old in text, old
         assert plan_label_problems(text.replace(old, new, 1), cfg), (old, "the swap was not caught by its label")
@@ -5435,35 +5668,54 @@ def test_the_plans_count_of_equivalent_mutants_is_the_tables():
     assert len(names) == len(set(names)) == 4 and "J1" in names
 
 
-def test_every_number_anywhere_in_the_plan_is_generated_or_exempt_with_a_reason():
-    """Every numeric token of the plan (sign included, by its span) is claimed by a binder that checks it against the code or the config, or stands in an exemption keyed on its exact text
-    (a `PLAN_EXEMPT` snippet or a sentence of `c2_plan_exempt.json`): the old fallback of "equal to some value somewhere" is gone."""
+def test_the_plan_is_what_its_template_and_the_code_generate():
+    """`c2_plan.md` is GENERATED: the template (`c2_plan.tmpl.md`) holds the words and a placeholder for every figure the code, the config, the estimate or a check owns, and the plan is the
+    template filled from them, byte for byte (rewrite it with `python tests/tools/test_tinker_gym_c2.py --write-plan`). Any edit of the plan, of a figure or of a word, is a difference."""
     cfg = full_cfg()
     text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
-    assert uncovered_plan_numbers(text, cfg) == []
+    rendered, spans = render_plan(PLAN_TEMPLATE.read_text(encoding="utf-8"), cfg)
+    assert text == rendered and len(spans) > 250
     assert plan_problems(text, cfg) == []
-    assert all(len(r) > 12 for r in PLAN_EXEMPT.values()) and all(len(r) > 12 for _, r in PLAN_RULES)
-    flat = re.sub(r"\s+", " ", text)
-    assert all(re.sub(r"\s+", " ", snippet) in flat for snippet in PLAN_EXEMPT), [k for k in PLAN_EXEMPT if re.sub(r"\s+", " ", k) not in flat]       # no dead exemption
-    claims, _problems, toks = plan_claims(text, cfg)
-    for snippet in PLAN_EXEMPT:                                                                                                                    # and none redundant: each one is what claims a number
-        spans = [m for m in re.finditer(r"\s+".join(re.escape(w) for w in snippet.split()), text)]
-        assert any(claims.get((s_, e_)) == ["exempt:snippet"] for m in spans for s_, e_ in _within(toks, m.start(), m.end())), snippet
-    assert abs((0.8775 - cfg["gates"]["call1_heldout_ba_min"]) - 0.0075) < 1e-9                                                                   # the one derived figure of the C1 facts
-    assert "result_timeout_s" not in cfg["train"] and "final_heldout_eval_each" in cfg["caps_usd"]
+    assert plan_problems(text.replace("RL arm", "RL  arm", 1), cfg), "a one-character edit of a word is a difference"
 
 
-def test_the_exempt_sentences_are_live_and_of_a_named_kind():
-    """Every sentence of `c2_plan_exempt.json` is a sentence of the plan today, exactly, has a named kind and exempts at least one number nothing else claims (no dead key)."""
+def test_every_number_the_template_writes_itself_is_exempt_in_its_sentence_with_a_true_kind():
+    """The numbers of the template that are not placeholders (generated) and not rows of a generated table: each lies in a sentence listed, keyed on its exact text, in `c2_plan_exempt.json`, is of a
+    SHAPE one of the sentence's kinds names (heading, list, ordinal, datetime, citation, code, unit) or the sentence is history; no repository file is cited with a line number."""
     cfg = full_cfg()
-    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    template = PLAN_TEMPLATE.read_text(encoding="utf-8")
+    assert template_problems(template, cfg) == []
+    assert set(_EXEMPT_KINDS) >= {k for ks in plan_exempt_sentences().values() for k in ks} and all(len(r) > 12 for r in _EXEMPT_KINDS.values())
+
+
+def test_the_exempt_sentences_are_live():
+    """Every sentence of `c2_plan_exempt.json` is a sentence of the template today, exactly, and has a literal number in it of a kind it names (no dead key, no kind that is not used)."""
+    cfg = full_cfg()
+    template = PLAN_TEMPLATE.read_text(encoding="utf-8")
     registry = plan_exempt_sentences()
-    spans = {re.sub(r"\s+", " ", text[a:b]).strip(): (a, b) for a, b in plan_sentences(text)}
-    assert not [k for k in registry if k not in spans], [k[:70] for k in registry if k not in spans][:3]
-    assert set(registry.values()) <= set(_EXEMPT_KINDS) and all(len(r) > 12 for r in _EXEMPT_KINDS.values())
-    claims, _problems, toks = plan_claims(text, cfg)
-    dead = [k[:70] for k in registry if not any(spans[k][0] <= s_ and e_ <= spans[k][1] and claims.get((s_, e_), [""])[0] == "exempt:" + registry[k] for s_, e_, _t in toks)]
-    assert dead == [], dead[:3]
+    sentences = {re.sub(r"\s+", " ", template[a:b]).strip(): (a, b) for a, b in plan_sentences(template)}
+    assert not [k for k in registry if k not in sentences], [k[:70] for k in registry if k not in sentences][:3]
+    toks = plan_literal_tokens(template, cfg)
+    for key, kinds in registry.items():
+        a, b = sentences[key]
+        shapes = set()
+        for s_, e_, _t in toks:
+            if a <= s_ and e_ <= b:
+                shapes |= _token_kinds(template, s_, e_) or {"history"}
+        assert shapes, ("a sentence with no literal number", key[:70])
+        assert set(kinds) <= shapes | {"history"} and set(kinds) & shapes, (key[:70], kinds, shapes)
+
+
+def test_a_history_number_is_not_a_figure_the_code_owns():
+    """A number of an earlier draft, an offline measurement or a fact of C1's run that is written literally must be none of the figures the code, the config, the estimate or a check owns
+    (`plan_figures`): put into the sentence, a figure the code owns is refused; the history numbers the plan has (0.017, 309, 400, 39, 59, 668, 0.391162, 8) pass."""
+    cfg = full_cfg()
+    template = PLAN_TEMPLATE.read_text(encoding="utf-8")
+    # the collision check itself: a history number equal to an owned figure is named
+    assert _history_collisions("0.870", cfg) == ["C.gates.call1_heldout_ba_min"] and _history_collisions("600", cfg)
+    assert not _history_collisions("0.017", cfg) and not _history_collisions("668", cfg) and not _history_collisions("0.391162", cfg)
+    history = [(t, _history_collisions(t, cfg)) for s_, e_, t in plan_literal_tokens(template, cfg) if not _token_kinds(template, s_, e_)]
+    assert history and all(not c for _t, c in history), [h for h in history if h[1]]
 
 
 def mutate_token(tok):
@@ -5476,29 +5728,66 @@ def flip_sign(tok):
     return ("-" + tok[1:]) if tok[0] == "+" else ("+" + tok[1:]) if tok[0] == "-" else None
 
 
-def test_every_numeric_token_of_the_plan_mutated_in_turn_is_reported():
-    """The verifier's finding was 13 single edits that passed every binding test. By construction now: EACH numeric token of the plan, in turn, has its last digit bumped (and, where it
-    carries a sign, the sign flipped) and the plan is then checked by every binder: each such edit must be reported (a binder's mismatch, or an unclaimed token: the sentence its exemption was
-    keyed on no longer exists)."""
+def test_every_numeric_token_of_the_plan_is_reported_when_changed():
+    """By construction: EACH numeric token of the generated plan, in turn, has its last digit bumped (and, where it carries a sign, the sign flipped): the plan is no longer what the template and the
+    code generate, and that is reported. And EACH number the template writes itself, changed in the template: reported by the exemptions (the sentence it was keyed on no longer exists) or, for a
+    figure of a generated table, by the table's cells. Leading-dot numbers (.5, -.9) are tokens too."""
     cfg = full_cfg()
+    template = PLAN_TEMPLATE.read_text(encoding="utf-8")
     text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    assert [t for _s, _e, t in plan_tokens(".200 .5 -.9 +.9 4e-6 -0.5")] == [".200", ".5", "-.9", "+.9", "4e-6", "-0.5"]
     toks = plan_tokens(text)
     assert len(toks) > 600 and plan_problems(text, cfg) == []
     missed = []
     for s_, e_, t in toks:
         for new in (mutate_token(t), flip_sign(t)):
-            if new is not None and new != t and not plan_problems(text[:s_] + new + text[e_:], cfg):
-                missed.append((t, new, re.sub(r"\s+", " ", text[max(0, s_ - 50):e_ + 30])))
+            if new is not None and new != t and not plan_problems(text[:s_] + new + text[e_:], cfg, fast=True):
+                missed.append(("plan", t, new, re.sub(r"\s+", " ", text[max(0, s_ - 50):e_ + 30])))
+    lit = plan_literal_tokens(template, cfg)
+    assert len(lit) > 200
+    for s_, e_, t in lit:
+        for new in (mutate_token(t), flip_sign(t)):
+            if new is not None and new != t and not template_problems(template[:s_] + new + template[e_:], cfg):
+                missed.append(("template", t, new, re.sub(r"\s+", " ", template[max(0, s_ - 50):e_ + 30])))
     assert missed == [], missed[:5]
 
 
-def test_the_plans_numbers_are_bound_or_exempt_in_these_counts():
-    """How many numeric tokens are bound to the code (or the config) and how many stand on an exemption keyed on their text: printed by the test, and they add up to every token."""
+def test_a_changed_config_value_or_constant_makes_the_committed_plan_stale(monkeypatch):
+    """The figures the plan shows are read from the code, the config and the checks' constants when the test runs: change one (the held-out temperature, the item text bound, a test constant the
+    plan quotes) and the committed plan is no longer what is generated (the verifier's 13 figures were frozen text that none of these edits touched)."""
     cfg = full_cfg()
     text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
-    c = plan_claim_counts(text, cfg)
+    assert plan_problems(text, cfg) == []
+    cfg2 = copy.deepcopy(cfg)
+    cfg2["train"]["heldout_temperature"] = 2.0
+    assert plan_problems(text, cfg2)
+    monkeypatch.setattr(TR, "_CONFIG_TEXT_MAX", 4000)
+    assert plan_problems(text, cfg)
+    monkeypatch.undo()
+    for key, other in (("run_cap_samples", 2000), ("oversized_question_mb", 20), ("holdback_render_len", 421), ("control_boundary_inflate", 7)):
+        monkeypatch.setitem(PLAN_TEST_CONSTANTS, key, other)
+        assert plan_problems(text, cfg), key
+        monkeypatch.undo()
+    monkeypatch.setitem(PLAN_FACTS, "c1_pooled_ba", 0.8776)
+    assert plan_problems(text, cfg)
+    monkeypatch.undo()
+    assert plan_problems(text, cfg) == []
+
+
+def test_the_plans_numbers_are_generated_tabled_or_exempt_in_these_counts():
+    """How many numeric tokens of the plan are generated (a placeholder), are in a generated table, or are written by the template itself (exempt by kind): printed by the test."""
+    cfg = full_cfg()
+    c = plan_claim_counts(PLAN_TEMPLATE.read_text(encoding="utf-8"), cfg)
     print("plan tokens:", c)
-    assert c["unclaimed"] == 0 and c["bound"] + c["exempt"] == c["tokens"] and c["bound"] > 250
+    assert c["generated"] > 250 and c["generated"] + c["table"] + c["literal"] == c["tokens"] and sum(c["exempt by kind"].values()) <= c["literal"]
+
+
+def test_the_plans_sources_name_symbols_that_exist():
+    """The plan cites this repository by symbol, never by line: each symbol it names beside a repository file exists in that file."""
+    c1src = (GYM / "c1_train.py").read_text(encoding="utf-8")
+    for symbol in ("DEFAULT_STATE_TTL_HOURS", "evaluate_slices"):
+        assert f"`{symbol}`" in PLAN_TEMPLATE.read_text(encoding="utf-8") and symbol in c1src, symbol
+    assert not re.search(r"\bc[12]_[a-z]+\.py:\d", PLAN_TEMPLATE.read_text(encoding="utf-8"))
 
 
 def test_the_plans_arithmetic_column_is_the_codes():
@@ -5566,7 +5855,7 @@ def test_the_plans_reserve_table_is_the_codes():
             label, value = [c.strip() for c in line.strip().strip("|").split("|")[:2]]
             arm = next((v for k, v in arms.items() if label.startswith(k)), None)
             if arm is None:
-                assert "final evaluations" in label and value.startswith("0 "), label
+                assert "final evaluations" in label and value.startswith("nothing"), label
                 continue
             for call in re.findall(r"`([a-z_0-9]+)`", label):
                 if call in known:
@@ -5728,13 +6017,14 @@ _C2_PAIRS = {
     ("_run", "json.dumps({'plan': {'paid': bool(args.paid), 'arms': list(arms), 'model': model, 'mean_prompt_tokens': round(est['mean_prompt_tokens'], 1), "
              "'estimate_usd': {k: round(v, 4) for k, v in est.items() if isinstance(v, float) and k != 'mean_prompt_tokens'}, 'caps_usd': caps, 'fits': est['fits'], "
              "'run_cap_booked_usd': caps['total']}}, sort_keys=True)"):
-        "the plan line (one site, c2_train.py `print(json.dumps({'plan': ...}))`): booleans, the arms (the validated words rl and control), the model id check_config validated against C1's price table, rounded "
-        "numbers, the committed `caps_usd` (load_config accepts exactly the committed key set, range-checked numbers) and a dict of booleans; and `json.dumps` writes every character outside printable ASCII "
-        "(control characters, DEL and non-ASCII included) as a \\u escape, so its output is one line",
+        "the plan line (one site, `print(json.dumps({'plan': ...}))`): booleans, the arms (the validated words rl and control), the model id check_config validated against C1's price table, rounded numbers, "
+        "the committed `caps_usd` (load_config accepts exactly the committed key set, range-checked numbers) and a dict of booleans; and "
+        "`json.dumps` (default `ensure_ascii`) writes a quote and a backslash with a backslash, backspace, tab, newline, form feed and carriage return as \\b \\t \\n \\f \\r, and every other control character, DEL (0x7f) and every non-ASCII character as a \\uXXXX escape: its output is printable ASCII on one line",
     ("_run", "json.dumps({k: final.get(k) for k in ('status', 'paid', 'spent_usd', 'verdict', 'exit_code')})"):
-        "the summary line (the other site, after the final report): `status` and `verdict` hold OUTSIDE text, but only through parts built where they are assigned (`_exc_text`, `_n`, constants, stage and "
-        "arm names), each of those assignments guarded by this test (the `state['status']` pair above); `paid`, `spent_usd` and `exit_code` are a boolean and numbers; and `json.dumps` writes every "
-        "character outside printable ASCII as a \\u escape, so the line cannot be split",
+        "the summary line (the other site, after the final report): `status` and `verdict` hold OUTSIDE text, built only from `_exc_text`, `_n`, constants and the stage and arm names; "
+        "this test checks EVERY assignment into `state[...]` and `final[...]` of a key the summary line picks (status, paid, spent_usd, verdict, exit_code: found in the source) as a message sink, "
+        "so a raw exception or name built into `final['verdict']` is flagged; `paid`, `spent_usd` and `exit_code` are a boolean and numbers; and "
+        "`json.dumps` (default `ensure_ascii`) writes a quote and a backslash with a backslash, backspace, tab, newline, form feed and carriage return as \\b \\t \\n \\f \\r, and every other control character, DEL (0x7f) and every non-ASCII character as a \\uXXXX escape: its output is printable ASCII on one line",
     ("_run", "prov['problems']"): "the provenance problem strings: code_provenance builds each from constants and `_n` of every file name",
     ("_audit_item_problem", "_FIELD_MAX['leaky_line']"): "an int from the length table of this file",
     ("_run", "worst['fits']"): "a dict of booleans computed by worst_case_costs()",
@@ -5782,7 +6072,44 @@ def _c2_allow(source: str, pairs: dict | None = None, safe_calls: dict | None = 
             "escapers": {"_n", "_exc_text"}, "guards": {"_safe_line", "scrub"}, "exc_names": names}
 
 
+def _c2_printed_keys(tree) -> set:
+    """The keys of `final` that reach a print: those the summary line `print(json.dumps({k: final.get(k) for k in (...)}))` picks (found in the source, not assumed)."""
+    import ast
+    keys = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
+            for sub_ in ast.walk(node):
+                if isinstance(sub_, ast.DictComp) and isinstance(sub_.generators[0].iter, ast.Tuple):
+                    keys |= {e.value for e in sub_.generators[0].iter.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+    return keys
+
+
+def _c2_assignments_as_sinks(source: str) -> str:
+    """The source with every assignment into `final[KEY]` or `state[KEY]` for a KEY that reaches a print (the keys of the summary line: status, verdict, the numbers) rewritten to assign
+    `state["status"]`, the one subscript the shared guard treats as a sink: a raw exception or name built into `final["verdict"]` is then checked like a message (the shared guard alone never
+    looks at it; `final` is also handed back as a dict, which it does not follow). Line numbers are not kept."""
+    import ast
+    tree = ast.parse(source)
+    printed = _c2_printed_keys(tree) or {"status", "verdict"}                                   # (a fragment without the print site: the two text keys)
+
+    class Rewrite(ast.NodeTransformer):
+        @staticmethod
+        def _is_sink_target(t):
+            return (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id in ("final", "state")
+                    and isinstance(t.slice, ast.Constant) and t.slice.value in printed)
+
+        def visit_Assign(self, node):
+            self.generic_visit(node)
+            if any(self._is_sink_target(t) or (isinstance(t, ast.Tuple) and any(self._is_sink_target(e) for e in t.elts)) for t in node.targets):
+                node.targets = [ast.Subscript(value=ast.Name(id="state", ctx=ast.Load()), slice=ast.Constant(value="status"), ctx=ast.Store())]
+            return node
+    tree = Rewrite().visit(tree)
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree)
+
+
 def _c2_unescaped_interpolations(source: str, pairs: dict | None = None, used: set | None = None) -> list:
+    source = _c2_assignments_as_sinks(source)
     return _mg.unescaped_interpolations(source, _c2_allow(source, pairs), used)
 
 
@@ -5861,6 +6188,8 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
         "repr(exc)": 'def f(exc):\n    print(f"x {repr(exc)}")\n',
         "err in a log call": 'def f(err):\n    log.error("failed: %s", err)\n',
         "a raw exception inside json.dumps in a print (the allowlist made the guard blind to it)": 'def _run(exc):\n    print(json.dumps({"raw": str(exc)}))\n',
+        "a raw name built into final['verdict'] (the shared guard never looked at it)": 'def _final(args):\n    final["verdict"] = f"INVALID: {args.c1_checkpoint}"\n',
+        "str(exc) held in a local and put into final['verdict']": 'def _final(exc):\n    msg = str(exc)\n    final["verdict"] = msg\n',
         "a raw name inside json.dumps in a print": 'def _run(d):\n    print(json.dumps({"name": d.name}))\n',
         "a CostCapReached message": 'def f(d):\n    raise c1.CostCapReached(f"over {d.name}")\n',
         "an UPPERCASE name holding str(exc)": 'def f(exc):\n    MSG = str(exc)\n    raise ValueError(MSG)\n',
@@ -5903,8 +6232,11 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
         mutated = _replace_node(source, node, inner)
         assert _c2_unescaped_interpolations(mutated) or _c2_stderr_prints_not_through_safe_line(mutated), (node.func.id, inner, "went unnoticed")
     # two-way 3: each `_exc_text(...)` site reverted to a raw exception shape is flagged (every one of them, not a sample)
-    exc_sites = list(_re.finditer(r"_exc_text\((exc2?|err)(?:, \d+)?\)", source))
-    assert len(exc_sites) >= 10, len(exc_sites)
+    import ast as _ast
+    exc_sites = list(_re.finditer(r"_exc_text\(([A-Za-z_][\w.]*)(?:, \d+)?\)", source))             # (a name or an attribute: `exc`, `err`, `exc.cause`)
+    calls = [n for n in _ast.walk(_ast.parse(source)) if isinstance(n, _ast.Call) and isinstance(n.func, _ast.Name) and n.func.id == "_exc_text"]
+    assert len(exc_sites) >= 10 and len(exc_sites) == len(calls), (len(exc_sites), len(calls))                  # every call of `_exc_text`: none missed by the pattern (exc.cause was)
+    assert any(m.group(1) == "exc.cause" for m in exc_sites)
     for m in exc_sites:
         for raw_shape in (f'f"{{{m.group(1)}}}"', f"str({m.group(1)})"):
             mutated = source[:m.start()] + raw_shape + source[m.end():]
@@ -5948,3 +6280,9 @@ def test_a_config_path_and_a_data_error_with_newlines_are_escaped_through_main(r
                   cwd=rig.tmp, runs_dir=None)
     err = capsys.readouterr().err
     assert bad == TR.EXIT_REFUSED and len([l for l in err.splitlines() if l.strip()]) == 1 and "\nsuch" not in err
+
+
+if __name__ == "__main__":                                                  # python tests/tools/test_tinker_gym_c2.py --write-plan : regenerate tools/tinker_gym/c2_plan.md from its template
+    if "--write-plan" in sys.argv:
+        (GYM / "c2_plan.md").write_text(render_plan(PLAN_TEMPLATE.read_text(encoding="utf-8"), full_cfg())[0], encoding="utf-8")
+        print("wrote", GYM / "c2_plan.md")
