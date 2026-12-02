@@ -91,7 +91,7 @@ def load_config(path: str | Path = CONFIG_PATH) -> dict:
 
 def _load_detect_lookahead() -> Callable:
     """The repo's own `detect_lookahead`, compiled from its source text with `ast` (importing the whole module would pull
-    xgboost, hmmlearn and scipy for one function). Returns (function, sha256 of its source)."""
+    xgboost, hmmlearn and scipy for one function). Returns the function; the sha256 of its source is its `source_sha256` attribute."""
     src = LEVEL10.read_text(encoding="utf-8")
     tree = ast.parse(src)
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "detect_lookahead")

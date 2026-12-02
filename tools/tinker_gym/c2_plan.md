@@ -15,8 +15,8 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 | One final evaluation | 0.1059657825 |
 | One RL step | 0.10404890000000001 |
 | RL arm, all steps | 6.242934000000001 |
-| RL arm, dev evaluations alone | 0.24122341249999998 |
-| RL arm, dev evaluations and saves | 0.3812234125 |
+| RL arm, dev evaluations with their sampler saves | 0.24122341249999998 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.3812234125 |
 | RL arm, total | 6.730123195000001 |
 | Control arm, all steps | 0.6290711999999999 |
 | Control arm, saves | 0.04 |
@@ -54,8 +54,8 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 | One final evaluation | 0.0953 |
 | One RL step | 0.1096 |
 | RL arm, all steps | 6.5739 |
-| RL arm, dev evaluations alone | 0.246 |
-| RL arm, dev evaluations and saves | 0.3861 |
+| RL arm, dev evaluations with their sampler saves | 0.246 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.3861 |
 | RL arm, total | 7.0553 |
 | Control arm, all steps | 0.6732 |
 | Control arm, saves | 0.04 |

@@ -2820,6 +2820,11 @@ else:
             raise KeyboardInterrupt()
         g['FakeBackend'].open = boom
         g['_entry']()
+    elif mode == 'prerun_interrupt':                       # the interrupt arrives while the data is being read, before the run writes anything
+        def boom(*a, **k):
+            raise KeyboardInterrupt()
+        g['load_data'] = boom
+        g['_entry']()
     elif mode == 'null_eq_fd':                             # descriptor 1 closed under a stream that still holds bytes: the null device takes its number
         sys.stdout.write('pending')
         os.close(1)
@@ -2856,8 +2861,8 @@ def _run_entry_point(M, tmp, name, argv, stdout_broken=False, stderr_broken=Fals
 
 def chk_the_exit_code_main_returned_survives_a_broken_stdout_or_stderr_pipe(M, tmp, data_dir):
     """Started as a command, with buffered streams, a stdout or a stderr pipe nobody reads, or one that does not exist (`1>&-`, `2>&-`), keeps the exit code the run means: a clean dry run (0), a refusal after the
-    plan line was printed (2), a refusal before it (2), `--help` (0), an argument error (2), an interrupt (the same code as with healthy streams, not 120); argparse's text never goes to the other stream
-    (AX15, AX16, AX20)."""
+    plan line was printed (2), a refusal before it (2), `--help` (0), an argument error (2), and an interrupt inside the run and one before it starts (the same code as with healthy streams, not 120), in each of the six
+    broken or closed stream modes; an argument error with no stderr writes nothing to stdout and `--help` with no stdout writes nothing to stderr (AX15, AX16, AX20, P41)."""
     rig = Rig(sub(tmp, "ep"), data_dir, M=M)
     over_cap = Rig(sub(tmp, "ep_cap"), data_dir, M=M, caps_usd__rl_arm=0.1)
     base = ["--data-dir", str(data_dir)]
@@ -2877,12 +2882,16 @@ def chk_the_exit_code_main_returned_survives_a_broken_stdout_or_stderr_pipe(M, t
             assert code == want, (name, label, code, (err or b"")[-300:])
             if kw.get("close_stderr") and not kw.get("close_stdout") and name in ("missing_argument", "unknown_argument", "bad_skill"):
                 assert out == b"", (name, "an argument error with no stderr wrote to stdout instead", out[:120])
-    ref_code, _o, _e = _run_entry_point(M, tmp, "ep_interrupt_ref", base + ["--config", str(rig.cfg_path), "--out-dir", str(sub(tmp, "ep_out3") / "o")], mode="interrupt")
-    assert ref_code in (-2, 130), ref_code                                                  # (an interrupt ends the process by the signal: the code Python gives it, -2 as a child's status)
-    for label, kw in (("stdout broken", dict(stdout_broken=True)), ("stdout closed", dict(close_stdout=True))):
-        code, _o, _e = _run_entry_point(M, tmp, f"ep_interrupt_{label.replace(' ', '_')}", base + ["--config", str(rig.cfg_path), "--out-dir", str(sub(tmp, "ep_out4") / "o")],
-                                        mode="interrupt", **kw)
-        assert code == ref_code and code != 120, (label, code, ref_code)
+            if kw.get("close_stdout") and not kw.get("close_stderr") and name == "help":
+                assert err == b"", (name, "--help with no stdout wrote to stderr instead", err[:120])
+    run_argv = base + ["--config", str(rig.cfg_path), "--out-dir", str(sub(tmp, "ep_out3") / "o")]
+    for mode in ("interrupt", "prerun_interrupt"):                                          # the interrupt inside the run, and one before the run starts (nothing written to stderr yet)
+        ref_code, _o, _e = _run_entry_point(M, tmp, f"ep_{mode}_ref", run_argv, mode=mode)
+        assert ref_code in (-2, 130), (mode, ref_code)                                      # (an interrupt ends the process by the signal: the code Python gives it, -2 as a child's status)
+        for label, kw in (("stdout broken", dict(stdout_broken=True)), ("stderr broken", dict(stderr_broken=True)), ("both broken", dict(stdout_broken=True, stderr_broken=True)),
+                          ("stdout closed", dict(close_stdout=True)), ("stderr closed", dict(close_stderr=True)), ("both closed", dict(close_stdout=True, close_stderr=True))):
+            code, _o, _e = _run_entry_point(M, tmp, f"ep_{mode}_{label.replace(' ', '_')}", run_argv, mode=mode, **kw)
+            assert code == ref_code and code != 120, (mode, label, code, ref_code)
 
 
 def chk_settling_the_std_streams_repoints_only_the_processs_own_descriptors(M, tmp, data_dir):
@@ -2890,7 +2899,7 @@ def chk_settling_the_std_streams_repoints_only_the_processs_own_descriptors(M, t
     what they were (AX18); and when the descriptor was closed under a stream that still holds bytes and the null device takes its number, that number is left open on the null device, not closed again (AX19)."""
     import contextlib
     import io
-    import stat
+
     class SameDescriptor(io.TextIOBase):                                                  # a stream that names descriptor `fd` as its own and cannot be flushed, but is not the process's stream
         def __init__(self, fd):
             self._fd = fd
@@ -3117,8 +3126,8 @@ def chk_a_diverged_step_metric_stops_the_rl_arm_before_the_next_paid_step(M, tmp
 
 
 def chk_sampler_saves_follow_sampler_refresh_every_so_an_admitted_run_stays_inside_its_cap(M, tmp, data_dir):
-    """`train.sampler_refresh_every` is how often the RL arm saves a sampler (and `worst_case_costs` budgets exactly that): with a value above 1 and the RL arm's cap set to that worst case, the run is admitted and
-    completes, not stopped by the cost cap because it saved on every step (P33)."""
+    """`train.sampler_refresh_every` is how often the RL arm saves a sampler: with 2, the RL arm saves a sampler on fewer than all of its steps (the run completes under a cap of the larger of its worst-case and estimated costs), where
+    the mutant saves on every step (P33)."""
     import contextlib
     import io
     over = dict(train__sampler_refresh_every=2, train__eval_every=4, train__early_stop_patience=99)
@@ -3148,6 +3157,99 @@ def chk_a_loaded_code_file_that_cannot_be_read_is_a_provenance_problem(M, tmp, d
         finally:
             M.loaded_repo_files = real
     assert any("could not be read" in p for p in prov["problems"]) and "no_such_loaded_file.py" not in " ".join(prov["files"]), prov["problems"]
+
+
+def chk_a_paid_run_without_a_runs_dir_books_in_the_shared_runs_folder(M, tmp, data_dir):
+    """A paid run started with no `runs_dir` (as the command-line does: there is no flag for it) reads and writes the spend ledger in `c1.RUNS_DIR`, the folder C1 uses, and creates no `runs` folder of its own (P37)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "rd"), data_dir, M=M)
+    shared = sub(tmp, "rd_shared") / "runs"
+    write_ledger(shared, 1.0)
+    saved, here = M.c1.RUNS_DIR, os.getcwd()
+    M.c1.RUNS_DIR = shared
+    os.chdir(sub(tmp, "rd_cwd"))                                                          # (a trainer that used a relative folder would book there, not in the checkout)
+    backend = M.FakeBackend()
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=True, runs=None)
+    finally:
+        os.chdir(here)
+        M.c1.RUNS_DIR = saved
+    assert code == M.EXIT_OK and len(closes(shared, "c2-test-a")) == 1 and (shared / "c2-test-a" / "final.json").exists(), (code, err.getvalue()[-200:])
+
+
+def chk_every_save_the_rl_arm_submits_is_charged_before_it_is_made(M, tmp, data_dir):
+    """The first sampler save of the RL arm fails (the service errors after taking the call): the checkpoint count of the run's report and of its CLOSE line is the number of save calls the client was sent, the failed
+    one included (P38: charged only after the call returns)."""
+    import contextlib
+    import io
+
+    class FailingSave(M.FakeBackend):
+        def trainer_from_state(self, state_path, ttl_seconds):
+            trainer = super().trainer_from_state(state_path, ttl_seconds)
+            real_save = trainer.save_sampler
+
+            def save_sampler(name):
+                if name.startswith("c2-rl-step"):
+                    self.call_log.append(("save_sampler", name))
+                    raise RuntimeError("the save failed")
+                return real_save(name)
+            trainer.save_sampler = save_sampler
+            return trainer
+    rig = Rig(sub(tmp, "cb"), data_dir, M=M)
+    runs = sub(tmp, "cb") / "runs"
+    write_ledger(runs, 1.0)
+    backend = FailingSave()
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, backend, paid=True, runs=runs)
+    submitted = sum(1 for e in backend.call_log if e[0] in ("save_state", "save_sampler"))
+    final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+    (close,) = closes(runs, "c2-test-a")
+    assert code == M.EXIT_ERROR and submitted >= 3 and final["checkpoints"] == submitted and close["checkpoints"] == submitted, (code, submitted, final["checkpoints"], close["checkpoints"])
+
+
+def chk_the_worst_case_budgets_every_checkpoint_save_the_rl_arm_makes(M, tmp, data_dir):
+    """With `sampler_refresh_every` 3 and `eval_every` 2 the RL arm saves a sampler at steps 2 and 4 too (every dev evaluation needs one). The checkpoint saves `worst_case_costs` budgets for the RL arm (the
+    difference of two worst cases whose checkpoint price differs by 1) are the sampler saves the run made, plus one per dev evaluation it made (a state save, assumed at each), plus the two held back for the arm's
+    final evaluation (P39: the evaluation steps' sampler saves left out of the worst case)."""
+    import contextlib
+    import io
+    over = dict(train__sampler_refresh_every=3, train__eval_every=2, train__early_stop_patience=99)
+    rig = Rig(sub(tmp, "wc"), data_dir, M=M, **over)
+    codec = M.FakeBackend().codec("m")
+    c1s = M.build_c1_call1(rig.cfg, codec)
+
+    def worst(ck):
+        cfg = copy.deepcopy(rig.cfg)
+        cfg["train"]["checkpoint_usd"] = ck
+        return M.worst_case_costs(cfg, rig.data, codec, c1s)["rl"]
+    budgeted = round(worst(1.0) - worst(0.0), 6)
+    backend = M.FakeBackend()
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, backend)
+    samplers = [e[1] for e in backend.call_log if e[0] == "save_sampler" and e[1].startswith("c2-rl-step")]
+    dev_evals = sum(1 for l in (rig.tmp / "out" / "metrics.jsonl").read_text().splitlines() if '"kind": "dev_eval"' in l)
+    assert code == M.EXIT_OK and {"c2-rl-step0002", "c2-rl-step0004"} <= set(samplers), (code, samplers)          # the evaluation steps that are not multiples of the refresh interval do save a sampler
+    assert budgeted == len(samplers) + dev_evals + 2, (budgeted, len(samplers), dev_evals)
+
+
+def chk_a_completed_run_reports_pass_or_fail_for_each_arm_as_its_gates_say(M, tmp, data_dir):
+    """The verdict of a run that finished its arms says PASS or FAIL for each arm as that arm's own `all_pass` says, and at least one arm failed here, so a verdict that always says PASS is caught (P40)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "vd"), data_dir, M=M)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, M.FakeBackend())
+    final = json.loads((rig.tmp / "out" / "final.json").read_text())
+    passed = {arm: ev["all_pass"] for arm, ev in final["final_evals"].items()}
+    assert code == M.EXIT_OK and set(passed) == {"rl", "control"} and not all(passed.values()), (code, passed)
+    word = lambda ok: "PASS" if ok else "FAIL"
+    assert final["verdict"].endswith(f"RL {word(passed['rl'])}; control {word(passed['control'])}"), (final["verdict"], passed)
 
 
 def chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_check(M, tmp, data_dir):
@@ -3728,7 +3830,8 @@ COUNT_KEYS = (("train", "eval_every"), ("train", "sampler_refresh_every"), ("tra
 
 def chk_a_config_value_below_its_minimum_is_one_refusal(M, tmp, data_dir):
     """eval_every 0 divides by zero in the loop, max_tokens below 1 makes empty answers, control.steps 0 makes no control arm: each of them (and the
-    other counts the run divides by or loops over) is refused by `check_config` as exit 2 with one line, dry and paid, before anything is reserved."""
+    other counts the run divides by or loops over) is refused at the config load (`config_range_problems`, called by `load_config`) as exit 2 with one line, dry and paid, before anything is reserved; and a value exactly
+    at the minimum is not refused for that reason (AX21: a strict minimum)."""
     import contextlib
     import io
     rig = Rig(sub(tmp, "min"), data_dir, M=M)
@@ -3751,13 +3854,10 @@ def chk_a_config_value_below_its_minimum_is_one_refusal(M, tmp, data_dir):
                     code = _main_must_return(rig, backend, paid=paid, runs=runs, config=path)
                 _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None, f"{sec}.{key}")
     assert all(low >= 0 for _, _, low in minima) and {(a, b) for a, b, _ in minima} >= {("train", "eval_every"), ("train", "max_tokens"), ("control", "steps"), ("caps_usd", "max_checkpoints")}
-    for sec, key, lowest in minima:                                                  # two-way: exactly the minimum is never what is refused
+    for sec, key, lowest in minima:                                                  # two-way: exactly the minimum is not refused by the range check
         edge = copy.deepcopy(rig.cfg)
         edge[sec][key] = lowest
-        try:
-            M.check_config(edge)
-        except ValueError as exc:
-            assert "must be between" not in str(exc) or f"{sec}.{key} " not in str(exc), (sec, key, str(exc))                      # (another rule may refuse the combination, never the minimum itself)
+        assert not [p for p in M.config_range_problems(edge) if f"config {sec}.{key} " in p], (sec, key, M.config_range_problems(edge))
 
 
 def chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps(M, tmp=None, data_dir=None):
@@ -3820,7 +3920,7 @@ def chk_a_partial_ledger_write_exits_4_with_one_escaped_line(M, tmp, data_dir):
     """C1's ledger now says when it changed something and then failed (`LedgerPartial`, exit 4: PARTLY DONE, not a refusal). C2 books and closes through
     the same functions, so it must say the same: (1) the reservation appended but its backup or pin refresh failed: exit 4, one escaped line, the reservation
     stays in the ledger (it counts its whole cap), no folder, no client; (2) the close line appended but its backup or pin refresh failed: the ledger is
-    complete, the run's own result stands (final.json keeps its verdict and exit code, `ledger_partial` is set), the client is closed with the run's status,
+    complete, the run's own result stands (`ledger_partial` is set, the run's exit code is kept as `run_exit_code`, final.json says exit 4), the client is closed with the run's status,
     one escaped line, exit 4."""
     import contextlib
     import io
@@ -4682,6 +4782,10 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "long_late_item_refused_by_size_check": chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_check,
                 "exit_code_survives_broken_pipes": chk_the_exit_code_main_returned_survives_a_broken_stdout_or_stderr_pipe,
                 "settle_repoints_only_own_descriptors": chk_settling_the_std_streams_repoints_only_the_processs_own_descriptors,
+                "paid_run_uses_the_shared_runs_folder": chk_a_paid_run_without_a_runs_dir_books_in_the_shared_runs_folder,
+                "saves_charged_before_the_call": chk_every_save_the_rl_arm_submits_is_charged_before_it_is_made,
+                "worst_case_budgets_eval_step_saves": chk_the_worst_case_budgets_every_checkpoint_save_the_rl_arm_makes,
+                "verdict_says_pass_or_fail": chk_a_completed_run_reports_pass_or_fail_for_each_arm_as_its_gates_say,
                 "g3_both_brier_clauses": chk_gate_g3_needs_the_brier_below_the_reference_and_below_c1s,
                 "errored_run_is_invalid": chk_an_errored_run_is_marked_invalid_in_its_report_and_summary,
                 "diverged_step_stops_the_rl_arm": chk_a_diverged_step_metric_stops_the_rl_arm_before_the_next_paid_step,
@@ -5220,6 +5324,18 @@ MUTANTS = [
      [('                                 and num(reference.get("brier")) and heldout["brier"] < reference["brier"]\n', '                                 and num(reference.get("brier"))\n')], ['g3_both_brier_clauses']),
     ('P36_gate_g3_does_not_compare_with_c1s_brier',
      [('                                 and heldout["brier"] < g["c1_pit_audit_heldout_brier"]),\n', '                                 ),\n')], ['g3_both_brier_clauses']),
+    ('P37_a_paid_run_without_a_runs_dir_uses_a_relative_folder',
+     [('        root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR\n', '        root = Path(runs_dir) if runs_dir is not None else Path("runs")\n')], ['paid_run_uses_the_shared_runs_folder']),
+    ('P38_the_rl_sampler_save_is_charged_after_the_call',
+     [('                meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve)\n                sampler_path = trainer.save_sampler(f"c2-rl-step{step:04d}")\n', '                sampler_path = trainer.save_sampler(f"c2-rl-step{step:04d}")\n                meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve)\n')], ['saves_charged_before_the_call']),
+    ('P39_the_worst_case_leaves_out_the_saves_of_evaluation_steps',
+     [('proj = step_projection(meter, plens, t["group_size"], mt, rep_tokens, at_eval or step % t["sampler_refresh_every"] == 0)', 'proj = step_projection(meter, plens, t["group_size"], mt, rep_tokens, step % t["sampler_refresh_every"] == 0)')], ['worst_case_budgets_eval_step_saves']),
+    ('P40_the_verdict_always_says_pass_for_a_finished_arm',
+     [('            passed = {k: v["final"].get("all_pass") for k, v in done.items()}\n', '            passed = {k: True for k in done}\n')], ['verdict_says_pass_or_fail']),
+    ('P41_the_guarded_parser_writes_to_stderr_when_it_is_given_no_stream',
+     [('        if message and file is not None:\n', '        file = sys.stderr if file is None else file\n        if message and file is not None:\n')], ['exit_code_survives_broken_pipes']),
+    ('AX21_a_config_count_exactly_at_its_minimum_is_refused',
+     [('        elif not (lo <= v <= hi):\n', '        elif not (lo < v <= hi):\n')], ['config_minima']),
     ('J1_nested_json_in_the_manifest_read_twice_EQUIVALENT',
      [('T.loads_json((data_dir / "manifest.json")',
        'json.loads((data_dir / "manifest.json")')], ['hostile_files_and_folders']),
@@ -5647,8 +5763,8 @@ def plan_estimate(cfg):
 
 
 _ESTIMATE_ROWS = (("Stage 1", "stage1"), ("Stage 1 with its reference evaluation", "stage1_with_reference_eval"), ("One final evaluation", "final_eval_each"),
-                  ("One RL step", "rl_per_step"), ("RL arm, all steps", "rl_steps_total"), ("RL arm, dev evaluations alone", "rl_dev_evals"),
-                  ("RL arm, dev evaluations and saves", "rl_dev_and_saves"), ("RL arm, total", "rl_arm"),
+                  ("One RL step", "rl_per_step"), ("RL arm, all steps", "rl_steps_total"), ("RL arm, dev evaluations with their sampler saves", "rl_dev_evals"),
+                  ("RL arm, dev evaluations with their sampler saves and state saves", "rl_dev_and_saves"), ("RL arm, total", "rl_arm"),
                   ("Control arm, all steps", "control_steps_total"), ("Control arm, saves", "control_saves"), ("Control arm, total", "control_arm"),
                   ("Everything metered, upper bound", "total_upper_bound"), ("Everything metered plus the unmetered reserve", "total_with_unmetered_reserve"))
 
@@ -5925,10 +6041,11 @@ import _message_guard as _mg
 _C2_PAIRS = {
     ("<module>", "field(default_factory=dict)"): "a dataclass field's default: an empty dict (no text at all)",
     ("_run", "_final(run_dir, args, state, result, run_meter, meters, code, caps['unmetered_reserve'])"):
-        "the final report `_final` returns: its own assignments into `final` are checked as sinks, key by key, inside `_final`",
+        "the final report `_final` returns (written to final.json with json.dumps, which escapes every control character); the guard checks assignments into `final` under the summary line's keys "
+        "(status, paid, spent_usd, verdict, exit_code) and the shapes in `_SINK_SEEDS`; the text printed from it is only those five keys",
     ("run_stage1", "trainer.save_state('c2-stage1')"): "a local named `state` that holds the checkpoint path the trainer returned (not the run's state dict): it is written into final.json and metrics.jsonl as a JSON string "
                                                        "(json.dumps with ensure_ascii: every control character and non-ASCII character escaped, no NaN) and never printed (the summary line picks only status, paid, spent_usd, verdict, exit_code)",
-    ("run_control", "trainer.save_state('c2-control')"): "a local named `state` that holds the checkpoint path the trainer returned (not the run's state dict): it is written into final.json and metrics.jsonl as a JSON string "
+    ("run_control", "trainer.save_state('c2-control')"): "a local named `state` that holds the checkpoint path the trainer returned (not the run's state dict): it is written into final.json as a JSON string "
                                                         "(json.dumps with ensure_ascii: every control character and non-ASCII character escaped, no NaN) and never printed (the summary line picks only status, paid, spent_usd, verdict, exit_code)",
     ("main", "type(exc).__name__"): "an exception CLASS name",
     ("_say", "message"): "the helper's parameter: every caller's argument is a sink checked at the call (`_say` is a sink call)",
@@ -6016,13 +6133,11 @@ def _c2_printed_keys(tree) -> set:
 
 
 def _c2_assignments_as_sinks(source: str) -> str:
-    """The source with the ways listed below of putting a value into the run's state or final report that could reach a print or final.json ADDED, beside the original statement (which stays as it is: the shared guard still
-    sees every f-string and every bare exception in it), as an assignment of `state["status"]` at the end of the function it sits in (the one subscript the shared guard treats as a sink). The maps are `final`,
-    `state` and any attribute that holds the run's state (`args.c2_state`, `ctx.state`, `self.state`). A KEY that reaches a print is one the summary line picks (status, verdict, the numbers); a value stored under
-    a key the source does not spell out (a variable, a spread, a call, a comprehension, a pair list) is checked whole, so is anything that cannot be taken apart. Shapes: `m[K] = v`, `m[K]: T = v`, `m[K] += v`,
-    tuple and list targets (`m[K], x = v, 1`), `m = {...}`, `m: T = {...}`, `m = dict(K=v)`, `m = {**a, **{K: v}}`, `m = m | {...}`, `m |= {...}`, a dict or generator comprehension, `m.update(...)` of a dict,
-    keywords, `**{...}`, a pair list (tuples or lists, starred), a generator, `zip`, a local name, `m.setdefault(K, v)` anywhere in an expression (`v = ...`, `cond and ...`), and a local dict filled by
-    `d[K] = v`. Line numbers are not kept."""
+    """The source with, for each shape below, an added assignment of the stored value to `state["status"]` (the one subscript the shared guard treats as a sink), at the end of the function it sits in; the original
+    statements stay. It stores into `final`, `state`, or an attribute named `state` or `c2_state` (`args.c2_state`, `ctx.state`), under one of the summary line's keys (status, paid, spent_usd, verdict, exit_code) or a key
+    that is not a string constant; other constant keys are not sinks here. A value that cannot be taken apart is added whole. Shapes: `m[K] = v`, `m[K]: T = v`, `m[K] += v`, tuple and list targets, `m = {...}`,
+    `m: T = {...}`, `m = dict(K=v)`, `m = {**a, **{K: v}}`, `m = m | {...}`, `m |= {...}`, a dict or generator comprehension, `m.update(...)` with a dict, keywords, `**{...}`, a pair list or a generator, `zip`,
+    a local name, `m.setdefault(K, v)` anywhere in an expression, a local dict filled by `d[K] = v`, and each entry of `problems = [...]`. Line numbers are not kept."""
     import ast
     tree = ast.parse(source)
     printed = _c2_printed_keys(tree) or {"status", "verdict"}                                   # (a fragment without the print site: the two text keys)
@@ -6191,7 +6306,6 @@ def _c2_escape_sites(source: str):
         up, top = parents.get(node), node
         if isinstance(up, ast.Call) and isinstance(up.func, ast.Name) and up.func.id == "_ascii":                  # `print(_ascii(_safe_line(x)), file=...)`
             up, top = parents.get(up), up
-        in_fstring = isinstance(up, ast.FormattedValue)
         is_print_arg = (isinstance(up, ast.Call) and isinstance(up.func, ast.Name) and up.func.id == "print"
                         and any(k.arg == "file" for k in up.keywords) and up.args and up.args[0] is top)
         if node.func.id == "_n" or (node.func.id == "_safe_line" and is_print_arg):                              # every `_n(...)`, wherever it sits (an f-string, a comprehension, a conditional)
@@ -6313,7 +6427,7 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
         "a disk-derived name inside _safe_line": 'def f(p):\n    print(_safe_line(f"refused: {p.name}"), file=sys.stderr)\n',
         "a disk-derived name in a concatenation inside _safe_line": 'def f(p):\n    print(_safe_line("refused: " + p.name), file=sys.stderr)\n',
     }
-    for label, code in shapes.items():                                                                      # every shape is flagged by the shared guard itself (no supplement)
+    for label, code in shapes.items():                                                                      # each shape is flagged (by the shared guard, or with the sink rewrite where `_SINK_SEEDS` needs it)
         assert _c2_unescaped_interpolations(code, {}), (label, "this shape was not flagged")
     # a name the allowlist excuses (`name` in load_data, `p` in main, ...) is still flagged where it holds exception text
     for func, name in (("main", "why"), ("load_data", "name"), ("_run", "state"), ("check_config", "key"), ("main", "p"), ("require", "name")):
@@ -6337,7 +6451,7 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
     }
     for label, code in clean.items():
         assert _c2_unescaped_interpolations(code, {}) == [], (label, _c2_unescaped_interpolations(code, {}))
-    # two-way 2: the real source with ONE _n or _safe_line removed (each site in turn) is flagged by one of the two checks
+    # two-way 2: the real source with ONE _n or _safe_line removed (each site in turn) is flagged by the guard, or equals exactly the source of one behavioural mutant
     sites = _c2_escape_sites(source)
     assert len(sites) == sum(1 for n in _ast_walk(source) if isinstance(n, _Call) and isinstance(n.func, _Name) and n.func.id == "_n") + 1       # every `_n(...)` of the source, and the one `_safe_line` print site of `_say`
     mutant_texts = {}                                                                                  # what each behavioural mutant turns the source into

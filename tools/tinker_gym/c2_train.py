@@ -67,9 +67,7 @@ def _ascii(text: str) -> str:
 
 
 def _say(message: str) -> None:
-    """One escaped line on stderr. A write that fails (a full disk behind a redirected stderr, a closed pipe) is not an event of the run: it never raises, never skips the cleanup after it and never
-    changes the exit code (so a refusal on a stderr nothing can be written to stays exit 2, with nothing written: there is nowhere to write it and the run changed nothing). With no stderr at all
-    (`2>&-`) nothing is written, never to stdout; the line is ASCII, so a strict-ASCII stream still gets it."""
+    """One line on stderr, through `_safe_line`, as ASCII. Nothing is written when there is no stderr; a write that raises OSError or ValueError is ignored."""
     if sys.stderr is None:
         return
     try:
@@ -79,7 +77,7 @@ def _say(message: str) -> None:
 
 
 def _out(line: str) -> None:
-    """One line on stdout (the plan, the cost-cap word, the summary). A broken or full pipe never changes what the run does or how it ends; with no stdout at all nothing is written."""
+    """One line on stdout, as ASCII. Nothing is written when there is no stdout; a write that raises OSError or ValueError is ignored."""
     if sys.stdout is None:
         return
     try:
@@ -89,9 +87,8 @@ def _out(line: str) -> None:
 
 
 def _settle_std_streams() -> None:
-    """At the end of the command (`_entry`): flush the process's own stdout and stderr, and where a flush fails (a closed pipe, a full disk) point that descriptor at the null device, so the interpreter's own
-    flush at exit cannot turn the exit code into 120. A stream is settled only if it IS `sys.__stdout__` / `sys.__stderr__` and its `fileno()` is the descriptor: a stream a caller redirected `sys.stdout`
-    or `sys.stderr` to (a test's, a log's) is not this process's own and never has its descriptor 1 or 2 repointed. If the descriptor was closed and the null device took its number, it stays."""
+    """Flush stdout and stderr; for one whose flush fails, point its descriptor (1 or 2) at the null device. Only `sys.__stdout__` / `sys.__stderr__` are touched, and only when `fileno()` is that
+    descriptor; if the null device was opened on the descriptor's own number it is left there."""
     for stream, original, fd in ((sys.stdout, sys.__stdout__, 1), (sys.stderr, sys.__stderr__, 2)):
         if stream is None or stream is not original:
             continue
@@ -871,8 +868,7 @@ class FakeBackend:
 
 
 class TinkerC2Backend:
-    """The only place a real Tinker object is made. Uses only calls found in the installed packages
-    (the tinker SDK and its cookbook); `codec` imports the cookbook (no network); `open` and everything after it use the network."""
+    """The only place a real Tinker object is made. `checkpoint_status` makes one read-only REST call before `open`; `codec` imports the cookbook (no network); `open` and everything after it use the network."""
 
     def __init__(self, model: str):
         self.model = model
@@ -1323,7 +1319,7 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
     ck = ctx.run_meter.checkpoint_usd
     final_reserve = final_eval_cost(ctx, meter)
     steps, stop = 0, None
-    phase = "start"                                                    # where a cap hit happened (a save is held back for in the reserve before its call: the saves cannot hit one)
+    phase = "start"                                                    # where a cap hit happened
     try:
         for step in range(c["steps"]):
             phase = "control_step"
@@ -1614,8 +1610,7 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
 
 
 class _GuardedParser(argparse.ArgumentParser):
-    """argparse with every message it prints written through a guard: a write that fails (a full disk, a closed pipe) or a stream that does not exist (`2>&-`, `1>&-`) never raises and never sends the message
-    to the other stream, so `--help` keeps exit 0 and an argument error exit 2; the text is ASCII."""
+    """argparse whose messages are written as ASCII to the stream argparse names (usage and errors: stderr; `--help`: stdout), ignoring a write that fails and writing nothing when that stream does not exist."""
 
     def _print_message(self, message, file=None):
         if message and file is not None:
