@@ -226,6 +226,13 @@ No prediction-market strategy has passed; no real event order until one does.
 - **NEXT** the nightly backup (03:40) must not take very large research stores: with the 70 GB store in
   `artifacts/` its copy held a read lock for 21 minutes and its integrity check of the copy ran for hours.
   The store has left those folders; the lead checks that today's backup ends and tomorrow's is ordinary.
+- **OWNER** (2026-12-01) move the closed T47 store `~/valedia-data/polymarket/copy_leaders.sqlite` (69.9 GB;
+  boot disk 99% full, 13 GB free) to `/Volumes/NIMROD_SSD/Qwen-Weight-Space/valedia-data/polymarket/`. It does
+  not grow: no job writes it (no launchd, no cron, no open handle), last written 2026-11-18 8:28 PM PST; its only
+  writer is a hand-run `copy_leaders pull --store`. The copy loads the collector's SSD (the reverse copy at
+  100 MB/s cost 30 decisions on 11-18), so it waits for the scored period's end (12-03) and a throttled copy;
+  then verify by hash, delete the internal copy and the superseded phase-1 spare (69.7 GB). Plan and owner yes
+  pending; nothing moved yet.
 
 ## 2. Path to the first real order of the fund book (in order)
 
@@ -780,6 +787,17 @@ Queued (roadmap):
   choices. T38-1 pairs has had no review by another model family (asked, unanswered).
 - **QUEUED** 1.23 the openInvest methods (c) and (d); T39-2c (three readers that present a pass by its status
   alone; ticket not yet written); T39-2d (the gate's remaining unguarded figures; ticket written).
+- **IDEA** ath-quant-desk method port (MIT; owner's question and yes 2026-12-01; Neon checked it line by line the
+  same day). Method only: AlgoTradingHub phones home, so it is not used. Plan `docs/plans/ath-desk-port.md`.
+  **P0 ATH-0 (lead):** the review found two live gate defects on `main`. The seal cut is a moving share
+  (`gauntlet.py:490`), so it bleeds. A failed seal writes its regime and figures unmasked into lessons
+  (`gauntlet.py:784-787`). The fix is the seal epochs, masking and recount designed below (rounds 12-25), plus
+  NULL-Sharpe rows in N, the probe/develop revision bypasses, funding in stressed costs and the missing triggers.
+  Gate study first. P1, built uncommitted 2026-12-01, research-only: idea card plus research log (ATH-1), cost
+  pre-check (ATH-2), append-only warnings register (ATH-3, `idea_warnings.py`), block-bootstrap drawdown Monte Carlo (ATH-4),
+  profit-blind conformance audit with a calendar pass (ATH-7). Later: shadow match after order #1 (ATH-8), a
+  fail-closed PUBLIC Live build (ATH-9, parked). Dropped: walk-forward efficiency (ATH-5, no in-sample data) and
+  the cliff check (ATH-6, inflates N).
 - **QUEUED** the Deflated Sharpe recount across all tries (owed since T22).
   Round 12 rules, before the first lock: append-only trial ledger; per-period Sharpes; Pearson kurtosis (already
   so, `level10_ml_research.py:245`); ADD a dispersion floor sigma_z = max(1, SD(SR_k*sqrt(T-1))) (gate_study
@@ -1785,6 +1803,11 @@ run beside MiroFish and Elephant-1):
 
 ## 12. Infrastructure and hygiene
 
+- **NEXT** (2026-12-02) the weekly `com.valedia.research-loop.weekly` job (Sun 6:00 PM) crashed on 11-29 in
+  `research_loop/revision.py:104` (`KeyError: 'hold'`: `PRIMARY_LOOKBACK` has no `hold` entry) after writing 40
+  h28-h32 revisions to `memory/edit_library.json`; it never commits, so main was left dirty. The diff was set
+  aside before the 12-03 re-pin (patch in `~/valedia-bigrun/repin-12-01/aside/`). It will crash again on 12-06
+  unless `hold` gets a lookback or the job skips it; the fix is a code change after the re-pin.
 - **NEXT** refresh `docs/ROADMAP.md` (rows are as of 2026-11-14) and add rows for T50, T51, T51c, T52.
 - **QUEUED** REMINDER (owner, 2026-11-22: "audit costs later") cost audit of everything Valedia pays for, AI
   and data: metered AI (Claude API, Hermes chat models, Ollama Cloud, xAI, Gemini), subscriptions (Claude,
