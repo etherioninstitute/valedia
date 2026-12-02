@@ -11,13 +11,14 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 | What | US dollars (an upper bound) |
 |---|---|
 | Stage 1 | 0.23806975 |
-| Stage 1 with its reference evaluation | 0.3440355325 |
+| Stage 1 with its reference evaluation | 0.34403553249999996 |
 | One final evaluation | 0.1059657825 |
-| One RL step | 0.1040489 |
-| RL arm, all steps | 6.242934 |
+| One RL step | 0.10404890000000001 |
+| RL arm, all steps | 6.242934000000001 |
+| RL arm, dev evaluations alone | 0.24122341249999998 |
 | RL arm, dev evaluations and saves | 0.3812234125 |
-| RL arm, total | 6.730123195 |
-| Control arm, all steps | 0.6290712 |
+| RL arm, total | 6.730123195000001 |
+| Control arm, all steps | 0.6290711999999999 |
 | Control arm, saves | 0.04 |
 | Control arm, total | 0.7750369825 |
 | Everything metered, upper bound | 7.84919571 |
@@ -46,22 +47,23 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 
 ## What the dry run prints, with the fake client
 
-| What | US dollars (an upper bound) |
+| What the dry run prints | US dollars, to four decimals as it prints them |
 |---|---|
-| Stage 1 | 0.25186 |
-| Stage 1 with its reference evaluation | 0.34720165 |
-| One final evaluation | 0.09534165 |
-| One RL step | 0.109565 |
+| Stage 1 | 0.2519 |
+| Stage 1 with its reference evaluation | 0.3472 |
+| One final evaluation | 0.0953 |
+| One RL step | 0.1096 |
 | RL arm, all steps | 6.5739 |
-| RL arm, dev evaluations and saves | 0.38605 |
-| RL arm, total | 7.05529165 |
+| RL arm, dev evaluations alone | 0.246 |
+| RL arm, dev evaluations and saves | 0.3861 |
+| RL arm, total | 7.0553 |
 | Control arm, all steps | 0.6732 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 0.80854165 |
-| Everything metered, upper bound | 8.21103495 |
-| Everything metered plus the unmetered reserve | 8.71103495 |
-| Mean prompt tokens of the fake client | 340 |
-| Fits its cap: stage1 | yes |
-| Fits its cap: rl | yes |
+| Control arm, total | 0.8085 |
+| Everything metered, upper bound | 8.211 |
+| Everything metered plus the unmetered reserve | 8.711 |
+| Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt) | 340 |
 | Fits its cap: control | yes |
+| Fits its cap: rl | yes |
+| Fits its cap: stage1 | yes |
 | Fits its cap: total | yes |

@@ -8,6 +8,7 @@ import copy
 import functools
 import importlib.util
 import json
+from decimal import Decimal
 import math
 import os
 import re
@@ -1034,7 +1035,7 @@ def chk_the_control_sampler_save_trips_at_the_exact_boundary(M, tmp, data_dir):
     spent + ck + (R - 2 ck) rounds one ulp past the cap, so the save CAN trip (the first save has a slack of ck and cannot). The run must end
     there: the save charged, inside the cap handler, never made unpaid."""
     exact, obs = control_boundary_observations(M, tmp, data_dir)
-    assert exact == CHECK_CONSTANTS["control_boundary_cap"]                   # the verifier's reproduced state (the plan quotes it)
+    assert exact == CHECK_CONSTANTS["control_boundary_cap"]                   # the verifier's reproduced state
     under, at, over = obs[-1], obs[0], obs[1]
     assert at[:3] == ("cost_cap_reached", "control_sampler_save", 2)             # the step passed, the second save tripped
     assert at[3] == 1 and at[4] == ("c2-control",) and at[5] == () and at[7] == 1     # one checkpoint metered, the state saved, NO sampler save made unpaid
@@ -2234,7 +2235,7 @@ def chk_c1s_close_evidence_reads_every_c2_folder_state_right(M, tmp, data_dir):
     c, ev = real_close(runs), evidence(runs)
     assert ev["recorded"] == pytest.approx(c["recorded_usd"]) and ev["metered"] == pytest.approx(c["metered_spent_usd"]) and ev["unmetered"] == pytest.approx(c["unmetered_reserve_usd"]), (ev, c)
     assert c["metered_spent_usd"] > 0.1                                                  # (a spend that a double count would show)
-    assert M.c1._c0_evidence(runs / "c2-test-a") == "post_open"                           # (the plan says C1's C0-evidence rule counts a C2 folder: spend by presence)
+    assert M.c1._c0_evidence(runs / "c2-test-a") == "post_open"                           # (C1's C0-evidence rule counts a C2 folder: spend by presence)
     costs = [json.loads(l) for l in (runs / "c2-test-a" / "metrics.jsonl").read_text().splitlines() if '"kind": "cost"' in l]
     assert sum(r["usd"] for r in costs) == pytest.approx(c["metered_spent_usd"])         # each cost is ONE line
     prereg = json.loads((runs / "c2-test-a" / "prereg.json").read_text())
@@ -2798,6 +2799,184 @@ def chk_zero_learning_rates_and_a_kl_coefficient_at_its_top_are_refused(M, tmp, 
         rig = Rig(sub(tmp, f"lr{n}"), data_dir, M=M, **over)
         code, lines, out, backend = _refusal_through_main(M, rig)
         assert code == M.EXIT_REFUSED and len(lines) == 1 and "out of range" in lines[0].replace("\\x20", " ") and not backend.opened and backend.call_log == [], (over, code, lines[:2])
+
+
+def _run_entry_point(M, tmp, name, argv, stdout_broken=False, stderr_broken=False, env_extra=None):
+    """The exit code of the trainer started as a command (`python c2_train.py ...`, buffered streams as a person gets them: no -u), run from M's own source, with stdout and/or stderr a pipe whose reading
+    end is closed, and the bytes it wrote to the streams that were not broken. The code of a mutant is run from its own source text."""
+    import subprocess
+    src = Path(sub(tmp, name)) / "c2_entry.py"
+    src.write_text(getattr(M, "__mutant_source__", None) or (GYM / "c2_train.py").read_text(encoding="utf-8"), encoding="utf-8")
+    launcher = "import sys; src, real = sys.argv[1], sys.argv[2]; sys.argv = [real] + sys.argv[3:]; exec(compile(open(src).read(), real, 'exec'), {'__name__': '__main__', '__file__': real})"
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path(tmp) / name), "TINKER_TELEMETRY": "0", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(GYM.parents[1]), **(env_extra or {})}
+    pipes = []
+    for broken in (stdout_broken, stderr_broken):
+        if broken:
+            r, w = os.pipe()
+            os.close(r)                                                                    # nobody will ever read this pipe: a write to it fails with EPIPE
+            pipes.append(w)
+        else:
+            pipes.append(subprocess.PIPE)
+    work = sub(tmp, name + "_cwd")
+    proc = subprocess.Popen([sys.executable, "-B", "-c", launcher, str(src), str(GYM / "c2_train.py"), *argv], stdout=pipes[0], stderr=pipes[1], cwd=work, env=env)
+    for p_ in pipes:
+        if p_ != subprocess.PIPE:
+            os.close(p_)                                                                   # (the write end the child holds is the only one left)
+    out, err = proc.communicate(timeout=300)
+    return proc.returncode, out, err
+
+
+def chk_the_exit_code_main_returned_survives_a_broken_stdout_or_stderr_pipe(M, tmp, data_dir):
+    """Started as a command, with buffered streams, a stdout or a stderr pipe nobody reads must not turn the exit code into 120 (the interpreter's own flush at exit failing): a clean dry run (0), a refusal
+    after the plan line was printed (2), a refusal before it (2), each with stdout broken, stderr broken and both (AX15, AX16)."""
+    rig = Rig(sub(tmp, "ep"), data_dir, M=M)
+    over_cap = Rig(sub(tmp, "ep_cap"), data_dir, M=M, caps_usd__rl_arm=0.1)
+    base = ["--data-dir", str(data_dir)]
+    cases = (("clean_dry_run", base + ["--config", str(rig.cfg_path), "--out-dir", str(sub(tmp, "ep_out") / "o")], 0),
+             ("refusal_after_the_plan_line", base + ["--config", str(over_cap.cfg_path), "--out-dir", str(sub(tmp, "ep_out2") / "o")], 2),
+             ("refusal_before_the_plan_line", base + ["--config", str(Path(tmp) / "no_such_config.json")], 2))
+    for name, argv, want in cases:
+        code, out, err = _run_entry_point(M, tmp, f"ep_{name}_ref", argv)                    # healthy streams: the code the run intends
+        assert code == want, (name, "healthy", code, err[-300:])
+        for label, sb, eb in (("stdout broken", True, False), ("stderr broken", False, True), ("both broken", True, True)):
+            code, out, err = _run_entry_point(M, tmp, f"ep_{name}_{label.replace(' ', '_')}", argv, stdout_broken=sb, stderr_broken=eb)
+            assert code == want, (name, label, code, (err or b"")[-300:] if err else b"")
+
+
+def chk_a_message_that_cannot_land_is_not_written_elsewhere_and_a_strict_ascii_stream_still_gets_it(M, tmp, data_dir):
+    """The rule: a refusal on a stderr that cannot be written stays exit 2 with nothing written (there is nowhere to write it, the run changed nothing, and no write failure may escape). Two parts of it are
+    not that rule: with no stderr at all (`2>&-`) the line is not written to stdout instead (AX11), and a strict-ASCII stream does not drop a line for one character it cannot hold: the line is ASCII, the
+    character escaped (AX12, AX13: the same for stdout)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "sy"), data_dir, M=M)
+    missing = str(Path(tmp) / "no_such_config.json")
+    argv = ["--data-dir", str(data_dir), "--config", missing]
+
+    def main_with(err_stream, out_stream=None):
+        out = out_stream if out_stream is not None else io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err_stream):
+            try:
+                return M.main(argv, backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=None), out
+            except Exception as exc:  # noqa: BLE001
+                raise AssertionError(f"main raised {type(exc).__name__}") from exc
+    dead = _DeadStream(_enospc())
+    code, out = main_with(dead)
+    assert code == M.EXIT_REFUSED and out.getvalue() == "", (code, out.getvalue()[:100])         # the rule: exit 2, nothing written (the stream is dead), nothing elsewhere
+    code, out = main_with(None)
+    assert code == M.EXIT_REFUSED and out.getvalue() == "", (code, out.getvalue()[:100])         # no stderr at all: not to stdout
+    real_load = M.load_config
+
+    def german(path):
+        raise OSError(2, "Datei nicht gefunden: größe", str(path))
+    M.load_config = german
+    try:
+        raw = io.BytesIO()
+        ascii_err = io.TextIOWrapper(raw, encoding="ascii", errors="strict", line_buffering=True)
+        code, _out = main_with(ascii_err)
+        ascii_err.flush()
+    finally:
+        M.load_config = real_load
+    text = raw.getvalue()
+    assert code == M.EXIT_REFUSED and text.startswith(b"refused: ") and b"\\xf6" in text and text.endswith(b"\n"), (code, text[:200])      # the line landed, the character escaped
+    raw_out = io.BytesIO()
+    ascii_out = io.TextIOWrapper(raw_out, encoding="ascii", errors="strict", line_buffering=True)
+    with contextlib.redirect_stdout(ascii_out):
+        M._out("café {}")
+    ascii_out.flush()
+    assert raw_out.getvalue() == b"caf\\xe9 {}\n", raw_out.getvalue()
+
+
+def chk_a_run_id_that_differs_from_one_in_the_ledger_only_in_case_is_refused(M, tmp, data_dir):
+    """An id is never reused, and ids are compared case-insensitively as C1's own recovery does: a run id that is the ledger's `c1-old` in capitals is one refusal at the start (exit 2, no client call)."""
+    import contextlib
+    import io
+    for n, run_id in enumerate(("c1-old", "C1-OLD", "C1-old")):
+        rig = Rig(sub(tmp, f"cs{n}"), data_dir, M=M)
+        runs = sub(tmp, f"cs{n}") / "runs"
+        write_ledger(runs, 1.0)
+        before = raw_tree(runs.parent)
+        backend = M.FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=True, runs=runs, run_id=run_id)
+        lines = [l for l in err.getvalue().splitlines() if l.strip()]
+        assert code == M.EXIT_REFUSED and lines and any("is\\x20already\\x20in\\x20the\\x20spend\\x20ledger" in l or "already in the spend ledger" in l for l in lines), (run_id, code, lines[:2])
+        assert not backend.opened and backend.call_log == [] and raw_tree(runs.parent) == before, run_id
+
+
+def chk_the_run_states_exit_4_survives_an_error_that_leaves_run(M, tmp, data_dir):
+    """The state `_run` builds is the one the last-resort handler reads (`args.c2_state`): a close that half-landed (exit 4) followed by an error that escapes `_run` itself (the metrics file's close raising
+    something that is not an OSError) still ends in exit 4 through the real `_run`, not 1 (P26)."""
+    import contextlib
+    import io
+    real_writer, real_pin = M.c1.MetricsWriter, M.c1.update_pin
+
+    class ExplodingClose(real_writer):
+        def close(self):
+            super().close()
+            raise RuntimeError("the metrics file's close blew up")
+    calls = []
+
+    def pin(ledger, *a, **k):
+        calls.append(1)
+        if len(calls) >= 2:                                                           # the first is the reservation's, the second the close's
+            raise _enospc()
+        return real_pin(ledger, *a, **k)
+    rig = Rig(sub(tmp, "st"), data_dir, M=M)
+    runs = sub(tmp, "st") / "runs"
+    write_ledger(runs, 1.0)
+    M.c1.MetricsWriter, M.c1.update_pin = ExplodingClose, pin
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, M.FakeBackend(), paid=True, runs=runs)
+    finally:
+        M.c1.MetricsWriter, M.c1.update_pin = real_writer, real_pin
+    assert code == M.EXIT_PARTIAL and "unexpected error" in err.getvalue(), (code, err.getvalue()[-300:])
+
+
+def chk_a_close_line_that_cannot_be_written_marks_the_report_invalid_ledger(M, tmp, data_dir):
+    """The ledger's close line cannot be appended (the reservation stays open): the run ends in exit 1, final.json says INVALID_LEDGER (C1's gate exempts exactly that report) and says the ledger failed (P27)."""
+    import contextlib
+    import io
+    real_append = M.c1.append_ledger
+
+    def append(ledger, rec, *a, **k):
+        if rec.get("event") == "close":
+            raise _enospc()
+        return real_append(ledger, rec, *a, **k)
+    rig = Rig(sub(tmp, "il"), data_dir, M=M)
+    runs = sub(tmp, "il") / "runs"
+    write_ledger(runs, 1.0)
+    M.c1.append_ledger = append
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, M.FakeBackend(), paid=True, runs=runs)
+    finally:
+        M.c1.append_ledger = real_append
+    final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+    assert code == M.EXIT_ERROR and final["status"] == "INVALID_LEDGER" and final["ledger_failed"] is True and final["verdict"] == "INVALID: ledger write failed", (code, final["status"])
+    summary = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()][-1]
+    assert summary["status"] == "INVALID_LEDGER" and "CLOSE line could not be written" in err.getvalue().replace("\\x20", " "), (summary, err.getvalue()[-200:])
+
+
+def chk_a_reward_config_the_reward_module_refuses_is_refused_at_the_start(M, tmp, data_dir):
+    """A reward config the numbers' ranges accept but the reward module's own invariants refuse (an abstain-on-clear payoff of 0) is one refusal at the config load (exit 2, no checkpoint call, no tokenizer): not a
+    crash in the middle of the run (P28)."""
+    rig = Rig(sub(tmp, "rw"), data_dir, M=M, reward__abstain_clear=0.0)
+    code, lines, out, backend = _refusal_through_main(M, rig)
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and lines[0].startswith("refused: ") and not backend.opened and backend.call_log == [] and backend.checkpoint_calls == [] and out == "", (code, lines[:2])
+
+
+def chk_an_unknown_loss_function_and_a_boolean_in_a_number_are_refused(M, tmp, data_dir):
+    """`train.loss_fn` must be one of the three the trainer knows (a plain unknown name is refused: P29), and a JSON `true` in a number's place is a type error, not 1.0 slipping past the number's range (P30):
+    each one refusal at the config check, exit 2, no client call."""
+    for n, (over, text) in enumerate(((dict(train__loss_fn="bogus_loss"), "loss_fn"), (dict(train__lr_rl=True), "lr_rl"))):
+        rig = Rig(sub(tmp, f"lf{n}"), data_dir, M=M, **over)
+        code, lines, out, backend = _refusal_through_main(M, rig)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and text in lines[0] and not backend.opened and backend.call_log == [], (over, code, lines[:2])
 
 
 def chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_check(M, tmp, data_dir):
@@ -4079,7 +4258,7 @@ def chk_the_dev_eval_holds_back_the_final_eval_money(M, tmp, data_dir):
     rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "dv", inflate=1, backend_kw=dict(burst_when=("c2-rl-step0000", 3, CHECK_CONSTANTS["dev_eval_burst"])),
                                                             caps_usd__rl_arm=CHECK_CONSTANTS["dev_eval_rl_cap"])
     final = _cap_run_common(M, rig, runs, code, out, prior, "rl")
-    assert final["stopped_in"] == "dev_eval" and round(final["spent_by_phase"]["rl"], 6) == CHECK_CONSTANTS["dev_eval_spent"]       # (the plan quotes this spend of the RL arm)
+    assert final["stopped_in"] == "dev_eval" and round(final["spent_by_phase"]["rl"], 6) == CHECK_CONSTANTS["dev_eval_spent"]       # (the RL arm's spend at the dev-evaluation burst)
     assert sum(1 for c in backend.call_log if c == ("submit", "fake://sampler/c2-rl-step0000")) == 3 and _only_close_after(backend, ("submit", "c2-rl-step0000"))
 
 
@@ -4330,6 +4509,13 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "preflight_window_of_zero_refused": chk_a_preflight_window_of_zero_hours_is_refused,
                 "full_disk_at_the_metrics_file": chk_a_full_disk_at_the_metrics_file_never_leaves_main,
                 "long_late_item_refused_by_size_check": chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_check,
+                "exit_code_survives_broken_pipes": chk_the_exit_code_main_returned_survives_a_broken_stdout_or_stderr_pipe,
+                "say_rules": chk_a_message_that_cannot_land_is_not_written_elsewhere_and_a_strict_ascii_stream_still_gets_it,
+                "run_id_case_in_ledger": chk_a_run_id_that_differs_from_one_in_the_ledger_only_in_case_is_refused,
+                "state_wiring_exit_4": chk_the_run_states_exit_4_survives_an_error_that_leaves_run,
+                "invalid_ledger_status": chk_a_close_line_that_cannot_be_written_marks_the_report_invalid_ledger,
+                "reward_config_refused": chk_a_reward_config_the_reward_module_refuses_is_refused_at_the_start,
+                "loss_fn_and_bool_refused": chk_an_unknown_loss_function_and_a_boolean_in_a_number_are_refused,
                 "unwritable_messages_change_nothing": chk_a_message_that_cannot_be_written_never_changes_how_the_run_ends,
                 "partly_done_with_a_dead_stderr": chk_a_partly_done_ledger_ends_in_exit_4_even_when_no_message_can_be_written,
                 "dry_temp_folder_failure": chk_a_dry_run_whose_temporary_folder_cannot_be_made_is_one_line_and_exit_1,
@@ -4705,7 +4891,7 @@ MUTANTS = [
      [('            if reserved:                                             # the CLOSE line: actual spend + the unmetered reserve\n',
        '            if reserved and writer is not None:                      # the CLOSE line: actual spend + the unmetered reserve\n')], ['failure_after_the_reservation_still_closes']),
     ('G7_a_reused_run_id_is_not_refused_at_the_start',
-     [('                if args.run_id in c1.ledger_run_ids(ledger):',
+     [('                if args.run_id.casefold() in {i.casefold() for i in c1.ledger_run_ids(ledger)}:',
        '                if False:')], ['reused_run_id_refused_at_the_start']),
     ('B1_an_oserror_of_the_run_folder_check_escapes',
      [('            except (ValueError, RuntimeError, OSError) as exc:         # OSError: e.g.',
@@ -4797,9 +4983,9 @@ MUTANTS = [
     ('P25_kl_coef_and_lr_bounds_unchecked',
      [('    if not 0 <= t["kl_coef"] < 10 or t["lr_rl"] <= 0 or t["lr_sft"] <= 0:', '    if False:')], ['zero_lr_and_top_kl_refused']),
     ('AX1_a_stderr_message_that_cannot_be_written_raises',
-     [('    try:\n        print(_safe_line(message), file=sys.stderr)\n    except (OSError, ValueError):\n        pass\n', '    print(_safe_line(message), file=sys.stderr)\n')], ['unwritable_messages_change_nothing', 'partly_done_with_a_dead_stderr']),
+     [('    try:\n        print(_ascii(_safe_line(message)), file=sys.stderr)\n    except (OSError, ValueError):\n        pass\n', '    print(_ascii(_safe_line(message)), file=sys.stderr)\n')], ['unwritable_messages_change_nothing', 'partly_done_with_a_dead_stderr']),
     ('AX2_a_stdout_line_that_cannot_be_written_raises',
-     [('    try:\n        print(line)\n    except (OSError, ValueError):\n        pass\n', '    print(line)\n')], ['unwritable_messages_change_nothing']),
+     [('    try:\n        print(_ascii(line))\n    except (OSError, ValueError):\n        pass\n', '    print(_ascii(line))\n')], ['unwritable_messages_change_nothing']),
     ('AX3_the_last_resort_message_is_a_bare_print',
      [('        _say("the run ended with an unexpected error: " + _exc_text(exc, 200))\n', '        print(_safe_line("the run ended with an unexpected error: " + _exc_text(exc, 200)), file=sys.stderr)\n')], ['partly_done_with_a_dead_stderr']),
     ('AX4_the_reservation_partial_flag_and_message_unguarded',
@@ -4817,6 +5003,28 @@ MUTANTS = [
      [('            if why:                                              # an unhealthy ledger: ONE refusal line, and the ledger is not read again\n                problems.append(why)\n            else:\n', '            prior = c1.prior_paid_spend(ledger)\n            if why:\n                problems.append(why)\n            else:\n')], ['unhealthy_ledger_one_line_read_once']),
     ('AX10_the_runs_file_name_check_is_case_sensitive',
      [('args.run_id.casefold() in {name.casefold() for name in c1.KNOWN_RUNS_FILES}', 'args.run_id in c1.KNOWN_RUNS_FILES')], ['runs_file_name_run_id_any_case']),
+    ('P26_the_run_state_is_not_handed_to_the_last_resort_handler',
+     [('    args.c2_state = state                                           # (`_run_guarded` reads `ledger_partial` from it)\n', '    pass\n')], ['state_wiring_exit_4']),
+    ('P27_a_close_line_that_fails_leaves_the_report_status_as_it_was',
+     [('state["ledger_failed"], state["status"], code = True, "INVALID_LEDGER", EXIT_ERROR', 'state["ledger_failed"], code = True, EXIT_ERROR')], ['invalid_ledger_status']),
+    ('P28_load_config_skips_the_reward_modules_own_validation',
+     [('    rw.reward_config(cfg["reward"])                                 # validated here, so a bad file stops the run early\n', '    pass\n')], ['reward_config_refused']),
+    ('P29_the_loss_function_allowlist_is_skipped',
+     [('    if t["loss_fn"] not in ("importance_sampling", "ppo", "cispo"):\n', '    if False:\n')], ['loss_fn_and_bool_refused']),
+    ('P30_a_boolean_passes_as_a_number',
+     [('    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)', '    num = lambda x: isinstance(x, (int, float))')], ['loss_fn_and_bool_refused']),
+    ('AX11_a_line_for_no_stderr_goes_to_stdout',
+     [('    if sys.stderr is None:\n        return\n    try:\n        print(_ascii(_safe_line(message)), file=sys.stderr)', '    try:\n        print(_ascii(_safe_line(message)), file=sys.stderr)')], ['say_rules']),
+    ('AX12_a_line_with_a_character_a_strict_ascii_stderr_cannot_hold_is_dropped',
+     [('        print(_ascii(_safe_line(message)), file=sys.stderr)\n    except (OSError, ValueError):', '        print(_safe_line(message), file=sys.stderr)\n    except (OSError, ValueError):')], ['say_rules']),
+    ('AX13_a_stdout_line_with_a_character_a_strict_ascii_stdout_cannot_hold_is_dropped',
+     [('        print(_ascii(line))\n    except (OSError, ValueError):', '        print(line)\n    except (OSError, ValueError):')], ['say_rules']),
+    ('AX15_the_std_streams_are_not_settled_before_the_interpreter_exits',
+     [('@_settled\ndef main(', 'def main(')], ['exit_code_survives_broken_pipes']),
+    ('AX16_a_stream_that_cannot_be_flushed_is_not_pointed_at_the_null_device',
+     [('                    os.dup2(null, fd)\n', '                    pass\n')], ['exit_code_survives_broken_pipes']),
+    ('AX17_a_ledger_run_id_is_compared_case_sensitively',
+     [('args.run_id.casefold() in {i.casefold() for i in c1.ledger_run_ids(ledger)}', 'args.run_id in c1.ledger_run_ids(ledger)')], ['run_id_case_in_ledger']),
     ('J1_nested_json_in_the_manifest_read_twice_EQUIVALENT',
      [('T.loads_json((data_dir / "manifest.json")',
        'json.loads((data_dir / "manifest.json")')], ['hostile_files_and_folders']),
@@ -5223,27 +5431,29 @@ _PLACEHOLDER = re.compile(r"\{\{([A-Za-z0-9_.]+)\}\}")
 
 
 def _exact(value):
-    """`value` shown at full exactness: an int as it is, a bool as yes or no, a float with every digit it has (twelve decimals at most) and no rounding: a float that needs more digits is refused."""
+    """`value` shown as its exact decimal: an int as it is, a bool as yes or no, a float as the decimal expansion of its shortest round-trip text (the digits it has, no more and no fewer, no rounding):
+    float(shown) is the value, bit for bit. NaN and the infinities have no decimal and raise."""
     if isinstance(value, bool):
         return "yes" if value else "no"
     if isinstance(value, int):
         return str(value)
-    shown = f"{value:.12f}".rstrip("0").rstrip(".")
-    if abs(float(shown) - value) > 1e-13 * abs(value):                                      # (what floating-point arithmetic adds is about 1e-16 of the value)
-        raise ValueError(f"{value!r} cannot be shown exactly in twelve decimals")
+    if not math.isfinite(value):
+        raise ValueError(f"{value!r} has no decimal to show")
+    shown = format(Decimal(repr(float(value))), "f")
+    if "." in shown:
+        shown = shown.rstrip("0").rstrip(".")
+    assert float(shown) == value, (shown, value)
     return shown
 
 
-def plan_estimates(cfg):
-    """(the estimate with the real tokenizer's measured inputs, the dry run's estimate with the fake client's) for `cfg`."""
-    real = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": PLAN_INPUTS["call1_tokens"], "n": PLAN_INPUTS["call1_items"]}, mean_prompt_tokens=PLAN_INPUTS["mean_prompt"])
-    codec = TR.FakeBackend().codec("m")
-    dry = TR.estimate(cfg, _stub_data(cfg), codec, TR.build_c1_call1(cfg, codec), mean_prompt_tokens=cfg["token_estimates"]["prompt"])
-    return real, dry
+def plan_estimate(cfg):
+    """The estimate with the real tokenizer's measured inputs (the plan's first table)."""
+    return TR.estimate(cfg, _stub_data(cfg), None, {"tokens": PLAN_INPUTS["call1_tokens"], "n": PLAN_INPUTS["call1_items"]}, mean_prompt_tokens=PLAN_INPUTS["mean_prompt"])
 
 
 _ESTIMATE_ROWS = (("Stage 1", "stage1"), ("Stage 1 with its reference evaluation", "stage1_with_reference_eval"), ("One final evaluation", "final_eval_each"),
-                  ("One RL step", "rl_per_step"), ("RL arm, all steps", "rl_steps_total"), ("RL arm, dev evaluations and saves", "rl_dev_and_saves"), ("RL arm, total", "rl_arm"),
+                  ("One RL step", "rl_per_step"), ("RL arm, all steps", "rl_steps_total"), ("RL arm, dev evaluations alone", "rl_dev_evals"),
+                  ("RL arm, dev evaluations and saves", "rl_dev_and_saves"), ("RL arm, total", "rl_arm"),
                   ("Control arm, all steps", "control_steps_total"), ("Control arm, saves", "control_saves"), ("Control arm, total", "control_arm"),
                   ("Everything metered, upper bound", "total_upper_bound"), ("Everything metered plus the unmetered reserve", "total_with_unmetered_reserve"))
 
@@ -5253,20 +5463,56 @@ def _table(header, rows):
 
 
 def _estimate_table(est, extra=()):
-    rows = [[label, _exact(est[key])] for label, key in _ESTIMATE_ROWS] + [list(r) for r in extra]
+    rows = [[label, _exact(est[key])] for label, key in _ESTIMATE_ROWS if key in est] + [list(r) for r in extra]
     rows += [[f"Fits its cap: {name}", _exact(ok)] for name, ok in est["fits"].items()]
     return _table(["What", "US dollars (an upper bound)"], rows)
 
 
+@functools.lru_cache(maxsize=2)
+def _full_data_dir(data_json):
+    """The data folder the config's `data` section builds (about twenty seconds, once per process), in a temporary folder removed at exit."""
+    import atexit
+    import shutil
+    import tempfile
+    out = Path(tempfile.mkdtemp(prefix="c2-plan-data-"))
+    atexit.register(shutil.rmtree, out, True)
+    T.build_all(out, {**full_cfg(), "data": json.loads(data_json)})
+    return out
+
+
+@functools.lru_cache(maxsize=8)
+def _dry_run_plan_line(cfg_json):
+    """The `{"plan": ...}` object the DRY RUN of `cfg_json` prints on stdout, from a real dry run (the real `main`, the fake client, the data the config builds): the dry-run table is that very output."""
+    import contextlib
+    import io
+    cfg = json.loads(cfg_json)
+    data = _full_data_dir(json.dumps(cfg["data"], sort_keys=True))
+    work = data / ("dry-" + hashlib.sha256(cfg_json.encode()).hexdigest()[:12])
+    work.mkdir()
+    cfg_path = work / "cfg.json"
+    cfg_path.write_text(cfg_json, encoding="utf-8")
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = TR.main(["--data-dir", str(data), "--config", str(cfg_path), "--out-dir", str(work / "out")], backend=TR.FakeBackend(), environ={"TINKER_TELEMETRY": "0", "HOME": str(work)},
+                       cwd=work, runs_dir=None)
+    assert code == TR.EXIT_OK, (code, err.getvalue()[:300])
+    return json.loads(out.getvalue().splitlines()[0])["plan"]
+
+
 def render_table(name, cfg):
     """A whole table of the plan, from the code and the config: no cell is written by hand."""
-    real, dry = plan_estimates(cfg)
     if name == "estimate":
-        return _estimate_table(real, [["Mean prompt tokens, measured offline with the real tokenizer", _exact(PLAN_INPUTS["mean_prompt"])],
-                                       ["Tokens of the Call-1 slice, measured the same way", _exact(PLAN_INPUTS["call1_tokens"])],
-                                       ["Items of the Call-1 slice", _exact(PLAN_INPUTS["call1_items"])]])
+        return _estimate_table(plan_estimate(cfg), [["Mean prompt tokens, measured offline with the real tokenizer", _exact(PLAN_INPUTS["mean_prompt"])],
+                                                    ["Tokens of the Call-1 slice, measured the same way", _exact(PLAN_INPUTS["call1_tokens"])],
+                                                    ["Items of the Call-1 slice", _exact(PLAN_INPUTS["call1_items"])]])
     if name == "dry_run":
-        return _estimate_table(dry, [["Mean prompt tokens of the fake client", _exact(cfg["token_estimates"]["prompt"])]])
+        plan = _dry_run_plan_line(json.dumps(cfg, sort_keys=True))
+        known = {key for _label, key in _ESTIMATE_ROWS}
+        shown = dict(plan["estimate_usd"])
+        rows = [[label, _exact(shown[key])] for label, key in _ESTIMATE_ROWS if key in shown] + [[key, _exact(v)] for key, v in sorted(shown.items()) if key not in known]
+        rows.append(["Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt)", _exact(plan["mean_prompt_tokens"])])
+        rows += [[f"Fits its cap: {n}", _exact(ok)] for n, ok in plan["fits"].items()]
+        return _table(["What the dry run prints", "US dollars, to four decimals as it prints them"], rows)
     if name == "caps":
         caps = cfg["caps_usd"]
         parts = (caps["stage1_sft"], caps["rl_arm"], caps["control_arm"], caps["unmetered_reserve"])
@@ -5299,12 +5545,6 @@ def template_digits(template):
     return [(m.start(), masked[max(0, m.start() - 8):m.end() + 8]) for m in re.finditer(r"\d", masked)]
 
 
-def mutate_token(tok):
-    """`tok` with its last digit bumped (9 becomes 0): a number the plan did not say."""
-    k = max(i_ for i_, ch in enumerate(tok) if ch.isdigit())
-    return tok[:k] + str((int(tok[k]) + 1) % 10) + tok[k + 1:]
-
-
 def test_the_plan_is_what_its_template_and_the_code_render_byte_for_byte():
     cfg = full_cfg()
     template = PLAN_TEMPLATE.read_text(encoding="utf-8")
@@ -5320,10 +5560,15 @@ def test_the_template_holds_no_digit_outside_a_placeholder():
 
 
 def test_every_figure_is_shown_exactly_or_not_at_all():
-    assert _exact(8.21103495) == "8.21103495" and _exact(0.1 + 0.2) == "0.3" and _exact(13.0) == "13" and _exact(13) == "13" and _exact(True) == "yes"
-    for value in (1 / 3, 0.1234567890123456, 0.00000000000004):
+    """A figure is shown as its exact decimal (float(shown) is the value, bit for bit) or it is not shown: values above 5 and values whose decimal does not end are not rounded (they were, silently, before)."""
+    for value in (8.211, 13.0, 117861.5, 11 / 3, 13 + 1 / 3, 309 + 1 / 3, 8.21103495, 0.1 + 0.2, 1 / 3, 5.0004445, 1.0000000000001, 1e-6, 123456789.123456789):
+        shown = _exact(value)
+        assert float(shown) == value and Decimal(shown) == Decimal(repr(float(value))), (value, shown)
+    assert (_exact(8.211), _exact(13.0), _exact(117861.5), _exact(13), _exact(True), _exact(False)) == ("8.211", "13", "117861.5", "13", "yes", "no")
+    assert _exact(11 / 3) == "3.6666666666666665" and _exact(309 + 1 / 3) == "309.3333333333333"                 # not "3.666666666667", not "309.333333333333"
+    for bad in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):
-            _exact(value)
+            _exact(bad)
     text = PLAN_FILE.read_text(encoding="utf-8").lower()
     assert not re.search(r"\babout\b|\bapprox|~|\bnearly\b|\broughly\b|%", text)           # nothing is rounded, so nothing says it is
 
@@ -5332,8 +5577,8 @@ def test_the_plan_follows_the_code_and_the_config():
     cfg = full_cfg()
     template = PLAN_TEMPLATE.read_text(encoding="utf-8")
     committed = PLAN_FILE.read_text(encoding="utf-8")
-    for edit in (lambda c: c["caps_usd"].update(control_arm=c["caps_usd"]["control_arm"] + 0.1), lambda c: c["price_usd_per_mtok"].update(train=c["price_usd_per_mtok"]["train"] + 0.1),
-                 lambda c: c["train"].update(rl_max_steps=c["train"]["rl_max_steps"] + 1), lambda c: c["caps_usd"].update(total=c["caps_usd"]["total"] + 1)):
+    for edit in (lambda c: c["caps_usd"].update(control_arm=c["caps_usd"]["control_arm"] + 0.1), lambda c: c["train"].update(rl_max_steps=c["train"]["rl_max_steps"] - 1),
+                 lambda c: c["caps_usd"].update(total=c["caps_usd"]["total"] + 0.5), lambda c: c["token_estimates"].update(prompt=c["token_estimates"]["prompt"] + 7)):
         other = json.loads(json.dumps(cfg))
         edit(other)
         assert render_plan(template, other) != committed                                  # a changed config is a different plan: a stale one is found by the test above
@@ -5343,6 +5588,23 @@ def test_the_plan_follows_the_code_and_the_config():
         assert render_plan(template, cfg) != committed                                    # (a measured input too)
     finally:
         PLAN_INPUTS.update(real)
+
+
+def test_the_dry_run_table_is_what_the_dry_run_prints():
+    """Every figure the dry run prints in its plan line (every estimate key, the mean prompt tokens, the fits) is a row of the plan's dry-run table with the printed value, and the mean-prompt row is what
+    it says it is: never below the config's own token_estimates.prompt (the floor `estimate` applies). The table comes from a real dry run, so a changed dry-run output makes the plan stale."""
+    cfg = full_cfg()
+    printed = _dry_run_plan_line(json.dumps(cfg, sort_keys=True))
+    plan = PLAN_FILE.read_text(encoding="utf-8")
+    section = plan[plan.index("## What the dry run prints"):]
+    rows = {(m.group(1), m.group(2)) for m in re.finditer(r"^\| (.+?) \| (\S+) \|$", section, re.M)}
+    shown = {value for _label, value in rows}
+    assert set(printed["estimate_usd"]) >= {"rl_dev_evals", "total_upper_bound", "total_with_unmetered_reserve", "stage1", "rl_arm", "control_arm"}
+    for key, value in printed["estimate_usd"].items():
+        assert _exact(value) in shown, (key, value)                                      # every row the dry run prints, rl_dev_evals included, at the printed rounding
+    assert str(printed["estimate_usd"]["total_upper_bound"]) == "8.211" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "8.711"
+    assert printed["mean_prompt_tokens"] >= cfg["token_estimates"]["prompt"] and _exact(printed["mean_prompt_tokens"]) in shown
+    assert all(printed["fits"].values()) and all(f"Fits its cap: {name}" in {label for label, _v in rows} for name in printed["fits"])
 
 
 def test_the_plan_states_the_booking_inside_the_owner_cap_and_points_to_the_tests_once():
@@ -5362,10 +5624,6 @@ def test_mutant_short_names_are_unique():
     assert len(heads) == len(set(heads)), sorted(h for h in set(heads) if heads.count(h) > 1)
 
 
-
-
-def _family_stub(cfg):
-    return [i for i in _stub_data(cfg)["dev"] if i["family"] == "event_knowledge"]
 
 
 def chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M, tmp=None, data_dir=None):
@@ -5470,6 +5728,12 @@ import _message_guard as _mg
 
 # (outermost function, interpolated expression) -> why it is safe.  A "*" expression allows everything in that function.
 _C2_PAIRS = {
+    ("<module>", "field(default_factory=dict)"): "a dataclass field's default: an empty dict (no text at all)",
+    ("_run", "_final(run_dir, args, state, result, run_meter, meters, code, caps['unmetered_reserve'])"):
+        "the final report `_final` returns: its own assignments into `final` are checked as sinks, key by key, inside `_final`",
+    ("run_stage1", "trainer.save_state('c2-stage1')"): "a local named `state` that holds the trainer's checkpoint path (not the run's state dict): never printed, never written into the report",
+    ("run_control", "trainer.save_state('c2-control')"): "a local named `state` that holds the trainer's checkpoint path (not the run's state dict): never printed, never written into the report",
+    ("main", "type(exc).__name__"): "an exception CLASS name",
     ("_say", "message"): "the helper's parameter: every caller's argument is a sink checked at the call (`_say` is a sink call)",
     ("_out", "line"): "the helper's parameter: every caller's argument is a sink checked at the call (`_out` is a sink call)",
     ("_run", "frame.lineno"): "a traceback frame's line number (an int); the frame's file and function names go through `_n`",
@@ -5480,11 +5744,11 @@ _C2_PAIRS = {
     ("_run", "json.dumps({'plan': {'paid': bool(args.paid), 'arms': list(arms), 'model': model, 'mean_prompt_tokens': round(est['mean_prompt_tokens'], 1), "
              "'estimate_usd': {k: round(v, 4) for k, v in est.items() if isinstance(v, float) and k != 'mean_prompt_tokens'}, 'caps_usd': caps, 'fits': est['fits'], "
              "'run_cap_booked_usd': caps['total']}}, sort_keys=True)"):
-        "the plan line (one site, `print(json.dumps({'plan': ...}))`): booleans, the arms (the validated words rl and control), the model id check_config validated against C1's price table, rounded numbers, "
+        "the plan line (one site, `_out(json.dumps({'plan': ...}))`): booleans, the arms (the validated words rl and control), the model id check_config validated against C1's price table, rounded numbers, "
         "the committed `caps_usd` (load_config accepts exactly the committed key set, range-checked numbers) and a dict of booleans; and "
         "`json.dumps` (default `ensure_ascii`) writes a quote and a backslash with a backslash, backspace, tab, newline, form feed and carriage return as \\b \\t \\n \\f \\r, and every other control character, DEL (0x7f) and every non-ASCII character as a \\uXXXX escape: its output is printable ASCII on one line",
     ("_run", "json.dumps({k: final.get(k) for k in ('status', 'paid', 'spent_usd', 'verdict', 'exit_code')})"):
-        "the summary line (the other site, after the final report): `status` and `verdict` hold OUTSIDE text, built only from `_exc_text`, `_n`, constants and the stage and arm names; "
+        "the summary line (the other site, `_out(json.dumps({k: final.get(k) ...}))`, after the final report): `status` and `verdict` hold OUTSIDE text, built only from `_exc_text`, `_n`, constants and the stage and arm names; "
         "this test checks EVERY assignment into `state[...]` and `final[...]` of a key the summary line picks (status, paid, spent_usd, verdict, exit_code: found in the source) as a message sink, "
         "so a raw exception or name built into `final['verdict']` is flagged; `paid`, `spent_usd` and `exit_code` are a boolean and numbers; and "
         "`json.dumps` (default `ensure_ascii`) writes a quote and a backslash with a backslash, backspace, tab, newline, form feed and carriage return as \\b \\t \\n \\f \\r, and every other control character, DEL (0x7f) and every non-ASCII character as a \\uXXXX escape: its output is printable ASCII on one line",
@@ -5498,7 +5762,7 @@ _C2_PAIRS = {
     ("config_type_problems", "f'{path}.{k}' if path else k"): "a key of `ref`, the committed config (the loop is over its items)",
     ("config_type_problems", "path + '.' if path else ''"): "the path of committed keys built by the recursion",
     ("check_config", "c1.HARD_CAP_USD"): "a constant of C1 (a number)",
-    ("check_config", "c1.MIN_PAID_CHECKPOINT_USD"): "a constant of C1's price table (a number)",
+    ("check_config", "c1.MIN_PAID_CHECKPOINT_USD"): "a module constant of C1 (a number)",
     ("close", "type(exc).__name__"): "an exception CLASS name",
     ("config_type_problems", "path or 'root'"): "the path of committed keys built by the recursion (or the word root)",
     ("config_type_problems", "type(cfg).__name__"): "a type's class name",
@@ -5520,6 +5784,7 @@ _C2_SAFE_CALLS = {
     "_audit_item_problem": "returns fixed words and its own literal key names",
     "_replay_item_problem": "returns fixed words and its own literal key names",
     "config_type_problems": "returns messages built from the committed file's own key names, type names and `_n` of any other key",
+    "config_range_problems": "returns messages built from the committed file's own key names (a path: only committed keys get this far) and the reasons of this file's range table",
     "paid_config_problems": "returns messages built from constants, numbers and `_n` of every path",
     "checkpoint_problem": "returns text built from constants, numbers and `_n` of everything the service sent",
     "_leaf_problem": "returns fixed words (a number, a string, a list ...)",
@@ -5538,11 +5803,11 @@ def _c2_allow(source: str, pairs: dict | None = None, safe_calls: dict | None = 
     import ast
     names = {"exc", "exc2", "err", "e", "ex", "error"} | {h.name for h in ast.walk(ast.parse(source)) if isinstance(h, ast.ExceptHandler) and h.name}
     return {"pairs": _C2_PAIRS if pairs is None else pairs, "safe_calls": _C2_SAFE_CALLS if safe_calls is None else safe_calls,
-            "escapers": {"_n", "_exc_text"}, "guards": {"_safe_line", "scrub"}, "exc_names": names, "sink_calls": _C2_SINK_CALLS}
+            "escapers": {"_n", "_exc_text"}, "guards": {"_safe_line", "scrub", "_ascii"}, "exc_names": names, "sink_calls": _C2_SINK_CALLS}
 
 
 def _c2_printed_keys(tree) -> set:
-    """The keys of `final` that reach a print: those the summary line `print(json.dumps({k: final.get(k) for k in (...)}))` picks (found in the source, not assumed)."""
+    """The keys of `final` that reach a print: those the summary line `_out(json.dumps({k: final.get(k) for k in (...)}))` picks (found in the source, not assumed)."""
     import ast
     keys = set()
     for node in ast.walk(tree):
@@ -5554,108 +5819,126 @@ def _c2_printed_keys(tree) -> set:
 
 
 def _c2_assignments_as_sinks(source: str) -> str:
-    """The source with every way of putting a value into `final` or `state` that could reach a print, ADDED as an assignment of `state["status"]` (the one subscript the shared guard treats as a sink) beside the
-    original statement, which stays as it was (the shared guard still sees every f-string and every bare exception in it). A KEY that reaches a print is one the summary line picks (status, verdict, the
-    numbers); a value stored under a key the source does not name (a variable, a spread, a call) is checked whole. Shapes: `final[K] = v`, `final[K]: T = v`, `final[K] += v`, `final[K] |= ...`; `final = {...}`,
-    `state: T = {...}`, `final = dict(K=v)`, `final = {**a, **{K: v}}`, `final = final | {K: v}`, `final |= {...}`; `final.update({K: v})`, `.update(K=v)`, `.update(**{K: v})`, `.update([(K, v)])`, `.update(name)`,
-    `.setdefault(K, v)`. Line numbers are not kept."""
+    """The source with every way of putting a value into the run's state or final report that could reach a print or final.json ADDED, beside the original statement (which stays as it is: the shared guard still
+    sees every f-string and every bare exception in it), as an assignment of `state["status"]` at the end of the function it sits in (the one subscript the shared guard treats as a sink). The maps are `final`,
+    `state` and any attribute that holds the run's state (`args.c2_state`, `ctx.state`, `self.state`). A KEY that reaches a print is one the summary line picks (status, verdict, the numbers); a value stored under
+    a key the source does not spell out (a variable, a spread, a call, a comprehension, a pair list) is checked whole, so is anything that cannot be taken apart. Shapes: `m[K] = v`, `m[K]: T = v`, `m[K] += v`,
+    tuple and list targets (`m[K], x = v, 1`), `m = {...}`, `m: T = {...}`, `m = dict(K=v)`, `m = {**a, **{K: v}}`, `m = m | {...}`, `m |= {...}`, a dict or generator comprehension, `m.update(...)` of a dict,
+    keywords, `**{...}`, a pair list (tuples or lists, starred), a generator, `zip`, a local name, `m.setdefault(K, v)` anywhere in an expression (`v = ...`, `cond and ...`), and a local dict filled by
+    `d[K] = v`. Line numbers are not kept."""
     import ast
     tree = ast.parse(source)
     printed = _c2_printed_keys(tree) or {"status", "verdict"}                                   # (a fragment without the print site: the two text keys)
-    names = ("final", "state")
+    names, attrs = ("final", "state"), ("c2_state", "state")
+    parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
 
-    def sink(value):
-        return ast.Assign(targets=[ast.Subscript(value=ast.Name(id="state", ctx=ast.Load()), slice=ast.Constant(value="status"), ctx=ast.Store())], value=value)
+    def is_map(n):
+        return (isinstance(n, ast.Name) and n.id in names) or (isinstance(n, ast.Attribute) and n.attr in attrs)
 
-    def is_target_map(t):
-        return isinstance(t, ast.Name) and t.id in names
-
-    def key_of(t):
-        """The KEY of `final[KEY]` / `state[KEY]` (a constant string, or None for another key), and whether t is such a subscript at all."""
-        if isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id in names:
-            return (t.slice.value if isinstance(t.slice, ast.Constant) else None), True
-        return None, False
+    def key_printed(k):
+        return not isinstance(k, ast.Constant) or k.value in printed
 
     def values_of(expr):
-        """The value expressions an expression puts into a map: those under a printed key or an unknown key, whole for anything that cannot be taken apart."""
         if isinstance(expr, ast.Dict):
             out = []
             for k, v in zip(expr.keys, expr.values):
-                if k is None:                                                             # **spread: of final or state themselves (already checked at their own sites), or another mapping
-                    out += [] if isinstance(v, ast.Name) and v.id in names else values_of(v)
-                elif not isinstance(k, ast.Constant) or k.value in printed:
+                if k is None:
+                    out += [] if is_map(v) else values_of(v)                                  # **spread: a map itself is checked at its own sites
+                elif key_printed(k):
                     out.append(v)
             return out
         if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
             return values_of(expr.left) + values_of(expr.right)
-        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "dict":
-            return [v for a in expr.args for v in values_of(a)] + [kw.value for kw in expr.keywords if kw.arg is None or kw.arg in printed]
-        if isinstance(expr, (ast.List, ast.Tuple)) and expr.elts and all(isinstance(e, ast.Tuple) and len(e.elts) == 2 for e in expr.elts):
-            return [e.elts[1] for e in expr.elts if not isinstance(e.elts[0], ast.Constant) or e.elts[0].value in printed]
         if isinstance(expr, ast.IfExp):
             return values_of(expr.body) + values_of(expr.orelse)
-        if isinstance(expr, ast.Name) and expr.id not in names:
-            return [expr]                                                                   # a local holding the values: the shared guard follows it
-        return []                                                                           # a call or an attribute of something else: not a message
+        if isinstance(expr, ast.BoolOp):
+            return [v for e in expr.values for v in values_of(e)]
+        if isinstance(expr, ast.DictComp):
+            return [expr.value] if key_printed(expr.key) else []
+        if isinstance(expr, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+            e = expr.elt
+            return [e.elts[1]] if isinstance(e, (ast.Tuple, ast.List)) and len(e.elts) == 2 and key_printed(e.elts[0]) else ([] if isinstance(e, (ast.Tuple, ast.List)) and len(e.elts) == 2 else [e])
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            out = []
+            for e in expr.elts:
+                if isinstance(e, (ast.Tuple, ast.List)) and len(e.elts) == 2:
+                    if key_printed(e.elts[0]):
+                        out.append(e.elts[1])
+                elif isinstance(e, ast.Starred):
+                    out += values_of(e.value)
+                else:
+                    out += values_of(e)
+            return out
+        if isinstance(expr, ast.Starred):
+            return values_of(expr.value)
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "dict":
+            return [v for a in expr.args for v in values_of(a)] + [kw.value for kw in expr.keywords if kw.arg is None or kw.arg in printed]
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "zip" and len(expr.args) == 2:
+            return [expr.args[1]]                                                              # zip(keys, values): the values
+        if is_map(expr):
+            return []
+        return [expr]                                                                          # a name, a call, anything else: checked whole
 
-    def sinks_for(values):
-        return [sink(v) for v in values]
+    def parts(target, value):
+        """(target element, the value that goes to it) pairs: tuple and list targets are matched with a tuple or list value of the same length."""
+        if isinstance(target, (ast.Tuple, ast.List)):
+            if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts) and not any(isinstance(e, ast.Starred) for e in target.elts + value.elts):
+                return [p for t, v in zip(target.elts, value.elts) for p in parts(t, v)]
+            return [p for t in target.elts for p in parts(t, value)]
+        if isinstance(target, ast.Starred):
+            return parts(target.value, value)
+        return [(target, value)]
 
-    class Rewrite(ast.NodeTransformer):
-        def _statement(self, node, extra):
-            return [node, *extra] if extra else node
+    def stored(target, value, aug=False):
+        out = []
+        for el, v in parts(target, value):
+            if isinstance(el, ast.Subscript):
+                key = el.slice
+                if is_map(el.value) and key_printed(key):
+                    out.append(v)
+                elif isinstance(el.value, ast.Name) and isinstance(key, ast.Constant) and key.value in printed:      # a local dict filled before it is put into a map
+                    out.append(v)
+            elif is_map(el) and not aug:
+                out += values_of(v)
+            elif is_map(el):
+                out += values_of(v)
+        return out
 
-        def visit_Assign(self, node):
-            self.generic_visit(node)
-            extra = []
+    def problem_sink(value):                                                                   # `problems = [...]` is a message list: each entry is checked as `problems.append(entry)` is
+        return ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id="problems", ctx=ast.Load()), attr="append", ctx=ast.Load()), args=[value], keywords=[]))
+
+    def sink(value):
+        return ast.Assign(targets=[ast.Subscript(value=ast.Name(id="state", ctx=ast.Load()), slice=ast.Constant(value="status"), ctx=ast.Store())], value=value)
+
+    found = []                                                                                 # (the node, the statements to add)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
             for t in node.targets:
-                for el in (t.elts if isinstance(t, ast.Tuple) else [t]):
-                    key, is_sub = key_of(el)
-                    if is_sub and (key is None or key in printed):
-                        extra.append(sink(node.value))
-                    elif is_target_map(el):
-                        extra += sinks_for(values_of(node.value))
-            return self._statement(node, extra)
-
-        def visit_AnnAssign(self, node):
-            self.generic_visit(node)
-            extra = []
-            if node.value is not None:
-                key, is_sub = key_of(node.target)
-                if is_sub and (key is None or key in printed):
-                    extra.append(sink(node.value))
-                elif is_target_map(node.target):
-                    extra += sinks_for(values_of(node.value))
-            return self._statement(node, extra)
-
-        def visit_AugAssign(self, node):
-            self.generic_visit(node)
-            extra = []
-            key, is_sub = key_of(node.target)
-            if is_sub and (key is None or key in printed):
-                extra.append(sink(node.value))                                              # (what is added: the text already in the key was checked where it was put)
-            elif is_target_map(node.target):
-                extra += sinks_for(values_of(node.value))
-            return self._statement(node, extra)
-
-        def visit_Expr(self, node):
-            self.generic_visit(node)
-            c = node.value
-            extra = []
-            if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name) and c.func.value.id in names:
-                if c.func.attr == "update":
-                    for a in c.args:
-                        extra += sinks_for(values_of(a))
-                    for kw in c.keywords:
-                        if kw.arg is None:
-                            extra += sinks_for(values_of(kw.value))
-                        elif kw.arg in printed:
-                            extra.append(sink(kw.value))
-                elif c.func.attr == "setdefault" and len(c.args) == 2:
-                    if not isinstance(c.args[0], ast.Constant) or c.args[0].value in printed:
-                        extra.append(sink(c.args[1]))
-            return self._statement(node, extra)
-    tree = Rewrite().visit(tree)
+                found.append((node, [sink(v) for v in stored(t, node.value)]))
+                if isinstance(t, ast.Name) and t.id == "problems":
+                    found.append((node, [problem_sink(e) for e in (node.value.elts if isinstance(node.value, (ast.List, ast.Tuple)) else [node.value])]))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            found.append((node, [sink(v) for v in stored(node.target, node.value)]))
+        elif isinstance(node, ast.AugAssign):
+            found.append((node, [sink(v) for v in stored(node.target, node.value, aug=True)]))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and is_map(node.func.value):
+            vals = []
+            if node.func.attr == "update":
+                for a in node.args:
+                    vals += values_of(a)
+                for kw in node.keywords:
+                    vals += values_of(kw.value) if kw.arg is None else ([kw.value] if kw.arg in printed else [])
+            elif node.func.attr == "setdefault" and len(node.args) == 2 and key_printed(node.args[0]):
+                vals.append(node.args[1])
+            found.append((node, [sink(v) for v in vals]))
+    for node, stmts in found:
+        if not stmts:
+            continue
+        owner = node
+        while owner in parents and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = parents[owner]
+        body = owner.body if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)) else tree.body
+        body.extend(stmts)
     ast.fix_missing_locations(tree)
     return ast.unparse(tree)
 
@@ -5672,6 +5955,8 @@ def _c2_stderr_prints_not_through_safe_line(source: str) -> list:
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print" and any(k.arg == "file" for k in node.keywords):
             first = node.args[0] if node.args else None
+            if isinstance(first, ast.Call) and isinstance(first.func, ast.Name) and first.func.id == "_ascii" and first.args:           # (`_ascii(_safe_line(...))`: the same line, made ASCII)
+                first = first.args[0]
             if not (isinstance(first, ast.Call) and isinstance(first.func, ast.Name) and first.func.id == "_safe_line"):
                 bad.append(node.lineno)
     return bad
@@ -5698,10 +5983,12 @@ def _c2_escape_sites(source: str):
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("_n", "_safe_line") and node.args):
             continue
-        up = parents.get(node)
+        up, top = parents.get(node), node
+        if isinstance(up, ast.Call) and isinstance(up.func, ast.Name) and up.func.id == "_ascii":                  # `print(_ascii(_safe_line(x)), file=...)`
+            up, top = parents.get(up), up
         in_fstring = isinstance(up, ast.FormattedValue)
         is_print_arg = (isinstance(up, ast.Call) and isinstance(up.func, ast.Name) and up.func.id == "print"
-                        and any(k.arg == "file" for k in up.keywords) and up.args and up.args[0] is node)
+                        and any(k.arg == "file" for k in up.keywords) and up.args and up.args[0] is top)
         if (node.func.id == "_n" and in_fstring) or (node.func.id == "_safe_line" and is_print_arg):
             out.append((node, ast.get_source_segment(source, node.args[0])))
     return out
@@ -5727,6 +6014,22 @@ _SINK_SEEDS = {                                                                 
     "final.update(d) of a local": 'def _final(exc):\n    d = {"verdict": str(exc)}\n    final.update(d)\n',
     "final.setdefault(K, v)": 'def _final(exc):\n    final.setdefault("verdict", str(exc))\n',
     "state.update({K: v})": 'def _run(exc):\n    state.update({"status": str(exc)})\n',
+    "args.c2_state.update({K: v})": 'def _run(exc):\n    args.c2_state.update({"status": str(exc)})\n',
+    "args.c2_state[K] = v": 'def _run(exc):\n    args.c2_state["status"] = f"error: {exc}"\n',
+    "ctx.state[K] = v": 'def _run(exc):\n    ctx.state["status"] = str(exc)\n',
+    "state, code = {**state, K: v}, 1": 'def _run(exc):\n    state, code = {**state, "status": str(exc)}, 1\n',
+    "final, code = {K: v}, 1": 'def _final(exc):\n    final, code = {"verdict": str(exc)}, 1\n',
+    "[final[K], x] = [v, 1]": 'def _final(exc):\n    [final["verdict"], x] = [str(exc), 1]\n',
+    "final.update(zip(keys, values))": 'def _final(exc):\n    final.update(zip(["verdict"], [str(exc)]))\n',
+    "final.update([[K, v]])": 'def _final(exc):\n    final.update([["verdict", str(exc)]])\n',
+    "final.update(generator of pairs)": 'def _final(exc):\n    final.update((k, str(exc)) for k in ("verdict",))\n',
+    "final.update([(K, v), *more])": 'def _final(exc):\n    final.update([("verdict", str(exc)), *EXTRA])\n',
+    "final = {k: v for k in keys}": 'def _final(exc):\n    final = {k: str(exc) for k in ("verdict",)}\n',
+    "final = {**state, **make_fields(exc)}": 'def _final(exc):\n    final = {**state, **make_fields(exc)}\n',
+    "v = final.setdefault(K, v)": 'def _final(exc):\n    v = final.setdefault("verdict", str(exc))\n',
+    "cond and final.update({K: v})": 'def _final(exc):\n    cond and final.update({"verdict": str(exc)})\n',
+    "a local dict filled, then put into final": 'def _final(exc):\n    d = {}\n    d["verdict"] = str(exc)\n    final.update(d)\n',
+    "problems = [message]": 'def main(exc):\n    problems = [f"bad cwd: {exc}"]\n',
 }
 
 
@@ -5735,12 +6038,16 @@ def test_every_way_of_putting_text_into_final_or_state_is_a_sink_the_guard_catch
     import ast
     for name, seed in _SINK_SEEDS.items():
         assert _c2_unescaped_interpolations(seed), name
-        safe = seed.replace("str(exc)", "_exc_text(exc)").replace("{exc}", "{_exc_text(exc)}")
+        safe = seed.replace("str(exc)", "_exc_text(exc)").replace("{exc}", "{_exc_text(exc)}").replace("make_fields(exc)", "{}")
         assert _c2_unescaped_interpolations(safe) == [], (name, _c2_unescaped_interpolations(safe))
     source = (GYM / "c2_train.py").read_text(encoding="utf-8")
     rewritten = _c2_assignments_as_sinks(source)
     live = {ast.unparse(n) for n in ast.walk(ast.parse(source)) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Expr))}
     assert live <= {ast.unparse(n) for n in ast.walk(ast.parse(rewritten))}, "a live statement was deleted by the rewrite"
+    anchor = '        state["status"] = f"error: {_exc_text(exc, 200)}"'
+    assert source.count(anchor) == 1
+    assert _c2_unescaped_interpolations(source.replace(anchor, anchor + '\n        args.c2_state.update({"status": str(exc)})')), "a raw exception put into args.c2_state at the real site went unnoticed"
+    assert _c2_unescaped_interpolations(source.replace(anchor, anchor + '\n        ctx.state["paid"] = str(exc)')), "a raw exception put into ctx.state at the real site went unnoticed"
     for old, new in (('"cap_hit": code == EXIT_COST_CAP}', '"cap_hit": code == EXIT_COST_CAP, "note": f"fail: {exc}"}'),                  # a bare exception under a key the summary line does not pick
                      ('final = {**state, "exit_code": code,', 'final = {**state, "verdict": str(exc), "exit_code": code,'),
                      ('state: dict[str, Any] = {"run_id": run_id,', 'state: dict[str, Any] = {"status": str(exc), "run_id": run_id,')):
@@ -5840,7 +6147,7 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
             mutated = source[:m.start()] + raw_shape + source[m.end():]
             assert _c2_unescaped_interpolations(mutated), (m.group(0), raw_shape, "reverting this _exc_text went unnoticed")
     # two-way 4: a stderr print that skips _safe_line is flagged even when its text is a plain variable
-    mutated = source.replace('print(_safe_line(message), file=sys.stderr)', 'print(message, file=sys.stderr)', 1)
+    mutated = source.replace('print(_ascii(_safe_line(message)), file=sys.stderr)', 'print(message, file=sys.stderr)', 1)
     assert mutated != source and _c2_stderr_prints_not_through_safe_line(mutated)
     # two-way 5: the pre-repair-12 shapes of the run-failed status, log line and stderr line are flagged
     for old, new in (('f"error: {_exc_text(exc, 200)}"', 'f"error: {type(exc).__name__}: {str(exc)[:200]}"'),

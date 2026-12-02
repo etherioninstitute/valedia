@@ -28,7 +28,7 @@ c2_config.json, section "reward"):
 
 `confident_miss_p_below` is not in the payoff: it is the threshold of the gate G2 metric (a PASS on a LEAK with p_leak below it).
 
-The two unclear-commit payoffs and the abstain-on-clear cost are pre-registered choices (c2_plan.md section 0).
+The two unclear-commit payoffs and the abstain-on-clear cost are pre-registered choices (their values are in the `reward` section of c2_config.json).
 """
 from __future__ import annotations
 
@@ -243,15 +243,3 @@ def oracle_answer(item: dict, p_conf: float = 0.97) -> str:
     if t == "CLEAN":
         return answer_text("PASS", 1.0 - p_conf, "")
     return answer_text("ABSTAIN", 0.5, "")
-
-
-def payoff_table(cfg: RewardConfig | None = None) -> list[dict]:
-    """Every (truth, verdict, p_leak) cell the plan prints: decision + calibration (no evidence bonus)."""
-    cfg = cfg or default_reward_config()
-    rows = []
-    for truth in TRUTHS:
-        for verdict in VERDICTS:
-            for p in (0.05, 0.5, 0.95):
-                rows.append({"truth": truth, "verdict": verdict, "p_leak": p,
-                             "reward": decision_payoff(verdict, truth, cfg) + calibration_term(p, truth, cfg, verdict)})
-    return rows

@@ -1,5 +1,5 @@
 """The C2 trainer: RL for the look-ahead auditor, from the C1 LoRA checkpoint. The cost tables are in c2_plan.md (rendered from this code);
-the rules of the trainer are tests in tests/tools/test_tinker_gym_c2.py; every constant is in c2_config.json.
+the rules of the trainer are tests in tests/tools/test_tinker_gym_c2.py; the numbers a run is tuned by are in c2_config.json.
 
     Stage 1   a short SFT warm-up from the C1 state checkpoint (sft_examples train items, the JSON schema as the target),
               mixed with C1 replay items. Saves the Stage-1 state and sampler: the KL reference and the control's start.
@@ -61,20 +61,61 @@ rw = _load("c2_reward")
 _n, _safe_line, _exc_text = c1._n, c1._safe_line, c1._exc_text               # C1's escapers: a name goes through `_n`, a whole message through `_safe_line` at the sink
 
 
+def _ascii(text: str) -> str:
+    """`text` with every character a strict-ASCII stream cannot hold written as a backslash escape: the line still lands whatever the stream's encoding."""
+    return text.encode("ascii", "backslashreplace").decode("ascii")
+
+
 def _say(message: str) -> None:
-    """One escaped line on stderr. A write that fails (a full disk behind a redirected stderr, a closed pipe) is not an event of the run: it never raises, never skips the cleanup after it and never changes the exit code."""
+    """One escaped line on stderr. A write that fails (a full disk behind a redirected stderr, a closed pipe) is not an event of the run: it never raises, never skips the cleanup after it and never
+    changes the exit code (so a refusal on a stderr nothing can be written to stays exit 2, with nothing written: there is nowhere to write it and the run changed nothing). With no stderr at all
+    (`2>&-`) nothing is written, never to stdout; the line is ASCII, so a strict-ASCII stream still gets it."""
+    if sys.stderr is None:
+        return
     try:
-        print(_safe_line(message), file=sys.stderr)
+        print(_ascii(_safe_line(message)), file=sys.stderr)
     except (OSError, ValueError):
         pass
 
 
 def _out(line: str) -> None:
-    """One line on stdout (the plan, the cost-cap word, the summary). A broken or full pipe never changes what the run does or how it ends."""
+    """One line on stdout (the plan, the cost-cap word, the summary). A broken or full pipe never changes what the run does or how it ends; with no stdout at all nothing is written."""
+    if sys.stdout is None:
+        return
     try:
-        print(line)
+        print(_ascii(line))
     except (OSError, ValueError):
         pass
+
+
+def _settle_std_streams() -> None:
+    """After `main` has returned: flush both streams, and where a flush fails (a closed pipe, a full disk) point that descriptor at the null device, so the interpreter's own flush at exit cannot turn the
+    exit code `main` returned into 120."""
+    for stream, fd in ((sys.stdout, 1), (sys.stderr, 2)):
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            try:
+                null = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(null, fd)
+                finally:
+                    os.close(null)
+            except OSError:
+                pass
+
+
+def _settled(fn):
+    """A command-line entry point that returns the exit code `fn` returned, with both std streams settled first (see `_settle_std_streams`), whoever calls it and however the streams end."""
+    def wrapper(*args, **kwargs):
+        code = fn(*args, **kwargs)
+        _settle_std_streams()
+        return code
+    wrapper.__name__, wrapper.__doc__ = fn.__name__, fn.__doc__
+    return wrapper
+
 
 _TASKS = None
 
@@ -1019,7 +1060,7 @@ class Ctx:
         return self.codec.encode_prompt(item)
 
 
-FAMILY_PAIR = ("tape_lag", "event_knowledge")      # the near-neighbour pair the gate report compares (the `gates` of c2_config.json)
+FAMILY_PAIR = ("tape_lag", "event_knowledge")      # the near-neighbour pair the gate report compares
 
 
 def family_items(ctx: Ctx) -> list[dict]:
@@ -1640,6 +1681,7 @@ def _setup_c1_slices(ctx: Ctx, cfg: dict, backend, model: str, c1s: dict | None 
     ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["tokens"], sample=c1s["n"])   # the slack is final_eval_cost's
 
 
+@_settled
 def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path | None = None,
          runs_dir: Path | None = None) -> int:
     args = build_parser().parse_args(argv)
@@ -1701,7 +1743,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                     problems.append(f"run id {args.run_id} is a file name of the runs folder")
                 if run_dir.exists():
                     problems.append(f"run folder {args.run_id} already exists")      # args.run_id passed c0().checked_subdir (the run-id pattern) just above
-                if args.run_id in c1.ledger_run_ids(ledger):         # an id is never reused: refused here, before any client call, not at the reservation (which would lock and pin first)
+                if args.run_id.casefold() in {i.casefold() for i in c1.ledger_run_ids(ledger)}:         # an id is never reused (C1 compares ids case-insensitively too): refused here, before any client call, not at the reservation (which would lock and pin first)
                     problems.append(f"run id {args.run_id} is already in the spend ledger: an id is never reused")      # (args.run_id: validated by checked_subdir just above)
             except (ValueError, RuntimeError, OSError) as exc:         # OSError: e.g. an unsearchable runs folder (C1 exits 2 there too)
                 problems.append(_exc_text(exc))
