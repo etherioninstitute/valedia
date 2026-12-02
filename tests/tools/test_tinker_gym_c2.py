@@ -1821,8 +1821,8 @@ class _CapWatch:
 def chk_no_client_call_follows_a_failed_charge_in_any_phase(M, tmp, data_dir):
     """A paid step after a failed charge is money spent past a cap the run had already hit. Stage 1's loop used `break`; with `continue` a SMALLER last batch fits after a
     batch that did not, and is trained on (the verifier's V7): this needs unequal batches (20 items in batches of 8: 8, 8, 4). Every other phase leaves its loop through
-    an exception, and the same property is checked on all of them through the existing cap scenarios (stage 1 through main, the RL arm's five phases, the control arm's
-    three, the reference, RL and control final evaluations, the dev evaluation, the state save)."""
+    an exception, and the same property is checked on the phases the existing cap scenarios trip a cap in (stage 1 through main, the RL and control phases of `PHASE_CASES`, the dev evaluation, the control
+    final evaluation, the control sampler save at its boundary): over every client call after a failed charge. A cap inside an evaluation that a scenario raises by patching `final_eval` trips no meter and is not counted."""
     with _CapWatch(M) as watch:
         n_capped, stepped = 0, []
         for n, cap in enumerate((0.080, 0.095, 0.100)):
@@ -1949,7 +1949,7 @@ def chk_the_pin_follows_every_close(M, tmp, data_dir):
 
 def chk_a_rolled_back_append_at_the_reservation_is_a_refusal_not_an_error(M, tmp, data_dir):
     """C1's `append_ledger` rolls a failed write back and re-raises the plain error (the ledger is as it was). At the reservation that is a REFUSAL (exit 2, one line,
-    nothing changed, no client opened), not an unexpected error (exit 1): the verifier's V8 dropped OSError from the handler."""
+    on a runs folder that already has a ledger: the ledger as it was, no run folder, no client opened; C1's lock file may be created), not an unexpected error (exit 1): the verifier's V8 dropped OSError from the handler."""
     import contextlib
     import io
     rig = Rig(sub(tmp, "ro"), data_dir, M=M)
@@ -2747,7 +2747,7 @@ def chk_an_unhealthy_ledger_is_one_refusal_line_and_is_read_once(M, tmp, data_di
 
 def chk_a_run_id_that_is_a_runs_folder_file_name_is_refused_in_any_case(M, tmp, data_dir):
     """The ledger's own file names (spend_ledger.jsonl, .bak, .bak.tmp, the lock) are no run id, whatever the case: on a case-insensitive disk SPEND_LEDGER.JSONL.BAK.TMP is the same file, and a
-    run under it would open the client and wedge the gate. One refusal line, exit 2, nothing created, no client call (F1: AW4, AX10)."""
+    run under it would open the client and wedge the gate. A refusal (exit 2) that names the file, on one line, or on two for a name that already exists as a file in the runs folder; nothing created, no client call (F1: AW4, AX10)."""
     import contextlib
     import io
     for n, base in enumerate(M.c1.KNOWN_RUNS_FILES):
@@ -3250,6 +3250,213 @@ def chk_a_completed_run_reports_pass_or_fail_for_each_arm_as_its_gates_say(M, tm
     assert code == M.EXIT_OK and set(passed) == {"rl", "control"} and not all(passed.values()), (code, passed)
     word = lambda ok: "PASS" if ok else "FAIL"
     assert final["verdict"].endswith(f"RL {word(passed['rl'])}; control {word(passed['control'])}"), (final["verdict"], passed)
+
+
+_HOSTILE = "a b; rm -rf ~ ?sig=SECRET1"
+
+
+def chk_untrusted_text_in_the_stderr_messages_of_five_sites_is_escaped(M, tmp, data_dir):
+    """Text that comes from outside (a file name, an OS error's file name) is escaped where it is put into a stderr message: the temporary-folder message and the metrics-file close message (`_exc_text`: escaped
+    and scrubbed), `paid_config_problems`'s `--config` name, the four `code_provenance` messages and the dry run's traceback frame names (`_n`: escaped). Each site is fed `_HOSTILE` (command-shaped text, a secret-shaped
+    value) and the line must show it escaped; a mutant that removes the escape at one site is killed (ES1-ES9: the temporary-folder and metrics-close messages, the paid config path, the four provenance messages, the traceback frame)."""
+    import contextlib
+    import errno
+    import io
+    import tempfile
+    rig = Rig(sub(tmp, "eh"), data_dir, M=M)
+
+    def run_dry(backend=None, **kw):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend or M.FakeBackend(), **kw)
+        return code, [l for l in err.getvalue().splitlines() if l.strip()]
+
+    def escaped(line, scrubbed=False):
+        assert "rm -rf" not in line and "a b;" not in line and all(c.isprintable() for c in line) and "rm\\x20-rf" in line, line
+        if scrubbed:
+            assert "SECRET1" not in line, line
+    # (1) the dry run's temporary folder cannot be made: an OSError whose file name is hostile
+    real_mkdtemp = tempfile.mkdtemp
+
+    def bad_mkdtemp(*a, **k):
+        raise OSError(errno.ENOSPC, "No space", _HOSTILE)
+    tempfile.mkdtemp = bad_mkdtemp
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path)], backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=None)
+    finally:
+        tempfile.mkdtemp = real_mkdtemp
+    lines = [l for l in err.getvalue().splitlines() if l.strip()]
+    assert code == M.EXIT_ERROR and len(lines) == 1 and "temporary folder" in lines[0], (code, lines)
+    escaped(lines[0], scrubbed=True)
+    # (2) the metrics file's close fails with a hostile file name
+    real_writer = M.c1.MetricsWriter
+
+    class HostileClose(real_writer):
+        def close(self):
+            super().close()
+            raise OSError(errno.ENOSPC, "No space", _HOSTILE)
+    M.c1.MetricsWriter = HostileClose
+    try:
+        code, lines = run_dry()
+    finally:
+        M.c1.MetricsWriter = real_writer
+    hit = [l for l in lines if "last metrics line was not written" in l]
+    assert code == M.EXIT_OK and len(hit) == 1, (code, lines[-3:])
+    escaped(hit[0], scrubbed=True)
+    # (3) a paid run with another config path: its name is escaped in the refusal
+    hostile_cfg = sub(tmp, "eh_cfg") / (_HOSTILE + ".json")
+    hostile_cfg.write_text(rig.cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
+    runs = sub(tmp, "eh_runs") / "runs"
+    write_ledger(runs, 1.0)
+    out, err = io.StringIO(), io.StringIO()
+    with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = M.main(["--data-dir", str(data_dir), "--config", str(hostile_cfg), "--paid", "--run-id", "c2-test-a", "--c1-checkpoint", "tinker://fake/weights/c1"],
+                      backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=runs)
+    hit = [l for l in err.getvalue().splitlines() if "--config" in l]
+    assert code == M.EXIT_REFUSED and len(hit) == 1, (code, err.getvalue()[:300])
+    escaped(hit[0])
+    # (4) the four provenance messages, for files whose names are hostile
+    folder = sub(tmp, "eh_files")
+    paths = {kind: folder / f"{_HOSTILE} {kind}.py" for kind in ("link", "gone", "uncommitted", "edited")}
+    for kind in ("uncommitted", "edited"):
+        paths[kind].write_text("x = 1\n", encoding="utf-8")
+    (folder / "real_target.py").write_text("x = 1\n", encoding="utf-8")
+    paths["link"].symlink_to(folder / "real_target.py")
+
+    def show(rel):
+        return b"x = 2\n" if "edited" in rel else (None if "uncommitted" in rel else b"x = 1\n")
+    with stubbed_git(M, rig.cfg_path, show=show):
+        real_loaded = M.loaded_repo_files
+        M.loaded_repo_files = lambda root: [str(p) for p in paths.values()]
+        try:
+            prov = M.code_provenance()
+        finally:
+            M.loaded_repo_files = real_loaded
+    wanted = {"link": "symbolic link", "gone": "could not be read", "uncommitted": "git HEAD", "edited": "differs from the committed"}
+    for kind, words in wanted.items():
+        hits = [p for p in prov["problems"] if words in p and f"{kind}.py" in p.replace("\\x20", " ").replace("\\x2e", ".")]
+        assert len(hits) == 1, (kind, prov["problems"])
+        escaped(hits[0])
+    # (5) the dry run's traceback frames: a hostile source file name and function name
+    namespace = {}
+    exec(compile("def hostile_open(self):\n    raise RuntimeError('x')\n", _HOSTILE + ".py", "exec"), namespace)
+    func = namespace["hostile_open"]
+    func.__code__ = func.__code__.replace(co_name=_HOSTILE)
+
+    class Evil(M.FakeBackend):
+        open = func
+    code, lines = run_dry(backend=Evil())
+    frames = [l for l in lines if l.startswith("  at ") and "hostile" not in l.lower() or l.startswith("  at ")]
+    hit = [l for l in lines if l.startswith("  at ") and "rm\\x20-rf" in l]
+    assert code == M.EXIT_ERROR and hit, (code, lines)
+    for line in lines:
+        assert "rm -rf" not in line, line
+    assert any(l.count("rm\\x20-rf") >= 2 for l in hit), hit                                   # the file name and the function name, each escaped
+
+
+def chk_the_control_arms_state_save_is_charged_before_the_call(M, tmp, data_dir):
+    """The control arm's state save fails (the service errors after taking the call): the checkpoint count of the run's report and of its CLOSE line is the number of save calls the client was sent, the failed one
+    included (P42: charged only after the call returns)."""
+    import contextlib
+    import io
+
+    class FailingSave(M.FakeBackend):
+        def trainer_from_state(self, state_path, ttl_seconds):
+            trainer = super().trainer_from_state(state_path, ttl_seconds)
+            real_save = trainer.save_state
+
+            def save_state(name):
+                if name == "c2-control":
+                    self.call_log.append(("save_state", name))
+                    raise RuntimeError("the save failed")
+                return real_save(name)
+            trainer.save_state = save_state
+            return trainer
+    rig = Rig(sub(tmp, "cc"), data_dir, M=M)
+    runs = sub(tmp, "cc") / "runs"
+    write_ledger(runs, 1.0)
+    backend = FailingSave()
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, backend, paid=True, runs=runs)
+    submitted = sum(1 for e in backend.call_log if e[0] in ("save_state", "save_sampler"))
+    final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+    (close,) = closes(runs, "c2-test-a")
+    assert code == M.EXIT_ERROR and ("save_state", "c2-control") in backend.call_log and final["checkpoints"] == submitted and close["checkpoints"] == submitted, (code, submitted, final["checkpoints"], close["checkpoints"])
+
+
+def chk_a_c1_checkpoint_with_less_than_the_configured_hours_left_is_refused(M, tmp, data_dir):
+    """The C1 checkpoint must have at least `preflight.c1_checkpoint_min_hours_left` hours left (12 in the committed config): one with 3 hours left is one refusal before any booking (exit 2, no client opened, the runs
+    folder as it was) (P43: a minimum of 2 hours written into the code)."""
+    import contextlib
+    import io
+    from datetime import datetime, timedelta, timezone
+    rig = Rig(sub(tmp, "ttl"), data_dir, M=M)
+    assert rig.cfg["preflight"]["c1_checkpoint_min_hours_left"] > 3
+    runs = sub(tmp, "ttl") / "runs"
+    write_ledger(runs, 1.0)
+    before = raw_tree(runs.parent)
+    backend = M.FakeBackend()
+    backend.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=3)}
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, backend, paid=True, runs=runs)
+    lines = [l for l in err.getvalue().splitlines() if l.strip()]
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and "expires in" in lines[0] and not backend.opened and raw_tree(runs.parent) == before, (code, lines)
+
+
+def chk_a_duplicate_id_in_the_held_out_file_is_refused(M, tmp, data_dir):
+    """An item id that appears twice inside the held-out file, or in the held-out file and in train, is one refusal at the data load (exit 2, no client call): the paired evaluation keys its items by id (P44)."""
+    import contextlib
+    import io
+    heldout = [json.loads(l) for l in (Path(data_dir) / "heldout.LOCKED.jsonl").read_text().splitlines() if l.strip()]
+    train_id = json.loads(next(l for l in (Path(data_dir) / "train.jsonl").read_text().splitlines() if l.strip()))["id"]
+    rig = Rig(sub(tmp, "hd_rig"), data_dir, M=M)
+    for n, value in enumerate((heldout[1]["id"], train_id)):
+        bad, pin = _data_with_item_field(data_dir, sub(tmp, f"hd{n}"), "x", "heldout.LOCKED.jsonl", "id", value)
+        cfg = copy.deepcopy(rig.cfg)
+        cfg["heldout_pin"]["sha256"] = pin
+        cfg_path = bad / "cfg.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        code, lines, out, backend = _refusal_through_main(M, rig, data_dir=bad, config=cfg_path)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "more\\x20than\\x20one\\x20place" in lines[0] and not backend.opened and backend.call_log == [], (n, code, lines[:2])
+
+
+def chk_a_leaking_c1_forgetting_split_is_refused_before_any_booking(M, tmp, data_dir):
+    """C1's own leakage check runs on the forgetting-evaluation data before anything is booked: when it fails, the run ends without a client, a reservation or a run folder (P45: the check skipped)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "lk"), data_dir, M=M)
+    runs = sub(tmp, "lk") / "runs"
+    write_ledger(runs, 1.0)
+    before = raw_tree(runs.parent)
+    real_check = M.c1.check_leakage
+
+    def leaking(data):
+        raise ValueError("the C1 train and eval splits overlap")
+    M.c1.check_leakage = leaking
+    backend = M.FakeBackend()
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=True, runs=runs)
+    finally:
+        M.c1.check_leakage = real_check
+    assert code != M.EXIT_OK and not backend.opened and raw_tree(runs.parent) == before, (code, err.getvalue()[-200:])
+
+
+def chk_the_held_out_pin_must_be_64_lowercase_hex_characters(M, tmp, data_dir):
+    """`heldout_pin.sha256` is 64 lowercase hex characters: 64 capital letters and 64 non-hex letters are refused with the short value `xyz` (one refusal, exit 2, no client call) (P46: the hex check dropped)."""
+    rig = Rig(sub(tmp, "pn"), data_dir, M=M)
+    for n, value in enumerate(("A" * 64, "z" * 64, "xyz")):
+        cfg = copy.deepcopy(rig.cfg)
+        cfg["heldout_pin"]["sha256"] = value
+        path = sub(tmp, "pn") / f"c{n}.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        code, lines, out, backend = _refusal_through_main(M, rig, config=path)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "heldout_pin" in lines[0] and not backend.opened and backend.call_log == [], (value[:4], code, lines[:2])
 
 
 def chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_check(M, tmp, data_dir):
@@ -4073,7 +4280,7 @@ def _data_with_raw_line(data_dir, tmp, tag, filename, raw):
 
 def chk_hostile_files_and_folders_are_one_refusal(M, tmp, data_dir):
     """Nested JSON in every file the loader reads, an unsearchable parent of the working folder and a working folder whose name carries text: exit 2, one escaped
-    line, nothing changed, dry and paid (these used to escape main as a RecursionError, a PermissionError and a raw line)."""
+    line, the runs folder and ledger as they were, dry and paid (these used to escape main as a RecursionError, a PermissionError and a raw line)."""
     rig = Rig(sub(tmp, "hf"), data_dir, M=M)
     nested = "[" * 200000 + "]" * 200000
     for filename in ("manifest.json", "train.jsonl", "dev.jsonl", T.HELDOUT_NAME, "replay.jsonl"):
@@ -4782,6 +4989,12 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "long_late_item_refused_by_size_check": chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_check,
                 "exit_code_survives_broken_pipes": chk_the_exit_code_main_returned_survives_a_broken_stdout_or_stderr_pipe,
                 "settle_repoints_only_own_descriptors": chk_settling_the_std_streams_repoints_only_the_processs_own_descriptors,
+                "stderr_sites_escape_untrusted_text": chk_untrusted_text_in_the_stderr_messages_of_five_sites_is_escaped,
+                "control_save_charged_before_the_call": chk_the_control_arms_state_save_is_charged_before_the_call,
+                "checkpoint_min_hours_left": chk_a_c1_checkpoint_with_less_than_the_configured_hours_left_is_refused,
+                "heldout_duplicate_id": chk_a_duplicate_id_in_the_held_out_file_is_refused,
+                "c1_leakage_before_booking": chk_a_leaking_c1_forgetting_split_is_refused_before_any_booking,
+                "heldout_pin_lowercase_hex": chk_the_held_out_pin_must_be_64_lowercase_hex_characters,
                 "paid_run_uses_the_shared_runs_folder": chk_a_paid_run_without_a_runs_dir_books_in_the_shared_runs_folder,
                 "saves_charged_before_the_call": chk_every_save_the_rl_arm_submits_is_charged_before_it_is_made,
                 "worst_case_budgets_eval_step_saves": chk_the_worst_case_budgets_every_checkpoint_save_the_rl_arm_makes,
@@ -5336,6 +5549,34 @@ MUTANTS = [
      [('        if message and file is not None:\n', '        file = sys.stderr if file is None else file\n        if message and file is not None:\n')], ['exit_code_survives_broken_pipes']),
     ('AX21_a_config_count_exactly_at_its_minimum_is_refused',
      [('        elif not (lo <= v <= hi):\n', '        elif not (lo < v <= hi):\n')], ['config_minima']),
+    ('P42_the_control_state_save_is_charged_after_the_call',
+     [('        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n        state = trainer.save_state("c2-control")\n', '        state = trainer.save_state("c2-control")\n        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n')], ['control_save_charged_before_the_call']),
+    ('P43_the_minimum_hours_left_of_the_c1_checkpoint_is_written_into_the_code',
+     [('            why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])\n', '            why = checkpoint_problem(backend.checkpoint_status(c1_state), 2.0)\n')], ['checkpoint_min_hours_left']),
+    ('P44_the_held_out_ids_are_left_out_of_the_duplicate_id_check',
+     [('    ids = [i["id"] for name in ("train", "dev", "heldout") for i in out[name] if isinstance(i, dict) and isinstance(i.get("id"), str)]\n', '    ids = [i["id"] for name in ("train", "dev") for i in out[name] if isinstance(i, dict) and isinstance(i.get("id"), str)]\n')], ['heldout_duplicate_id']),
+    ('P45_the_c1_leakage_check_is_skipped',
+     [('    c1.check_leakage(data)\n', '    pass\n')], ['c1_leakage_before_booking']),
+    ('P46_the_held_out_pin_may_be_any_64_characters',
+     [('len(pin["sha256"]) == 64 and all(c in "0123456789abcdef" for c in pin["sha256"])', 'len(pin["sha256"]) == 64')], ['heldout_pin_lowercase_hex']),
+    ('ES1_the_temporary_folder_message_is_not_escaped',
+     [('"the dry run\'s temporary folder cannot be made: " + _exc_text(exc, 160)', '"the dry run\'s temporary folder cannot be made: " + str(exc)')], ['stderr_sites_escape_untrusted_text']),
+    ('ES2_the_metrics_close_message_is_not_escaped',
+     [('"the last metrics line was not written: " + _exc_text(exc, 120)', '"the last metrics line was not written: " + str(exc)')], ['stderr_sites_escape_untrusted_text']),
+    ('ES3_the_paid_config_path_is_not_escaped',
+     [("--config {_n(config_path)} is refused", "--config {config_path} is refused")], ['stderr_sites_escape_untrusted_text']),
+    ('ES4_a_provenance_file_name_is_not_escaped_symbolic_link',
+     [('f"{_n(rel)} is a symbolic link', 'f"{rel} is a symbolic link')], ['stderr_sites_escape_untrusted_text']),
+    ('ES5_a_provenance_file_name_is_not_escaped_unreadable',
+     [('f"{_n(rel)} could not be read")', 'f"{rel} could not be read")')], ['stderr_sites_escape_untrusted_text']),
+    ('ES6_a_provenance_file_name_is_not_escaped_uncommitted',
+     [('f"{_n(rel)} could not be read from git HEAD', 'f"{rel} could not be read from git HEAD')], ['stderr_sites_escape_untrusted_text']),
+    ('ES7_a_provenance_file_name_is_not_escaped_edited',
+     [('f"{_n(rel)} differs from the committed copy', 'f"{rel} differs from the committed copy')], ['stderr_sites_escape_untrusted_text']),
+    ('ES8_a_traceback_file_name_is_not_escaped',
+     [('_say(f"  at {_n(frame.filename)}:{frame.lineno} in {_n(frame.name)}")', '_say(f"  at {frame.filename}:{frame.lineno} in {_n(frame.name)}")')], ['stderr_sites_escape_untrusted_text']),
+    ('ES9_a_traceback_function_name_is_not_escaped',
+     [('_say(f"  at {_n(frame.filename)}:{frame.lineno} in {_n(frame.name)}")', '_say(f"  at {_n(frame.filename)}:{frame.lineno} in {frame.name}")')], ['stderr_sites_escape_untrusted_text']),
     ('J1_nested_json_in_the_manifest_read_twice_EQUIVALENT',
      [('T.loads_json((data_dir / "manifest.json")',
        'json.loads((data_dir / "manifest.json")')], ['hostile_files_and_folders']),
@@ -5428,7 +5669,7 @@ def test_each_spend_mutant_is_killed(mutant, tmp_path, built):
     name, edits, killers = mutant
     M = load_mutant(name, edits)
     for k in killers:
-        if name.endswith("_EQUIVALENT"):                                           # a swallow at a site that cannot trip: proven to change nothing
+        if name.endswith("_EQUIVALENT"):                                           # a mutant proven to change nothing (each has its own proof above): its killer must PASS on it
             SPEND_CHECKS[k](M, sub(tmp_path, k), built[0])
             continue
         with pytest.raises((AssertionError, M.c1.CostCapReached)):
@@ -5867,7 +6108,8 @@ def test_the_template_holds_no_digit_outside_a_placeholder():
     assert template_digits(template) == []
     for seeded in (template + " 7 steps", template.replace("{{USD.total}}", "13"), template + " C2", template.replace("\n", " v1\n", 1)):      # two-way: a figure, a name with a digit
         assert template_digits(seeded), seeded[-30:]
-    assert template_digits("x {{USD.total}} y {{TABLE.caps}}") == []                    # a placeholder's own digits are not the template's
+    assert template_digits("x {{USD.c1_cap}} y {{TABLE.stage1}}") == []                  # a placeholder's own digits are not the template's
+    assert template_digits("x USD.c1_cap y") != []                                     # (the same digits outside a placeholder are)
 
 
 def test_every_figure_is_shown_exactly_or_not_at_all():
@@ -5902,8 +6144,8 @@ def test_the_plan_follows_the_code_and_the_config():
 
 
 def test_the_dry_run_table_is_what_the_dry_run_prints():
-    """Every figure the dry run prints in its plan line (every estimate key, the mean prompt tokens, the fits) is a row of the plan's dry-run table with the printed value, and the mean-prompt row is what
-    it says it is: never below the config's own token_estimates.prompt (the floor `estimate` applies). The table comes from a real dry run, so a changed dry-run output makes the plan stale."""
+    """Every figure the dry run prints in its plan line is a row of the plan's dry-run table with the printed value: each estimate key under its label (`_ESTIMATE_ROWS`), each fit as `Fits its cap: NAME`
+    with its printed value, and the mean prompt tokens, which are never below the config's own token_estimates.prompt (the floor `estimate` applies). The table comes from a real dry run."""
     cfg = full_cfg()
     printed = _dry_run_plan_line(json.dumps(cfg, sort_keys=True))
     plan = PLAN_FILE.read_text(encoding="utf-8")
@@ -5915,18 +6157,53 @@ def test_the_dry_run_table_is_what_the_dry_run_prints():
         assert _exact(value) in shown, (key, value)                                      # every row the dry run prints, rl_dev_evals included, at the printed rounding
     assert str(printed["estimate_usd"]["total_upper_bound"]) == "8.211" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "8.711"
     assert printed["mean_prompt_tokens"] >= cfg["token_estimates"]["prompt"] and _exact(printed["mean_prompt_tokens"]) in shown
-    assert all(printed["fits"].values()) and all(f"Fits its cap: {name}" in {label for label, _v in rows} for name in printed["fits"])
+    assert all(printed["fits"].values()) and all((f"Fits its cap: {name}", _exact(ok)) in rows for name, ok in printed["fits"].items())      # each fit with its printed value
+    for label, key in _ESTIMATE_ROWS:
+        if key in printed["estimate_usd"]:
+            assert (label, _exact(printed["estimate_usd"][key])) in rows, (label, key)          # each estimate row under its own label
+
+
+_BOOKING_SENTENCE = "the run reserves {{USD.total}} US dollars on the spend ledger, inside the owner's {{USD.owner_cap}} US dollar cap for the supervised auditor"
+
+
+def _booking_problems(template, plan, cfg):
+    """What is wrong with the plan's booking sentence: the template must hold it with the booking first and the owner's cap second, and the plan must show the config's booking and the owner's cap in that order."""
+    out = []
+    if _BOOKING_SENTENCE not in template:
+        out.append("the template's booking sentence is not the expected one")
+    shown = f"the run reserves {_exact(cfg['caps_usd']['total'])} US dollars on the spend ledger, inside the owner's {_exact(C1.OWNER_C1_CAP_USD)} US dollar cap"
+    if shown not in plan:
+        out.append("the plan does not say what the config books inside what cap")
+    return out
 
 
 def test_the_plan_states_the_booking_inside_the_owner_cap_and_points_to_the_tests_once():
     cfg = full_cfg()
     caps = cfg["caps_usd"]
-    assert caps["total"] < C1.OWNER_C1_CAP_USD                                           # "the run books ... inside the owner's cap"
-    assert math.fsum((caps["stage1_sft"], caps["rl_arm"], caps["control_arm"], caps["unmetered_reserve"])) < caps["total"]      # "the caps of the arms and the reserve add up to less"
-    text = PLAN_FILE.read_text(encoding="utf-8")
+    template, text = PLAN_TEMPLATE.read_text(encoding="utf-8"), PLAN_FILE.read_text(encoding="utf-8")
+    assert caps["total"] < C1.OWNER_C1_CAP_USD                                           # the booking is inside the owner's cap
+    assert math.fsum((caps["stage1_sft"], caps["rl_arm"], caps["control_arm"], caps["unmetered_reserve"])) < caps["total"]      # the caps of the arms and the reserve add up to less
+    assert _booking_problems(template, text, cfg) == []
+    swapped = template.replace("{{USD.total}}", "{{X}}").replace("{{USD.owner_cap}}", "{{USD.total}}").replace("{{X}}", "{{USD.owner_cap}}")
+    dropped = template.replace(" inside the owner's {{USD.owner_cap}} US dollar cap", "")
+    for bad in (swapped, dropped):                                                       # two-way: the swapped placeholders and the dropped cap are caught
+        assert _booking_problems(bad, render_plan(bad, cfg), cfg)
     assert text.count("tests/tools/test_tinker_gym_c2.py") == 1
     assert not re.search(r"\.py:\d|\.json:\d|tinker://|https?://", text)                 # no citation of any file line, SDK or cookbook, no path of a run
     assert len(text.splitlines()) <= 90
+
+
+def test_the_reasons_of_the_config_ranges_say_what_the_checks_enforce():
+    """A reason printed with a refused number says what the range means: a seed reason that names a width has that width as its upper bound, and the reason of `data.decoy_every` does not claim a use the generator
+    does not make (the key is read by nothing in c2_tasks.py)."""
+    ranges = TR._CONFIG_RANGES
+    for key, (lo, hi, why) in ranges.items():
+        if "63-bit" in why:
+            assert hi == 2 ** 63, (key, hi, why)
+        if "2**31" in why:
+            assert hi == 2 ** 31, (key, hi, why)
+    assert ranges["forgetting_eval.c1_seed"][1] == 2 ** 31 and "63-bit" not in ranges["forgetting_eval.c1_seed"][2]
+    assert "decoy_every" not in (GYM / "c2_tasks.py").read_text(encoding="utf-8") and "every n-th" not in ranges["data.decoy_every"][2]
 
 
 def test_mutant_short_names_are_unique():
@@ -6108,7 +6385,7 @@ _C2_SAFE_CALLS = {
 
 _C2_SINK_CALLS = {
     "_say": "one escaped line on stderr: its argument is the message (the guard checks it as it checks a `print` to stderr)",
-    "_out": "one line on stdout: its argument is checked as a `print` is (the plan and summary lines are `json.dumps` of the run's own numbers and words, allowlisted at their sites)",
+    "_out": "one line on stdout: its argument is checked as a `print` is; the plan line and the summary line are `json.dumps` of values allowlisted at their sites (the summary's `status` and `verdict` can carry escaped exception text)",
 }
 
 
@@ -6133,11 +6410,12 @@ def _c2_printed_keys(tree) -> set:
 
 
 def _c2_assignments_as_sinks(source: str) -> str:
-    """The source with, for each shape below, an added assignment of the stored value to `state["status"]` (the one subscript the shared guard treats as a sink), at the end of the function it sits in; the original
-    statements stay. It stores into `final`, `state`, or an attribute named `state` or `c2_state` (`args.c2_state`, `ctx.state`), under one of the summary line's keys (status, paid, spent_usd, verdict, exit_code) or a key
-    that is not a string constant; other constant keys are not sinks here. A value that cannot be taken apart is added whole. Shapes: `m[K] = v`, `m[K]: T = v`, `m[K] += v`, tuple and list targets, `m = {...}`,
-    `m: T = {...}`, `m = dict(K=v)`, `m = {**a, **{K: v}}`, `m = m | {...}`, `m |= {...}`, a dict or generator comprehension, `m.update(...)` with a dict, keywords, `**{...}`, a pair list or a generator, `zip`,
-    a local name, `m.setdefault(K, v)` anywhere in an expression, a local dict filled by `d[K] = v`, and each entry of `problems = [...]`. Line numbers are not kept."""
+    """The source with, for each shape below, an added assignment of the stored value to `state["status"]` (the shared guard treats an assignment to a target whose text contains `status` as a message sink), at the
+    end of the function it sits in; the original statements stay. It stores into `final`, `state`, or an attribute named `state` or `c2_state` (`args.c2_state`, `ctx.state`), under one of the summary line's keys
+    (status, paid, spent_usd, verdict, exit_code) or a key that is not a constant (a name, a call); other constant keys, string or not, are not sinks here. A value that cannot be taken apart is added whole. Shapes:
+    `m[K] = v`, `m[K]: T = v`, `m[K] += v`, tuple and list targets, `m = {...}`, `m: T = {...}`, `m = dict(K=v)`, `m = {**a, **{K: v}}`, `m = m | {...}`, `m |= {...}`, a dict or generator comprehension,
+    `m.update(...)` with a dict, keywords, `**{...}`, a pair list or a generator, `zip`, a local name, `m.setdefault(K, v)` anywhere in an expression, a local dict filled by `d[K] = v`; and each entry of
+    `problems = [...]`, added as `problems.append(entry)`. Line numbers are not kept."""
     import ast
     tree = ast.parse(source)
     printed = _c2_printed_keys(tree) or {"status", "verdict"}                                   # (a fragment without the print site: the two text keys)

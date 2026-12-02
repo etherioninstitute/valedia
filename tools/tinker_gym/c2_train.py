@@ -193,7 +193,7 @@ _CONFIG_RANGES = {
     "data.exploit_t_threshold": (0, 100, "a t-statistic threshold"), "data.exploit_corr_threshold": (0, 1, "a correlation threshold"),
     "data.survivor_gap_threshold": (0, 1, "a gap threshold"), "data.pairs.train": (0, 100000, _R_COUNT), "data.pairs.dev": (0, 100000, _R_COUNT),
     "data.pairs.heldout": (0, 100000, _R_COUNT), "data.unclear.train": (0, 100000, _R_COUNT), "data.unclear.dev": (0, 100000, _R_COUNT),
-    "data.unclear.heldout": (0, 100000, _R_COUNT), "data.decoy_every": (1, 1000, "every n-th pair is a decoy"), "data.replay_items": (0, 1000000, _R_COUNT),
+    "data.unclear.heldout": (0, 100000, _R_COUNT), "data.decoy_every": (1, 1000, "a count; the task generator does not read it"), "data.replay_items": (0, 1000000, _R_COUNT),
     "train.seed": (0, 2 ** 63, _R_SEED), "train.lr_sft": (0, 0.1, "a learning rate; above 0.1 a LoRA run diverges"), "train.lr_rl": (0, 0.1, "a learning rate; above 0.1 a LoRA run diverges"),
     "train.adam_beta1": (0, 1, _R_FRAC), "train.adam_beta2": (0, 1, _R_FRAC), "train.adam_eps": (0, 0.001, "the Adam epsilon"),
     "train.sft_examples": (1, 1000000, _R_COUNT), "train.sft_batch": (1, 10000, "a batch of items"), "train.group_size": (2, 1000, "samples per prompt"),
@@ -216,7 +216,7 @@ _CONFIG_RANGES = {
     "gates.abstain_unclear_min": (0, 1, _R_FRAC), "gates.abstain_clear_max": (0, 1, _R_FRAC), "gates.c1_pit_audit_heldout_brier": (0, 1, _R_FRAC),
     "gates.beats_best_constant_margin": (0, 1, _R_FRAC), "gates.bootstrap_resamples": (2000, 1000000, "bootstrap resamples; a million is already hours"),
     "gates.bootstrap_seed": (0, 2 ** 63, _R_SEED), "gates.bootstrap_ci": (0, 1, _R_FRAC), "gates.constant_p_grid": (0, 1, _R_FRAC + " (each item of the list)"),
-    "forgetting_eval.c1_seed": (0, 2 ** 31, _R_SEED), "forgetting_eval.c1_train_count": (1, 1000000, _R_COUNT), "forgetting_eval.c1_eval_count": (1, 1000000, _R_COUNT),
+    "forgetting_eval.c1_seed": (0, 2 ** 31, "a random seed; a whole number up to 2**31"), "forgetting_eval.c1_train_count": (1, 1000000, _R_COUNT), "forgetting_eval.c1_eval_count": (1, 1000000, _R_COUNT),
     "forgetting_eval.eval_n": (1, 100000, _R_COUNT), "heldout_pin.items": (0, 1000000, _R_COUNT),
     "preflight.c1_checkpoint_min_hours_left": (0, 8760, "hours of checkpoint life a run needs left"),
 }
@@ -1323,7 +1323,7 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
     try:
         for step in range(c["steps"]):
             phase = "control_step"
-            batch = _rl_prompts(ctx, step, c["batch"])                 # the same prompt order the RL arm sees
+            batch = _rl_prompts(ctx, step, c["batch"])                 # drawn as `_rl_prompts` draws them for the RL arm (the two arms' windows differ where one wraps past the end of an epoch)
             datums, toks = [], 0
             for it in batch:
                 p = ctx.prompt(it)
@@ -1803,7 +1803,7 @@ def checkpoint_problem(status: dict, min_hours_left: float, now: datetime | None
 
 
 def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, ledger, prov=None) -> int:
-    """Paid: preflight, the reservation, and only then the run folder. Dry: no ledger at all. A refusal leaves nothing behind."""
+    """Paid: preflight, the reservation, and only then the run folder. Dry: no ledger at all. A refusal before the reservation creates nothing; one inside it can leave C1's lock and pin files, and on a fresh runs folder an empty ledger."""
     caps, t = cfg["caps_usd"], cfg["train"]
     model = t["base_model"]
     run_meter, meters = build_meters(cfg)
