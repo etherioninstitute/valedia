@@ -1817,6 +1817,13 @@ run beside MiroFish and Elephant-1):
   32K), port to MLX (a real port, not a setting) and test while the collector is paused; adopt only if it passes the
   counterfactual gate with less memory.
   Never inside K-1, K-3, K-4 or K-7.
+- **IDEA** (owner's yes 2026-12-02, after 12-03) GLiNER beside elephant-1, not instead of it: GLiNER (a small
+  zero-shot span extractor; the v2.1 or GLiNER2 builds only, as some older builds carry a non-commercial licence)
+  pulls tickers, companies, amounts, dates and event types out of news and filings for the K-rows and the
+  forecasters; elephant-1 keeps the typed decisions. Before any use: an owner exception to the LM Studio-only rule
+  (GLiNER runs as a Python library, not in LM Studio); download once at a pinned revision, then hub telemetry off
+  and offline mode on; never beside the scored test; it must beat the current extraction on a small labelled set
+  before anything reads its output. Never on the order path.
 
 ## 13. Waiting on the owner (each by name)
 
