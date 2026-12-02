@@ -1681,6 +1681,8 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         if args.run_id and ledger_ok:                            # (a ledger problem is already one refusal line: the folder is not touched and the ledger not read again)
             try:                                                 # a name check only: nothing is created before the reservation
                 run_dir = c1.c0().checked_subdir(root, args.run_id)
+                if args.run_id in c1.KNOWN_RUNS_FILES:                 # the ledger's own files (spend_ledger.jsonl.bak.tmp ...) are no run id: the CLOSE line could never be written
+                    problems.append(f"run id {args.run_id} is a file name of the runs folder")
                 if run_dir.exists():
                     problems.append(f"run folder {args.run_id} already exists")      # args.run_id passed c0().checked_subdir (the run-id pattern) just above
                 if args.run_id in c1.ledger_run_ids(ledger):         # an id is never reused: refused here, before any client call, not at the reservation (which would lock and pin first)
@@ -1693,14 +1695,14 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         return EXIT_REFUSED
     if args.paid:
         backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
-        return _run(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, ledger, prov)
+        return _run_guarded(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, ledger, prov)
     # a dry run: a fake client, a temporary folder, no ledger, no runs folder, and the network blocked
     backend = backend or FakeBackend(skill=args.skill)
     own = not args.out_dir
     out = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="c2-dry-"))
     try:
         with c1.network_blocked():
-            return _run(args, cfg, data, backend, args.run_id or "c2-dry", out, "fake://c1-state", arms, None, prov)
+            return _run_guarded(args, cfg, data, backend, args.run_id or "c2-dry", out, "fake://c1-state", arms, None, prov)
     finally:
         if own:                                                   # a dry run leaves nothing behind unless --out-dir asked for it
             shutil.rmtree(out, ignore_errors=True)
@@ -1733,6 +1735,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     run_meter, meters = build_meters(cfg)
     writer = None
     state: dict[str, Any] = {"run_id": run_id, "paid": bool(args.paid), "status": "started", "arms": list(arms)}
+    args.c2_state = state                                           # (`_run_guarded` reads `ledger_partial` from it)
     code, token, reserved, started = EXIT_ERROR, None, False, datetime.now(timezone.utc).isoformat(timespec="seconds")
     result: dict = {}
     interrupted = False
@@ -1870,8 +1873,20 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                     print(_safe_line("closing the client failed: " + _exc_text(exc, 200)), file=sys.stderr)
         finally:
             if writer is not None:
-                writer.close()
+                try:
+                    writer.close()
+                except (OSError, ValueError) as exc:                  # a full disk or a file-size limit: the metrics line still buffered is not written; the ending (exit 4 if the ledger is partial) stays
+                    print(_safe_line("the last metrics line was not written: " + _exc_text(exc, 120)), file=sys.stderr)
     return EXIT_PARTIAL if state.get("ledger_partial") else code
+
+
+def _run_guarded(args, *rest) -> int:
+    """`_run`, and nothing it raises leaves `main`: an unexpected error is one escaped line and exit 1, or exit 4 when the ledger is partly done (the run's own state says so)."""
+    try:
+        return _run(args, *rest)
+    except Exception as exc:  # noqa: BLE001
+        print(_safe_line("the run ended with an unexpected error: " + _exc_text(exc, 200)), file=sys.stderr)
+        return EXIT_PARTIAL if getattr(args, "c2_state", {}).get("ledger_partial") else EXIT_ERROR
 
 
 class _Stop(Exception):
