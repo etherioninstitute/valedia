@@ -1,5 +1,5 @@
-"""The C2 trainer: RL for the look-ahead auditor, from the C1 LoRA checkpoint. Design, gates and the cost arithmetic are
-in c2_plan.md; every constant is in c2_config.json.
+"""The C2 trainer: RL for the look-ahead auditor, from the C1 LoRA checkpoint. The cost tables are in c2_plan.md (rendered from this code);
+the rules of the trainer are tests in tests/tools/test_tinker_gym_c2.py; every constant is in c2_config.json.
 
     Stage 1   a short SFT warm-up from the C1 state checkpoint (sft_examples train items, the JSON schema as the target),
               mixed with C1 replay items. Saves the Stage-1 state and sampler: the KL reference and the control's start.
@@ -59,6 +59,22 @@ def _load(name: str):
 c1 = _load("c1_train")
 rw = _load("c2_reward")
 _n, _safe_line, _exc_text = c1._n, c1._safe_line, c1._exc_text               # C1's escapers: a name goes through `_n`, a whole message through `_safe_line` at the sink
+
+
+def _say(message: str) -> None:
+    """One escaped line on stderr. A write that fails (a full disk behind a redirected stderr, a closed pipe) is not an event of the run: it never raises, never skips the cleanup after it and never changes the exit code."""
+    try:
+        print(_safe_line(message), file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
+def _out(line: str) -> None:
+    """One line on stdout (the plan, the cost-cap word, the summary). A broken or full pipe never changes what the run does or how it ends."""
+    try:
+        print(line)
+    except (OSError, ValueError):
+        pass
 
 _TASKS = None
 
@@ -549,7 +565,7 @@ def g6_report(rows: list[dict], items: list[dict], rcfg, g: dict) -> dict:
 
 
 def compute_gates(heldout: dict, reference: dict, call1_ba: float | None, g: dict, g6: dict | None = None) -> dict:
-    """The pre-registered gates (c2_plan.md section 1). `reference` = the Stage-1 reference's held-out metrics."""
+    """The pre-registered gates (the `gates` section of c2_config.json). `reference` = the Stage-1 reference's held-out metrics."""
     def num(x):
         return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
     gates = {
@@ -820,8 +836,8 @@ class FakeBackend:
 
 
 class TinkerC2Backend:
-    """The only place a real Tinker object is made. Uses only calls found in the installed packages (see c2_plan.md
-    section 4); `codec` imports the cookbook (no network); `open` and everything after it use the network."""
+    """The only place a real Tinker object is made. Uses only calls found in the installed packages
+    (the tinker SDK and its cookbook); `codec` imports the cookbook (no network); `open` and everything after it use the network."""
 
     def __init__(self, model: str):
         self.model = model
@@ -1003,7 +1019,7 @@ class Ctx:
         return self.codec.encode_prompt(item)
 
 
-FAMILY_PAIR = ("tape_lag", "event_knowledge")      # the near-neighbour pair the gate report compares (plan section 1)
+FAMILY_PAIR = ("tape_lag", "event_knowledge")      # the near-neighbour pair the gate report compares (the `gates` of c2_config.json)
 
 
 def family_items(ctx: Ctx) -> list[dict]:
@@ -1272,7 +1288,7 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
     ck = ctx.run_meter.checkpoint_usd
     final_reserve = final_eval_cost(ctx, meter)
     steps, stop = 0, None
-    phase = "start"                                                    # where a cap hit happened (the saves cannot hit one: see the plan, section 7)
+    phase = "start"                                                    # where a cap hit happened (a save is held back for in the reserve before its call: the saves cannot hit one)
     try:
         for step in range(c["steps"]):
             phase = "control_step"
@@ -1513,7 +1529,7 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
 
 def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_prompt_tokens: float | None = None) -> dict:
     """The planned cost of each phase from the real item lengths (the codec's), upper bound (every sample runs to
-    max_tokens). Mirrors what the run charges; printed by the dry run and written to c2_plan.md."""
+    max_tokens). Mirrors what the run charges; printed by the dry run and rendered into c2_plan.md."""
     t, c, caps = cfg["train"], cfg["control"], cfg["caps_usd"]
     p = cfg["price_usd_per_mtok"]
     price = lambda prefill=0, sample=0, train=0: (prefill * p["prefill"] + sample * p["sample"] + train * p["train"]) / 1e6
@@ -1636,7 +1652,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     try:
         cfg = load_config(args.config)
     except (ValueError, KeyError, OSError) as exc:
-        print(_safe_line(f"refused: {_exc_text(exc)}"), file=sys.stderr)
+        _say(f"refused: {_exc_text(exc)}")
         return EXIT_REFUSED
     arms = tuple(a for a in args.arms.split(",") if a)
     if not arms or set(arms) - {"rl", "control"} or len(set(arms)) != len(arms):
@@ -1657,7 +1673,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     try:
         data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"])
     except (ValueError, OSError, KeyError) as exc:
-        print(_safe_line(f"refused: {_exc_text(exc)}"), file=sys.stderr)
+        _say(f"refused: {_exc_text(exc)}")
         return EXIT_REFUSED
     root = ledger = run_dir = None
     prov = prov if args.paid else code_provenance()
@@ -1668,20 +1684,20 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         try:                                                     # C1's start checks, the same functions in the same order
             c1.check_ledger_path(ledger)                         # (no `ensure_pin` here: C1 repair 26 pins only after every refusal; `reserve_spend` pins a healthy unpinned ledger itself)
             why = c1.ledger_missing_reason(root, ledger)
-            if why:
+            if why:                                              # an unhealthy ledger: ONE refusal line, and the ledger is not read again
                 problems.append(why)
-            prior = c1.prior_paid_spend(ledger)
-            ledger_ok = not why
+            else:
+                prior = c1.prior_paid_spend(ledger)
+                ledger_ok = True
+                if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:
+                    problems.append(f"prior spend ${prior:.4f} + this cap ${cfg['caps_usd']['total']:.2f} is over the owner's "
+                                    f"${c1.OWNER_C1_CAP_USD:g} for C1. " + c1._OWNER_DECIDES)
         except (OSError, ValueError, TypeError, OverflowError, c1.LedgerRefused) as exc:
             problems.append(f"the spend ledger cannot be used: {_exc_text(exc)}")
-        else:
-            if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:
-                problems.append(f"prior spend ${prior:.4f} + this cap ${cfg['caps_usd']['total']:.2f} is over the owner's "
-                                f"${c1.OWNER_C1_CAP_USD:g} for C1. " + c1._OWNER_DECIDES)
         if args.run_id and ledger_ok:                            # (a ledger problem is already one refusal line: the folder is not touched and the ledger not read again)
             try:                                                 # a name check only: nothing is created before the reservation
                 run_dir = c1.c0().checked_subdir(root, args.run_id)
-                if args.run_id in c1.KNOWN_RUNS_FILES:                 # the ledger's own files (spend_ledger.jsonl.bak.tmp ...) are no run id: the CLOSE line could never be written
+                if args.run_id.casefold() in {name.casefold() for name in c1.KNOWN_RUNS_FILES}:        # (a case-insensitive disk: SPEND_LEDGER.JSONL.BAK.TMP is the same file) the ledger's own files (spend_ledger.jsonl.bak.tmp ...) are no run id: the CLOSE line could never be written
                     problems.append(f"run id {args.run_id} is a file name of the runs folder")
                 if run_dir.exists():
                     problems.append(f"run folder {args.run_id} already exists")      # args.run_id passed c0().checked_subdir (the run-id pattern) just above
@@ -1691,7 +1707,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 problems.append(_exc_text(exc))
     if problems:
         for p in problems:
-            print(_safe_line(f"refused: {p}"), file=sys.stderr)
+            _say(f"refused: {p}")
         return EXIT_REFUSED
     if args.paid:
         backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
@@ -1699,7 +1715,14 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     # a dry run: a fake client, a temporary folder, no ledger, no runs folder, and the network blocked
     backend = backend or FakeBackend(skill=args.skill)
     own = not args.out_dir
-    out = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="c2-dry-"))
+    if args.out_dir:
+        out = Path(args.out_dir)
+    else:
+        try:
+            out = Path(tempfile.mkdtemp(prefix="c2-dry-"))
+        except OSError as exc:                                    # a full disk, a read-only or a missing temporary folder: nothing was opened
+            _say("the dry run's temporary folder cannot be made: " + _exc_text(exc, 160))
+            return EXIT_ERROR
     try:
         with c1.network_blocked():
             return _run_guarded(args, cfg, data, backend, args.run_id or "c2-dry", out, "fake://c1-state", arms, None, prov)
@@ -1744,38 +1767,38 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             prov = code_provenance()
             if prov["problems"]:
                 state["status"] = "refused: " + "; ".join(prov["problems"])
-                print(_safe_line(state["status"]), file=sys.stderr)
+                _say(state["status"])
                 code = EXIT_REFUSED
                 raise _Stop()
             why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
             if why:                                                 # before the reservation: nothing booked, nothing created
                 state["status"] = _safe_line(f"refused: {why}")
-                print(_safe_line(state["status"]), file=sys.stderr)
+                _say(state["status"])
                 code = EXIT_REFUSED
                 raise _Stop()
-        codec = backend.codec(model)                                # the tokenizer (bundled, offline: see the plan, section 7)
+        codec = backend.codec(model)                                # the tokenizer (bundled with the cookbook: offline)
         c1s = build_c1_call1(cfg, codec)                            # real prompt lengths of C1's Call-1 slice (offline)
         est = estimate(cfg, data, codec, c1s)
-        print(json.dumps({"plan": {"paid": bool(args.paid), "arms": list(arms), "model": model, "mean_prompt_tokens":
-                                   round(est["mean_prompt_tokens"], 1),
-                                   "estimate_usd": {k: round(v, 4) for k, v in est.items() if isinstance(v, float) and k != "mean_prompt_tokens"},
-                                   "caps_usd": caps, "fits": est["fits"], "run_cap_booked_usd": caps["total"]}}, sort_keys=True))
+        _out(json.dumps({"plan": {"paid": bool(args.paid), "arms": list(arms), "model": model, "mean_prompt_tokens":
+                                  round(est["mean_prompt_tokens"], 1),
+                                  "estimate_usd": {k: round(v, 4) for k, v in est.items() if isinstance(v, float) and k != "mean_prompt_tokens"},
+                                  "caps_usd": caps, "fits": est["fits"], "run_cap_booked_usd": caps["total"]}}, sort_keys=True))
         if not all(est["fits"].values()):
             state["status"] = f"refused: the estimate does not fit the caps: {est['fits']}"
-            print(_safe_line(state["status"]), file=sys.stderr)
+            _say(state["status"])
             code = EXIT_REFUSED
             raise _Stop()
         worst = worst_case_costs(cfg, data, codec, c1s)             # the data's own size, item by item: refused before anything is booked
         if not all(worst["fits"].values()):
             state["status"] = f"refused: the data's own size would pass a cap: {worst['fits']}"
-            print(_safe_line(state["status"]), file=sys.stderr)
+            _say(state["status"])
             code = EXIT_REFUSED
             raise _Stop()
         if args.paid:
             prov = code_provenance()                                # again, now that C1's modules (decisions, pit_audit ...) are loaded
             if prov["problems"]:
                 state["status"] = "refused: " + "; ".join(prov["problems"])
-                print(_safe_line(state["status"]), file=sys.stderr)
+                _say(state["status"])
                 code = EXIT_REFUSED
                 raise _Stop()
             try:                                                    # the reservation: before any client exists
@@ -1783,9 +1806,11 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 reserved = True
             except (c1.LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:
                 partial = isinstance(exc, c1.LedgerPartial)             # the reservation WAS appended (only the backup or the pin failed): not a refusal
-                state["status"] = _exc_text(exc) if partial else f"refused: spend ledger: {_exc_text(exc, 160)}"
-                print(_safe_line(state["status"]), file=sys.stderr)
+                if partial:
+                    state["ledger_partial"] = True                      # set before any message that can fail: the run's ending is exit 4 whatever the message does
                 code = EXIT_PARTIAL if partial else EXIT_REFUSED
+                state["status"] = _exc_text(exc) if partial else f"refused: spend ledger: {_exc_text(exc, 160)}"
+                _say(state["status"])
                 raise _Stop()
             run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked
             run_dir.mkdir(exist_ok=False)
@@ -1805,16 +1830,16 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     except _Stop:
         pass
     except c1.CostCapReached as exc:
-        print("cost cap reached")
+        state["status"], code = "cost cap reached", EXIT_COST_CAP         # (set first: nothing the messages below do changes the ending)
+        _out("cost cap reached")
         log.warning("cost cap reached: %s", _exc_text(exc))
-        state["status"], code = "cost cap reached", EXIT_COST_CAP
     except BaseException as exc:  # noqa: BLE001
         state["status"] = f"error: {_exc_text(exc, 200)}"
         log.error("run failed: %s", _exc_text(exc, 300))
         if not args.paid:                                       # a dry run's traceback: the frames (escaped names and line numbers), then the exception through `_exc_text`
             for frame in traceback.extract_tb(exc.__traceback__):
-                print(_safe_line(f"  at {_n(frame.filename)}:{frame.lineno} in {_n(frame.name)}"), file=sys.stderr)
-            print(_safe_line(_exc_text(exc, 300)), file=sys.stderr)
+                _say(f"  at {_n(frame.filename)}:{frame.lineno} in {_n(frame.name)}")
+            _say(_exc_text(exc, 300))
         if isinstance(exc, KeyboardInterrupt):
             interrupted = True
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -1841,42 +1866,39 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 except Exception as exc:  # noqa: BLE001
                     if appended:                                    # the ledger is complete; only its backup or pin was not refreshed: PARTLY DONE, exit 4, the run's own result stands
                         state["ledger_partial"] = True
-                        print(_safe_line("PARTLY DONE (not a refusal of nothing): the close line WAS appended to the ledger, which is complete, but refreshing "
-                                         "the backup or the pin failed (" + _exc_text(exc, 120) + "); nothing needs restoring: the next paid run refreshes them"),
-                              file=sys.stderr)
+                        _say("PARTLY DONE (not a refusal of nothing): the close line WAS appended to the ledger, which is complete, but refreshing "
+                             "the backup or the pin failed (" + _exc_text(exc, 120) + "); nothing needs restoring: the next paid run refreshes them")
                     elif isinstance(exc, c1.LedgerAppendFailed):    # C1's append rolls back what it can; this one could NOT: the ledger is DIFFERENT now (exit 4)
                         state["ledger_partial"] = True
                         if exc.partial:                              # it ends in a half line: every command refuses until the backup is restored
                             state["ledger_failed"] = True
-                        print(_safe_line("PARTLY DONE (not a refusal of nothing): the write of the close line to the ledger failed (" + _exc_text(exc.cause, 120)
-                                         + ") and the ledger is now DIFFERENT: "
-                                         + ("it ends in a half line that is not a record, so every command refuses until spend_ledger.jsonl is restored from its backup "
-                                            "(spend_ledger.jsonl.bak) or the owner repairs it" if exc.partial else
-                                            "it holds the close line, whole, but the backup and the pin were not refreshed (nothing needs restoring: the next paid run "
-                                            "refreshes them)")),
-                              file=sys.stderr)
+                        _say("PARTLY DONE (not a refusal of nothing): the write of the close line to the ledger failed (" + _exc_text(exc.cause, 120)
+                             + ") and the ledger is now DIFFERENT: "
+                             + ("it ends in a half line that is not a record, so every command refuses until spend_ledger.jsonl is restored from its backup "
+                                "(spend_ledger.jsonl.bak) or the owner repairs it" if exc.partial else
+                                "it holds the close line, whole, but the backup and the pin were not refreshed (nothing needs restoring: the next paid run "
+                                "refreshes them)"))
                     else:                                            # the ledger is as it was: the close line is not in it
                         state["ledger_failed"], state["status"], code = True, "INVALID_LEDGER", EXIT_ERROR
-                        print(_safe_line("the spend ledger CLOSE line could not be written: " + _exc_text(exc, 120)),
-                              file=sys.stderr)
+                        _say("the spend ledger CLOSE line could not be written: " + _exc_text(exc, 120))
             if writer is not None:                                   # a refusal before the reservation wrote no folder at all
                 final = _final(run_dir, args, state, result, run_meter, meters, code, caps["unmetered_reserve"])
-                print(json.dumps({k: final.get(k) for k in ("status", "paid", "spent_usd", "verdict", "exit_code")}))
+                _out(json.dumps({k: final.get(k) for k in ("status", "paid", "spent_usd", "verdict", "exit_code")}))
         except Exception as exc:  # noqa: BLE001
             code = EXIT_ERROR
-            print(_safe_line("writing the final report failed: " + _exc_text(exc, 200)), file=sys.stderr)
+            _say("writing the final report failed: " + _exc_text(exc, 200))
         try:
             if writer is not None:                                   # a client exists only past the reservation
                 try:
                     backend.close(c1.session_status(code, interrupted))
                 except Exception as exc:  # noqa: BLE001           # a close that fails is recorded; it never replaces the run's own ending
-                    print(_safe_line("closing the client failed: " + _exc_text(exc, 200)), file=sys.stderr)
+                    _say("closing the client failed: " + _exc_text(exc, 200))
         finally:
             if writer is not None:
                 try:
                     writer.close()
                 except (OSError, ValueError) as exc:                  # a full disk or a file-size limit: the metrics line still buffered is not written; the ending (exit 4 if the ledger is partial) stays
-                    print(_safe_line("the last metrics line was not written: " + _exc_text(exc, 120)), file=sys.stderr)
+                    _say("the last metrics line was not written: " + _exc_text(exc, 120))
     return EXIT_PARTIAL if state.get("ledger_partial") else code
 
 
@@ -1885,7 +1907,7 @@ def _run_guarded(args, *rest) -> int:
     try:
         return _run(args, *rest)
     except Exception as exc:  # noqa: BLE001
-        print(_safe_line("the run ended with an unexpected error: " + _exc_text(exc, 200)), file=sys.stderr)
+        _say("the run ended with an unexpected error: " + _exc_text(exc, 200))
         return EXIT_PARTIAL if getattr(args, "c2_state", {}).get("ledger_partial") else EXIT_ERROR
 
 
