@@ -2378,6 +2378,89 @@ def chk_a_free_base_model_and_a_wrong_price_table_are_refused(M, tmp, data_dir):
         assert _main_must_return(ok, M.FakeBackend()) == M.EXIT_OK
 
 
+def _refusal_through_main(M, rig, *extra, backend=None, **kw):
+    """(exit code, stderr lines, stdout, backend) of rig.main(...), an escaped exception being a failure of the check."""
+    import contextlib
+    import io
+    backend = backend or M.FakeBackend()
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, backend, *extra, **kw)
+    return code, [l for l in err.getvalue().splitlines() if l.strip()], out.getvalue(), backend
+
+
+def chk_a_paid_run_needs_a_tinker_checkpoint_path(M, tmp, data_dir):
+    """`--paid --run-id X` with no `--c1-checkpoint`, or one that is not a `tinker://` path, is one refusal at the start checks (exit 2, no client call, nothing created); the other
+    refusals mask a deleted check when the id is missing too (P6)."""
+    rig = Rig(sub(tmp, "ck"), data_dir, M=M)
+    root = sub(tmp, "ckw")
+    runs = root / "runs"
+    write_ledger(runs, 1.0)
+    before = raw_tree(root)
+    for n, ckpt in enumerate((None, "http://not-tinker/state", "file:///etc/passwd", "")):
+        argv = ["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--paid", "--run-id", f"c2-ck-{n}"] + (["--c1-checkpoint", ckpt] if ckpt is not None else [])
+        b = M.FakeBackend()
+        import contextlib
+        import io
+        err = io.StringIO()
+        with stubbed_git(M, rig.cfg_path), contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                code = M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs)
+            except Exception as exc:  # noqa: BLE001
+                raise AssertionError(f"main raised {type(exc).__name__} for the checkpoint {ckpt!r}") from exc
+        lines = [l for l in err.getvalue().splitlines() if l.strip()]
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "--c1-checkpoint" in lines[0] and b.call_log == [] and not b.opened and raw_tree(root) == before, (ckpt, code, err.getvalue()[:200])
+
+
+def chk_an_estimate_over_a_cap_is_refused_though_the_real_items_fit(M, tmp, data_dir):
+    """The estimate (with the config's prompt-length floor for a client whose lengths are pseudo-tokens) can pass an arm cap that the data's own item lengths do not: then the refusal is the
+    estimate's, named so, exit 2, before any client call or booking. The data's own size fits the same caps (worst_case_costs), so only the estimate check can refuse it (P7)."""
+    rig = Rig(sub(tmp, "es"), data_dir, M=M, token_estimates__prompt=3000)
+    code, lines, out, backend = _refusal_through_main(M, rig)
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and "the estimate does not fit the caps" in lines[0] and not backend.opened, (code, lines[:2])
+    ok = Rig(sub(tmp, "es_ok"), data_dir, M=M)
+    assert _refusal_through_main(M, ok)[0] == M.EXIT_OK                                           # the committed floor runs
+
+
+def chk_a_writable_heldout_file_and_a_tampered_split_are_refused(M, tmp, data_dir):
+    """The locked held-out file must be read-only (P8), and train.jsonl, dev.jsonl and replay.jsonl must hash to the manifest's value (P9): each is one refusal (exit 2, no client call)
+    from a copy of the data folder; the untouched copy runs."""
+    import shutil
+    rig = Rig(sub(tmp, "dt"), data_dir, M=M)
+    for n, (name, damage, text) in enumerate((("a writable held-out file", lambda d: os.chmod(d / "heldout.LOCKED.jsonl", 0o644), "writable"),
+                                              ("a tampered train.jsonl", lambda d: (d / "train.jsonl").write_text((d / "train.jsonl").read_text().replace('"question": "', '"question": "x', 1)), "train.jsonl does not match"),
+                                              ("a tampered dev.jsonl", lambda d: (d / "dev.jsonl").write_text((d / "dev.jsonl").read_text().replace('"question": "', '"question": "x', 1)), "dev.jsonl does not match"),
+                                              ("a tampered replay.jsonl", lambda d: (d / "replay.jsonl").write_text((d / "replay.jsonl").read_text().replace('"question": "', '"question": "x', 1)), "replay.jsonl does not match"))):
+        d = sub(tmp, f"dt{n}") / "data"
+        shutil.copytree(data_dir, d)
+        damage(d)
+        code, lines, out, backend = _refusal_through_main(M, rig, data_dir=d)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and text in lines[0] and backend.call_log == [] and not backend.opened, (name, code, lines[:2])
+    d = sub(tmp, "dt_ok") / "data"
+    shutil.copytree(data_dir, d)
+    assert _refusal_through_main(M, rig, data_dir=d)[0] == M.EXIT_OK
+
+
+def chk_a_prereg_changed_during_the_run_invalidates_it(M, tmp, data_dir):
+    """prereg.json is registered before the client opens and its hash is kept; a run during which it changed ends with the verdict INVALID (P10). The first client call rewrites the file here."""
+    class Tamper(M.FakeBackend):
+        def open(self):
+            f = tmp / "dt_run" / "runs" / "c2-test-a" / "prereg.json"
+            f.write_text(f.read_text().replace('"paid": true', '"paid": false'))
+            super().open()
+    rig = Rig(sub(tmp, "pr"), data_dir, M=M)
+    runs = sub(tmp, "dt_run") / "runs"
+    write_ledger(runs, 1.0)
+    code, lines, out, backend = _refusal_through_main(M, rig, backend=Tamper(), paid=True, runs=runs)
+    final = json.loads((runs / "c2-test-a" / "final.json").read_text())
+    assert final["verdict"] == "INVALID: prereg.json changed after it was registered", final["verdict"]
+    clean = Rig(sub(tmp, "pr_ok"), data_dir, M=M)
+    runs2 = sub(tmp, "pr_ok") / "runs"
+    write_ledger(runs2, 1.0)
+    assert _refusal_through_main(M, clean, paid=True, runs=runs2)[0] == M.EXIT_OK
+    assert not json.loads((runs2 / "c2-test-a" / "final.json").read_text())["verdict"].startswith("INVALID")
+
+
 def _capped_paid_run(M, tmp, data_dir, name, inflate=3, backend_kw=None, **over):
     import contextlib
     import io
@@ -3732,6 +3815,10 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "ledger_problem_touches_nothing_else": chk_a_ledger_problem_is_one_refusal_that_never_touches_the_run_folder_or_reads_the_ledger_again,
                 "each_arm_named_once": chk_each_arm_is_named_once,
                 "stage1_sampler_save_boundary": chk_the_stage1_sampler_save_trips_at_the_exact_boundary,
+                "paid_run_needs_a_tinker_checkpoint": chk_a_paid_run_needs_a_tinker_checkpoint_path,
+                "estimate_over_a_cap_is_refused": chk_an_estimate_over_a_cap_is_refused_though_the_real_items_fit,
+                "heldout_lock_and_split_hashes": chk_a_writable_heldout_file_and_a_tampered_split_are_refused,
+                "prereg_changed_during_the_run": chk_a_prereg_changed_during_the_run_invalidates_it,
                 "late_loaded_code_compared_with_head": chk_code_loaded_late_is_compared_with_head_too,
                 "paid_run_needs_a_run_id": chk_a_paid_run_without_a_run_id_is_refused,
                 "free_model_and_price_table_refused": chk_a_free_base_model_and_a_wrong_price_table_are_refused,
@@ -4118,6 +4205,19 @@ MUTANTS = [
     ('P5_config_price_table_mismatch_accepted',
      [('    if (cp["prefill"], cp["cached"], cp["sample"], cp["train"]) != (pr.prefill, pr.cached, pr.sample, pr.train):', '    if False:')],
      ['free_model_and_price_table_refused']),
+    ('P6_paid_c1_checkpoint_start_check_skipped',
+     [('    if args.paid and not (args.c1_checkpoint and args.c1_checkpoint.startswith("tinker://")):\n        problems.append("--paid needs --c1-checkpoint tinker://... (the C1 state path)")',
+       '    if False:\n        problems.append("--paid needs --c1-checkpoint tinker://... (the C1 state path)")')], ['paid_run_needs_a_tinker_checkpoint']),
+    ('P7_estimate_fits_cap_check_skipped',
+     [('        if not all(est["fits"].values()):\n            state["status"] = f"refused: the estimate does not fit the caps: {est[\'fits\']}"',
+       '        if False:\n            state["status"] = f"refused: the estimate does not fit the caps: {est[\'fits\']}"')], ['estimate_over_a_cap_is_refused']),
+    ('P8_heldout_lock_and_manifest_verify_skipped',
+     [('    T.verify_heldout(data_dir)  ', '    pass  ')], ['heldout_lock_and_split_hashes']),
+    ('P9_data_splits_manifest_sha256_skipped',
+     [('        if hashlib.sha256((data_dir / (f"{name}.jsonl")).read_bytes()).hexdigest() != manifest["files"][f"{name}.jsonl"]["sha256"]:',
+       '        if False:')], ['heldout_lock_and_split_hashes']),
+    ('P10_prereg_post_registration_hash_pin_skipped',
+     [('    elif prereg_path.exists() and c1.sha256_file(prereg_path) != state.get("prereg_sha256"):', '    elif False:')], ['prereg_changed_during_the_run']),
     ('J1_nested_json_in_the_manifest_read_twice_EQUIVALENT',
      [('T.loads_json((data_dir / "manifest.json")',
        'json.loads((data_dir / "manifest.json")')], ['hostile_files_and_folders']),
@@ -4735,7 +4835,6 @@ PLAN_EXEMPT.update({
     "about 0.017": "an order-of-magnitude reading of the standard error of a balanced accuracy on 400 items; quoted, not computed",
     "(about 3.4 MB)": _R_REAL, "paid -4.0 for PASS": "the abandoned earlier rule of the first draft, quoted for contrast; no code or config holds it",
     "costs about -4 at p 0.01 and about -3.3 at p 0.05": "rounded readings of the generated payoff table's -4.06 and -3.26 cells (the table cells are bound by value)",
-    "always-FAIL_LEAK policy (0.29)": "the constant policy's mean over the held-out composition, bound by value as above, rounded to two places",
     "(4 decimals)": "the number of decimals the cost tables are compared to",
     "BA 0.8775": _R_C1, "| 0.8775 (C1 final)": _R_C1, "0.0075 below C1's 0.8775": _R_C1 + "; the 0.0075 is 0.8775 minus the G4 threshold (asserted by the binder test)",
     "+0.575 with p 0.5": "a figure of an abandoned first draft of the payoff, quoted for contrast; no code or config holds it",
@@ -4743,111 +4842,98 @@ PLAN_EXEMPT.update({
     "drift up to 14%": "the largest whole percent under the 15% abstain_clear_max of G5 (the plan's own tests: every drift above 15% fails the abstention gate, up to 14% passes); every policy mean of section 3 is bound by its label",
     "mean prompt 309 tokens (max 400), mean oracle answer 39 tokens (max 59)": _R_REAL, "real answers average 39 tokens": _R_REAL,
     "rank 16": "C1's adapter rank, `c1_train.C1_ADAPTER['rank']` (checked by the plan's own citation tests)",
-    "with the prior at 4.9168 (C1's close line: 4.4168": _R_C1 + "; the arithmetic on it is recomputed by test_the_plans_anchor_caps_sum_ledger_and_step_room_figures_are_the_codes",
-    "$20.08 remain (25 - 4.9168)": _R_C1 + "; recomputed by the same test", "leaves $7.08 (20.0832 - 13)": _R_C1 + "; recomputed by the same test",
     "(0.391162 spent, 8 submits)": "what mutant Z1 spent on the same run (observed once when the mutant was written); the real run's 0.020288 and 3 submits are asserted by `dev_eval_holds_back_final_eval_money`",
 })
 PLAN_TEST_CONSTANTS = {"dev_eval_burst": 9800, "run_cap_samples": 6000, "control_boundary_cap": 0.05690945, "dev_eval_spent": 0.020288, "dev_eval_rl_cap": 0.43,
                        "oversized_question_mb": 50}                    # figures the plan quotes from checks of this file (used there by name)
 
 
-def plan_value_pool(cfg):
-    """Every value the plan may quote by VALUE: the config's numbers, what `estimate` returns on the real-tokenizer inputs and on the dry run's, the payoff
-    cells, C1's constants, the data counts and the arithmetic the plan's prose does on them (the fallback bill, the room, the anchor, the sums, the ledger)."""
-    pool = set()
-
-    def add(v):
-        if isinstance(v, bool) or v is None:
-            return
-        if isinstance(v, (int, float)):
-            pool.add(float(v))
-        elif isinstance(v, dict):
-            for x in v.values():
-                add(x)
-        elif isinstance(v, (list, tuple)):
-            for x in v:
-                add(x)
-    add(cfg)
-    t, c, p, caps, tk = cfg["train"], cfg["control"], cfg["price_usd_per_mtok"], cfg["caps_usd"], cfg["token_estimates"]
-    e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)
-    add(e)
-    codec = TR.FakeBackend().codec("m")
-    c1s = TR.build_c1_call1(cfg, codec)
-    add(TR.estimate(cfg, _stub_data(cfg), codec, c1s, mean_prompt_tokens=tk["prompt"]))
-    add(c1s["tokens"])
-    add(list(PLAN_INPUTS.values()))
-    add(list(PLAN_TEST_CONSTANTS.values()))
-    add([TR.EXIT_OK, TR.EXIT_ERROR, TR.EXIT_REFUSED, TR.EXIT_COST_CAP, TR.EXIT_PARTIAL, float(TR.MICRO_DOLLAR)])
-    x_ = plan_label_context(cfg)                                                              # the section 3 policy means, from the real grader over the held-out mix
-    add([x_["policy"](a) for a in (0.5, 0.6, 0.7, 0.775, 0.85, 0.95)] + [x_["policy"](0.9, d) for d in (0.0, 0.2, 0.5)] + list(x_["means"].values())
-        + [x_["oracle"], x_["oracle"] - max(x_["means"].values())] + [100 * a for a in (0.5, 0.6, 0.7, 0.775, 0.85, 0.9, 0.95)] + [20, 50])      # (and the accuracies and drifts they were run at)
-    rcfg = R.reward_config(cfg["reward"])
-    for truth in R.TRUTHS:                                                                    # the payoff table at the plan's own p columns
-        for verdict in R.VERDICTS:
-            for q in (0.01, 0.05, 0.1, 0.2, 0.5, 0.8, 0.9, 0.95, 0.97, 0.99):
-                add(R.decision_payoff(verdict, truth, rcfg) + R.calibration_term(q, truth, rcfg, verdict))
-    comp = [{"id": f"{tr}{n}", "truth": tr, "leaky_line": "z = x.max()"} for tr, k in (("LEAK", 300), ("CLEAN", 300), ("UNCLEAR", 150)) for n in range(k)]
-    add(list(TR.best_constant_rewards(comp, rcfg, cfg["gates"]["constant_p_grid"])["means"].values()))      # the constant policies over the held-out composition
-    import inspect
-    p_conf = inspect.signature(R.oracle_answer).parameters["p_conf"].default                                  # the oracle's own confidence (0.97)
-    add([p_conf, math.fsum(R.grade_answer(R.oracle_answer(i, p_conf), i, rcfg)["reward"] for i in comp) / len(comp)])    # and its mean reward
-    add(list(TR._FIELD_MAX.values()) + [TR._CHOICE_MAX, TR._LABEL_MAX, TR._DESC_MAX])
-    for text_ in expected_plan_rows(cfg)[1]:                                                 # every number the cost tables are built from (token counts included)
-        try:
-            add(float(text_.replace(",", "").rstrip("e-").replace("e-6", "")))
-        except ValueError:
-            pass
-    add([C1.OWNER_C1_CAP_USD, C1.HARD_CAP_USD, C1.MIN_PAID_UNMETERED_RESERVE_USD, C1.MIN_PAID_CHECKPOINT_USD, TR.PAID_TOTAL_CAP])
-    for row in R.payoff_table():
-        add(row["reward"])
-    tokens = (t["group_size"] - 1) * t["prompts_per_step"] * 309.355
-    extra = tokens * (p["prefill"] - p["cached"]) / 1e6
-    steps = t["rl_max_steps"]
-    room = caps["rl_arm"] - e["rl_arm"]
-    n_dev = e["n_dev_evals"]
-    eff = e["rl_per_step"] + (e["rl_dev_evals"] / n_dev + t["checkpoint_usd"]) / t["eval_every"]
-    anchor = 320 * p["train"] / 1e6
-    groups = t["prompts_per_step"] * steps
-    add([tokens, extra, extra * steps, tokens * p["prefill"] / 1e6, e["total_upper_bound"] + extra * steps, e["total_with_unmetered_reserve"] + extra * steps,
-         e["rl_arm"] + extra * steps, room, int(room / e["rl_per_step"]), room / eff, eff, anchor, 20 * anchor, 15 * anchor, groups, groups * 20 * anchor,
-         caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"], 320, c["steps"] * c["batch"], 2 * steps])
-    add([cfg["heldout_pin"]["items"], cfg["data"]["pairs"]["train"] * 2 + cfg["data"]["unclear"]["train"], cfg["data"]["pairs"]["dev"] * 2 + cfg["data"]["unclear"]["dev"],
-         cfg["data"]["pairs"]["heldout"] * 2 + cfg["data"]["unclear"]["heldout"], 2 * cfg["data"]["pairs"]["train"], 2 * cfg["data"]["pairs"]["dev"], 2 * cfg["data"]["pairs"]["heldout"],
-         cfg["data"]["pairs"]["train"] * 2 + cfg["data"]["unclear"]["train"] + cfg["data"]["pairs"]["dev"] * 2 + cfg["data"]["unclear"]["dev"]])
-    return pool
+PLAN_EXEMPT_FILE = Path(__file__).with_name("c2_plan_exempt.json")
+_EXEMPT_KINDS = {
+    "heading": "a section heading's own number (the headings are numbered in order; the heading line is the key)",
+    "citation": "a source file and line (or a line range) named in the plan, read by the citation tests; a sentence that cites is the key, so a moved line is an edit that fails here",
+    "prose": "a list number, a section reference, an ordinal (Stage-1), a count, a date, a version, an offline measurement, a fact of C1's run or a figure of an earlier draft written in a sentence of prose that "
+             "no code computes: the sentence as it stands is the key, so changing any number in it is no longer that key",
+}
 
 
-def _decimals(token):
-    return len(re.match(r"\d+", token.split(".")[1]).group(0)) if "." in token else 0
+def plan_exempt_sentences():
+    """{sentence (white space collapsed): kind}: the sentences of the plan whose remaining numbers are exempt, each KEYED on its exact text: change a number in one and it is no longer the key."""
+    entries = json.loads(PLAN_EXEMPT_FILE.read_text(encoding="utf-8"))["entries"]
+    return {e["sentence"]: e["kind"] for e in entries}
 
 
-def uncovered_plan_numbers(text, cfg, claims=()):
-    """(token, sentence) of every number of the plan that is not (1) inside a generated claim (an exact string the code produces), (2) inside text a PLAN_RULES
-    rule says is structural, (3) inside an exempt sentence of PLAN_EXEMPT, or (4) equal, to the digits it shows, to a value of `plan_value_pool`."""
-    cover = bytearray(len(text))
-    spans = [m for rx, _ in PLAN_RULES for m in rx.finditer(text)]
-    spans += [m for claim in claims for m in re.finditer(re.escape(claim), text)]
-    spans += [m for snippet in PLAN_EXEMPT for m in re.finditer(r"\s+".join(re.escape(w) for w in snippet.split()), text)]            # (the plan's lines are wrapped)
-    for m in spans:
-        cover[m.start():m.end()] = b"\1" * (m.end() - m.start())
-    pool = plan_value_pool(cfg)
-    out = []
-    for m in _PLAN_NUMBER.finditer(text):
-        if cover[m.start()]:
+def plan_sentences(text):
+    """[(start, end)] of the plan's sentences: a heading, a table row, a bullet or a list item opens one, a full stop followed by a capital, a quote, a bracket or a backtick ends one."""
+    out, para = [], None
+    pos = 0
+    lines = text.splitlines(keepends=True)
+
+    def close(a, b):
+        flat_, idx_ = _collapse(text[a:b])
+        starts = [0] + [m.end() for m in re.finditer(r"(?<=[.!?])(?<!\s\d\.)(?<!^\d\.)\s+(?=[A-Z`(\[*\"'\d-])", flat_)]
+        for k, st in enumerate(starts):
+            en = starts[k + 1] if k + 1 < len(starts) else len(flat_)
+            seg = flat_[st:en].rstrip()
+            if seg:
+                out.append((a + idx_[st], a + idx_[min(st + len(seg), len(idx_)) - 1] + 1))
+    last = 0
+    for line in lines:
+        s_, e_ = pos, pos + len(line.rstrip("\n"))
+        pos += len(line)
+        opens = (not line.strip()) or line.startswith("|") or line.startswith("#") or bool(re.match(r"\s*(?:[-*]\s|\d+\.\s)", line))
+        if opens and para is not None:
+            close(para, last)
+            para = None
+        if not line.strip():
             continue
-        raw = m.group(0).rstrip(",")
-        digits = raw.replace(",", "")
-        try:
-            v = float(digits)
-        except ValueError:
+        if line.startswith("|") or line.startswith("#"):
+            out.append((s_, e_))
             continue
-        dec = _decimals(digits)
-        tol = 0.5 * 10 ** -dec + 1e-12 if dec else 1e-9                                         # a whole number must be a whole number of the pool, exactly
-        percent = text[m.end():m.end() + 1] == "%"                                                # (only a figure followed by % may be a fraction of the pool times 100)
-        if any(abs(abs(q) - v) <= tol for q in pool) or (percent and any(abs(q * 100 - v) <= max(tol, 1e-9) * (100 if dec else 1) for q in pool if 0 < abs(q) < 1.0001)):
-            continue
-        out.append((raw, text[max(0, m.start() - 40):m.end() + 25].replace("\n", " ")))
+        if para is None:
+            para = s_
+        last = e_
+    if para is not None:
+        close(para, last)
     return out
+
+
+def plan_claims(text, cfg):
+    """({(start, end): [who]}, problems, tokens): every numeric token of the plan with its sign, claimed by a binder (a labelled claim, a config key and its value, a generated table) or
+    by an exemption keyed on its exact text (`PLAN_EXEMPT`, a snippet, or `plan_exempt_sentences`, a whole sentence). A token nobody claims is a problem, and so is a binder's mismatch."""
+    claims, problems = plan_binders(text, cfg)
+    toks = plan_tokens(text)
+    flat, idx = _collapse(text)
+    for snippet in PLAN_EXEMPT:
+        for m in re.finditer(r"\s+".join(re.escape(w) for w in snippet.split()), text):
+            for sp in _within(toks, m.start(), m.end()):
+                if sp not in claims:                                                           # (an exemption claims only what no binder checks)
+                    claims[sp] = ["exempt:snippet"]
+    registry = plan_exempt_sentences()
+    for a, b in plan_sentences(text):
+        kind = registry.get(re.sub(r"\s+", " ", text[a:b]).strip())
+        if kind:
+            for sp in _within(toks, a, b):
+                if sp not in claims:                                                           # (an exemption claims only what no binder checks)
+                    claims[sp] = ["exempt:" + kind]
+    return claims, problems, toks
+
+
+def uncovered_plan_numbers(text, cfg):
+    """[(token, its text)] for every numeric token of the plan that no binder and no exemption claims (the old magnitude pool is gone: a number equal to some value somewhere is no longer a claim)."""
+    claims, _problems, toks = plan_claims(text, cfg)
+    return [(t, re.sub(r"\s+", " ", text[max(0, s_ - 40):e_ + 25])) for s_, e_, t in toks if (s_, e_) not in claims]
+
+
+def plan_claim_counts(text, cfg):
+    """{"tokens", "bound", "exempt", "by binder"/"by kind"}: how many numeric tokens are checked against the code or the config, and how many stand on an exemption keyed on their text."""
+    claims, _problems, toks = plan_claims(text, cfg)
+    bound = [s_e for s_e, who in claims.items() if any(not w.startswith("exempt:") for w in who)]
+    exempt = [s_e for s_e, who in claims.items() if all(w.startswith("exempt:") for w in who)]
+    kinds = {}
+    for s_e in exempt:
+        kinds[claims[s_e][0]] = kinds.get(claims[s_e][0], 0) + 1
+    return {"tokens": len(toks), "bound": len(bound), "exempt": len(exempt), "unclaimed": len(toks) - len(bound) - len(exempt), "exempt by kind": kinds}
 
 
 # ----------------------------------------------------------------------------- figures bound by their LABEL (position matters)
@@ -5006,19 +5092,83 @@ def plan_config_paths(cfg):
     return {k: v for k, v in out.items() if "." in k}
 
 
-def plan_label_problems(text, cfg):
-    """[(name, shown, expected)] for every labelled claim whose values are not the code's, in order: the plan's `RL arm 9.0, control arm 1.9` is checked as the pair (rl cap, control
-    cap) in that order, so a swap of two figures that are each a legitimate number is a difference, and a claim that no longer matches the plan is a problem too."""
-    x = plan_label_context(cfg)
-    bad = []
-    text = re.sub(r"\s+", " ", text)                                                          # (the plan's lines are wrapped)
+import functools
+
+
+def _cfg_key(cfg):
+    return json.dumps(cfg, sort_keys=True)
+
+
+@functools.lru_cache(maxsize=4)
+def _plan_label_context_cached(cfg_json):
+    return plan_label_context(json.loads(cfg_json))
+
+
+@functools.lru_cache(maxsize=4)
+def _expected_rows_cached(cfg_json):
+    return expected_plan_rows(json.loads(cfg_json))[0]
+
+
+# a numeric token of the plan WITH its sign (a `+` or `-` directly before the digits and not after a word character), by its character span
+PLAN_TOKEN = re.compile(r"(?<![\w.])(?:[+-](?=\d))?\d[\d,]*(?:\.\d+)?(?:e-?\d+)?")
+
+
+def plan_tokens(text):
+    """[(start, end, shown)] for every numeric token of the plan (a trailing comma is punctuation)."""
+    out = []
+    for m in PLAN_TOKEN.finditer(text):
+        s_, e_ = m.start(), m.end()
+        while text[e_ - 1] == ",":
+            e_ -= 1
+        out.append((s_, e_, text[s_:e_]))
+    return out
+
+
+def _collapse(text):
+    """(text with every run of white space as one space, index of each of its characters in the original): the plan's lines are wrapped."""
+    flat, idx, prev_space = [], [], False
+    for i_, ch in enumerate(text):
+        if ch.isspace():
+            if not prev_space:
+                flat.append(" ")
+                idx.append(i_)
+            prev_space = True
+        else:
+            flat.append(ch)
+            idx.append(i_)
+            prev_space = False
+    return "".join(flat), idx
+
+
+def _within(tokens, a, b):
+    return [(s_, e_) for s_, e_, _t in tokens if a <= s_ and e_ <= b]
+
+
+def plan_binders(text, cfg):
+    """(claims, problems): `claims` is {(start, end): [binder names]} for every numeric token a binder checks against the code or the committed config (the labelled claims, the
+    config keys named in backticks with their value, and the tables of section 3 and section 6 when each is the code's whole table); `problems` is [(name, shown, expected)] for every
+    value that is not the code's, a claim that no longer matches the plan, a key followed by a wrong value. The labels are matched on the text with its white space collapsed, and each
+    group is mapped back to its span in the file: a token of the plan is checked only if it lies inside a group (its sign too: a sign outside the group is not claimed)."""
+    x = _plan_label_context_cached(_cfg_key(cfg))
+    toks = plan_tokens(text)
+    flat, idx = _collapse(text)
+    claims, bad = {}, []
+
+    def claim(a, b, who):
+        for sp in _within(toks, a, b):
+            claims.setdefault(sp, []).append(who)
+
+    def group_span(m, g):
+        return idx[m.start(g)], idx[m.end(g) - 1] + 1
     for name, rx, expect in PLAN_LABELLED:
-        m = re.search(rx, text)
+        m = re.search(rx, flat)
         if m is None:
             bad.append((name, "no match", None))
             continue
         shown = _label_values(m)
         want = expect(x, m.groups())
+        for g in range(1, m.re.groups + 1):
+            claim(*group_span(m, g), name)
         if len(shown) != len(want):
             bad.append((name, shown, want))
             continue
@@ -5027,23 +5177,43 @@ def plan_label_problems(text, cfg):
             dec = len(sh.split(".")[1]) if "." in sh else 0
             if abs(v - w) > 0.5 * 10 ** -dec + 1e-9:                                              # (a figure is the code's value rounded to the digits it shows)
                 bad.append((name, sh, w))
-    for path_, vals_ in sorted(plan_config_paths(cfg).items()):                              # "`section.key` = 12 h", "`section.key` must be exactly 13.0", "| `section.key` | 13.0000 |": the dotted path against the config
-        for m in re.finditer(r"`%s`\s*(?:=|\||must be exactly|\()\s*(\+?-?\d[\d.]*)" % re.escape(path_), text):
-            sh = m.group(1).lstrip("+").rstrip(".")
-            v, dec = float(sh), (len(sh.split(".")[1]) if "." in sh else 0)
-            if not any(abs(v - w) <= 0.5 * 10 ** -dec + 1e-9 for w in vals_):
-                bad.append((f"`{path_}`", sh, sorted(vals_)))
-    for key, vals in sorted(x["flat"].items()):                                               # "`key` value": a config key named in backticks is followed by the config's value of it
-        if "." in key:
-            continue
-        for m in re.finditer(r"`%s` (?:= )?(\+?-?[\d.]+)" % re.escape(key), text):
+    def keyed(rx_template, path_, vals_, label, single_space=False):
+        for m in re.finditer(rx_template % re.escape(path_), flat):
             sh = m.group(1).lstrip("+").rstrip(".")
             if sh in ("", "-"):
                 continue
+            claim(*group_span(m, 1), label)
             v, dec = float(sh), (len(sh.split(".")[1]) if "." in sh else 0)
-            if not any(abs(v - w) <= 0.5 * 10 ** -dec + 1e-9 for w in vals):
-                bad.append((f"`{key}`", sh, sorted(vals)))
-    return bad
+            if not any(abs(v - w) <= 0.5 * 10 ** -dec + 1e-9 for w in vals_):
+                bad.append((label, sh, sorted(vals_)))
+    for path_, vals_ in sorted(plan_config_paths(cfg).items()):                              # "`section.key` = 12 h", "`section.key` must be exactly 13.0", "| `section.key` | 13.0000 |"
+        keyed(r"`%s`\s*(?:=|\||must be exactly|\()\s*(\+?-?\d[\d.]*)", path_, vals_, f"`{path_}`")
+    for key, vals in sorted(x["flat"].items()):                                               # "`key` value": a config key named in backticks is followed by the config's value of it
+        if "." not in key:
+            keyed(r"`%s` (?:= )?(\+?-?[\d.]+)", key, vals, f"`{key}`")
+    rows = _expected_rows_cached(_cfg_key(cfg))                                               # the generated tables: every line of one whose cells are all the code's
+    a_, b_ = text.find("## 6. Cost"), text.find("## 7. Spend safety")
+    if a_ >= 0 and b_ >= 0 and _plan_cost_tables(text) == [tuple(r) for r in rows]:
+        pos = a_
+        for line in text[a_:b_].splitlines(keepends=True):
+            if line.startswith("|") and not line.startswith("|---") and not line.startswith("| One RL step") and not line.startswith("| Phase |"):
+                claim(pos, pos + len(line.rstrip("\n")), "cost tables")
+            pos += len(line)
+    if not plan_payoff_problems(text, cfg):
+        pos = 0
+        labels = {lab for lab, _ in expected_payoff_rows(cfg)}
+        for line in text.splitlines(keepends=True):
+            first = line.strip().strip("|").split("|")[0].strip() if line.startswith("|") else None
+            if first in labels:
+                claim(pos, pos + len(line.rstrip("\n")), "payoff table")
+            pos += len(line)
+    return claims, bad
+
+
+def plan_label_problems(text, cfg):
+    """[(name, shown, expected)] for every labelled claim whose values are not the code's, in order: the plan's `RL arm 9.0, control arm 1.9` is checked as the pair (rl cap, control
+    cap) in that order, so a swap of two figures that are each a legitimate number is a difference, and a claim that no longer matches the plan is a problem too."""
+    return plan_binders(text, cfg)[1]
 
 
 PAYOFF_P_COLUMNS = (0.01, 0.05, 0.2, 0.5, 0.8, 0.95)
@@ -5089,12 +5259,13 @@ def plan_payoff_problems(text, cfg):
 
 
 def plan_problems(text, cfg):
-    """Every binder over the plan text, in one list: the labelled figures (signs and dotted config paths included), the numbers by value, the cost tables, the arithmetic
-    column and the payoff table row by row. An edit of the plan that none of them reports is a figure nothing binds."""
-    rows, _ = expected_plan_rows(cfg)
-    out = [("label", *p) for p in plan_label_problems(text, cfg)]
-    out += [("uncovered", *u) for u in uncovered_plan_numbers(text, cfg)]
-    if _plan_cost_tables(text) != [tuple(r) for r in rows]:
+    """Every binder over the plan text, in one list: a labelled figure or a config key's value that is not the code's, a generated table (the cost tables, the payoff table) that
+    differs from the code's, and every numeric token of the plan, sign included, that nothing claims. An edit of the plan that none of them reports is a figure nothing binds."""
+    rows = _expected_rows_cached(_cfg_key(cfg))
+    claims, problems, toks = plan_claims(text, cfg)
+    out = [("label", *p) for p in problems]
+    out += [("unclaimed", t, re.sub(r"\s+", " ", text[max(0, s_ - 40):e_ + 25])) for s_, e_, t in toks if (s_, e_) not in claims]
+    if "## 6. Cost" not in text or "## 7. Spend safety" not in text or _plan_cost_tables(text) != [tuple(r) for r in rows]:
         out.append(("cost tables", "differ", None))
     out += [("payoff", *p) for p in plan_payoff_problems(text, cfg)]
     return out
@@ -5138,6 +5309,20 @@ PLAN_CORRUPTIONS = (
     ("dev eval spend", "after 3 submits, 0.020288 spent", "after 3 submits, 0.028802 spent"),
     ("control boundary cap", "cap 0.05690945;", "cap 0.05690954;"),
     ("micro dollar slack", "`sum(caps) + unmetered_reserve + 0.000001 <= total`", "`sum(caps) + unmetered_reserve + 0.00001 <= total`"),
+    # the verifier's CHECK_4A-4M of repair 20 (each passed every binder and every plan test on f86bde8)
+    ("4A sampled states", "Shown on 6,000 sampled states", "Shown on 2,000 sampled states"),
+    ("4B oversized question", "a 50-megabyte question is refused", "a 20-megabyte question is refused"),
+    ("4C p1 abstain sign", "less than abstaining (+0.9)", "less than abstaining (-0.9)"),
+    ("4D g3 bins", "10-bin equal-width ECE", "2-bin equal-width ECE"),
+    ("4E decoding temperature", "Greedy decoding (temperature 0)", "Greedy decoding (temperature 2)"),
+    ("4F g6 best constant p", "always-FAIL_LEAK at p 0.5,", "always-FAIL_LEAK at p 0.95,"),
+    ("4G tilted log formula", "`S(p, 1) = 2 ln p + (1 - p)`", "`S(p, 1) = 1 ln p + (1 - p)`"),
+    ("4H no_jump parameters", "no move above 0.06 between neighbouring p at 0.001 spacing", "no move above 0.90 between neighbouring p at 0.500 spacing"),
+    ("4I config text max", "every text is at most 200 characters", "every text is at most 4,000 characters"),
+    ("4J dotted at-least", "`caps_usd.max_checkpoints` at least 1", "`caps_usd.max_checkpoints` at least 150"),
+    ("4K killed folder cap", "it is the run's own cap, 13.0, never less than the real spend", "it is the run's own cap, 25.0, never less than the real spend"),
+    ("4L owner cap", "prior + cap > $25 refusal", "prior + cap > $13 refusal"),
+    ("4M slack triplet", "leaves 0.8 of slack (12.2 against 13.0)", "leaves 13.0 of slack (0.8 against 12.2)"),
 )
 
 
@@ -5224,7 +5409,7 @@ def test_swapped_figures_are_caught_by_their_labels_though_each_is_a_real_number
              ("`abstain_clear` -0.3, `abstain_unclear` +0.9", "`abstain_clear` +0.9, `abstain_unclear` -0.3"), ("`miss` -2.5, `false_alarm` -0.5", "`miss` -0.5, `false_alarm` -2.5"),
              ("0.912 / 0.547 (vs 1.154", "0.547 / 0.912 (vs 1.154"), ("(0.9 / 0.1 / 0.5)", "(0.1 / 0.9 / 0.5)"))
     raw = (GYM / "c2_plan.md").read_text(encoding="utf-8")
-    assert not uncovered_plan_numbers(raw.replace(*swaps[0]), cfg) and not uncovered_plan_numbers(raw.replace(*swaps[1]), cfg)    # by value alone, both swaps pass (the verifier's finding)
+    assert uncovered_plan_numbers(raw, cfg) == []                                                    # (no number of the plan is claimed by its VALUE any more: each stands on a label or on its own text)
     for old, new in swaps:
         assert old in text, old
         assert plan_label_problems(text.replace(old, new, 1), cfg), (old, "the swap was not caught by its label")
@@ -5242,62 +5427,76 @@ def test_the_plans_count_of_equivalent_mutants_is_the_tables():
 
 
 def test_every_number_anywhere_in_the_plan_is_generated_or_exempt_with_a_reason():
+    """Every numeric token of the plan (sign included, by its span) is claimed by a binder that checks it against the code or the config, or stands in an exemption keyed on its exact text
+    (a `PLAN_EXEMPT` snippet or a sentence of `c2_plan_exempt.json`): the old fallback of "equal to some value somewhere" is gone."""
     cfg = full_cfg()
     text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
     assert uncovered_plan_numbers(text, cfg) == []
+    assert plan_problems(text, cfg) == []
     assert all(len(r) > 12 for r in PLAN_EXEMPT.values()) and all(len(r) > 12 for _, r in PLAN_RULES)
     flat = re.sub(r"\s+", " ", text)
     assert all(re.sub(r"\s+", " ", snippet) in flat for snippet in PLAN_EXEMPT), [k for k in PLAN_EXEMPT if re.sub(r"\s+", " ", k) not in flat]       # no dead exemption
+    claims, _problems, toks = plan_claims(text, cfg)
+    for snippet in PLAN_EXEMPT:                                                                                                                    # and none redundant: each one is what claims a number
+        spans = [m for m in re.finditer(r"\s+".join(re.escape(w) for w in snippet.split()), text)]
+        assert any(claims.get((s_, e_)) == ["exempt:snippet"] for m in spans for s_, e_ in _within(toks, m.start(), m.end())), snippet
     assert abs((0.8775 - cfg["gates"]["call1_heldout_ba_min"]) - 0.0075) < 1e-9                                                                   # the one derived figure of the C1 facts
     assert "result_timeout_s" not in cfg["train"] and "final_heldout_eval_each" in cfg["caps_usd"]
 
 
-def _different_figure(token, pool_check):
-    """`token` with its last digit bumped until the result is a number the plan binder does not know."""
-    digits = token.replace(",", "")
-    dec = len(digits.split(".")[1]) if "." in digits else 0
-    v = float(digits)
-    for k in range(1, 400):
-        nv = v + k * 10 ** -dec
-        shown = f"{nv:,.{dec}f}" if "," in token else f"{nv:.{dec}f}"
-        if not pool_check(shown):
-            return shown
-    raise AssertionError(token)
-
-
-def test_a_mutated_figure_anywhere_in_the_plan_is_caught():
-    """Two-way: the binder is not a rubber stamp. Each figure the verifier named, and a sample of the others (prose, tables, inline), is changed in ONE place to
-    a number nothing in the code produces, and the binder must then report it."""
+def test_the_exempt_sentences_are_live_and_of_a_named_kind():
+    """Every sentence of `c2_plan_exempt.json` is a sentence of the plan today, exactly, has a named kind and exempts at least one number nothing else claims (no dead key)."""
     cfg = full_cfg()
     text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
-    pool = plan_value_pool(cfg)
+    registry = plan_exempt_sentences()
+    spans = {re.sub(r"\s+", " ", text[a:b]).strip(): (a, b) for a, b in plan_sentences(text)}
+    assert not [k for k in registry if k not in spans], [k[:70] for k in registry if k not in spans][:3]
+    assert set(registry.values()) <= set(_EXEMPT_KINDS) and all(len(r) > 12 for r in _EXEMPT_KINDS.values())
+    claims, _problems, toks = plan_claims(text, cfg)
+    dead = [k[:70] for k in registry if not any(spans[k][0] <= s_ and e_ <= spans[k][1] and claims.get((s_, e_), [""])[0] == "exempt:" + registry[k] for s_, e_, _t in toks)]
+    assert dead == [], dead[:3]
 
-    def known(shown):
-        v = float(shown.replace(",", ""))
-        dec = len(shown.split(".")[1]) if "." in shown else 0
-        tol = 0.5 * 10 ** -dec + 1e-12 if dec else 1e-9
-        return any(abs(abs(q) - v) <= tol for q in pool)
-    named = ["7.8492", "8.3492", "340", "0.0074", "0.00668", "0.401", "9.2", "22,211", "8.2110", "8.7110", "2.270", "0.1095", "13.5", "0.2381", "264,093",
-             "9,899", "0.00024", "0.50", "0.25", "6.2429", "0.3812", "1,920", "20.7", "12", "0.0048"]
-    caught = 0
-    for token in named:
-        for m in re.finditer(r"(?<![\w.])" + re.escape(token) + r"(?![\w]|\.\d)", text):
-            mutated = text[:m.start()] + _different_figure(token, known) + text[m.end():]
-            before = uncovered_plan_numbers(text, cfg)
-            after = uncovered_plan_numbers(mutated, cfg)
-            if len(after) > len(before):
-                caught += 1
-                break
-        else:
-            raise AssertionError(f"{token}: no occurrence of it in the plan is held by the binder")
-    assert caught == len(named)
+
+def mutate_token(tok):
+    """`tok` with its last digit bumped (9 becomes 0): a number the plan did not say."""
+    k = max(i_ for i_, ch in enumerate(tok) if ch.isdigit())
+    return tok[:k] + str((int(tok[k]) + 1) % 10) + tok[k + 1:]
+
+
+def flip_sign(tok):
+    return ("-" + tok[1:]) if tok[0] == "+" else ("+" + tok[1:]) if tok[0] == "-" else None
+
+
+def test_every_numeric_token_of_the_plan_mutated_in_turn_is_reported():
+    """The verifier's finding was 13 single edits that passed every binding test. By construction now: EACH numeric token of the plan, in turn, has its last digit bumped (and, where it
+    carries a sign, the sign flipped) and the plan is then checked by every binder: each such edit must be reported (a binder's mismatch, or an unclaimed token: the sentence its exemption was
+    keyed on no longer exists)."""
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    toks = plan_tokens(text)
+    assert len(toks) > 600 and plan_problems(text, cfg) == []
+    missed = []
+    for s_, e_, t in toks:
+        for new in (mutate_token(t), flip_sign(t)):
+            if new is not None and new != t and not plan_problems(text[:s_] + new + text[e_:], cfg):
+                missed.append((t, new, re.sub(r"\s+", " ", text[max(0, s_ - 50):e_ + 30])))
+    assert missed == [], missed[:5]
+
+
+def test_the_plans_numbers_are_bound_or_exempt_in_these_counts():
+    """How many numeric tokens are bound to the code (or the config) and how many stand on an exemption keyed on their text: printed by the test, and they add up to every token."""
+    cfg = full_cfg()
+    text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
+    c = plan_claim_counts(text, cfg)
+    print("plan tokens:", c)
+    assert c["unclaimed"] == 0 and c["bound"] + c["exempt"] == c["tokens"] and c["bound"] > 250
 
 
 def test_the_plans_arithmetic_column_is_the_codes():
     cfg = full_cfg()
     text = (GYM / "c2_plan.md").read_text(encoding="utf-8")
     cells = _plan_arithmetic_cells(text)
-    n_dev_evals = cfg["train"]["rl_max_steps"] // cfg["train"]["eval_every"] + 1
+    n_dev_evals = len(TR.dev_eval_steps(cfg["train"]))
     want = expected_arithmetic(cfg, 309.355, 117861, 400, cfg["heldout_pin"]["items"], len(_family_stub(cfg)), n_dev_evals)
     for label, cell in want.items():
         assert cells.get(label) == cell, (label, cells.get(label), cell)
@@ -5498,7 +5697,7 @@ def test_the_plans_anchor_caps_sum_ledger_and_step_room_figures_are_the_codes():
     # the step room, with and without the dev evals and saves that come with each step
     e = TR.estimate(cfg, _stub_data(cfg), None, {"tokens": 117861, "n": 400}, mean_prompt_tokens=309.355)
     room = caps["rl_arm"] - e["rl_arm"]
-    n_dev = t["rl_max_steps"] // t["eval_every"] + 1
+    n_dev = len(TR.dev_eval_steps(t))
     per_eval = e["rl_dev_evals"] / n_dev + t["checkpoint_usd"]                              # a dev eval, its sampler save, a state save
     eff = e["rl_per_step"] + per_eval / t["eval_every"]
     assert f"about {int(room / e['rl_per_step'])} more RL steps at ${e['rl_per_step']:.4f} each, or about {room / eff:.1f} once the dev evals and state saves" in text
@@ -5517,6 +5716,16 @@ _C2_PAIRS = {
     ("_run", "frame.lineno"): "a traceback frame's line number (an int); the frame's file and function names go through `_n`",
     ("_run", "state['status']"): "built only from escaped parts (_exc_text, _n, constants) at each of its assignments, which are guarded where made",
     ("_run", "est['fits']"): "a dict of booleans computed by estimate()",
+    ("_run", "json.dumps({'plan': {'paid': bool(args.paid), 'arms': list(arms), 'model': model, 'mean_prompt_tokens': round(est['mean_prompt_tokens'], 1), "
+             "'estimate_usd': {k: round(v, 4) for k, v in est.items() if isinstance(v, float) and k != 'mean_prompt_tokens'}, 'caps_usd': caps, 'fits': est['fits'], "
+             "'run_cap_booked_usd': caps['total']}}, sort_keys=True)"):
+        "the plan line (one site, c2_train.py `print(json.dumps({'plan': ...}))`): booleans, the arms (the validated words rl and control), the model id check_config validated against C1's price table, rounded "
+        "numbers, the committed `caps_usd` (load_config accepts exactly the committed key set, range-checked numbers) and a dict of booleans; and `json.dumps` writes every character outside printable ASCII "
+        "(control characters, DEL and non-ASCII included) as a \\u escape, so its output is one line",
+    ("_run", "json.dumps({k: final.get(k) for k in ('status', 'paid', 'spent_usd', 'verdict', 'exit_code')})"):
+        "the summary line (the other site, after the final report): `status` and `verdict` hold OUTSIDE text, but only through parts built where they are assigned (`_exc_text`, `_n`, constants, stage and "
+        "arm names), each of those assignments guarded by this test (the `state['status']` pair above); `paid`, `spent_usd` and `exit_code` are a boolean and numbers; and `json.dumps` writes every "
+        "character outside printable ASCII as a \\u escape, so the line cannot be split",
     ("_run", "prov['problems']"): "the provenance problem strings: code_provenance builds each from constants and `_n` of every file name",
     ("_audit_item_problem", "_FIELD_MAX['leaky_line']"): "an int from the length table of this file",
     ("_run", "worst['fits']"): "a dict of booleans computed by worst_case_costs()",
@@ -5553,9 +5762,6 @@ _C2_SAFE_CALLS = {
     "checkpoint_problem": "returns text built from constants, numbers and `_n` of everything the service sent",
     "_leaf_problem": "returns fixed words (a number, a string, a list ...)",
     "ledger_missing_reason": "C1's function: returns text built from escaped parts",
-    "dumps": ("json.dumps escapes every control character of every string, so its output is one line; and what it is given here has no outside text in it: "
-              "load_config accepts exactly the committed key set at every level (so the config's keys and its caps are the committed names and range-checked numbers), "
-              "the model is a price-table id check_config validated, the arms are the validated words rl and control, and the rest is numbers and booleans"),
 }
 
 
@@ -5645,6 +5851,8 @@ def test_every_message_interpolation_is_escaped_or_allowlisted_with_a_reason_in_
         "str(exc) inside _safe_line": 'def f(exc):\n    print(_safe_line(f"{type(exc).__name__}: {str(exc)[:200]}"), file=sys.stderr)\n',
         "repr(exc)": 'def f(exc):\n    print(f"x {repr(exc)}")\n',
         "err in a log call": 'def f(err):\n    log.error("failed: %s", err)\n',
+        "a raw exception inside json.dumps in a print (the allowlist made the guard blind to it)": 'def _run(exc):\n    print(json.dumps({"raw": str(exc)}))\n',
+        "a raw name inside json.dumps in a print": 'def _run(d):\n    print(json.dumps({"name": d.name}))\n',
         "a CostCapReached message": 'def f(d):\n    raise c1.CostCapReached(f"over {d.name}")\n',
         "an UPPERCASE name holding str(exc)": 'def f(exc):\n    MSG = str(exc)\n    raise ValueError(MSG)\n',
         "a name holding f-string text of an exception": 'def f(exc):\n    why = f"bad: {exc}"\n    problems.append(why)\n',
