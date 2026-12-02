@@ -1824,6 +1824,14 @@ run beside MiroFish and Elephant-1):
   (GLiNER runs as a Python library, not in LM Studio); download once at a pinned revision, then hub telemetry off
   and offline mode on; never beside the scored test; it must beat the current extraction on a small labelled set
   before anything reads its output. Never on the order path.
+- **IDEA** (owner's yes 2026-12-02, after order #1) Alpaca prediction-market paper trading (launched 2026-12-02 on
+  the Trading API): Kalshi contracts with simulated cash and fills, but payouts follow Kalshi's real resolutions.
+  Main use: rehearse the whole Kalshi order cycle (order, position, payout, the up-to-24-hour settle, scalar
+  settles, one side per market, whole contracts, cash only) through the existing alpaca_executor with ALPACA_PAPER
+  before any live Kalshi order. Paper fills model no queue and probably no fees, so paper P&L is never edge
+  evidence; the forecaster stays scored on Kalshi settlement against the base rate. Its event_contracts data is a
+  Kalshi copy on another host: at most a second source for roadmap 5.2 cross-checks, after reading Alpaca's data
+  terms. Account and key use, and any later live trading through Alpaca, stay the owner's call. Order-path work.
 
 ## 13. Waiting on the owner (each by name)
 
