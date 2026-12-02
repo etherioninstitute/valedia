@@ -798,6 +798,27 @@ Queued (roadmap):
   profit-blind conformance audit with a calendar pass (ATH-7). Later: shadow match after order #1 (ATH-8), a
   fail-closed PUBLIC Live build (ATH-9, parked). Dropped: walk-forward efficiency (ATH-5, no in-sample data) and
   the cliff check (ATH-6, inflates N).
+- **IDEA** (owner, 2026-12-02) "151 Trading Strategies" (Kakushadze & Serur, 2018) mined: Neon read all of it, a
+  skeptic killed 7 of 9 picks, Carbon ruled (round 90, book151 2/2; files in `~/valedia-bigrun/book151/`). About 90%
+  is blocked (venues or data we lack), already tested, or crowded; nothing for prediction markets. Two IDEAs, each
+  after order #1 and the Epoch-0 DSR recount: (1) smooth tanh trend scaling on the 15-fund book, behind Variants A
+  and B: H26's own weights times clip(tanh(z),0,1), z from 252-day return and 252-day SD, window 2012-01-01 to
+  2024-12-31 (the store starts 2012), one primary hurdle against the best of H26/A/B by paired block bootstrap
+  p <= 0.025, own Strategy subclass (never the pinned strategy.py), +1 trial (+1 more if stacked on Variant B);
+  (2) daily BTC/ETH smooth trend, after F2's first run and a 0-trial venue/fee probe (live fee schedules and API
+  eligibility only, no pre-2025 prices): benchmark is drifted 50/50 net of entry fee at 365 days a year, positive
+  net Sharpe in >= 4 of 5 walk-forward windows plus +0.20 Sharpe and >= 30% drawdown cut, +1 trial.
+- **QUEUED** (after the 12-03 re-pin, research code only, synthetic tests, additive) from the book151 ruling:
+  conformance checks (no two-sided smoothers, multi-bar label purge, ETP structural-break/K-1 checklist);
+  per-ETF half-spreads with a 2-3x sell stress for DBC/EEM/LQD (`walkforward.py:39` prices them at a flat 1 bp);
+  dual idle-cash readout and a 2009/2020 rebound diagnostic; eRank diagnostic in a new research module (never
+  the pinned `diagnostics.py`); a negative feasibility register of the book's blocked families so proposers stop
+  re-proposing them. Defect to fix before pick 1 runs: average dollar volume mixes adjusted closes with raw
+  volume (`prices.py:43` auto_adjust=True, `walkforward.py:75`). Recorded bans: the book's null-space alpha
+  combination (`§3.20`) collapses when strategies outnumber bars, so 1.10 stays on shrinkage/HRP/inverse-vol;
+  no LLM switcher between passed strategies unless it beats a static blend in its own counted trial. Tinker:
+  the book may seed outcome-blind C1 compile/refusal tasks only; never train on pass/fail results (leaks
+  pre-2025 returns into weights).
 - **QUEUED** the Deflated Sharpe recount across all tries (owed since T22).
   Round 12 rules, before the first lock: append-only trial ledger; per-period Sharpes; Pearson kurtosis (already
   so, `level10_ml_research.py:245`); ADD a dispersion floor sigma_z = max(1, SD(SR_k*sqrt(T-1))) (gate_study
