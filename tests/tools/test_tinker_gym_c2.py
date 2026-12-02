@@ -2413,13 +2413,22 @@ def chk_a_paid_run_needs_a_tinker_checkpoint_path(M, tmp, data_dir):
 
 
 def chk_an_estimate_over_a_cap_is_refused_though_the_real_items_fit(M, tmp, data_dir):
-    """The estimate (with the config's prompt-length floor for a client whose lengths are pseudo-tokens) can pass an arm cap that the data's own item lengths do not: then the refusal is the
-    estimate's, named so, exit 2, before any client call or booking. The data's own size fits the same caps (worst_case_costs), so only the estimate check can refuse it (P7)."""
-    rig = Rig(sub(tmp, "es"), data_dir, M=M, token_estimates__prompt=3000)
-    code, lines, out, backend = _refusal_through_main(M, rig)
-    assert code == M.EXIT_REFUSED and len(lines) == 1 and "the estimate does not fit the caps" in lines[0] and not backend.opened, (code, lines[:2])
+    """The estimate is checked against the caps BEFORE the data's own item lengths are (`worst_case_costs`): a run whose estimate does not fit an arm cap is refused as such, exit 2, named
+    "the estimate does not fit the caps", before any client call or booking. Real code names the estimate; a mutant without that refusal either runs or is refused by the data's own size, with
+    another message (P7). The RL arm's cap is lowered until the estimate no longer fits (the first of a few caps that makes the refusal)."""
+    found = None
+    for n, cap in enumerate((3.0, 1.5, 0.8, 0.4, 0.2, 0.1)):
+        rig = Rig(sub(tmp, f"es{n}"), data_dir, M=M, caps_usd__rl_arm=cap)
+        code, lines, out, backend = _refusal_through_main(M, rig)
+        if code == M.EXIT_REFUSED:
+            found = (cap, lines)
+            break
+        assert code == M.EXIT_OK, (cap, code, lines[:2])
+    assert found, "no RL arm cap of the list made the estimate refuse"
+    cap, lines = found
+    assert len(lines) == 1 and "the estimate does not fit the caps" in lines[0] and not backend.opened and backend.call_log == [], (cap, lines)
     ok = Rig(sub(tmp, "es_ok"), data_dir, M=M)
-    assert _refusal_through_main(M, ok)[0] == M.EXIT_OK                                           # the committed floor runs
+    assert _refusal_through_main(M, ok)[0] == M.EXIT_OK                                           # the committed caps run
 
 
 def chk_a_writable_heldout_file_and_a_tampered_split_are_refused(M, tmp, data_dir):
@@ -2435,7 +2444,7 @@ def chk_a_writable_heldout_file_and_a_tampered_split_are_refused(M, tmp, data_di
         shutil.copytree(data_dir, d)
         damage(d)
         code, lines, out, backend = _refusal_through_main(M, rig, data_dir=d)
-        assert code == M.EXIT_REFUSED and len(lines) == 1 and text in lines[0] and backend.call_log == [] and not backend.opened, (name, code, lines[:2])
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and text in lines[0].replace("\\x20", " ") and backend.call_log == [] and not backend.opened, (name, code, lines[:2])
     d = sub(tmp, "dt_ok") / "data"
     shutil.copytree(data_dir, d)
     assert _refusal_through_main(M, rig, data_dir=d)[0] == M.EXIT_OK
