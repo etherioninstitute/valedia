@@ -257,6 +257,9 @@ def unescaped_interpolations(source: str, allow: dict, used: set | None = None) 
             return [r for e in value.elts for r in returned_roots(e, func)]
         if isinstance(value, ast.Dict):
             return [r for v in value.values for r in returned_roots(v, func)]
+        if isinstance(value, ast.IfExp) and any(isinstance(b, (ast.List, ast.Set, ast.Tuple, ast.Dict)) for b in (value.body, value.orelse)):
+            # `[f"..."] if why else []`: a conditional that returns a container: both branches are returned values (a conditional between two plain texts is one value, judged whole)
+            return returned_roots(value.body, func) + returned_roots(value.orelse, func)
         return [value] if (stringy(value, func) or exc_derived(value, func)) else []
 
     log_methods = {"print", "debug", "info", "warning", "warn", "error", "exception", "critical", "fatal"}

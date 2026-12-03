@@ -1265,7 +1265,7 @@ def chk_dry_run_never_opens_the_runs_folder(M, tmp, data_dir):
             code = rig.main(backend, runs=None)                                  # a dry run, no runs dir given: the default root
     finally:
         M.c1.RUNS_DIR = saved
-    assert code == M.EXIT_OK and [h for h in hits if h != ("stat", str(sentinel))] == [] and len(hits) <= 1 and tree(sentinel.parent) == before        # (one `stat` of the runs folder itself is allowed: the `--out-dir` containment guard compares its identity; nothing is listed, opened or read)
+    assert code == M.EXIT_OK and [h for h in hits if h[0] not in ("stat", "lstat")] == [] and tree(sentinel.parent) == before        # (the `--out-dir` containment guard resolves names and compares identities: `stat` and `lstat` of the runs folder and its parents are allowed; nothing is listed, opened or read)
     assert backend.checkpoint_calls == []                                        # a dry run makes no SDK call, preflight included
 
 
@@ -2365,12 +2365,12 @@ def chk_the_stage1_sampler_save_trips_at_the_exact_boundary(M, tmp, data_dir):
 
 
 def chk_code_loaded_late_is_compared_with_head_too(M, tmp, data_dir):
-    import contextlib
-    import io
     """C1's modules `pit_audit.py` and `kalshi_traps.py` are first imported while the Call-1 slice is built, AFTER the first two provenance scans: the third scan, right after the slice is built and BEFORE
     the checkpoint listing, the tokenizer and the plan line, is the first that can see an uncommitted edit of them (LP1: it comes after those). A fresh process is simulated by hiding the two files from the
     scans before it (they are loaded in this process already); an edit of either must end in one refusal (exit 2) with no client call (no checkpoint listing, no tokenizer), nothing printed, nothing booked,
     nothing opened and every file as it was. The fourth scan, right before the reservation, still sees code first revealed to it; the unedited code runs through all four."""
+    import contextlib
+    import io
     rig = Rig(sub(tmp, "ll"), data_dir, M=M)
     root = sub(tmp, "llw")
     runs = root / "runs"
@@ -2401,6 +2401,8 @@ def chk_code_loaded_late_is_compared_with_head_too(M, tmp, data_dir):
                 with stubbed_git(M, rig.cfg_path, show=edited), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     code = M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs)
                 assert code == M.EXIT_REFUSED and not b.opened and raw_tree(root) == before and len(scans) == reveal, (reveal, name, code, len(scans))
+                lines = [l for l in err.getvalue().splitlines() if l.strip()]                                       # (the refusal is ONE line that names the file: the message of the scan that found it)
+                assert len(lines) == 1 and lines[0].startswith("refused: ") and name in lines[0] and "differs from the committed copy" in lines[0], (reveal, name, lines[:2])
                 if reveal == 3:                                                                                   # refused by the scan right after the slice: no client call, no plan line
                     assert b.checkpoint_calls == [] and b.codec_calls == 0 and b.call_log == [] and out.getvalue() == "", (name, b.call_log, out.getvalue()[:80])
         del scans[:]
@@ -3479,6 +3481,7 @@ def chk_a_c1_checkpoint_with_less_than_the_configured_hours_left_is_refused(M, t
             code = _main_must_return(rig, backend, paid=True, runs=runs)
         lines = [l for l in err.getvalue().splitlines() if l.strip()]
         assert code == M.EXIT_REFUSED and len(lines) == 1 and "expires in" in lines[0] and not backend.opened and raw_tree(runs.parent) == before, (hours, code, lines)
+        assert re.search(r"\(expires_at [0-9T.\\x3a\\x2b-]+\)$", lines[0]) and ":" not in lines[0].split("(expires_at ")[1], lines[0]                   # (the timestamp is shown through `_n`: its colon and plus sign as \x3a and \x2b; EX1)
 
 
 def chk_a_duplicate_id_in_the_held_out_file_is_refused(M, tmp, data_dir):
@@ -3911,6 +3914,10 @@ def _write_bad_data(data_dir, tmp, which):
         man["files"] = []
     elif which == "manifest entry is a list":
         man["files"]["train.jsonl"] = [1]
+    elif which in ("manifest train sha256 differs in a late digit", "manifest replay sha256 differs in a late digit"):
+        name = "train.jsonl" if "train" in which else "replay.jsonl"
+        good = man["files"][name]["sha256"]
+        man["files"][name]["sha256"] = good[:40] + ("0" if good[40] != "0" else "1") + good[41:]                          # a hash that agrees with the file's in its first 12 digits and differs in a later one
     elif which == "manifest replay entry is a list":
         man["files"]["replay.jsonl"] = [1]
     elif which == "manifest replay entry is null":
@@ -3928,7 +3935,7 @@ def _write_bad_data(data_dir, tmp, which):
 
 DATA_SHAPES = ("train line is a list", "dev line is a string", "held-out line is a list", "replay line is null", "train template is a list (unhashable)",
                "train truth is a number", "held-out question is null", "replay choices is a string", "replay answer is not a label",
-               "manifest is a list", "manifest is a string", "manifest files is a list", "manifest entry is a list", "manifest sha256 is a number", "manifest replay entry is a list", "manifest replay entry is null")
+               "manifest is a list", "manifest is a string", "manifest files is a list", "manifest entry is a list", "manifest sha256 is a number", "manifest replay entry is a list", "manifest replay entry is null", "manifest train sha256 differs in a late digit", "manifest replay sha256 differs in a late digit")
 
 
 DROP = object()                                                  # "the key is missing"
@@ -4380,7 +4387,7 @@ def chk_hostile_files_and_folders_are_one_refusal(M, tmp, data_dir):
 
 def chk_every_numeric_config_value_has_a_range_and_no_other_key_is_accepted(M, tmp, data_dir):
     """A 400-digit integer used to make math.isfinite raise OverflowError out of main; every number of the committed config has an explicit range (and a
-    reason), NaN and infinity fail every range, and a config may carry exactly the committed keys at every level (a stray key was printed and recorded)."""
+    reason), NaN and infinity fail every range of every float key (the range check alone, and `check_config` alone: NF1 skips them in the range check, NF2 in `check_config`), and a config may carry exactly the committed keys at every level (a stray key was printed and recorded)."""
     rig = Rig(sub(tmp, "nr"), data_dir, M=M)
     committed = full_cfg()
     leaves = M._numeric_leaves(committed)
@@ -4403,10 +4410,18 @@ def chk_every_numeric_config_value_has_a_range_and_no_other_key_is_accepted(M, t
     for path, v in leaves:
         lo, hi, why = M._CONFIG_RANGES[path]
         for label, value in (("a 400-digit integer", 10 ** 400), ("above the top", hi + 1 if isinstance(hi, int) else hi * 2 + 1)) + \
-                ((("below the bottom", lo - 1),) if lo > 0 else ()) + ((("NaN", float("nan")), ("infinity", float("inf"))) if isinstance(v, float) and n < 30 else ()):
+                ((("below the bottom", lo - 1),) if lo > 0 else ()) + ((("NaN", float("nan")), ("infinity", float("inf"))) if isinstance(v, float) else ()):
             n += 1
             cfg = copy.deepcopy(rig.cfg)
             set_path(cfg, path, value)
+            if label in ("NaN", "infinity"):                                                               # (every float key, whichever module also refuses it first: each of the two checks is asked alone)
+                assert [p for p in M.config_range_problems(cfg) if f"config {path} " in p], (path, label, "the range check let a non-finite number through")
+                try:
+                    M.check_config(cfg)
+                except ValueError as exc:
+                    assert "not finite" in str(exc), (path, label, str(exc))
+                else:
+                    raise AssertionError(f"check_config let a non-finite {path} through")
             _refuse(M, rig, tmp, f"num{n}", cfg=cfg, paid_too=(label == "a 400-digit integer"), mention=path.split(".")[-1] if label != "NaN" else None)
     # a 400-digit integer written as raw text, where json.dumps of the rig's dict could hide it behind a conversion
     _refuse(M, rig, tmp, "rawbig", text=json.dumps(rig.cfg).replace('"eval_every": 2', '"eval_every": ' + "9" * 400), mention="eval_every")
@@ -4990,7 +5005,7 @@ def chk_a_prior_spend_of_15_1603_leaves_room_for_the_booking_and_17_01_does_not(
 
 
 def chk_a_checkpoint_price_below_the_guards_minimum_is_refused(M, tmp, data_dir):
-    """`train.checkpoint_usd` is at least C1's guard minimum (MIN_PAID_CHECKPOINT_USD): a price of 0.015 (a quarter below it), of the minimum less a cent and of 0.01 is one refusal at the config load (exit 2, no client call,
+    """`train.checkpoint_usd` is at least C1's guard minimum (MIN_PAID_CHECKPOINT_USD): a price of 0.015 (a quarter below it), of the minimum less a tenth of a cent (0.019) and of 0.01 is one refusal at the config load (exit 2, no client call,
     naming the key), the minimum itself runs (CK1: three quarters of the minimum accepted)."""
     low = M.c1.MIN_PAID_CHECKPOINT_USD
     for n, value in enumerate((0.015, low - 0.001, 0.01)):
@@ -5002,7 +5017,8 @@ def chk_a_checkpoint_price_below_the_guards_minimum_is_refused(M, tmp, data_dir)
 
 def chk_a_dry_run_out_dir_in_the_runs_folder_is_refused(M, tmp, data_dir):
     """A dry run writes prereg.json and final.json into its `--out-dir`; in the runs folder (or below it) they would look like a paid run's to C1's gate and block every paid run: such an `--out-dir` is one refusal at the
-    start checks (exit 2, nothing written, no client call), for the folder itself, a folder in it and one reached through a link; an `--out-dir` beside the runs folder runs (OD1: the guard removed)."""
+    start checks (exit 2, nothing written, no client call), for the folder itself, a folder in it and one reached through a link; an `--out-dir` beside the runs folder runs (OD1: the guard removed). The same for a runs folder that does not exist yet, a path with `..` that only looks inside it (`runs/../x`, `../x` from inside it) which is accepted,
+    and the real command's default root (`runs_dir` None: C1's RUNS_DIR; OD2: the working folder's own `runs`)."""
     import contextlib
     import io
     rig = Rig(sub(tmp, "od"), data_dir, M=M)
@@ -5023,10 +5039,50 @@ def chk_a_dry_run_out_dir_in_the_runs_folder_is_refused(M, tmp, data_dir):
         assert M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", str(beside)], backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_OK
     assert (beside / "final.json").exists()
 
+    def dry(out_dir, runs_dir, workdir=None):
+        """(exit code, stderr lines, stdout) of a dry run with this `--out-dir`, the process working folder being `workdir`."""
+        err, out = io.StringIO(), io.StringIO()
+        held = os.getcwd()
+        os.chdir(workdir or rig.tmp)
+        try:
+            with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", str(out_dir)], backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=runs_dir)
+        finally:
+            os.chdir(held)
+        return code, [l for l in err.getvalue().splitlines() if l.strip()], out.getvalue()
+    # (RF-01) a runs folder that does not exist yet: a dry run's folder under it is refused, and nothing is created (on a fresh install the dry run would have made runs/ itself, with a paid-looking folder in it)
+    missing = sub(tmp, "od_missing") / "runs"
+    for n, out_dir in enumerate((missing, missing / "c2-dry-1", missing / "a" / "b")):
+        before = raw_tree(missing.parent)
+        code, lines, out = dry(out_dir, missing)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "runs folder" in lines[0] and out == "" and raw_tree(missing.parent) == before and not missing.exists(), (n, code, lines[:2])
+    # (RF-02) a path that only LOOKS inside the runs folder is outside it: `runs/../dry-out-a`, and `../dry-out-b` from a working folder that is the runs folder
+    code, lines, out = dry(runs / ".." / "dry-out-a", runs)
+    assert code == M.EXIT_OK and lines == [] and (runs.parent / "dry-out-a" / "final.json").exists(), (code, lines[:2])
+    code, lines, out = dry("../dry-out-b", runs, workdir=runs)
+    assert code == M.EXIT_OK and lines == [] and (runs.parent / "dry-out-b" / "final.json").exists(), (code, lines[:2])
+    code, lines, out = dry("../dry-out-c/../dry-out-c2", runs, workdir=runs)
+    assert code == M.EXIT_OK and (runs.parent / "dry-out-c2" / "final.json").exists(), (code, lines[:2])
+    # (RF-03) the real command has no runs-folder option: `runs_dir` is None and the root is C1's own RUNS_DIR (OD2: a relative `runs` in the working folder instead)
+    sentinel = sub(tmp, "od_default") / "runs"
+    write_ledger(sentinel, 1.0)
+    elsewhere = sub(tmp, "od_cwd")
+    saved = M.c1.RUNS_DIR
+    M.c1.RUNS_DIR = sentinel
+    try:
+        for n, out_dir in enumerate((sentinel / "c2-dry-x", sentinel)):
+            before = raw_tree(sentinel.parent)
+            code, lines, out = dry(out_dir, None, workdir=elsewhere)
+            assert code == M.EXIT_REFUSED and len(lines) == 1 and "runs folder" in lines[0] and out == "" and raw_tree(sentinel.parent) == before, (n, code, lines[:2])
+        code, lines, out = dry(sub(tmp, "od_default") / "beside-out", None, workdir=elsewhere)
+        assert code == M.EXIT_OK, (code, lines[:2])
+    finally:
+        M.c1.RUNS_DIR = saved
+
 
 def chk_a_prereg_that_is_gone_at_the_end_of_a_run_makes_it_invalid(M, tmp, data_dir):
     """A run whose prereg.json is deleted (or replaced by a link to nothing) during the run does not end with a clean verdict: its final report says INVALID and that the file is missing, as a changed one says it changed; an
-    untouched run is not invalid (PR1: only an existing file was compared). Dry and paid."""
+    untouched run is not invalid (PR1: only an existing file was compared: the run ends clean, as it did before a missing file was a verdict of its own). Dry and paid."""
     import contextlib
     import io
 
@@ -5092,6 +5148,65 @@ def chk_a_non_finite_metric_of_any_training_step_ends_the_run(M, tmp, data_dir):
         final = json.loads((runs / "c2-test-a" / "final.json").read_text(encoding="utf-8"))
         assert code == M.EXIT_ERROR and backend.log[-1] == (which, nth) and "training metric loss is" in final["status"].replace("\\x20", " "), (label, code, backend.log[-3:], final["status"])
         assert final["verdict"].startswith("INVALID") and len(closes(runs, "c2-test-a")) == 1, (label, final["verdict"])
+
+
+def chk_every_final_evaluation_charge_reaches_the_run_meter_the_metrics_and_the_ledger(M, tmp, data_dir):
+    """A final evaluation is three paid evaluations (the locked held-out set, the family items and C1's Call-1 forgetting slice), each charged through `GuardedMeter` so that the run's meter, which writes the
+    cost lines of metrics.jsonl and gives the report's `spent_usd` and the CLOSE line's metered spend, sees them as the arm's meter does: after a whole paid run (Stage 1, the reference evaluation, both arms and
+    their final evaluations) the arms' spends add up to the run's, the cost lines add up to it, and the ledger's CLOSE line says the same plus the unmetered reserve (FE1: the Call-1 evaluation charged to the arm's
+    meter alone; FE2: the held-out one; FE3: the family one)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "fe"), data_dir, M=M)
+    runs = sub(tmp, "fe") / "runs"
+    write_ledger(runs, 1.0)
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, M.FakeBackend(), paid=True, runs=runs)
+    assert code == M.EXIT_OK, (code, err.getvalue()[:200])
+    folder = runs / "c2-test-a"
+    final = json.loads((folder / "final.json").read_text(encoding="utf-8"))
+    (close,) = closes(runs, "c2-test-a")
+    cost_lines = [json.loads(l) for l in (folder / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if '"kind": "cost"' in l]
+    reserve = rig.cfg["caps_usd"]["unmetered_reserve"]
+    assert final["spent_usd"] > 0 and set(final["spent_by_phase"]) == {"stage1", "rl", "control"}
+    assert abs(sum(final["spent_by_phase"].values()) - final["spent_usd"]) < 1e-9, (final["spent_by_phase"], final["spent_usd"])
+    assert abs(sum(r["usd"] for r in cost_lines) - final["spent_usd"]) < 1e-9, (sum(r["usd"] for r in cost_lines), final["spent_usd"])
+    assert abs(close["metered_spent_usd"] - final["spent_usd"]) < 1e-9 and abs(close["recorded_usd"] - (final["spent_usd"] + reserve)) < 1e-9, (close, final["spent_usd"])
+    names = {r["call"] for r in cost_lines}
+    assert {f"{arm}_{kind}" for arm in ("rl", "control") for kind in ("heldout_eval", "family_eval")} <= names, sorted(names)
+
+
+def chk_a_paid_start_with_the_real_config_reaches_reserve_spend_and_books(M, tmp, data_dir):
+    """C1's `reserve_spend` takes a run id that is a non-empty string, a paid model and a cap that is finite, above 0 and not above one run's ceiling: a paid C2 start with the committed config (and its data) passes
+    exactly those arguments, books the $13 on the ledger and runs to its end (a fake client; the control arm only, to keep the run short)."""
+    import contextlib
+    import io
+    cfg = full_cfg()
+    data = _full_data_dir(json.dumps(cfg["data"], sort_keys=True))
+    work = sub(tmp, "rc")
+    config = work / "c2_config.json"
+    config.write_bytes(CONFIG.read_bytes())
+    runs = work / "runs"
+    write_ledger(runs, 1.0)
+    calls = []
+    real = M.c1.reserve_spend
+
+    def spy(ledger, run_id, model, cap_usd):
+        calls.append((run_id, model, cap_usd))
+        return real(ledger, run_id, model, cap_usd)
+    M.c1.reserve_spend = spy
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        with stubbed_git(M, config), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = M.main(["--data-dir", str(data), "--config", str(config), "--paid", "--run-id", "c2-real-a", "--c1-checkpoint", "tinker://fake/weights/c1", "--arms", "control"],
+                          backend=M.FakeBackend(), environ={"TINKER_TELEMETRY": "0", "HOME": str(work)}, cwd=work, runs_dir=runs)
+    finally:
+        M.c1.reserve_spend = real
+    assert code == M.EXIT_OK, (code, err.getvalue()[:300])
+    assert calls == [("c2-real-a", cfg["train"]["base_model"], 13.0)] and M.c1.is_paid(calls[0][1]) and isinstance(calls[0][0], str) and 0 < calls[0][2] <= M.c1.HARD_CAP_USD
+    reserves = [json.loads(l) for l in M.c1.default_ledger(runs).read_text().splitlines() if '"event": "reserve"' in l and "c2-real-a" in l]
+    assert len(reserves) == 1 and reserves[0]["reserved_usd"] == 13.0 and len(closes(runs, "c2-real-a")) == 1
 
 
 def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
@@ -5726,6 +5841,8 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "committed_config_read_from_head": chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy,
                 "negative_dollar_cap_refused": chk_a_negative_dollar_cap_is_refused_at_the_config_load,
                 "dry_run_blocks_dial_outs": chk_a_dry_run_blocks_every_dial_out_and_a_paid_run_does_not,
+                "final_eval_charges_the_run_meter": chk_every_final_evaluation_charge_reaches_the_run_meter_the_metrics_and_the_ledger,
+                "real_config_reaches_reserve_spend": chk_a_paid_start_with_the_real_config_reaches_reserve_spend_and_books,
                 "checkpoint_price_minimum": chk_a_checkpoint_price_below_the_guards_minimum_is_refused,
                 "dry_out_dir_in_runs_refused": chk_a_dry_run_out_dir_in_the_runs_folder_is_refused,
                 "prereg_gone_is_invalid": chk_a_prereg_that_is_gone_at_the_end_of_a_run_makes_it_invalid,
@@ -6339,7 +6456,7 @@ MUTANTS = [
      [('        if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):', '        if False:')],
      ['dry_out_dir_in_runs_refused']),
     ('PR1_a_prereg_that_is_gone_is_not_invalid',
-     [('    elif not prereg_path.exists():                            # (a run that got here wrote it before the first call: a missing one, or a dangling link, was removed during the run)\n        final["verdict"] = "INVALID: prereg.json is missing (it was registered before the run)"\n', '    elif False:\n        pass\n')],
+     [('    elif not prereg_path.exists():                            # (a run that got here wrote it before the first call: a missing one, or a dangling link, was removed during the run)\n        final["verdict"] = "INVALID: prereg.json is missing (it was registered before the run)"\n    elif c1.sha256_file(prereg_path) != state.get("prereg_sha256"):\n', '    elif prereg_path.exists() and c1.sha256_file(prereg_path) != state.get("prereg_sha256"):\n')],
      ['prereg_gone_is_invalid']),
     ('SM1_stage1_steps_metrics_are_not_checked',
      [('c1.check_step_metrics(trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t)))', 'trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t))')],
@@ -6353,6 +6470,30 @@ MUTANTS = [
     ('SM4_the_control_replay_steps_metrics_are_not_checked',
      [('                c1.check_step_metrics(trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t)))\n            steps += 1', '                trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t))\n            steps += 1')],
      ['nan_metric_of_any_step']),
+    ('FE1_the_call1_forgetting_evaluation_is_charged_to_the_arms_meter_alone',
+     [('res = c1.evaluate_slices({c1.SLICE_B: ctx.c1_slices[c1.SLICE_B]}, scorer, ctx.c1_renders, meter, reserve_usd=reserve)', 'res = c1.evaluate_slices({c1.SLICE_B: ctx.c1_slices[c1.SLICE_B]}, scorer, ctx.c1_renders, meter.arm, reserve_usd=reserve)')],
+     ['final_eval_charges_the_run_meter']),
+    ('FE2_the_held_out_evaluation_is_charged_to_the_arms_meter_alone',
+     [('res = evaluate(ctx, sampler, ctx.heldout, meter, 0.0, f"{name}_heldout_eval")', 'res = evaluate(ctx, sampler, ctx.heldout, meter.arm, 0.0, f"{name}_heldout_eval")')],
+     ['final_eval_charges_the_run_meter']),
+    ('FE3_the_family_evaluation_is_charged_to_the_arms_meter_alone',
+     [('fam = evaluate(ctx, sampler, family_items(ctx), meter, 0.0, f"{name}_family_eval")', 'fam = evaluate(ctx, sampler, family_items(ctx), meter.arm, 0.0, f"{name}_family_eval")')],
+     ['final_eval_charges_the_run_meter']),
+    ('OD2_the_dry_out_dir_guard_looks_at_a_relative_runs_folder_when_none_is_given',
+     [('        runs_root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR', '        runs_root = Path(runs_dir) if runs_dir is not None else Path("runs")')],
+     ['dry_out_dir_in_runs_refused']),
+    ('NF1_the_range_check_skips_a_non_finite_number',
+     [('    for path, v in _numeric_leaves(cfg):\n        lo, hi, why = _CONFIG_RANGES.get(path, (None, None, None))', '    for path, v in _numeric_leaves(cfg):\n        if isinstance(v, float) and not math.isfinite(v):\n            continue\n        lo, hi, why = _CONFIG_RANGES.get(path, (None, None, None))')],
+     ['config_ranges_and_keys']),
+    ('NF2_check_config_does_not_look_for_a_non_finite_number',
+     [('        if isinstance(v, float) and not math.isfinite(v):\n            raise ValueError(f"config {_n(path)} is not finite")', '        if False:\n            raise ValueError(f"config {_n(path)} is not finite")')],
+     ['config_ranges_and_keys']),
+    ('MS1_the_manifests_hash_of_a_split_is_compared_in_its_first_twelve_digits',
+     [('            raise ValueError(f"{name}.jsonl does not match the manifest")', '            if hashlib.sha256((data_dir / (f"{name}.jsonl")).read_bytes()).hexdigest()[:12] != manifest["files"][f"{name}.jsonl"]["sha256"][:12]:\n                raise ValueError(f"{name}.jsonl does not match the manifest")')],
+     ['config_and_data_shapes']),
+    ('EX1_the_expiry_time_is_not_escaped',
+     [("(expires_at {_n(exp.isoformat(timespec='minutes'))})", "(expires_at {exp.isoformat(timespec='minutes')})")],
+     ['checkpoint_min_hours_left']),
     ('AD1_the_two_betas_are_swapped',
      [('{"beta1": t["adam_beta1"], "beta2": t["adam_beta2"], "eps": t["adam_eps"]}', '{"beta1": t["adam_beta2"], "beta2": t["adam_beta1"], "eps": t["adam_eps"]}')], ['adam_settings_reach_every_step']),
     ('AD2_the_epsilon_is_the_default',
@@ -7141,7 +7282,18 @@ def test_the_mutants_a_check_docstring_or_comment_cites_are_mutants_that_check_k
     cites = _citations_of_checks(killers_of)
     for key, where, head in cites:
         assert key in killers_of[head], (key, where, head, "is cited here but does not list this check as a killer", sorted(killers_of[head]))
-    assert len(cites) >= 100, len(cites)                                                                        # (repair 30's parser saw 100 of the docstring ones; this one also reads comments, quotes, backticks and ranges of suffixed heads)
+    assert len(cites) >= 100 and sum(1 for _k, where, _h in cites if where == "comment") >= 2, len(cites)
+    import ast
+    import inspect
+    import textwrap
+    misplaced = []                                                                                                # (a docstring behind an import is no docstring: the string is a discarded expression and its citations were not seen)
+    for key, fn in SPEND_CHECKS.items():
+        body = ast.parse(textwrap.dedent(inspect.getsource(fn))).body[0].body
+        if any(isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str) for st in body[1:]) or (not fn.__doc__ and body and isinstance(body[0], ast.Expr)
+                                                                                                                                       and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str)):
+            misplaced.append(key)
+    assert misplaced == [], misplaced
+    assert "G8" in _comments_of(chk_no_client_call_follows_a_failed_charge_in_any_phase) and "G9" in _comments_of(chk_a_partial_ledger_write_exits_4_with_one_escaped_line)      # (the comment reader itself reads the two inline citations)                                                                        # (repair 30's parser saw 100 of the docstring ones; this one also reads comments, quotes, backticks and ranges of suffixed heads)
     assert "SS1" in killers_of and "S1" in killers_of and "stage1_save_charged_before_the_call" not in killers_of["S1"]               # (the case that went wrong: S1 is another mutant)
     # the parser itself, form by form
     heads = {"M3a", "M3b", "M3c", "AD1", "AD2", "AD5", "S1", "AW4", "AX6", "AX8", "C1", "C2"}
@@ -7278,6 +7430,7 @@ _C2_PAIRS = {
     ("check_config", "c1.HARD_CAP_USD"): "a constant of C1 (a number)",
     ("check_config", "c1.MIN_PAID_CHECKPOINT_USD"): "a module constant of C1 (a number)",
     ("close", "type(exc).__name__"): "an exception CLASS name",
+    ("config_type_problems", "path"): "the dotted path of committed keys built by the recursion (every name in it is a key of `ref`, the committed config; a key of the file that is not one is shown through `_n`, as a problem of its own)",
     ("config_type_problems", "path or 'root'"): "the path of committed keys built by the recursion (or the word root)",
     ("config_type_problems", "type(cfg).__name__"): "a type's class name",
     ("main", "prov['problems']"): "the provenance problem strings: code_provenance builds each from constants and `_n` of every file name",
@@ -7291,7 +7444,7 @@ _C2_PAIRS = {
     ("run_all", "r['steps']"): "a step counter (an int) returned by run_rl or run_control",
     ("run_stage1", "-(-len(items) // t['sft_batch'])"): "an int computed from the item count and the batch size",
     ("run_stage1", "steps"): "a loop counter (an int)",
-    ("save_sampler", "name"): "the fake trainer's own checkpoint name (c2-stage1, c2-rl-stepNNNN ...), chosen by the run code, used only as a fake path",
+    ("save_sampler", "name"): "the fake trainer's own checkpoint name (c2-stage1-sampler, c2-rl-stepNNNN, c2-control-sampler), chosen by the run code, used only as a fake path",
     ("save_state", "name"): "the fake trainer's own checkpoint name (c2-stage1, c2-rl-stepNNNN ...), chosen by the run code, used only as a fake path",
 }
 _C2_SAFE_CALLS = {

@@ -295,10 +295,9 @@ def load_config(path: str | Path = CONFIG_PATH) -> dict:
 def check_config(cfg: dict) -> None:
     """Refuses a config whose caps do not fit, whose numbers are not finite, or that lowers a C1 guard minimum."""
     t, caps, ctl = cfg["train"], cfg["caps_usd"], cfg["control"]
-    for sec in ("train", "control", "caps_usd", "gates", "price_usd_per_mtok", "token_estimates"):
-        for k, v in cfg[sec].items():
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(v):
-                raise ValueError(f"config {_n(sec)}.{_n(k)} is not finite")
+    for path, v in _numeric_leaves(cfg):                                  # every number of the config, in every section (data and preflight too), not only the cost ones
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"config {_n(path)} is not finite")
     if t["checkpoint_usd"] < c1.MIN_PAID_CHECKPOINT_USD:
         raise ValueError(f"checkpoint_usd {_n(t['checkpoint_usd'])} is below the guard's minimum {c1.MIN_PAID_CHECKPOINT_USD}")
     if caps["unmetered_reserve"] < c1.MIN_PAID_UNMETERED_RESERVE_USD:
