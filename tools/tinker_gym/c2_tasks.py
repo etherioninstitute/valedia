@@ -625,27 +625,53 @@ def _pos_expr(rng) -> str:
                        f"-np.sign(move) * (move.abs() > {thr})"))
 
 
-_FILL_DECOYS = ("next_open = df['open'].shift(-1)  # used by the reporting step", "cost = 0.0002  # per-trade cost")
+# The pivot line of each template, in every spelling: where the order is filled. A fill at the SAME bar's close that the decision was taken from is the leak; a fill at the NEXT bar's open is clean. The clean spellings
+# are not all `shift(-1)` (the run-1 clean twin was always `df['open'].shift(-1)`, so the token was a perfect cue that is the OPPOSITE of the one in shift_align, where `shift(-1)` is the leak: run 1's dev score on
+# this family sat at exactly 0.5 from step 30 on, one verdict for every item). `FILL_SPELLINGS` is read by the label audit of the tests, which executes every spelling.
+FILL_SPELLINGS = {
+    "fill_close_open/series": {
+        "leak": ("fill = df['close']", "fill = df['close'].copy()", "fill = df.close", "fill = df['close'].where(df['open'].shift(-1).notna())"),
+        "clean": ("fill = df['open'].shift(-1)", "fill = df['open'].iloc[1:].set_axis(df.index[:-1]).reindex(df.index)",
+                  "fill = pd.Series(df['open'].to_numpy()[1:].tolist() + [np.nan], index=df.index)", "fill = pd.Series(np.append(df['open'].to_numpy()[1:], np.nan), index=df.index)"),
+    },
+    "fill_close_open/where": {
+        "leak": ("fill = df['close'].where(pos != 0)", "fill = df['close'].mask(pos == 0)", "fill = df['close'].where(pos != 0, np.nan)",
+                 "fill = df['close'].where((pos != 0) & df['open'].shift(-1).notna())"),
+        "clean": ("fill = df['open'].shift(-1).where(pos != 0)", "fill = df['open'].iloc[1:].set_axis(df.index[:-1]).reindex(df.index).where(pos != 0)",
+                  "fill = df['open'].iloc[1:].set_axis(df.index[:-1]).reindex(df.index).mask(pos == 0)",
+                  "fill = pd.Series(np.append(df['open'].to_numpy()[1:], np.nan), index=df.index).where(pos != 0)"),
+    },
+    "fill_close_open/numpy": {
+        "leak": ("entry_px = np.where(pos != 0, df['close'], np.nan)", "entry_px = np.where(pos == 0, np.nan, df['close'])", "entry_px = np.where(pos != 0, df['close'].to_numpy(), np.nan)",
+                 "entry_px = np.where((pos != 0) & df['open'].shift(-1).notna(), df['close'], np.nan)"),
+        "clean": ("entry_px = np.where(pos != 0, df['open'].shift(-1), np.nan)", "entry_px = np.where(pos != 0, np.append(df['open'].to_numpy()[1:], np.nan), np.nan)",
+                  "entry_px = np.where(pos == 0, np.nan, np.append(df['open'].to_numpy()[1:], np.nan))",
+                  "entry_px = np.where(pos != 0, df['open'].iloc[1:].set_axis(df.index[:-1]).reindex(df.index), np.nan)"),
+    },
+}
+# Decoys (a line that does not touch the fill): one of them mentions `shift(-1)` on an execution price (fine) and one `shift(1)` on a price (also fine); they sit in BOTH twins, so they never separate them.
+_FILL_DECOYS = ("next_open = df['open'].shift(-1)  # used by the reporting step", "cost = 0.0002  # per-trade cost", "prev_close = df['close'].shift(1)  # used by the reporting step")
 
 
 def _fc_series(rng, _unused=None) -> Draw:
     body = (f"{_note(rng)}\ndef decide(df):\n    move = (df['close'] - df['open']) / df['open']\n@D@\n"
             f"    pos = {_pos_expr(rng)}\n    @P@\n    return pd.DataFrame({{'pos': pos, 'fill': fill}})")
-    return _two(_indent_decoy(body), "fill = df['close']", "fill = df['open'].shift(-1)", {}, rng, _FILL_DECOYS, 0.25)
+    sp = FILL_SPELLINGS["fill_close_open/series"]
+    return _two(_indent_decoy(body), rng.choice(sp["leak"]), rng.choice(sp["clean"]), {}, rng, _FILL_DECOYS, 0.4)
 
 
 def _fc_where(rng, _unused=None) -> Draw:
     body = (f"def decide(df):\n    move = df['close'] / df['open'] - 1.0\n@D@\n    pos = {_pos_expr(rng)}\n"
             f"    @P@\n    return pd.DataFrame({{'pos': pos, 'fill': fill}})")
-    return _two(_indent_decoy(body), "fill = df['close'].where(pos != 0)", "fill = df['open'].shift(-1).where(pos != 0)",
-                {}, rng, _FILL_DECOYS, 0.25)
+    sp = FILL_SPELLINGS["fill_close_open/where"]
+    return _two(_indent_decoy(body), rng.choice(sp["leak"]), rng.choice(sp["clean"]), {}, rng, _FILL_DECOYS, 0.4)
 
 
 def _fc_np(rng, _unused=None) -> Draw:
     body = (f"{_note(rng)}\ndef decide(df):\n    move = (df['close'] - df['open']) / df['open']\n@D@\n"
             f"    pos = {_pos_expr(rng)}\n    @P@\n    return pd.DataFrame({{'pos': pos, 'fill': entry_px}}, index=df.index)")
-    return _two(_indent_decoy(body), "entry_px = np.where(pos != 0, df['close'], np.nan)",
-                "entry_px = np.where(pos != 0, df['open'].shift(-1), np.nan)", {}, rng, _FILL_DECOYS, 0.25)
+    sp = FILL_SPELLINGS["fill_close_open/numpy"]
+    return _two(_indent_decoy(body), rng.choice(sp["leak"]), rng.choice(sp["clean"]), {}, rng, _FILL_DECOYS, 0.4)
 
 
 # --- held-out: overlap_no_purge ----------------------------------------------------------------------------------
@@ -879,6 +905,25 @@ def _note_stat(stats: dict, tid: str, truth: str, v: float) -> None:
     stats[f"{tid}|{truth}"] = [min(lo, v), max(hi, v)]
 
 
+# Run 1's held-out set was seen (its rows were read to diagnose the run), so run 2 draws no item whose code is in it: `c2_run1_heldout_content.txt` holds the SHA-256 of the
+# whitespace-normalised code of each of its 750 items (one per line, sorted); the file's own SHA-256 is pinned here. With `data.exclude_run1_heldout` true, `build_split` skips
+# a pair (or an UNCLEAR item) when the code of either twin is in it, in every split.
+RUN1_HELDOUT_CONTENT_FILE = HERE / "c2_run1_heldout_content.txt"
+RUN1_HELDOUT_CONTENT_SHA256 = "d2647098d10bb1c0d63fbbd18dfa7162478592ed7db97ff5cc89949765b4bcfa"
+RUN1_HELDOUT_ITEMS = 750
+
+
+def run1_heldout_content() -> frozenset:
+    """The content hashes of run 1's held-out items; a ValueError when the file is not the pinned one or is not 750 distinct 64-digit lowercase hex lines."""
+    text = RUN1_HELDOUT_CONTENT_FILE.read_text(encoding="utf-8")
+    if _sha(text) != RUN1_HELDOUT_CONTENT_SHA256:
+        raise ValueError(f"{RUN1_HELDOUT_CONTENT_FILE.name} is not the pinned run-1 content list")
+    lines = text.splitlines()
+    if len(lines) != RUN1_HELDOUT_ITEMS or len(set(lines)) != RUN1_HELDOUT_ITEMS or not all(re.fullmatch(r"[0-9a-f]{64}", h) for h in lines):
+        raise ValueError(f"{RUN1_HELDOUT_CONTENT_FILE.name} must hold {RUN1_HELDOUT_ITEMS} distinct sha-256 lines")
+    return frozenset(lines)
+
+
 def build_split(split: str, cfg: dict | None = None, seed: int | None = None, seen: set | None = None,
                 truth_fn: Callable = executed_truth) -> SplitBuild:
     """The items of one split. `seen` (a set of normalised code texts) is shared across splits so no code is in two of
@@ -887,6 +932,7 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
     d = cfg["data"]
     seed = d["seed"] if seed is None else seed
     seen = set() if seen is None else seen
+    barred = run1_heldout_content() if d.get("exclude_run1_heldout") else frozenset()
     fams = TRAIN_FAMILIES if split in ("train", "dev") else HELDOUT_FAMILIES
     unclears = TRAIN_UNCLEAR if split in ("train", "dev") else HELDOUT_UNCLEAR
     out = SplitBuild(items=[])
@@ -905,7 +951,7 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
             sty = rng.randrange(style_variants())
             draw.leaky, draw.clean = _style(draw.leaky, sty), _style(draw.clean, sty)
             kl, kc = _norm(draw.leaky), _norm(draw.clean)
-            if kl in seen or kc in seen or kl == kc:
+            if kl in seen or kc in seen or kl == kc or _sha(kl) in barred or _sha(kc) in barred:
                 out.duplicates_skipped += 1
                 continue
             try:
@@ -944,7 +990,7 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
             ud = tpl.make(rng)
             ud.code = _style(ud.code, rng.randrange(style_variants()))
             k = _norm(ud.code)
-            if k in seen:
+            if k in seen or _sha(k) in barred:
                 out.duplicates_skipped += 1
                 continue
             try:
@@ -1052,6 +1098,7 @@ def build_all(out_dir: str | Path, cfg: dict | None = None, seed: int | None = N
     manifest: dict = {"generator": GENERATOR_VERSION, "seed": cfg["data"]["seed"] if seed is None else seed,
                       "config_sha256": _sha((HERE / "c2_config.json").read_text(encoding="utf-8")),
                       "detect_lookahead_sha256": detect_lookahead.source_sha256, "files": {}, "splits": {},
+                      "excluded_run1_heldout_content_sha256": RUN1_HELDOUT_CONTENT_SHA256 if cfg["data"].get("exclude_run1_heldout") else None,
                       "disjoint_templates": True, "heldout_families": list(HELDOUT_FAMILIES) + list(HELDOUT_UNCLEAR),
                       "train_families": list(TRAIN_FAMILIES) + list(TRAIN_UNCLEAR)}
     for s, b in builds.items():

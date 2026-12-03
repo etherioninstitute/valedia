@@ -8,9 +8,9 @@
     "unclear_commit_fail_leak": -0.5,
     "unclear_commit_pass": -1.0,
     "cal_offset": 0.5,
-    "cal_scale": 0.25,
+    "cal_scale": 0.35,
     "cal_tilt": 1.0,
-    "cal_floor": 0.01,
+    "cal_floor": 0.05,
     "confident_miss_p_below": 0.2,
     "evidence_bonus": 0.2,
     "evidence_max_chars": 240,
@@ -19,7 +19,8 @@
     "max_answer_bytes": 1024
   },
   "data": {
-    "seed": 20261201,
+    "seed": 20261204,
+    "exclude_run1_heldout": true,
     "series_len_feature": 240,
     "series_len_exploit": 2500,
     "series_len_events": 600,
@@ -53,7 +54,7 @@
     "sft_batch": 24,
     "group_size": 6,
     "prompts_per_step": 32,
-    "rl_max_steps": 60,
+    "rl_max_steps": 120,
     "replay_per_step": 6,
     "kl_coef": 0.05,
     "loss_fn": "importance_sampling",
@@ -72,17 +73,17 @@
     "weight_leak": 2.0,
     "weight_clean": 1.0,
     "weight_unclear": 1.5,
-    "steps": 80,
+    "steps": 160,
     "batch": 24
   },
   "caps_usd": {
-    "total": 13.0,
+    "total": 19.5,
     "stage1_sft": 0.8,
-    "rl_arm": 9.0,
-    "control_arm": 1.9,
+    "rl_arm": 15.5,
+    "control_arm": 2.2,
     "final_heldout_eval_each": 0.15,
     "unmetered_reserve": 0.5,
-    "max_checkpoints": 150
+    "max_checkpoints": 200
   },
   "price_usd_per_mtok": {
     "prefill": 0.15,
@@ -122,10 +123,38 @@
     "eval_n": 200
   },
   "heldout_pin": {
-    "sha256": "639839e6e0e5e58bcb0a073b7e1d3ab7dc347449502fabaaf762653a49a5c0bd",
+    "sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7",
     "items": 750
   },
   "preflight": {
     "c1_checkpoint_min_hours_left": 12
+  },
+  "run2": {
+    "run_id": "c2-20261204a",
+    "run1": {
+      "run_id": "c2-20261203a",
+      "data_seed": "20261201",
+      "heldout_sha256": "639839e6e0e5e58bcb0a073b7e1d3ab7dc347449502fabaaf762653a49a5c0bd",
+      "heldout_seen": true,
+      "heldout_content_file": "c2_run1_heldout_content.txt"
+    },
+    "changes": {
+      "train.rl_max_steps": "60 -> 120",
+      "control.steps": "80 -> 160",
+      "reward.cal_scale": "0.25 -> 0.35",
+      "reward.cal_floor": "0.01 -> 0.05",
+      "data.seed": "20261201 -> 20261204",
+      "data.exclude_run1_heldout": "false -> true",
+      "heldout_pin.sha256": "639839e6e0e5e58bcb0a073b7e1d3ab7dc347449502fabaaf762653a49a5c0bd -> fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7",
+      "caps_usd.total": "13.0 -> 19.5",
+      "caps_usd.rl_arm": "9.0 -> 15.5",
+      "caps_usd.control_arm": "1.9 -> 2.2",
+      "caps_usd.max_checkpoints": "150 -> 200"
+    },
+    "schemes": {
+      "stage1_sft_p_leak": "per item from a verdict-consistent grid by a hash of its id (run 1: 0.9 or 0.1 for every item)",
+      "fill_close_open": "clean twins no longer all shift(-1); spellings varied in both classes; decoys in both twins; labels audited by what the fill equals",
+      "gates": "unchanged byte for byte"
+    }
   }
 }

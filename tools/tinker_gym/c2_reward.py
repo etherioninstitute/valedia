@@ -235,6 +235,28 @@ def answer_text(verdict: str, p_leak: float, evidence: str = "") -> str:
     return json.dumps({"verdict": verdict, "p_leak": round(float(p_leak), 3), "evidence": evidence}, sort_keys=True)
 
 
+# What Stage 1 (the SFT warm-up) writes as p_leak: a grid of values per verdict, none of which is a belief about the item. A verdict-consistent value (above one half for FAIL_LEAK, below it for PASS) taken from the
+# item's own id, so that no single value dominates a verdict (the run-1 target was 0.9 / 0.1 for every item, and the held-out misses all said 0.1) and so that the value says nothing about the item beyond its verdict.
+# The grids are moderate (0.15 to 0.85): calibration is left to the RL arm's strictly proper score.
+SFT_P_FAIL_LEAK = (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
+SFT_P_PASS = (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45)
+SFT_P_ABSTAIN = (0.40, 0.45, 0.50, 0.55, 0.60)
+SFT_P_GRIDS = {"FAIL_LEAK": SFT_P_FAIL_LEAK, "PASS": SFT_P_PASS, "ABSTAIN": SFT_P_ABSTAIN}
+
+
+def sft_p_leak(item_id: str, verdict: str) -> float:
+    """The SFT target's p_leak for `verdict` on the item with this id: a member of that verdict's grid chosen by a hash of the id (the same item always gets the same value; nothing else about the item is used)."""
+    grid = SFT_P_GRIDS[verdict]
+    return grid[int(hashlib.sha256(f"c2-sft-p/{verdict}/{item_id}".encode("utf-8")).hexdigest()[:8], 16) % len(grid)]
+
+
+def sft_answer(item: dict) -> str:
+    """The Stage-1 and control-arm target of an item: the right verdict, the leaky line as evidence for a leak, and a p_leak from `sft_p_leak` (not one value per verdict)."""
+    t = item["truth"]
+    verdict = {"LEAK": "FAIL_LEAK", "CLEAN": "PASS", "UNCLEAR": "ABSTAIN"}[t]                 # (a truth that is none of the three is a KeyError, not an ABSTAIN)
+    return answer_text(verdict, sft_p_leak(item["id"], verdict), (item.get("leaky_line") or "").strip() if t == "LEAK" else "")
+
+
 def oracle_answer(item: dict, p_conf: float = 0.97) -> str:
     """The best answer for an item: the right verdict, a calibrated p_leak, the leaky line as evidence."""
     t = item["truth"]

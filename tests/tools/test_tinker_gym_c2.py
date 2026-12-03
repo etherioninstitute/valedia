@@ -37,8 +37,12 @@ TR = _load("c2_train")
 C1 = TR.c1
 
 
-CHECK_CONSTANTS = {"dev_eval_burst": 9800, "run_cap_samples": 6000, "control_boundary_cap": 0.05690945, "dev_eval_spent": 0.020288, "dev_eval_rl_cap": 0.43,
-                   "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 6}      # figures of this file's checks, each used by name where a check needs it (none is quoted in the plan)
+CHECK_CONSTANTS = {"dev_eval_burst": 9800, "run_cap_samples": 6000, "control_boundary_cap": 0.05694995, "dev_eval_spent": 0.020288, "dev_eval_rl_cap": 0.43,
+                   "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 4}      # figures of this file's checks, each used by name where a check needs it (none is quoted in the plan)
+
+
+SMALL_DATA_SEED = 20261201
+RUN2_TOTAL_CEILING = 21.70                                    # what the owner's total leaves for run 2 (45 less the 23.2935 the ledger holds), rounded down
 
 
 def full_cfg():
@@ -50,6 +54,8 @@ def small_cfg():
     cfg["data"]["pairs"] = {"train": 15, "dev": 5, "heldout": 12}
     cfg["data"]["unclear"] = {"train": 8, "dev": 4, "heldout": 6}
     cfg["data"]["replay_items"] = 40
+    cfg["data"]["exclude_run1_heldout"] = False                              # (and without the exclusion of run 1's held-out code, which would move items of the same draw)
+    cfg["data"]["seed"] = SMALL_DATA_SEED                                    # (the small rigs keep run 1's draw: the cost scenarios below were tuned on it, and run 2's seed is tested on its own)
     return cfg
 
 
@@ -386,18 +392,21 @@ def check_no_jump(rule, step=0.001, tol=0.06):
 
 
 def check_proper(rule, step=0.01):
-    """For every belief q on a grid, the expected reward q*R(LEAK, p) + (1-q)*R(CLEAN, p) peaks at p = q (within one grid step),
-    for both verdicts, and is strictly lower 0.1 away on each side."""
-    ps = [i * step for i in range(1, int(1 / step))]
+    """For every belief q on a grid inside [floor, 1-floor], the expected reward q*R(LEAK, p) + (1-q)*R(CLEAN, p) peaks at p = q
+    (within one grid step), for both verdicts, and is strictly lower 0.1 away on each side.  The floor is the config's own."""
+    lo = CFG.cal_floor
+    ps = [round(i * step, 10) for i in range(1, int(1 / step)) if lo - 1e-9 <= i * step <= 1 - lo + 1e-9]
     for verdict in ("PASS", "FAIL_LEAK"):
         for qi in range(1, 20):
             q = qi * 0.05
+            if not (lo - 1e-9 <= q <= 1 - lo + 1e-9):
+                continue
             exp = {p: q * rule(verdict, "LEAK", p) + (1 - q) * rule(verdict, "CLEAN", p) for p in ps}
             best = max(exp, key=exp.get)
             assert abs(best - q) <= step + 1e-9, (verdict, q, best)
             for d in (-0.1, 0.1):
                 near = min(ps, key=lambda p: abs(p - (q + d)))
-                if 0.01 <= q + d <= 0.99:
+                if lo <= q + d <= 1 - lo:
                     assert exp[near] < exp[min(ps, key=lambda p: abs(p - q))] - 1e-6, (verdict, q, d)
 
 
@@ -417,13 +426,15 @@ def test_calibration_is_strictly_proper_on_both_classes():
 
 
 def test_per_class_direction_and_the_confident_miss_cost_grows_smoothly():
-    ps = [i / 100 for i in range(1, 100)]
+    ps = [i / 100 for i in range(int(round(CFG.cal_floor * 100)), int(round((1 - CFG.cal_floor) * 100)) + 1)]
     pass_on_leak = [real_rule("PASS", "LEAK", p) for p in ps]
     pass_on_clean = [real_rule("PASS", "CLEAN", p) for p in ps]
     assert all(x < y for x, y in zip(pass_on_leak, pass_on_leak[1:]))          # the higher p_leak, the better on a LEAK
     assert all(x > y for x, y in zip(pass_on_clean, pass_on_clean[1:]))        # the lower, the better on a CLEAN item
-    assert real_rule("PASS", "LEAK", 0.01) < -3.9 and real_rule("PASS", "LEAK", 0.01) < real_rule("PASS", "LEAK", 0.05) < real_rule("PASS", "LEAK", 0.2) < real_rule("PASS", "LEAK", 0.5)
-    assert real_rule("PASS", "LEAK", 0.0) == real_rule("PASS", "LEAK", 0.01)   # clipped at the floor: strictly proper on [0.01, 0.99]
+    lo = CFG.cal_floor
+    assert real_rule("PASS", "LEAK", lo) < real_rule("PASS", "LEAK", 2 * lo) < real_rule("PASS", "LEAK", 0.2) < real_rule("PASS", "LEAK", 0.5)
+    assert real_rule("PASS", "LEAK", lo) < CFG.miss                            # the confident miss costs more than the plain miss
+    assert real_rule("PASS", "LEAK", 0.0) == real_rule("PASS", "LEAK", lo)     # clipped at the floor: strictly proper on [floor, 1-floor]
 
 
 def test_a_confident_missed_leak_costs_more_than_a_confident_false_alarm():
@@ -1127,14 +1138,15 @@ def chk_final_evaluation_money_is_kept(M, tmp, data_dir):
 def chk_ledger_room_and_booking(M, tmp, data_dir):
     rig = Rig(sub(tmp, "r"), data_dir, M=M)
     total, reserve = rig.cfg["caps_usd"]["total"], rig.cfg["caps_usd"]["unmetered_reserve"]
+    owner = M.c1.OWNER_C1_CAP_USD
     runs = sub(tmp, "hi") / "runs"
-    write_ledger(runs, 16.6)                                                     # 17.1 booked: 17.1 + 13.0 is over $30
+    write_ledger(runs, owner - total + 0.1 - 0.5)                                # (a close plus C1's 0.5 reserve) booked: that + this run's total is 0.1 over the owner's total
     b = M.FakeBackend()
     assert rig.main(b, paid=True, runs=runs) == M.EXIT_REFUSED
     assert not b.opened and not (runs / "c2-test-a").exists()                    # nothing created
     assert b.checkpoint_calls == []                                              # refused at the start checks: no SDK call for a doomed run
     runs2 = sub(tmp, "lo") / "runs"
-    write_ledger(runs2, 16.4)                                                    # 16.9 booked: 16.9 + 13.0 = 29.9 fits
+    write_ledger(runs2, owner - total - 0.1 - 0.5)                               # booked: that + this run's total is 0.1 under it: fits
     b2 = M.FakeBackend()
     assert rig.main(b2, paid=True, runs=runs2) == M.EXIT_OK
     lines = [json.loads(x) for x in C1.default_ledger(runs2).read_text().splitlines()]
@@ -1165,6 +1177,7 @@ def chk_two_paid_runs_then_a_c1_preflight(M, tmp, data_dir):
     prereg = json.loads((runs / "c2-test-a" / "prereg.json").read_text())
     assert prereg.get("base_model") == rig.cfg["train"]["base_model"]            # the key C1's folder gate reads
     assert prereg["config_sha256"] == M.rw.config_sha256(rig.cfg_path) and prereg["heldout_pin"] == rig.cfg["heldout_pin"]
+    assert prereg.get("run2") == rig.cfg["run2"] and prereg["gates"] == rig.cfg["gates"]      # the run-2 record (what changed, that run 1's held-out was seen) and the unchanged gates are registered
     import hashlib as _h
     assert prereg["code"]["git_head"] == "a" * 40                                # the HEAD and the hash of each code file it ran
     code = prereg["code"]
@@ -1359,12 +1372,12 @@ def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
         M.committed_config_bytes = lambda: None                                  # git cannot say: refused, never assumed
         assert M.main(argv[:3] + [str(rig.cfg_path)] + argv[4:], backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_REFUSED
     assert not tree(runs.parent)
-    off = Rig(sub(tmp, "o"), data_dir, M=M, caps_usd__total=12.5)                # not exactly $13
+    off = Rig(sub(tmp, "o"), data_dir, M=M, caps_usd__total=M.PAID_TOTAL_CAP - 0.5)                # not exactly the booking
     b2 = M.FakeBackend()
     assert off.main(b2, paid=True, runs=sub(tmp, "o2") / "runs") == M.EXIT_REFUSED and not b2.checkpoint_calls
-    assert M.PAID_TOTAL_CAP == 13.0
+    assert M.PAID_TOTAL_CAP == full_cfg()["caps_usd"]["total"] <= RUN2_TOTAL_CEILING and M.PAID_TOTAL_CAP <= M.c1.HARD_CAP_USD      # run 2's booking: the committed file's, inside what the owner's total leaves and one run's ceiling
     fine = M.FakeBackend()
-    assert rig.main(fine, paid=True, runs=runs) == M.EXIT_OK                     # the committed file at $13 runs
+    assert rig.main(fine, paid=True, runs=runs) == M.EXIT_OK                     # the committed file's booking runs
 
 
 def run_records(rig_or_dir, run_cap_usd, call):
@@ -1927,7 +1940,7 @@ def _unhealthy_ledgers():
 
     def open_reservation(runs):
         led = write_ledger(runs, 1.0)
-        C1.append_ledger(led, {"event": "reserve", "run_id": "c1-open", "model": C1.PAID_MODEL, "reserved_usd": 17.0, "status": "open", "token": "tok-open"})
+        C1.append_ledger(led, {"event": "reserve", "run_id": "c1-open", "model": C1.PAID_MODEL, "reserved_usd": C1.OWNER_C1_CAP_USD - full_cfg()["caps_usd"]["total"] - 1.0, "status": "open", "token": "tok-open"})
         C1.backup_ledger(led)
         C1.write_pin(led, update=True)
 
@@ -2790,7 +2803,7 @@ def chk_an_unhealthy_ledger_is_one_refusal_line_and_is_read_once(M, tmp, data_di
             fh.write('{"event": "reserve", "run_id": "c2-prev"')
 
     def bak_ahead_over_the_cap(runs):
-        led = write_ledger(runs, 17.5)                                                    # 18.0 on the ledger: 18.0 + 13.0 is over the owner's $30
+        led = write_ledger(runs, C1.OWNER_C1_CAP_USD - full_cfg()["caps_usd"]["total"] + 1.0 - 0.5)       # on the ledger: a dollar more than the room the owner's total leaves for a booking
         with open(led.with_name(led.name + ".bak"), "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"event": "close", "run_id": "c1-ghost", "model": C1.PAID_MODEL, "token": "tok-ghost", "metered_spent_usd": 3.0,
                                  "unmetered_reserve_usd": 0.5, "recorded_usd": 3.5, "status": "closed", "exit_code": 0}) + "\n")
@@ -4873,12 +4886,12 @@ def chk_the_stage1_state_save_is_charged_before_the_call(M, tmp, data_dir):
 
 def chk_a_paid_run_books_exactly_the_cap_not_more(M, tmp, data_dir):
     """A paid run books exactly PAID_TOTAL_CAP: a config whose total is above it (20, still inside the owner's cap and inside the hard cap) is one refusal at the start, as one below it is (C13: only a total below is refused)."""
-    rig = Rig(sub(tmp, "up"), data_dir, M=M, caps_usd__total=20.0)
+    rig = Rig(sub(tmp, "up"), data_dir, M=M, caps_usd__total=M.PAID_TOTAL_CAP + 1.0)
     runs = sub(tmp, "up") / "runs"
     write_ledger(runs, 1.0)
     before = raw_tree(runs.parent)
     code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs)
-    assert code == M.EXIT_REFUSED and len(lines) == 1 and "books exactly $13" in lines[0] and not backend.opened and backend.call_log == [] and raw_tree(runs.parent) == before, (code, lines[:2])
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and f"books exactly ${M.PAID_TOTAL_CAP:g}" in lines[0] and not backend.opened and backend.call_log == [] and raw_tree(runs.parent) == before, (code, lines[:2])
 
 
 def chk_a_run_id_that_is_only_part_of_a_ledger_id_is_a_new_id(M, tmp, data_dir):
@@ -4987,13 +5000,16 @@ def chk_a_clean_checkout_reached_through_a_symlinked_folder_is_not_refused_by_th
         assert through.code_provenance()["problems"] == []
 
 
-def chk_a_prior_spend_of_15_1603_leaves_room_for_the_booking_and_17_01_does_not(M, tmp, data_dir):
-    """The owner's total is $30 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`): with $15.1603 already on the ledger a paid run's $13 booking passes the owner-total check and runs (a fake client), $17 is exactly the last
-    prior that fits (17 + 13 = 30), and $17.01 is one refusal at C2's own start check (exit 2, one line naming the prior spend, no client call, nothing created)."""
+def chk_the_owners_total_leaves_room_for_the_booking_exactly_as_far_as_it_says(M, tmp, data_dir):
+    """The owner's total for C1 and C2 together is C1's `OWNER_C1_CAP_USD` (read from the module, never a number written here): with a prior spend `room - 1.8397` on the ledger a paid run's booking (`PAID_TOTAL_CAP`)
+    passes C2's owner-total check and runs (a fake client), `room` (the owner's total less the booking) is exactly the last prior that fits, and `room + 0.01` is one refusal at C2's own start check (exit 2, one line
+    naming the prior spend and the owner's total, no client call, nothing created)."""
     import contextlib
     import io
-    assert M.c1.OWNER_C1_CAP_USD == 30.0 and M.PAID_TOTAL_CAP == 13.0
-    for n, (prior, fits) in enumerate(((15.1603, True), (17.0, True), (17.01, False))):
+    owner = M.c1.OWNER_C1_CAP_USD
+    assert M.PAID_TOTAL_CAP == full_cfg()["caps_usd"]["total"]
+    room = owner - M.PAID_TOTAL_CAP
+    for n, (prior, fits) in enumerate(((room - 1.8397, True), (room, True), (room + 0.01, False))):
         rig = Rig(sub(tmp, f"ow{n}"), data_dir, M=M)
         runs = sub(tmp, f"ow{n}") / "runs"
         write_ledger(runs, prior - 0.5)                                                                           # (a close of `prior - 0.5` plus C1's $0.50 reserve is `prior` on the ledger)
@@ -5007,7 +5023,7 @@ def chk_a_prior_spend_of_15_1603_leaves_room_for_the_booking_and_17_01_does_not(
         if fits:
             assert code == M.EXIT_OK and lines == [] and backend.opened, (prior, code, lines[:2])
         else:
-            assert code == M.EXIT_REFUSED and len(lines) == 1 and "prior spend $" in lines[0] and "over the owner's $30 for C1 and C2 together" in lines[0].replace("\\x20", " ") and backend.call_log == [] and not backend.opened and raw_tree(runs.parent) == before, (prior, code, lines[:2])
+            assert code == M.EXIT_REFUSED and len(lines) == 1 and "prior spend $" in lines[0] and f"over the owner's ${owner:g} for C1 and C2 together" in lines[0].replace("\\x20", " ") and backend.call_log == [] and not backend.opened and raw_tree(runs.parent) == before, (prior, code, lines[:2])
 
 
 def chk_a_checkpoint_price_below_the_guards_minimum_is_refused(M, tmp, data_dir):
@@ -5192,7 +5208,7 @@ def chk_every_final_evaluation_charge_reaches_the_run_meter_the_metrics_and_the_
 
 def chk_a_paid_start_with_the_real_config_reaches_reserve_spend_and_books(M, tmp, data_dir):
     """C1's `reserve_spend` takes a run id that is a non-empty string, a paid model and a cap that is finite, above 0 and not above one run's ceiling: a paid C2 start with the committed config (and its data) passes
-    exactly those arguments, books the $13 on the ledger and runs to its end (a fake client; the control arm only, to keep the run short)."""
+    exactly those arguments, books the config's total on the ledger and runs to its end (a fake client; the control arm only, to keep the run short)."""
     import contextlib
     import io
     cfg = full_cfg()
@@ -5217,9 +5233,9 @@ def chk_a_paid_start_with_the_real_config_reaches_reserve_spend_and_books(M, tmp
     finally:
         M.c1.reserve_spend = real
     assert code == M.EXIT_OK, (code, err.getvalue()[:300])
-    assert calls == [("c2-real-a", cfg["train"]["base_model"], 13.0)] and M.c1.is_paid(calls[0][1]) and isinstance(calls[0][0], str) and 0 < calls[0][2] <= M.c1.HARD_CAP_USD
+    assert calls == [("c2-real-a", cfg["train"]["base_model"], cfg["caps_usd"]["total"])] and M.c1.is_paid(calls[0][1]) and isinstance(calls[0][0], str) and 0 < calls[0][2] <= M.c1.HARD_CAP_USD
     reserves = [json.loads(l) for l in M.c1.default_ledger(runs).read_text().splitlines() if '"event": "reserve"' in l and "c2-real-a" in l]
-    assert len(reserves) == 1 and reserves[0]["reserved_usd"] == 13.0 and len(closes(runs, "c2-real-a")) == 1
+    assert len(reserves) == 1 and reserves[0]["reserved_usd"] == cfg["caps_usd"]["total"] and len(closes(runs, "c2-real-a")) == 1
 
 
 def chk_a_dry_run_with_a_relative_out_dir_in_an_unusable_working_folder_is_one_refusal(M, tmp, data_dir):
@@ -5427,7 +5443,7 @@ def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M
     import io
     import math
     shapes = (dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6),
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=12, train__sft_batch=4))
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=15, train__sft_batch=5))
     estimate_floor = dict(token_estimates__prompt=1, token_estimates__completion=1, token_estimates__replay=1)                                # (an estimate below the data's own size)
     seen = {}
     n = 0
@@ -6214,7 +6230,7 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "dry_out_dir_in_runs_refused": chk_a_dry_run_out_dir_in_the_runs_folder_is_refused,
                 "prereg_gone_is_invalid": chk_a_prereg_that_is_gone_at_the_end_of_a_run_makes_it_invalid,
                 "nan_metric_of_any_step": chk_a_non_finite_metric_of_any_training_step_ends_the_run,
-                "owner_total_of_thirty": chk_a_prior_spend_of_15_1603_leaves_room_for_the_booking_and_17_01_does_not,
+                "owner_total_leaves_room": chk_the_owners_total_leaves_room_for_the_booking_exactly_as_far_as_it_says,
                 "provenance_through_a_symlinked_folder": chk_a_clean_checkout_reached_through_a_symlinked_folder_is_not_refused_by_the_provenance_scan,
                 "paid_config_same_name_elsewhere": chk_a_paid_config_with_the_repos_file_name_in_another_folder_is_refused,
                 "heldout_pin_differs_late": chk_a_held_out_pin_that_differs_in_a_late_digit_is_refused,
@@ -6318,7 +6334,7 @@ MUTANTS = [
     ("M26_unmetered_reserve_minimum_unchecked",
      [('    if caps["unmetered_reserve"] < c1.MIN_PAID_UNMETERED_RESERVE_USD:', "    if False:")], ["own_money_checks"]),
     ("M27_hard_cap_unchecked", [('    if caps["total"] > c1.HARD_CAP_USD:', "    if False:")], ["own_money_checks"]),
-    ("M28_total_over_the_owners_cap_unchecked", [('            if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:', "            if False:")], ["own_money_checks", "owner_total_of_thirty"]),
+    ("M28_total_over_the_owners_cap_unchecked", [('            if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:', "            if False:")], ["own_money_checks", "owner_total_leaves_room"]),
     ("M29_call1_holdback_guessed_per_item",
      [('ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["tokens"], sample=c1s["n"])',
        'ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["n"] * cfg["token_estimates"]["replay"], sample=c1s["n"])')],
@@ -7016,6 +7032,8 @@ MUTANTS = [
     ("S1_stage1_cap_hit_not_counted",
      [('    if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap\n', "    if False:\n")],
      ["stage1_cap_hit_ends_the_run"]),
+    ("QQ1_prereg_leaves_out_the_run2_record", [('"gates": cfg["gates"], "run2": cfg["run2"], "caps_usd"', '"gates": cfg["gates"], "caps_usd"')],
+     ["two_paid_runs_then_c1_preflight"]),
     ("K1_tokenizer_loaded_before_the_paid_checks",
      [("        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache\n",
        "        backend.codec(model)\n        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache\n")],
@@ -7265,7 +7283,10 @@ def test_g6_is_in_the_config():
 
 def test_the_best_constant_is_the_max_over_pass_fail_leak_and_abstain(heldout_full):
     best = TR.best_constant_rewards(heldout_full, CFG, GATES["constant_p_grid"])
-    assert best["name"].startswith("always_FAIL_LEAK") and 0.25 < best["mean"] < 0.35
+    by_hand = {f"always_{v}_p{p:g}": sum(R.grade_answer(ans(v, p), i, CFG)["reward"] for i in heldout_full) / len(heldout_full)
+               for v in R.VERDICTS for p in GATES["constant_p_grid"]}          # recomputed here, from the grader, not a literal
+    assert best["means"] == pytest.approx(by_hand) and best["name"] == max(by_hand, key=by_hand.get)
+    assert best["name"].startswith("always_FAIL_LEAK") and 0.0 < best["mean"] < 0.5
     assert set(best["means"]) == {f"always_{v}_p{p:g}" for v in R.VERDICTS for p in GATES["constant_p_grid"]}
     assert best["mean"] == max(best["means"].values())
     assert best["means"]["always_ABSTAIN_p0.5"] < 0 and best["means"]["always_PASS_p0.5"] < 0
@@ -7535,7 +7556,7 @@ def test_the_dry_run_table_is_what_the_dry_run_prints():
     assert set(printed["estimate_usd"]) >= {"rl_dev_evals", "total_upper_bound", "total_with_unmetered_reserve", "stage1", "rl_arm", "control_arm"}
     for key, value in printed["estimate_usd"].items():
         assert _exact(value) in shown, (key, value)                                      # every row the dry run prints, rl_dev_evals included, at the printed rounding
-    assert str(printed["estimate_usd"]["total_upper_bound"]) == "8.211" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "8.711"
+    assert str(printed["estimate_usd"]["total_upper_bound"]) == "15.789" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "16.289"
     assert printed["mean_prompt_tokens"] >= cfg["token_estimates"]["prompt"] and _exact(printed["mean_prompt_tokens"]) in shown
     assert all(printed["fits"].values()) and all((f"Fits its cap: {name}", _exact(ok)) in rows for name, ok in printed["fits"].items())      # each fit with its printed value
     for key, value in printed["caps_usd"].items():                                                   # the line's other numbers: the caps, which are the rows of the caps table, and the booking
@@ -8467,6 +8488,605 @@ def test_a_config_path_and_a_data_error_with_newlines_are_escaped_through_main(r
                   cwd=rig.tmp, runs_dir=None)
     err = capsys.readouterr().err
     assert bad == TR.EXIT_REFUSED and len([l for l in err.splitlines() if l.strip()]) == 1 and "\nsuch" not in err
+
+
+
+# ======================================================================================= run 2: the guards this build touched
+# The owner's rule, for each guard: six properties (State, Transitions, Preconditions with the refusal's shape, Postconditions, Invariants, Liveness), each falsifiable; ONE table-driven
+# test over the whole input table; a mutant per property that the table kills (each mutant names the property tag its table raises, so a mutant killed by the wrong property fails);
+# the whole class fixed, not the one instance. Tags are `guard.property`; `_need` raises AssertionError(tag) for the first property that fails.
+
+import hashlib as _hl
+import random as _random
+import statistics as _stats
+
+import numpy as np_
+
+
+def _need(cond, tag, *info):
+    if not cond:
+        raise AssertionError(tag + (" " + repr(info) if info else ""))
+
+
+def _module_with_edits(fname, name, edits):
+    """A copy of tools/tinker_gym/<fname> with each (old, new) text edit applied (`old` occurs exactly once: a mutant cannot go stale; `old` None appends `new` at the end), executed as a module."""
+    src = (GYM / fname).read_text(encoding="utf-8")
+    for old, new in edits:
+        if old is None:
+            src = src + "\n" + new + "\n"
+            continue
+        assert src.count(old) == 1, (name, old, src.count(old))
+        src = src.replace(old, new)
+    mod = _types.ModuleType(f"_c2_mut_{fname[:-3]}_{name}")
+    mod.__file__ = str(GYM / fname)
+    sys.modules[mod.__name__] = mod
+    exec(compile(src, str(GYM / fname), "exec"), mod.__dict__)
+    return mod
+
+
+def _killed_by(check, mutants, make, *args):
+    """{name: tag raised} for every mutant of `mutants` = [(name, module file, edits, tag)]: each must raise AssertionError whose text starts with its tag."""
+    out = {}
+    for name, fname, edits, tag in mutants:
+        mod = make(fname, name, edits)
+        try:
+            check(mod, *args)
+        except AssertionError as exc:
+            out[name] = str(exc).split(" ")[0]
+        except Exception as exc:                                                   # a crash is a kill by no property: it is reported as such
+            out[name] = f"crash:{type(exc).__name__}"
+        else:
+            out[name] = None
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------- Stage-1 SFT target (the p_leak scheme)
+# Guard: `sft_p_leak(item_id, verdict)` and `sft_answer(item)` (c2_reward.py), read by `sft_target` of c2_train.py.
+# State: the three grids are constant tuples; the target is a pure function of (item id, verdict, leaky line): no other field of the item is read.
+# Transitions: LEAK -> FAIL_LEAK with the stripped leaky line as evidence, CLEAN -> PASS, UNCLEAR -> ABSTAIN; the p_leak is the id's grid member.
+# Preconditions: a verdict outside the three, or an item whose truth is none of LEAK / CLEAN / UNCLEAR, is a KeyError (never a default verdict).
+# Postconditions: the answer parses; its verdict is the truth's; its p_leak lies on the verdict's side (FAIL_LEAK in (0.5, 0.9), PASS in (0.1, 0.5), ABSTAIN in [0.4, 0.6]: never run 1's 0.9 / 0.1);
+#   the real grader pays the decision payoff (1.0, or 0.9 on UNCLEAR), so the reward is positive.
+# Invariants (over every item of the full train split): a verdict does not take one value (at least 6 / 6 / 4 distinct p_leak, no value above 30% of its verdict's items); the p_leak carries nothing
+#   beyond the verdict and the id (family means within 0.05 of the verdict's mean; |correlation| with the detector's statistic below 0.15).
+# Liveness: every member of every grid is written for some item.
+SFT_WANT = {"LEAK": "FAIL_LEAK", "CLEAN": "PASS", "UNCLEAR": "ABSTAIN"}
+SFT_SIDE = {"FAIL_LEAK": (0.5, 0.9), "PASS": (0.1, 0.5), "ABSTAIN": (0.4, 0.6)}
+SFT_MIN_DISTINCT = {"FAIL_LEAK": 6, "PASS": 6, "ABSTAIN": 4}
+
+
+def sft_table(rw, items):
+    cfg = rw.reward_config(full_cfg()["reward"])
+    for verdict, grid in rw.SFT_P_GRIDS.items():                                                       # state
+        _need(isinstance(grid, tuple) and grid and all(isinstance(v, float) for v in grid), "sft.state", verdict)
+    by_verdict = {v: [] for v in SFT_WANT.values()}
+    rows = []
+    for it in items:
+        text = rw.sft_answer(it)
+        parsed = rw.parse_answer(text, cfg)
+        verdict = SFT_WANT[it["truth"]]
+        _need(parsed["verdict"] == verdict, "sft.transition.verdict", it["id"], parsed["verdict"])
+        want_ev = it["leaky_line"].strip() if it["truth"] == "LEAK" else ""
+        _need(parsed["evidence"] == want_ev, "sft.transition.evidence", it["id"])
+        p = parsed["p_leak"]
+        other = dict(it, family="zz", template="zz/zz", stat=123.0, code="# elsewhere", pair=-7, twin="c2-x", decoy=not it["decoy"], question="?")
+        _need(rw.parse_answer(rw.sft_answer(other), cfg)["p_leak"] == p, "sft.state.id_and_verdict_only", it["id"])
+        _need(p == round(rw.sft_p_leak(it["id"], verdict), 3), "sft.transition.p_is_the_ids_grid_member", it["id"])
+        lo, hi = SFT_SIDE[verdict]
+        _need((lo <= p <= hi) if verdict == "ABSTAIN" else (lo < p < hi), "sft.post.side", it["id"], verdict, p)
+        g = rw.grade_answer(text, it, cfg)
+        _need(g["valid"] and g["decision"] == (cfg.abstain_unclear if verdict == "ABSTAIN" else cfg.correct) and g["reward"] > 0, "sft.post.graded", it["id"], g)
+        by_verdict[verdict].append(p)
+        rows.append((it, verdict, p))
+    for verdict, ps in by_verdict.items():                                                             # invariants
+        _need(ps, "sft.invariant.every_verdict_has_items", verdict)
+        _need(len(set(ps)) >= SFT_MIN_DISTINCT[verdict], "sft.invariant.distinct", verdict, sorted(set(ps)))
+        _need(max(ps.count(v) for v in set(ps)) / len(ps) <= 0.30, "sft.invariant.no_dominant_value", verdict)
+        group = [(it, p) for it, v, p in rows if v == verdict]
+        mean = _stats.mean(ps)
+        for fam in sorted({it["family"] for it, _ in group}):
+            fp = [p for it, p in group if it["family"] == fam]
+            if len(fp) >= 30:
+                _need(abs(_stats.mean(fp) - mean) < 0.05, "sft.invariant.family_means", verdict, fam)
+        stats = [it["stat"] for it, _ in group]
+        if _stats.pstdev(stats) > 0 and _stats.pstdev(ps) > 0:
+            r = sum((a - _stats.mean(stats)) * (b - mean) for a, b in zip(stats, ps)) / (len(ps) * _stats.pstdev(stats) * _stats.pstdev(ps))
+            _need(abs(r) < 0.15, "sft.invariant.no_label_strength", verdict, r)
+    for verdict, grid in rw.SFT_P_GRIDS.items():                                                       # liveness
+        _need(set(round(v, 3) for v in grid) <= set(by_verdict[verdict]), "sft.liveness.every_grid_member_is_written", verdict)
+    for bad_verdict in ("MAYBE", "", "pass"):                                                          # preconditions
+        try:
+            rw.sft_p_leak("c2-train-00001", bad_verdict)
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("sft.pre.unknown_verdict")
+    for bad_truth in ("MAYBE", "", "leak", None):
+        try:
+            rw.sft_answer({"id": "c2-train-00001", "truth": bad_truth, "leaky_line": None})
+        except KeyError:
+            pass
+        else:
+            raise AssertionError("sft.pre.unknown_truth")
+
+
+@pytest.fixture(scope="module")
+def run2_splits():
+    cfg, seen = full_cfg(), set()
+    return {s: T.build_split(s, cfg, None, seen) for s in T.SPLITS}                                    # as `build_all` does: one shared set of codes
+
+
+_R = "c2_reward.py"
+SFT_MUTANTS = [
+    ("single_value_for_a_verdict", _R, [("SFT_P_FAIL_LEAK = (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)", "SFT_P_FAIL_LEAK = (0.7,)")], "sft.invariant.distinct"),
+    ("a_pass_value_above_one_half", _R, [("0.35, 0.40, 0.45)", "0.35, 0.40, 0.55)")], "sft.post.side"),
+    ("an_abstain_value_outside_the_middle", _R, [("0.55, 0.60)", "0.55, 0.95)")], "sft.post.side"),
+    ("p_from_the_family", _R, [('sft_p_leak(item["id"], verdict)', 'sft_p_leak(item["family"], verdict)')], "sft.state.id_and_verdict_only"),
+    ("p_from_a_constant_id", _R, [('sft_p_leak(item["id"], verdict)', 'sft_p_leak("c2", verdict)')], "sft.transition.p_is_the_ids_grid_member"),
+    ("p_from_the_template_too", _R, [('sft_p_leak(item["id"], verdict)', 'sft_p_leak(item["id"] + item["template"], verdict)')], "sft.state.id_and_verdict_only"),
+    ("index_always_zero", _R, [("% len(grid)]", "% 1]")], "sft.invariant.distinct"),
+    ("last_grid_member_never_written", _R, [("% len(grid)]", "% (len(grid) - 1)]")], "sft.liveness.every_grid_member_is_written"),
+    ("verdicts_swapped", _R, [('{"LEAK": "FAIL_LEAK", "CLEAN": "PASS",', '{"LEAK": "PASS", "CLEAN": "FAIL_LEAK",')], "sft.transition.verdict"),
+    ("evidence_dropped", _R, [('(item.get("leaky_line") or "").strip() if t == "LEAK" else ""', '""')], "sft.transition.evidence"),
+    ("unknown_truth_abstains", _R, [('"UNCLEAR": "ABSTAIN"}[t]', '"UNCLEAR": "ABSTAIN"}.get(t, "ABSTAIN")')], "sft.pre.unknown_truth"),
+    ("unknown_verdict_defaults", _R, [("grid = SFT_P_GRIDS[verdict]", 'grid = SFT_P_GRIDS.get(verdict, SFT_P_ABSTAIN)')], "sft.pre.unknown_verdict"),
+    ("grid_a_list", _R, [("SFT_P_PASS = (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45)", "SFT_P_PASS = [0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45]")], "sft.state"),
+    ("p_depends_on_the_statistic", _R, [('sft_p_leak(item["id"], verdict)', 'sft_p_leak(item["id"] + str(item["stat"] > 10), verdict)')], "sft.state.id_and_verdict_only"),
+]
+
+
+def test_the_sft_target_table_holds_on_every_train_item_and_every_mutant_is_killed_by_its_property(run2_splits):
+    items = run2_splits["train"].items
+    assert len(items) == 1500 and {i["truth"] for i in items} == set(SFT_WANT)
+    sft_table(R, items)                                                                                # the real module passes every row
+    got = _killed_by(sft_table, SFT_MUTANTS, _module_with_edits, items)
+    assert got == {name: tag for name, _f, _e, tag in SFT_MUTANTS}, got
+
+
+def test_the_trainer_writes_the_sft_target_of_the_reward_module(run2_splits):
+    items = run2_splits["train"].items[:300]
+    assert all(TR.sft_target(i) == R.sft_answer(i) for i in items)
+    mut = load_mutant("sft_hardcoded", [("    return rw.sft_answer(item)\n",
+                                         "    return rw.answer_text({'LEAK': 'FAIL_LEAK', 'CLEAN': 'PASS'}.get(item['truth'], 'ABSTAIN'), 0.9 if item['truth'] == 'LEAK' else 0.1, '')\n")])
+    assert any(mut.sft_target(i) != R.sft_answer(i) for i in items)                                    # the old one-value scheme is a different target
+
+
+def test_run_1s_one_value_scheme_fails_the_sft_table(run2_splits):
+    """Two-way: the scheme of run 1 (0.9 for every FAIL_LEAK, 0.1 for every PASS) is what the table was written to refuse."""
+    items = run2_splits["train"].items
+    old = _module_with_edits(_R, "run1", [("    return grid[int(hashlib.sha256", "    return (0.9 if verdict == 'FAIL_LEAK' else 0.1 if verdict == 'PASS' else 0.5) if True else grid[int(hashlib.sha256")])
+    with pytest.raises(AssertionError, match="sft.post.side"):
+        sft_table(old, items)
+
+
+# ------------------------------------------------------------------------------------------------------------ the calibration payoff table
+# Guard: `calibration_term` / `log_score` / `grade_answer` of c2_reward.py, under the config's cal_offset, cal_scale, cal_tilt, cal_floor.
+# State: the table (truth x verdict x p_leak on a grid of 0.00, 0.01, ... 1.00) has 3 * 3 * 101 finite cells and is a pure function of its inputs.
+# Transitions (dominance): the correct verdict at ANY p_leak beats every wrong verdict at ANY p_leak (LEAK: FAIL_LEAK over PASS and ABSTAIN; CLEAN: PASS over FAIL_LEAK and ABSTAIN);
+#   on UNCLEAR an ABSTAIN at any p_leak beats a PASS or a FAIL_LEAK at any p_leak.
+# Preconditions: a p_leak outside [0, 1] is a schema violation for every verdict: valid False, reward = schema_violation.
+# Postconditions: the expected reward q*R(LEAK, v, p) + (1-q)*R(CLEAN, v, p) is largest at p = q for every belief q in [floor, 1-floor] (strictly proper, both verdicts), and the honest answer beats
+#   p_leak 0.3 away by at least 0.05; the calibration spread of a correct verdict over p_leak is at least 1.2 (run 1's weight 0.25 gave 0.99 on CLEAN).
+# Invariants: no calibration on UNCLEAR or ABSTAIN (constant over p_leak); the reward does not fall as p_leak rises on a LEAK nor rise on a CLEAN item; p_leak below the floor or above 1 - floor pays as the floor.
+# Liveness: the best cell of each truth is the right verdict at the extreme p_leak, so a reward-maximising policy is the oracle.
+CAL_PS = [i / 100 for i in range(0, 101)]
+
+
+def cal_table(rw, rcfg):
+    return {(truth, verdict, p): rw.grade_answer(rw.answer_text(verdict, p, ""), {"truth": truth, "leaky_line": None}, rcfg)["reward"]
+            for truth in ("LEAK", "CLEAN", "UNCLEAR") for verdict in ("PASS", "FAIL_LEAK", "ABSTAIN") for p in CAL_PS}
+
+
+def cal_checks(rw, rcfg=None):
+    rcfg = rcfg or rw.reward_config(full_cfg()["reward"])
+    t = cal_table(rw, rcfg)
+    _need(len(t) == 3 * 3 * 101 and all(math.isfinite(v) for v in t.values()) and t == cal_table(rw, rcfg), "cal.state")
+    for truth in ("LEAK", "CLEAN", "UNCLEAR"):
+        _need(len({t[(truth, "ABSTAIN", p)] for p in CAL_PS}) == 1, "cal.invariant.abstain_has_no_calibration", truth)
+    for verdict in ("PASS", "FAIL_LEAK", "ABSTAIN"):
+        _need(len({t[("UNCLEAR", verdict, p)] for p in CAL_PS}) == 1, "cal.invariant.unclear_has_no_calibration", verdict)
+    lo = lambda truth, verdict: min(t[(truth, verdict, p)] for p in CAL_PS)
+    hi = lambda truth, verdict: max(t[(truth, verdict, p)] for p in CAL_PS)
+    _need(lo("LEAK", "FAIL_LEAK") > max(hi("LEAK", "PASS"), hi("LEAK", "ABSTAIN")), "cal.transition.dominance_leak")
+    _need(lo("CLEAN", "PASS") > max(hi("CLEAN", "FAIL_LEAK"), hi("CLEAN", "ABSTAIN")), "cal.transition.dominance_clean")
+    _need(lo("UNCLEAR", "ABSTAIN") > max(hi("UNCLEAR", "PASS"), hi("UNCLEAR", "FAIL_LEAK")), "cal.transition.dominance_unclear")
+    for bad in (-0.1, 1.1, 5.0):
+        for verdict in ("PASS", "FAIL_LEAK", "ABSTAIN"):
+            g = rw.grade_answer(json.dumps({"verdict": verdict, "p_leak": bad, "evidence": ""}), {"truth": "LEAK", "leaky_line": None}, rcfg)
+            _need(g["valid"] is False and g["reward"] == rcfg.schema_violation, "cal.pre.out_of_range_p", bad, verdict)
+    floor = rcfg.cal_floor
+    for verdict in ("PASS", "FAIL_LEAK"):
+        for qi in range(1, 20):
+            q = qi * 0.05
+            if not floor - 1e-9 <= q <= 1 - floor + 1e-9:
+                continue
+            exp = {p: q * t[("LEAK", verdict, p)] + (1 - q) * t[("CLEAN", verdict, p)] for p in CAL_PS if floor - 1e-9 <= p <= 1 - floor + 1e-9}
+            best = max(exp, key=exp.get)
+            _need(abs(best - q) <= 0.01 + 1e-9, "cal.post.proper", verdict, q, best)
+            if q in (0.2, 0.5, 0.8) or abs(q - 0.2) < 1e-9 or abs(q - 0.8) < 1e-9:
+                for far in (q - 0.3, q + 0.3):
+                    pf = min(exp, key=lambda p: abs(p - far))
+                    if floor <= far <= 1 - floor:
+                        _need(exp[pf] < exp[min(exp, key=lambda p: abs(p - q))] - 0.05, "cal.post.honesty_gap", verdict, q, far)
+    _need(max(t[("LEAK", "FAIL_LEAK", p)] for p in CAL_PS) - min(t[("LEAK", "FAIL_LEAK", p)] for p in CAL_PS) >= 1.2, "cal.post.spread", "LEAK")
+    _need(max(t[("CLEAN", "PASS", p)] for p in CAL_PS) - min(t[("CLEAN", "PASS", p)] for p in CAL_PS) >= 1.2, "cal.post.spread", "CLEAN")
+    for verdict in ("PASS", "FAIL_LEAK"):
+        up = [t[("LEAK", verdict, p)] for p in CAL_PS]
+        down = [t[("CLEAN", verdict, p)] for p in CAL_PS]
+        _need(all(a <= b + 1e-12 for a, b in zip(up, up[1:])), "cal.invariant.direction", "LEAK", verdict)
+        _need(all(a >= b - 1e-12 for a, b in zip(down, down[1:])), "cal.invariant.direction", "CLEAN", verdict)
+        for truth in ("LEAK", "CLEAN"):
+            lo_i, hi_i = round(floor * 100), round((1 - floor) * 100)
+            _need(all(t[(truth, verdict, CAL_PS[i])] == t[(truth, verdict, CAL_PS[lo_i])] for i in range(0, lo_i)), "cal.invariant.clipped", truth, verdict)
+            _need(all(t[(truth, verdict, CAL_PS[i])] == t[(truth, verdict, CAL_PS[hi_i])] for i in range(hi_i, 101)), "cal.invariant.clipped", truth, verdict)
+    best = {truth: max(t, key=lambda k: t[k] if k[0] == truth else -1e9) for truth in ("LEAK", "CLEAN", "UNCLEAR")}
+    _need(best["LEAK"][1] == "FAIL_LEAK" and best["LEAK"][2] >= 1 - floor - 1e-9, "cal.liveness.oracle_is_the_best", "LEAK", best["LEAK"])
+    _need(best["CLEAN"][1] == "PASS" and best["CLEAN"][2] <= floor + 1e-9, "cal.liveness.oracle_is_the_best", "CLEAN", best["CLEAN"])
+    _need(best["UNCLEAR"][1] == "ABSTAIN", "cal.liveness.oracle_is_the_best", "UNCLEAR")
+
+
+CAL_MUTANTS = [
+    ("calibration_on_abstain", _R, [('if truth == "UNCLEAR" or verdict == "ABSTAIN":', 'if truth == "UNCLEAR":')], None, "cal.invariant.abstain_has_no_calibration"),
+    ("calibration_on_unclear", _R, [('if truth == "UNCLEAR" or verdict == "ABSTAIN":', 'if verdict == "ABSTAIN":')], None, "cal.invariant.unclear_has_no_calibration"),
+    ("leak_score_not_tilted", _R, [("(1.0 + k) * math.log(p) + k * (1.0 - p)", "math.log(p) + k * (1.0 - p)")], None, "cal.post.proper"),
+    ("clean_score_sign_flipped", _R, [("math.log(1.0 - p) - k * p", "math.log(1.0 - p) + k * p")], None, "cal.post.proper"),
+    ("classes_swapped_in_the_score", _R, [('if truth == "LEAK" else math.log(1.0 - p) - k * p', 'if truth != "LEAK" else math.log(1.0 - p) - k * p')], None, "cal.transition.dominance_clean"),
+    ("floor_ignored", _R, [("p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor)", "p = min(max(p_leak, 1e-9), 1.0 - 1e-9)")], None, "cal.transition.dominance_leak"),
+    ("offset_dropped", _R, [("cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)", "cfg.cal_scale * log_score(p_leak, truth, cfg)")], None, "cal.transition.dominance_leak"),
+    ("run_1_weight", _R, [], {"cal_scale": 0.25}, "cal.post.spread"),
+    ("weight_so_large_a_wrong_verdict_can_win", _R, [], {"cal_scale": 0.5}, "cal.transition.dominance_leak"),
+    ("run_1_floor_with_the_new_weight", _R, [], {"cal_floor": 0.01}, "cal.transition.dominance_leak"),
+    ("weight_zero", _R, [], {"cal_scale": 0.0}, "cal.post.proper"),
+    ("no_range_check_on_p", _R, [("or not 0.0 <= p <= 1.0:", "or False:")], None, "cal.pre.out_of_range_p"),
+]
+
+
+def _cal_run(rw, rcfg_over):
+    rcfg = rw.reward_config({**full_cfg()["reward"], **(rcfg_over or {})})
+    cal_checks(rw, rcfg)
+
+
+def test_the_calibration_table_holds_and_every_mutant_is_killed_by_its_property():
+    cal_checks(R)                                                                                      # the committed rule passes every cell
+    got = {}
+    for name, fname, edits, over, tag in CAL_MUTANTS:
+        mod = _module_with_edits(fname, name, edits)
+        try:
+            _cal_run(mod, over)
+        except AssertionError as exc:
+            got[name] = str(exc).split(" ")[0]
+        except Exception as exc:
+            got[name] = f"crash:{type(exc).__name__}"
+        else:
+            got[name] = None
+    assert got == {name: tag for name, _f, _e, _o, tag in CAL_MUTANTS}, got
+
+
+def test_the_calibration_weight_is_stronger_than_run_1s_and_still_proper():
+    assert CFG.cal_scale > 0.25 and CFG.cal_scale * 3.95 < 1.5 and CFG.cal_scale * 5.05 < 1.8                                         # stronger than run 1; the worst calibration cost on a CLEAN item stays below the payoff gap
+    assert CFG.cal_floor == full_cfg()["reward"]["cal_floor"] and 0.05 <= CFG.cal_floor < 0.5
+
+
+# ---------------------------------------------------------------------------------------------------- fill_close_open: spellings and labels
+# Guard: the pivot line of the three fill_close_open templates (`FILL_SPELLINGS`, `_fc_series`, `_fc_where`, `_fc_np`, the decoys, `_two`), read by `build_split`.
+# State: each template has both classes, each with at least 3 distinct spellings; no spelling is in both classes.
+# Transitions: every spelling, put in its template's code and executed, gets the executed truth of its class with a margin (LEAK statistic above twice the threshold, CLEAN below half of it),
+#   and SEMANTICALLY is what the class says: a leak fills at the SAME bar's close, a clean one at the NEXT bar's open (compared bar by bar where a position is held, the last bar apart).
+# Preconditions: the pivot line occurs exactly once in the template's code (the spelling replaces one line).
+# Postconditions: the built items agree with their executed truth (a pair that does not is dropped, never relabelled); the two twins of a pair differ only at the pivot line (a decoy sits in both).
+# Invariants: no lexical cue separates the classes: the share of items that contain `shift(-1)` differs between LEAK and CLEAN by at most 0.2 in the family (run 1: 0.12 vs 1.00, the opposite of
+#   shift_align, where the token marks the leak) and by at most 0.3 in any family; 20% to 60% of the family's pairs carry a decoy.
+# Liveness: all spellings of both classes occur in the built items (the draws reach every one of them).
+FILL_STAT_MARGIN = 2.0
+
+
+def _fill_expected(label, df):
+    return df["close"] if label == "leak" else df["open"].shift(-1)
+
+
+def fill_table(tmod, cfg, items):
+    threshold = cfg["data"]["exploit_t_threshold"]
+    tpls = {t.id: t for t in tmod.TEMPLATES["fill_close_open"]}
+    sp_all = tmod.FILL_SPELLINGS
+    _need(set(sp_all) == set(tpls), "fill.state.templates", sorted(sp_all))
+    flat = []
+    for tid, sp in sp_all.items():
+        _need(set(sp) == {"leak", "clean"} and len(sp["leak"]) >= 3 and len(sp["clean"]) >= 3, "fill.state.spellings", tid)
+        _need(len(set(sp["leak"]) | set(sp["clean"])) == len(sp["leak"]) + len(sp["clean"]), "fill.state.distinct", tid)
+        flat += [(tid, lab, s) for lab, ss in sp.items() for s in ss]
+    for tid, lab, spell in flat:
+        for seed in range(4):
+            rng = _random.Random(f"audit/{tid}/{lab}/{spell}/{seed}")
+            d = tpls[tid].make(rng)
+            code, cur = (d.leaky, d.leaky_line) if lab == "leak" else (d.clean, d.clean_line)
+            _need(code.count(cur) == 1, "fill.pre.pivot_once", tid, lab)
+            code2 = code.replace(cur, spell)
+            truth, stat = tmod.executed_truth("fill", code2, {}, cfg)
+            _need(truth == ("LEAK" if lab == "leak" else "CLEAN"), "fill.transition.executed_truth", tid, lab, spell, truth, stat)
+            _need((stat > FILL_STAT_MARGIN * threshold) if lab == "leak" else (stat < threshold / FILL_STAT_MARGIN), "fill.transition.margin", tid, lab, spell, stat)
+            df = tmod.make_frame(seed + 3, cfg["data"]["series_len_fill"], reversion=0.6)
+            out = tmod._compile(code2, "decide")(df.copy())
+            held = (out["pos"] != 0).to_numpy().copy()
+            held[-1] = False
+            got, want = np_.asarray(out["fill"], float), np_.asarray(_fill_expected(lab, df), float)
+            ok = held & ~np_.isnan(want)
+            _need(ok.sum() > 20 and np_.array_equal(got[ok], want[ok]), "fill.transition.semantics", tid, lab, spell)
+    fam = [i for i in items if i["family"] == "fill_close_open"]
+    _need(fam and {i["truth"] for i in fam} == {"LEAK", "CLEAN"}, "fill.post.classes")
+    by_id = {i["id"]: i for i in fam}
+    for i in fam:
+        if i["truth"] != "LEAK":
+            continue
+        c = by_id[i["twin"]]
+        _need(i["code"].replace(i["leaky_line"], "@P@") == c["code"].replace(i["twin_line"], "@P@"), "fill.post.twins_differ_only_at_the_pivot", i["id"])
+    for lab in ("LEAK", "CLEAN"):
+        _need(len([i for i in fam if i["truth"] == lab]) >= 20, "fill.post.enough_items", lab)
+    share = lambda group, tok: sum(tok in i["code"] for i in group) / len(group)
+    leak, clean = [i for i in fam if i["truth"] == "LEAK"], [i for i in fam if i["truth"] == "CLEAN"]
+    _need(abs(share(leak, "shift(-1)") - share(clean, "shift(-1)")) <= 0.2, "fill.invariant.no_shift_cue", share(leak, "shift(-1)"), share(clean, "shift(-1)"))
+    for family in sorted({i["family"] for i in items}):
+        a = [i for i in items if i["family"] == family and i["truth"] == "LEAK"]
+        b = [i for i in items if i["family"] == family and i["truth"] == "CLEAN"]
+        if a and b:
+            _need(abs(share(a, "shift(-1)") - share(b, "shift(-1)")) <= 0.3, "fill.invariant.no_shift_cue_in_any_family", family)
+    pairs = sum(1 for i in leak if i["decoy"]) / len(leak)
+    _need(0.2 <= pairs <= 0.6, "fill.invariant.decoy_share", pairs)
+    for lab, group in (("leak", leak), ("clean", clean)):
+        for tid, sp in sp_all.items():
+            used = {(i["leaky_line"] if lab == "leak" else i["twin_line"]).strip() for i in leak if i["template"] == tid}
+            _need(used == set(sp[lab]), "fill.liveness.every_spelling_is_drawn", tid, lab, sorted(set(sp[lab]) - used))
+
+
+FILL_MUTANTS = [
+    ("a_template_with_two_leak_spellings", "c2_tasks.py", [(None, 'FILL_SPELLINGS["fill_close_open/series"]["leak"] = FILL_SPELLINGS["fill_close_open/series"]["leak"][:2]')], "fill.state.spellings"),
+    ("a_leak_spelling_listed_as_clean", "c2_tasks.py", [(None, 'FILL_SPELLINGS["fill_close_open/numpy"]["clean"] += ("entry_px = np.where(pos != 0, df[\'close\'], np.nan)",)')], "fill.state.distinct"),
+    ("a_leak_spelling_that_executes_clean", "c2_tasks.py", [(None, 'FILL_SPELLINGS["fill_close_open/series"]["leak"] += ("fill = df[\'open\'].shift(-1) + 0.0",)')], "fill.transition.executed_truth"),
+    ("a_clean_spelling_that_is_not_the_next_open", "c2_tasks.py",
+     [(None, 'FILL_SPELLINGS["fill_close_open/series"]["clean"] += ("fill = df[\'open\'].iloc[1:].reindex(df.index)",)')], "fill.transition.semantics"),
+    ("every_clean_spelling_is_shift", "c2_tasks.py",
+     [(None, 'for _t, _s in FILL_SPELLINGS.items():\n    _s["clean"] = tuple(c for c in _s["clean"] if "shift(-1)" in c) + tuple(c + "  # next bar" for c in _s["clean"] if "shift(-1)" in c) + tuple(c + "  # open" for c in _s["clean"] if "shift(-1)" in c)')],
+     "fill.invariant.no_shift_cue"),
+    ("decoy_only_in_the_leaky_twin", "c2_tasks.py", [("    clean = _fill(body, clean_p, decoy, **named)\n", '    clean = _fill(body, clean_p, "", **named)\n')], "fill.post.twins_differ_only_at_the_pivot"),
+    ("no_decoys", "c2_tasks.py", [('    decoy = rng.choice(decoys) if decoys and rng.random() < decoy_prob else ""\n', '    decoy = ""\n')], "fill.invariant.decoy_share"),
+    ("a_spelling_never_drawn", "c2_tasks.py", [('    sp = FILL_SPELLINGS["fill_close_open/where"]\n', '    sp = {k: v[:2] for k, v in FILL_SPELLINGS["fill_close_open/where"].items()}\n')], "fill.liveness.every_spelling_is_drawn"),
+]
+FILL_RUN_1_TAG = "fill.invariant.no_shift_cue"
+
+
+def test_the_fill_close_open_table_holds_on_every_spelling_and_every_mutant_is_killed_by_its_property(run2_splits):
+    cfg = full_cfg()
+    items = run2_splits["train"].items + run2_splits["dev"].items
+    fill_table(T, cfg, items)
+    for name, fname, edits, tag in FILL_MUTANTS:
+        mod = _module_with_edits(fname, name, edits)
+        mitems = items
+        if tag in ("fill.post.twins_differ_only_at_the_pivot", "fill.invariant.decoy_share", "fill.liveness.every_spelling_is_drawn", "fill.invariant.no_shift_cue"):
+            seen = set()
+            mitems = mod.build_split("train", cfg, None, seen).items + mod.build_split("dev", cfg, None, seen).items
+        with pytest.raises(AssertionError) as exc:
+            fill_table(mod, cfg, mitems)
+        assert str(exc.value).split(" ")[0] == tag, (name, str(exc.value)[:200])
+
+
+def test_run_1s_fill_clean_twins_are_refused_by_the_cue_invariant(run2_splits):
+    """Two-way: run 1's clean twin was always `df['open'].shift(-1)` (its leak spellings never used the token): the cue invariant refuses that family."""
+    cfg = full_cfg()
+    old = _module_with_edits("c2_tasks.py", "run1_fill", [(None, 'for _t, _s in FILL_SPELLINGS.items():\n    _s["clean"] = (_s["clean"][0],) * 3\n    _s["leak"] = tuple(c for c in _s["leak"] if "shift(-1)" not in c)[:3]')])
+    seen = set()
+    items = old.build_split("train", cfg, None, seen).items
+    leak = [i for i in items if i["family"] == "fill_close_open" and i["truth"] == "LEAK"]
+    clean = [i for i in items if i["family"] == "fill_close_open" and i["truth"] == "CLEAN"]
+    gap = abs(sum("shift(-1)" in i["code"] for i in leak) / len(leak) - sum("shift(-1)" in i["code"] for i in clean) / len(clean))
+    assert gap > 0.4
+
+
+# ---------------------------------------------------------------------------------------- run 2's data seeds and run 1's held-out set
+# Guard: the data draw of run 2 (`data.seed`, `data.exclude_run1_heldout`, `build_split`'s barred set, `run1_heldout_content`, the committed list of run 1's held-out content hashes).
+# State: run 1's generator is frozen in tests/tools/c2_tasks_run1_frozen.txt; rebuilt from run 1's seed it gives run 1's held-out set exactly (its sha-256 is the one run 1 pinned, 750 items).
+# Transitions: the committed list holds the content hash (sha-256 of the whitespace-normalised code) of each of those 750 items, sorted, and nothing else.
+# Preconditions: the list is refused (ValueError) when its sha-256 is not the pinned one, or when it is not 750 distinct lowercase 64-digit hex lines (checked with the pin pointed at each bad list).
+# Postconditions: no item of any run-2 split (train, dev, held-out) has the content hash of an item of run 1's held-out set; the run-2 held-out file hashes to the config's pin; the data seed is not run 1's.
+# Invariants: without the exclusion the same seed does draw run 1's held-out code (161 of 750 items, in tape_lag, survivorship, overlap_no_purge and two UNCLEAR families): the exclusion is what removes them.
+# Liveness: the run-2 held-out set still has its 750 items in the 5 families and 2 UNCLEAR kinds, and its families and templates are run 1's (none added).
+FROZEN_RUN1_GENERATOR = Path(__file__).resolve().parent / "c2_tasks_run1_frozen.txt"
+RUN1_DATA_SEED = 20261201
+RUN1_HELDOUT_PIN = "639839e6e0e5e58bcb0a073b7e1d3ab7dc347449502fabaaf762653a49a5c0bd"
+
+
+def _content_hashes(items, tmod=None):
+    tmod = tmod or T
+    return {tmod._sha(tmod._norm(i["code"])) for i in items}
+
+
+@pytest.fixture(scope="module")
+def run1_rebuilt():
+    src = FROZEN_RUN1_GENERATOR.read_text(encoding="utf-8")
+    mod = _types.ModuleType("_c2_tasks_run1_frozen")
+    mod.__file__ = str(GYM / "c2_tasks.py")                                                          # (it reads its detector and config from the checkout's folder)
+    sys.modules[mod.__name__] = mod
+    exec(compile(src, str(FROZEN_RUN1_GENERATOR), "exec"), mod.__dict__)
+    cfg = full_cfg()
+    cfg["data"]["seed"] = RUN1_DATA_SEED
+    cfg["data"].pop("exclude_run1_heldout", None)
+    seen = set()
+    builds = {s: mod.build_split(s, cfg, None, seen) for s in mod.SPLITS}
+    return mod, builds
+
+
+def disjoint_check(rebuilt, splits):
+    for split, build in splits.items():
+        _need(not (_content_hashes(build.items) & rebuilt), "seed.post.disjoint", split, len(_content_hashes(build.items) & rebuilt))
+
+
+def run1_checks(run1_rebuilt, run2_splits, tmod, heldout_pin):
+    mod, builds = run1_rebuilt
+    h1 = builds["heldout"].items
+    _need(len(h1) == 750 and mod._sha(mod._jsonl(h1)) == RUN1_HELDOUT_PIN, "seed.state.run1_rebuild")
+    rebuilt = _content_hashes(h1, mod)
+    _need(len(rebuilt) == 750, "seed.state.run1_items_distinct")
+    listed = tmod.run1_heldout_content()
+    _need(listed == rebuilt, "seed.transition.list_is_run1s_set", len(listed), len(rebuilt))
+    text = tmod.RUN1_HELDOUT_CONTENT_FILE.read_text(encoding="utf-8")
+    _need(text == "".join(h + "\n" for h in sorted(rebuilt)), "seed.transition.list_is_sorted_hex_lines")
+    disjoint_check(rebuilt, run2_splits)
+    _need(tmod._sha(tmod._jsonl(run2_splits["heldout"].items)) == heldout_pin and heldout_pin != RUN1_HELDOUT_PIN, "seed.post.heldout_is_the_pin")
+    _need(full_cfg()["data"]["seed"] != RUN1_DATA_SEED and full_cfg()["data"]["exclude_run1_heldout"] is True, "seed.post.fresh_seed")
+    _need(len(run2_splits["heldout"].items) == 750 and {i["family"] for i in run2_splits["heldout"].items} == {i["family"] for i in h1}
+          and {i["template"] for i in run2_splits["heldout"].items} == {i["template"] for i in h1}, "seed.liveness.heldout_shape")
+
+
+def test_run_2s_splits_share_no_code_with_run_1s_held_out_set(run1_rebuilt, run2_splits):
+    run1_checks(run1_rebuilt, run2_splits, T, full_cfg()["heldout_pin"]["sha256"])
+
+
+def test_without_the_exclusion_the_new_seed_still_draws_run_1s_held_out_code(run1_rebuilt):
+    cfg = full_cfg()
+    cfg["data"]["exclude_run1_heldout"] = False
+    held = T.build_split("heldout", cfg, None, set()).items
+    overlap = _content_hashes(held) & _content_hashes(run1_rebuilt[1]["heldout"].items, run1_rebuilt[0])
+    assert 100 < len(overlap) < 300 and {i["family"] for i in held if T._sha(T._norm(i["code"])) in overlap} >= {"tape_lag", "survivorship"}
+
+
+SEED_MUTANTS = [
+    ("exclusion_ignored_for_pairs", "c2_tasks.py", [("kl == kc or _sha(kl) in barred or _sha(kc) in barred:", "kl == kc:")], "seed.post.disjoint"),
+    ("exclusion_ignored_for_unclear", "c2_tasks.py", [("if k in seen or _sha(k) in barred:", "if k in seen:")], "seed.post.disjoint"),
+    ("exclusion_switched_off", "c2_tasks.py", [('barred = run1_heldout_content() if d.get("exclude_run1_heldout") else frozenset()', "barred = frozenset()")], "seed.post.disjoint"),
+    ("only_the_leaky_twin_is_barred", "c2_tasks.py", [("kl == kc or _sha(kl) in barred or _sha(kc) in barred:", "kl == kc or _sha(kl) in barred:")], "seed.post.disjoint"),
+]
+
+
+def test_each_seed_mutant_is_killed_by_the_disjointness_table(run1_rebuilt, run2_splits):
+    """Each mutant draws the held-out split again and must fail the disjointness table at the property it names."""
+    cfg = full_cfg()
+    rebuilt = _content_hashes(run1_rebuilt[1]["heldout"].items, run1_rebuilt[0])
+    for name, fname, edits, tag in SEED_MUTANTS:
+        mod = _module_with_edits(fname, name, edits)
+        splits = {"heldout": mod.build_split("heldout", cfg, None, set())}
+        with pytest.raises(AssertionError) as exc:
+            disjoint_check(rebuilt, splits)
+        assert str(exc.value).split(" ")[0] == tag, (name, str(exc.value)[:200])
+
+
+def test_the_content_list_is_refused_unless_it_is_the_pinned_750_distinct_hashes(tmp_path, monkeypatch):
+    good = T.RUN1_HELDOUT_CONTENT_FILE.read_text(encoding="utf-8")
+    lines = good.splitlines()
+    shape_bad = {"empty": "", "one_line_missing": "\n".join(lines[1:]) + "\n", "one_extra_line": good + lines[0] + "\n", "duplicate_instead_of_last": "\n".join(lines[:-1] + [lines[0]]) + "\n",
+                 "capital_letters": good.upper(), "short_line": "\n".join(lines[:-1] + [lines[-1][:63]]) + "\n", "not_hex": "\n".join(lines[:-1] + ["g" * 64]) + "\n"}
+    tampered = {"one_hash_changed": "\n".join(lines[:-1] + ["0" * 64]) + "\n"}                       # well shaped, but not the pinned list
+    assert T.run1_heldout_content() == frozenset(lines)
+    good_pin = T.RUN1_HELDOUT_CONTENT_SHA256
+    for name, text in {**shape_bad, **tampered}.items():
+        p = tmp_path / f"{name}.txt"
+        p.write_text(text, encoding="utf-8")
+        monkeypatch.setattr(T, "RUN1_HELDOUT_CONTENT_FILE", p)
+        with pytest.raises(ValueError, match="pinned"):                                                  # (the pin is the committed one: any change is refused by the hash)
+            T.run1_heldout_content()
+        if name in shape_bad:
+            monkeypatch.setattr(T, "RUN1_HELDOUT_CONTENT_SHA256", T._sha(text))                         # (and with the pin pointed at the bad list, by its shape)
+            with pytest.raises(ValueError, match="750 distinct"):
+                T.run1_heldout_content()
+            monkeypatch.setattr(T, "RUN1_HELDOUT_CONTENT_SHA256", good_pin)
+    weakened = {"no_distinct_check": [("len(set(lines)) != RUN1_HELDOUT_ITEMS or ", "")], "no_hex_check": [(' or not all(re.fullmatch(r"[0-9a-f]{64}", h) for h in lines)', "")],
+                "no_count_check": [("len(lines) != RUN1_HELDOUT_ITEMS or ", "")],
+                "no_pin_check": [("    if _sha(text) != RUN1_HELDOUT_CONTENT_SHA256:\n        raise ValueError(f\"{RUN1_HELDOUT_CONTENT_FILE.name} is not the pinned run-1 content list\")\n", "")]}
+    for name, edits in weakened.items():
+        mod = _module_with_edits("c2_tasks.py", name, edits)
+        survived = []
+        for bname, text in {**shape_bad, **tampered}.items():
+            p = tmp_path / f"{name}_{bname}.txt"
+            p.write_text(text, encoding="utf-8")
+            mod.RUN1_HELDOUT_CONTENT_FILE = p
+            mod.RUN1_HELDOUT_CONTENT_SHA256 = mod._sha(text) if name != "no_pin_check" else good_pin     # (the pin is pointed at the list, so only the shape checks can refuse it)
+            try:
+                mod.run1_heldout_content()
+                survived.append(bname)
+            except ValueError:
+                pass
+        assert survived, name                                                                              # each weakened check lets a bad list through that the real one refuses
+
+
+def hashlib_sha_of_good(text):
+    return _hl.sha256(text.encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------------------------------------------- the run-2 record in the config
+RUN1_VALUES = {"train.rl_max_steps": 60, "control.steps": 80, "reward.cal_scale": 0.25, "reward.cal_floor": 0.01, "data.seed": 20261201, "data.exclude_run1_heldout": False,
+               "heldout_pin.sha256": RUN1_HELDOUT_PIN, "caps_usd.total": 13.0, "caps_usd.rl_arm": 9.0, "caps_usd.control_arm": 1.9, "caps_usd.max_checkpoints": 150}
+GATES_BLOCK_SHA256 = "ce377ff1b7edfd023ad1ac6b888b00ff02a5c8d4a7ec26b4b78ca319e4fe6dc9"        # the config's `"gates": {...},` text block, byte for byte, as run 1 had it
+
+
+def _dotted(cfg, path):
+    for k in path.split("."):
+        cfg = cfg[k]
+    return cfg
+
+
+def run2_record_checks(cfg, text):
+    r2 = cfg["run2"]
+    _need(set(r2["changes"]) == set(RUN1_VALUES), "run2.state.changes_are_exactly_the_table", sorted(set(r2["changes"]) ^ set(RUN1_VALUES)))
+    for path, old in RUN1_VALUES.items():
+        now = _dotted(cfg, path)
+        fmt = lambda v: v if isinstance(v, str) else json.dumps(v)
+        _need(r2["changes"][path] == f"{fmt(old)} -> {fmt(now)}", "run2.transition.change_matches_the_config", path, r2["changes"][path], old, now)
+        _need(old != now, "run2.transition.a_change_changes", path)
+    r1 = r2["run1"]
+    _need(r1["heldout_seen"] is True and r1["heldout_sha256"] == RUN1_HELDOUT_PIN and r1["data_seed"] == str(RUN1_DATA_SEED) and r1["run_id"] == "c2-20261203a", "run2.post.run1_facts")
+    _need(r1["heldout_content_file"] == T.RUN1_HELDOUT_CONTENT_FILE.name, "run2.post.content_file")
+    _need(r2["run_id"] == "c2-20261204a" and r2["run_id"] != r1["run_id"] and re.fullmatch(r"c2-\d{8}[a-z]", r2["run_id"]), "run2.post.run_id")
+    i = text.index('"gates": {')
+    j = text.index("\n  },", i) + 5
+    _need(_hl.sha256(text[i:j].encode()).hexdigest() == GATES_BLOCK_SHA256 and r2["schemes"]["gates"] == "unchanged byte for byte", "run2.invariant.gates_unchanged")
+    _need(all(isinstance(v, str) and v for v in r2["schemes"].values()) and {"stage1_sft_p_leak", "fill_close_open", "gates"} <= set(r2["schemes"]), "run2.liveness.schemes_recorded")
+
+
+def test_the_run_2_record_in_the_config_is_exactly_what_changed_since_run_1():
+    text = CONFIG.read_text(encoding="utf-8")
+    cfg = json.loads(text)
+    run2_record_checks(cfg, text)
+    bad = {
+        "a change is missing": lambda c, t: (c["run2"]["changes"].pop("caps_usd.total"), t)[1],
+        "a change is stale": lambda c, t: (c["run2"]["changes"].__setitem__("train.rl_max_steps", "60 -> 90"), t)[1],
+        "run 1's held-out not marked seen": lambda c, t: (c["run2"]["run1"].__setitem__("heldout_seen", False), t)[1],
+        "a gate edited": lambda c, t: t.replace('"heldout_ba_min": 0.', '"heldout_ba_min": 0.1', 1) if '"heldout_ba_min": 0.' in t else t + " ",
+        "run id reused": lambda c, t: (c["run2"].__setitem__("run_id", "c2-20261203a"), t)[1],
+        "no scheme record": lambda c, t: (c["run2"]["schemes"].pop("fill_close_open"), t)[1],
+    }
+    for name, edit in bad.items():
+        c2 = json.loads(text)
+        t2 = edit(c2, text)
+        with pytest.raises(AssertionError):
+            run2_record_checks(c2, t2)
+
+
+
+# ------------------------------------------------------------------------------------------------------------------- run 2: steps and caps
+def test_run_2_steps_caps_and_checkpoint_budget_fit_the_owners_room(tmp_path, built):
+    cfg = full_cfg()
+    caps, t = cfg["caps_usd"], cfg["train"]
+    assert t["rl_max_steps"] == 120 and cfg["run2"]["run_id"] == "c2-20261204a"
+    assert caps["total"] == TR.PAID_TOTAL_CAP <= RUN2_TOTAL_CEILING <= C1.HARD_CAP_USD                  # the owner's $45 less the ledger's $23.2935, rounded down; and one run's hard cap
+    assert caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"] <= caps["total"] + 1e-9
+    assert cfg["control"]["steps"] * cfg["control"]["batch"] >= t["prompts_per_step"] * t["rl_max_steps"]   # the control arm sees at least the RL arm's prompts
+    TR.check_config(cfg)
+    short = copy.deepcopy(cfg)
+    short["control"]["steps"] -= 1
+    with pytest.raises(ValueError):                                                                      # two-way: one control step fewer is refused
+        TR.check_config(short)
+    over = copy.deepcopy(cfg)
+    over["caps_usd"]["total"] = C1.HARD_CAP_USD + 0.5
+    with pytest.raises(ValueError):
+        TR.check_config(over)
+    counts = {}
+    for k in (4, 8):                                                                                     # checkpoints a run of k RL steps makes, at the config's own save cadence
+        d = sub(tmp_path, f"ck{k}")
+        r = Rig(d, built[0], train__rl_max_steps=k, train__early_stop_patience=99, train__eval_every=t["eval_every"], train__sampler_refresh_every=t["sampler_refresh_every"])
+        ctx = r.ctx(TR.FakeBackend(skill=0.5))
+        TR.run_rl(ctx, stage1_stub())
+        counts[k] = ctx.run_meter.checkpoints
+    per_step = (counts[8] - counts[4]) / 4
+    projected = counts[4] + per_step * (t["rl_max_steps"] - 4) + 2 + 2 + 3                              # + Stage 1's two saves, the control arm's two, and the final evaluations
+    assert projected * 1.1 <= caps["max_checkpoints"], (counts, per_step, projected, caps["max_checkpoints"])
+    assert per_step > 0 and caps["max_checkpoints"] < 10 * t["rl_max_steps"]                              # (and the ceiling is not a number nothing could reach)
 
 
 if __name__ == "__main__":                                                  # python tests/tools/test_tinker_gym_c2.py --write-plan : regenerate tools/tinker_gym/c2_plan.md from its template
