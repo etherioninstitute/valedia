@@ -2433,7 +2433,8 @@ def test_a_free_run_may_not_name_the_ledgers_backup_lock_or_pin(tmp_path):
     _two_reservations(tmp_path)
     runs = tmp_path / "runs"
     for target in (runs / "spend_ledger.jsonl.bak", runs / "spend_ledger.lock", tmp_path / "spend_ledger.pin",
-                   runs / "spend_ledger.jsonl.bak.tmp", runs / "Spend_Ledger.JSONL.BAK", runs / "SPEND_LEDGER.LOCK"):
+                   runs / "spend_ledger.jsonl.bak.tmp", runs / "Spend_Ledger.JSONL.BAK", runs / "SPEND_LEDGER.LOCK",
+                   tmp_path / "spend_ledger.pin.tmp"):
         before = target.read_bytes() if target.exists() else None
         code, backend, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(target), *SMALL], run_id="c1-fz")
         assert code == c1.EXIT_REFUSED and backend.opened == 0, target.name
@@ -7852,7 +7853,8 @@ def test_reserve_spend_refuses_a_huge_int_without_crashing_and_names_the_type_of
             c1.reserve_spend(ledger, "c1-huge", PAID, huge)
         assert "\n" not in str(ei.value) and _dir_state(tmp_path) == before
     assert c1._n(10**5000) == f"int-of-{(10**5000).bit_length()}-bits" and c1._n(10**400) == str(10**400)     # _n itself never crashes
-    assert c1._n([10**5000]) == "list-too-long-to-print"                               # (not an int: no bit_length to ask for)
+    assert c1._n([10**5000]) == "list-too-long-to-print" and c1._n((10**5000,)) == "tuple-too-long-to-print"
+    assert c1._n({"k": 10**5000}) == "dict-too-long-to-print"                               # (not an int: no bit_length to ask for)
     with pytest.raises(c1.LedgerRefused, match="a run's cap must be a finite number") as ei:
         c1.reserve_spend(ledger, "c1-huge", PAID, [10**5000])
     assert "list '" in str(ei.value) and "\n" not in str(ei.value) and _dir_state(tmp_path) == before
@@ -7889,6 +7891,8 @@ def test_reserve_spend_refuses_a_run_id_or_model_that_would_corrupt_or_not_count
         with pytest.raises(c1.LedgerRefused, match=words) as ei:
             c1.reserve_spend(ledger, "c1-new", model, 1.0)
         assert not isinstance(ei.value, c1.LedgerPartial) and "\n" not in str(ei.value), model
+        if words.startswith("needs"):                                                    # a model that is no name: its type is named
+            assert f"(this one is {type(model).__name__} '{c1._n(model)}')" in str(ei.value), (model, str(ei.value))
         assert _dir_state(tmp_path) == before, model
     prior = c1.prior_paid_spend(ledger)
     token = c1.reserve_spend(ledger, "c1-new", PAID, 1.0)                              # the real caller shapes still pass: C1 main and C2
@@ -7952,7 +7956,7 @@ def test_a_paid_train_run_that_stops_before_it_reserves_still_pins_a_healthy_led
         assert not (case / "spend_ledger.pin").exists(), mode
 
 
-def test_sits_inside_judges_where_a_path_really_is_not_how_it_is_spelled(tmp_path, monkeypatch):
+def test_sits_inside_collapses_a_dotdot_so_runs_slash_dotdot_is_outside_and_a_dotdot_back_in_is_inside(tmp_path, monkeypatch):
     """C2 verifier RF-02: `runs/../x` and (from inside runs/) `../x` are OUTSIDE runs/; a `..` that returns into it is inside."""
     runs = tmp_path / "runs"
     (runs / "sub").mkdir(parents=True)
@@ -8011,7 +8015,8 @@ def test_sits_inside_counts_a_path_as_inside_when_either_its_spelling_or_its_rea
     assert c1._sits_inside(tmp_path / "into" / "x.jsonl", runs) and c1._sits_inside(tmp_path / "into" / "d" / "x.jsonl", runs)
     assert c1._sits_inside(other / "back" / "x.jsonl", runs) and c1._sits_inside(other / "back" / "sub" / ".." / "x.jsonl", runs)
     assert c1._sits_inside(runs / "out" / "x.jsonl", runs) and c1._sits_inside(runs / "out" / "deeper" / "x.jsonl", runs)   # spelled inside
-    assert c1._sits_inside(runs / "out" / ".." / "x.jsonl", runs)                       # spelled runs/x (really tmp/x): inside either way round
+    assert c1._sits_inside(tmp_path / "into" / "out" / "x.jsonl", runs)                  # an inbound link, then an outbound one: inside (stat, not lstat)
+    assert c1._sits_inside(runs / "out" / ".." / "x.jsonl", runs)                       # spelled runs/x (really tmp/x): inside by spelling
     assert not c1._sits_inside(tmp_path / "away" / "x.jsonl", runs) and not c1._sits_inside(other / "x.jsonl", runs)
     assert not c1._sits_inside(tmp_path / "into" / ".." / "x.jsonl", runs)              # `into/..` is spelled tmp and really is tmp: the parent of runs/
     assert not c1._sits_inside(tmp_path / "away" / ".." / "x.jsonl", runs)
@@ -8061,3 +8066,270 @@ def test_a_free_spend_ledger_that_is_the_runs_folder_or_behind_a_link_in_it_is_r
         assert not run_dir.exists() and _dir_state(tmp_path) == before, spelled              # exit 2: nothing written
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(outside / "free.jsonl"), *SMALL], run_id="c1-ok")
     assert code == 0 and backend.opened == 1 and lines(outside / "free.jsonl")         # the control: a path really outside is allowed
+
+
+def _firmlink_spelling(path):
+    """The /System/Volumes/Data spelling of a folder (the same place, but no symbolic link: realpath keeps it), or skip."""
+    data = Path("/System/Volumes/Data")
+    spelled = data / str(Path(path).resolve()).lstrip("/")
+    if not data.exists() or not spelled.exists():
+        pytest.skip("no /System/Volumes/Data spelling of the temp folder on this system")
+    assert str(spelled) != str(Path(path).resolve())
+    return spelled
+
+
+def test_same_path_knows_a_firmlink_spelling_of_a_file_that_does_not_exist_yet(tmp_path):
+    """Neon r38 F1: samefile cannot tell for a file that is not made yet, so two spellings of it were judged two files."""
+    spelled = _firmlink_spelling(tmp_path)
+    for name in ("spend_ledger.pin", "spend_ledger.pin.tmp", "runs", "runs/spend_ledger.jsonl.bak"):
+        assert not (tmp_path / name).exists()
+        assert c1.same_path(spelled / name, tmp_path / name) and c1.same_path(tmp_path / name, spelled / name), name
+        assert c1.same_path(spelled / name.upper(), tmp_path / name), name                 # (APFS folds case)
+    assert not c1.same_path(spelled / "spend_ledger.pin", tmp_path / "spend_ledger.pin.tmp")      # a clean other path is not the same
+    assert not c1.same_path(spelled / "runs" / "x", tmp_path / "x") and not c1.same_path(spelled / "a" / "b", tmp_path / "b" / "a")
+    assert not c1.same_path(spelled / "nothing", tmp_path)                                  # a missing name is not the existing folder
+    (tmp_path / "there").write_text("x")
+    assert c1.same_path(spelled / "there", tmp_path / "there") and not c1.same_path(spelled / "there", tmp_path / "there2")
+
+
+def test_a_free_run_may_not_create_the_pin_its_temp_or_the_runs_folder_through_a_firmlink_spelling(tmp_path):
+    spelled = _firmlink_spelling(tmp_path)
+    for name in ("spend_ledger.pin", "spend_ledger.pin.tmp", "runs", "runs/spend_ledger.jsonl", "runs/spend_ledger.jsonl.bak"):
+        code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(spelled / name), *SMALL], run_id="c1-fl")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0, name
+        assert not run_dir.exists() and not (tmp_path / "runs").exists() and not (tmp_path / "spend_ledger.pin").exists(), name
+        assert not (tmp_path / "spend_ledger.pin.tmp").exists(), name                      # exit 2: nothing was created
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(spelled / "elsewhere.jsonl"), *SMALL], run_id="c1-fk")
+    assert code == 0 and backend.opened == 1 and lines(tmp_path / "elsewhere.jsonl")      # the control: a clean outside path still works
+
+
+def test_pin_problem_and_restore_checks_read_a_firmlink_spelling_of_a_missing_ledger_as_the_pinned_one(tmp_path):
+    """The pin names its ledger by path; a missing ledger (nothing for samefile to compare) in another spelling is still that ledger,
+    so the diagnosis is the true one (lines are missing), not "pinned to X, not Y"."""
+    runs, ledger, _ = _pinned_live(tmp_path)
+    spelled = _firmlink_spelling(tmp_path)
+    ledger.unlink()
+    _bak(tmp_path).unlink()
+    other = spelled / "runs" / "spend_ledger.jsonl"
+    for msg in (c1.pin_problem(other), c1.ledger_missing_reason(spelled / "runs", other)):
+        assert msg and "is pinned to" not in msg and "restore-from-pin" in msg, msg
+    plan = c1._restore_checks(spelled / "runs", other)                                    # restore-from-pin plans from the pin: it is not refused as "pinned to"
+    assert plan[0] > 0
+
+
+def test_a_free_spend_ledger_that_names_the_runs_folder_by_a_link_or_before_it_exists_is_refused(tmp_path, capsys):
+    """Neon r38 N1: the runs folder itself, named without a slash, through a link or while it is not made yet (same_path, not
+    the spelling alone, and not only once the folder exists)."""
+    runs = tmp_path / "runs"
+    code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(runs), *SMALL], run_id="c1-m1")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and not runs.exists() and not run_dir.exists()        # runs/ is not made yet
+    runs.mkdir()
+    (tmp_path / "into").symlink_to(runs)
+    code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(tmp_path / "into"), *SMALL], run_id="c1-m2")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and not run_dir.exists()
+
+
+# ------------------------------------------------------------------ the path guards, one table each (every spelling x every existence state)
+#
+# same_path(a, b)  -- is it one place?
+#   State: two path spellings, and a file system where any part may be missing, linked, a case variant or a firmlink spelling.
+#   Transitions: none; it only reads (it never makes a folder, a file or a lock).
+#   Preconditions: any two str or PathLike; no refusal: it answers True or False. (It raises OSError only for a RELATIVE path
+#     when the current folder was removed; main turns that into a refusal: exit 2, one line, nothing written.)
+#   Postconditions: True exactly when both name one place: equal real paths, one inode, or (a part missing) the same deepest
+#     existing part and the same case-folded names below it, in the same order.
+#   Invariants: symmetric; transitive over the table; the same answer before and after the place is made; the file system is
+#     unchanged by asking.
+#   Liveness: it returns (an unreadable parent, a missing root or a dangling link does not crash it).
+#
+# _sits_inside(path, folder)  -- is it in the folder or below it?
+#   State: a path, a folder, a file system as above (the folder, its parent or both may be missing).
+#   Transitions: none; it only reads.
+#   Preconditions: any str or PathLike; no refusal: True or False (relative paths: as above).
+#   Postconditions: True exactly when the spelled reading (`..` collapsed by name) OR the real reading (links followed) of the
+#     folder the path sits in is the folder or below it; a path that names a folder (ends in `.`, `..` or `/`) is judged as that
+#     folder; the folder itself without a slash is not inside itself.
+#   Invariants: the answer does not depend on how the FOLDER is spelled (real, link, firmlink, case variant, trailing slash), on
+#     whether the folder or its parent exists yet, or on /tmp versus /private/tmp; what is below an inside path is inside; the
+#     file system is unchanged by asking.
+#   Liveness: it returns on every row.
+
+def _world(tmp_path, name, build=None):
+    """W/home/runs is the root R and W/home/d/t the target T. W/l2r and W/o/back lead to R, W/l2b to W/home, W/l2d to W/home/d,
+    W/leaf to T (all may dangle), W/o is a real folder outside and W/other/d another. `build(home)` makes what exists of home/."""
+    W = tmp_path / name
+    B = W / "home"
+    (W / "o").mkdir(parents=True)
+    (W / "other" / "d").mkdir(parents=True)
+    if build:
+        build(B)
+    (W / "l2r").symlink_to(B / "runs")
+    (W / "l2b").symlink_to(B)
+    (W / "l2d").symlink_to(B / "d")
+    (W / "leaf").symlink_to(B / "d" / "t")
+    (W / "o" / "back").symlink_to(B / "runs")
+    return W, B
+
+
+def _case_insensitive(tmp_path):
+    (tmp_path / "CaseProbe").write_text("x")
+    return (tmp_path / "CASEPROBE").exists()
+
+
+def _firmlink(path, tmp_path):
+    """The /System/Volumes/Data spelling of a path (a firmlink: realpath keeps it), or None where this host has none."""
+    data = Path("/System/Volumes/Data")
+    return Path(str(data) + str(path)) if os.path.isdir(str(data) + str(tmp_path)) else None
+
+
+def _tmp_spelling(path):
+    return Path("/tmp/" + str(path)[len("/private/tmp/"):]) if str(path).startswith("/private/tmp/") else None
+
+
+def _other_spellings(path, tmp_path):
+    """Every other way to write the place `path` (None entries dropped where this host has no such spelling)."""
+    p = Path(path)
+    ci = _case_insensitive(tmp_path)
+    rel = str(p)[len(str(tmp_path)):]
+    out = {"canon": p, "dot": str(p.parent) + "/./" + p.name, "dslash": str(p.parent) + "//" + p.name,     # (strings: a Path drops `.`, `//` and a final slash)
+           "dotdot": p.parent / ".." / p.parent.name / p.name, "firmlink": _firmlink(p, tmp_path), "private_tmp": _tmp_spelling(p),
+           "case": Path(str(tmp_path) + rel.upper()) if ci else None}
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def _fs_snapshot(root):
+    return sorted((str(q), os.readlink(q) if q.is_symlink() else None) for q in Path(root).rglob("*"))
+
+
+def _same_path_table(W, B, label, monkeypatch, tmp_path):
+    T = B / "d" / "t"
+    spell = _other_spellings(T, tmp_path)
+    spell.update({"link_dir": W / "l2d" / "t", "link_home": W / "l2b" / "d" / "t", "leaf_link": W / "leaf",
+                  "trailing_slash": str(T) + "/", "slash_dot": str(T) + "/."})
+    other = {"sibling": B / "d" / "u", "parent": B / "d", "child": T / "c", "other_dir": B / "d2" / "t", "swapped_names": B / "t" / "d",
+             "other_base": W / "other" / "d" / "t", "longer_name": B / "d" / "tt", "a_real_folder": W / "o"}
+    before = _fs_snapshot(tmp_path)
+    for a, sa in spell.items():
+        for b, sb in spell.items():                                                      # every spelling of T is T, both orders
+            assert c1.same_path(sa, sb), (label, "same", a, b)
+        for n, neg in other.items():                                                     # nothing else is T, whatever the spelling of either
+            for v, sn in _other_spellings(neg, tmp_path).items():
+                assert not c1.same_path(sa, sn) and not c1.same_path(sn, sa), (label, "different", a, n, v)
+    monkeypatch.chdir(W)
+    assert c1.same_path("home/d/t", T) and c1.same_path(T, "./home/../home/d/t") and not c1.same_path("home/d/u", T), label
+    monkeypatch.chdir(W / "o")
+    assert c1.same_path("../home/d/t", T) and c1.same_path("../l2d/t", T) and not c1.same_path("../home/t", T), label
+    monkeypatch.chdir(tmp_path)
+    assert _fs_snapshot(tmp_path) == before, (label, "asking changed the file system")
+
+
+def test_same_path_is_symmetric_stable_and_pure_over_every_spelling_and_every_existence_state(tmp_path, monkeypatch):
+    def file_exists(B):
+        (B / "d").mkdir(parents=True)
+        (B / "d" / "t").write_text("x")
+    states = {"file_exists": file_exists, "t_missing": lambda B: (B / "d").mkdir(parents=True), "d_missing": lambda B: B.mkdir(parents=True),
+              "home_missing": None}
+    for name, build in states.items():
+        W, B = _world(tmp_path, name, build)
+        _same_path_table(W, B, name, monkeypatch, tmp_path)
+    W, B = _world(tmp_path, "made_meanwhile", lambda B: (B / "d").mkdir(parents=True))        # the place comes into being: no verdict changes
+    _same_path_table(W, B, "t_missing(before)", monkeypatch, tmp_path)
+    (B / "d" / "t").write_text("x")
+    _same_path_table(W, B, "t_missing(after)", monkeypatch, tmp_path)
+    W, B = _world(tmp_path, "d_made_meanwhile", lambda B: B.mkdir(parents=True))
+    _same_path_table(W, B, "d_missing(before)", monkeypatch, tmp_path)
+    (B / "d").mkdir()
+    _same_path_table(W, B, "d_missing(after d)", monkeypatch, tmp_path)
+    if os.geteuid() != 0:
+        W, B = _world(tmp_path, "unreadable", lambda B: (B / "d").mkdir(parents=True))
+        (B / "d").chmod(0)
+        try:
+            _same_path_table(W, B, "unreadable_parent", monkeypatch, tmp_path)
+        finally:
+            (B / "d").chmod(0o755)
+
+
+def test_same_path_relative_with_a_removed_current_folder_raises_oserror_and_main_refuses_without_writing(tmp_path, monkeypatch, capsys):
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    with pytest.raises(OSError):
+        c1.same_path("x", "y")
+    with pytest.raises(OSError):
+        c1._sits_inside("x/z", tmp_path / "runs")
+    assert c1.same_path(tmp_path / "x", tmp_path / "x") and not c1._sits_inside(tmp_path / "x" / "z", tmp_path / "runs")   # absolute paths do not need it
+    code = c1.main(["--run-id", "c1-rm", "--mode", "bench", "--spend-ledger", "free.jsonl", *SMALL], backend=FakeBackend(), environ=ENV,
+                   cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and "cannot be judged" in err and err.count("\n") == 1 and not (tmp_path / "runs").exists()
+
+
+# _sits_inside: rows are (label, how to write the path from W/B/R, expected, needs R to exist)
+def _sits_rows(W, B, R, tmp_path):
+    ci = _case_insensitive(tmp_path)
+    rows = [
+        ("R/f", R / "f", True, False), ("R/sub/f", R / "sub" / "f", True, False), ("R/sub/sub2/f", R / "sub" / "sub2" / "f", True, False),
+        ("R/./f", R / "." / "f", True, False), ("R//f", str(R) + "//f", True, False), ("R/sub/../f", R / "sub" / ".." / "f", True, False),
+        ("R/../runs/f", R / ".." / "runs" / "f", True, False), ("R/x/", str(R / "x") + "/", True, False),
+        ("R/.", str(R) + "/.", True, False), ("R/", str(R) + "/", True, False), ("R/sub/..", R / "sub" / "..", True, False),
+        ("link->R/f", W / "l2r" / "f", True, False), ("link->R/sub/f", W / "l2r" / "sub" / "f", True, False),
+        ("o/back->R/f", W / "o" / "back" / "f", True, False), ("o/back/sub/../f", W / "o" / "back" / "sub" / ".." / "f", True, False),
+        ("R/out->o/f (a link inside R that leads out)", R / "out" / "f", True, True), ("R/out/deeper/f", R / "out" / "deeper" / "f", True, True),
+        ("R/out/../f (spelled R/f)", R / "out" / ".." / "f", True, True), ("R/out/..", R / "out" / "..", True, True),
+        ("R", R, False, False), ("R/..", R / "..", False, False), ("R/sub/../..", R / "sub" / ".." / "..", False, False),
+        ("R/../f", R / ".." / "f", False, False), ("B/f", B / "f", False, False), ("B/", str(B) + "/", False, False),
+        ("B/runsx/f", B / "runsx" / "f", False, False), ("B/run/f", B / "run" / "f", False, False), ("B/other/f", B / "other" / "f", False, False),
+        ("o/f", W / "o" / "f", False, False), ("other/d/f", W / "other" / "d" / "f", False, False),
+        ("link->B/f (is B/f)", W / "l2b" / "f", False, False), ("link->B/runs/f", W / "l2b" / "runs" / "f", True, False),
+        ("link->B/..", W / "l2b" / "..", False, False), ("link->R/../f", W / "l2r" / ".." / "f", False, False),
+        ("link->R/..", W / "l2r" / "..", False, False)]
+    for k, spelled in _other_spellings(R / "f", tmp_path).items():
+        if k != "canon":
+            rows.append((f"R/f as {k}", spelled, True, False))
+    for k, spelled in _other_spellings(B / "f", tmp_path).items():
+        if k != "canon":
+            rows.append((f"B/f as {k}", spelled, False, False))
+    return rows
+
+
+def _sits_inside_table(W, B, R, label, monkeypatch, tmp_path):
+    exists = R.exists()
+    roots = {"canon": R, "trailing_slash": str(R) + "/", "link": W / "l2r", "dotdot_spelled": B / "x" / ".." / "runs"}
+    roots.update({f"R as {k}": v for k, v in _other_spellings(R, tmp_path).items() if k != "canon"})
+    before = _fs_snapshot(tmp_path)
+    for rname, root in roots.items():                                                   # the folder may be written in any of these ways
+        for row, path, expected, needs_R in _sits_rows(W, B, R, tmp_path):
+            if needs_R and not exists:
+                continue                                                                 # (a link inside R needs R)
+            got = c1._sits_inside(path, root)
+            assert got is expected, (label, rname, row, "expected", expected, "got", got)
+            if expected and not row.endswith((".", "..", "/")):                          # what is below an inside file's folder is inside
+                assert c1._sits_inside(Path(str(path)).parent / "deeper" / Path(str(path)).name, root), (label, rname, row, "below an inside path")
+    monkeypatch.chdir(W)
+    assert c1._sits_inside("home/runs/f", R) and not c1._sits_inside("home/f", R) and not c1._sits_inside("home/runs/../f", R), label
+    if exists:
+        monkeypatch.chdir(R)
+        assert c1._sits_inside("f", R) and c1._sits_inside("./sub/../f", R) and c1._sits_inside("../runs/f", R), label
+        assert not c1._sits_inside("../f", R) and not c1._sits_inside("..", R) and not c1._sits_inside("../other/f", R), label
+        assert c1._sits_inside(".", R) and c1._sits_inside("sub", R) is True and not c1._sits_inside("../x/..", R), label
+    monkeypatch.chdir(tmp_path)
+    assert _fs_snapshot(tmp_path) == before, (label, "asking changed the file system")
+
+
+def test_sits_inside_is_right_for_every_path_spelling_folder_spelling_and_existence_state(tmp_path, monkeypatch):
+    def with_runs(B):
+        (B / "runs" / "sub" / "sub2").mkdir(parents=True)
+        (B / "runs" / "out").symlink_to(B.parent / "o")
+    for name, build in {"runs_exists": with_runs, "runs_missing": lambda B: B.mkdir(parents=True), "home_missing": None}.items():
+        W, B = _world(tmp_path, name, build)
+        _sits_inside_table(W, B, B / "runs", name, monkeypatch, tmp_path)
+    W, B = _world(tmp_path, "runs_made_meanwhile", lambda B: B.mkdir(parents=True))        # the folder comes into being: no verdict changes
+    _sits_inside_table(W, B, B / "runs", "runs_missing(before)", monkeypatch, tmp_path)
+    (B / "runs" / "sub" / "sub2").mkdir(parents=True)
+    (B / "runs" / "out").symlink_to(W / "o")
+    _sits_inside_table(W, B, B / "runs", "runs_made(after)", monkeypatch, tmp_path)
+    W, B = _world(tmp_path, "home_made_meanwhile", None)
+    _sits_inside_table(W, B, B / "runs", "home_missing(before)", monkeypatch, tmp_path)
+    B.mkdir()
+    _sits_inside_table(W, B, B / "runs", "home_made(after)", monkeypatch, tmp_path)

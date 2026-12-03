@@ -1668,14 +1668,20 @@ def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None)
 
 
 def same_path(a, b) -> bool:
-    """Whether two spellings name one file: equal real paths, equal ignoring case (APFS folds case), or the same inode."""
+    """Whether two spellings name one file: equal real paths, equal ignoring case (APFS folds case), the same inode, or, when
+    one of them does not exist yet (samefile cannot tell), the same place read by `_anchor`: the same (device, inode) of the
+    deepest part that exists and the same case-folded names below it (so a /System/Volumes/Data spelling of a file that is not
+    made yet, such as spend_ledger.pin or its .tmp, is that file)."""
     ra, rb = os.path.realpath(a), os.path.realpath(b)
     if ra == rb or ra.casefold() == rb.casefold():
         return True
     try:
-        return os.path.samefile(a, b)
+        if os.path.samefile(a, b):
+            return True
     except OSError:
-        return False
+        pass
+    aa = _anchor(ra)
+    return aa[0] is not None and aa == _anchor(rb)
 
 
 PIN_NAME = "spend_ledger.pin"
@@ -3477,11 +3483,17 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         dl = default_ledger(root)
         protected = [dl, dl.with_name(dl.name + ".bak"), dl.with_name(dl.name + ".bak.tmp"), dl.parent / LOCK_NAME,
                      pin_path(dl), pin_path(dl).with_name(PIN_NAME + ".tmp")]
-        if _sits_inside(args.spend_ledger, root) or same_path(args.spend_ledger, root):
+        try:
+            in_runs = _sits_inside(args.spend_ledger, root) or same_path(args.spend_ledger, root)
+            on_protected = any(same_path(args.spend_ledger, q) for q in protected)
+        except OSError as exc:                                  # e.g. a relative path from a current folder that was removed
+            in_runs = on_protected = False
+            problems.append(f"the --spend-ledger path cannot be judged ({_exc_text(exc)}): give an absolute path")
+        if in_runs:
             problems.append("a free --spend-ledger may not be the runs folder or sit inside the runs folder (a stray .jsonl there is "
                             "indistinguishable from a copied ledger and blocks every paid gate): use the default (the run's "
                             "own folder) or a path outside runs/")
-        if any(same_path(args.spend_ledger, q) for q in protected):
+        if on_protected:
             problems.append("a free run may not use --spend-ledger on the default ledger or its backup, lock or pin "
                             "(only a paid run writes there)")
         args.ledger_path, args.ledger_explicit = Path(args.spend_ledger), True   # a free run's zero line may go anywhere
