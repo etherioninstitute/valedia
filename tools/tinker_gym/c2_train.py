@@ -837,6 +837,7 @@ class FakeBackend:
         self.closed = None
         self.started_from: list = []
         self.checkpoint_calls: list = []
+        self.ttl_seconds: list = []
         self.codec_calls = 0
         self.call_log: list = []
         self.burst_when, self._burst_calls = burst_when, 0
@@ -860,6 +861,7 @@ class FakeBackend:
         self._codec.inflate = self.inflate_after_open               # prompts longer than the plan assumed (a cap test)
 
     def trainer_from_state(self, state_path: str, ttl_seconds: int) -> FakeTrainer:
+        self.ttl_seconds.append(ttl_seconds)                       # (what the run asked the service to keep each state for: storage is billed per GB-hour outside the meter)
         self.call_log.append(("trainer_from_state", state_path))
         self.started_from.append(state_path)
         self.trainer = FakeTrainer(self)
@@ -1428,7 +1430,7 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
 # ------------------------------------------------------------------------------------------------ data, plan, main
 
 # The longest question of the committed data is 668 characters; these are the bounds an item may have (a question up to 4000 characters: just under six times that one).
-# The cost of the items that pass is then checked as a whole by `worst_case_costs`, so no item's own size can trip a cap.
+# The cost of the items that pass is then checked as a whole by `worst_case_costs` against the meter's own last checks, so the size of an item does not take a run that was admitted to a cap.
 _FIELD_MAX = {"id": 100, "split": 20, "template": 100, "family": 100, "question": 4000, "answer": 100, "leaky_line": 400}
 _CHOICE_MAX, _LABEL_MAX, _DESC_MAX = 26, 100, 600
 
@@ -1534,8 +1536,10 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     """The money the run can spend, from the REAL length of every prompt it will send, step by step in the order the run will send them (`_rl_prompts`,
     `_batch_order` and `replay_batch` are deterministic), assuming every sample runs to `max_tokens`, every dev evaluation improves (a state save each) and
     nothing stops early: the same upper bound the run charges. Each arm's total includes the final-evaluation money the run holds back (`final_eval_cost`).
-    `fits` is whether each arm stays inside its cap, the final evaluation inside `final_heldout_eval_each` and the whole inside the total: data that
-    passes this can never trip a cap because of its own size (the `estimate` below uses a mean over 200 train items, which one long item can break)."""
+    `fits` is whether each arm stays inside its cap, the final evaluation inside `final_heldout_eval_each` and the whole inside the total. For Stage 1 and the control arm the bound is the last check the meter
+    makes (the second save, `((spent + ck) + ck) + (R - 2 ck)`), in the meter's own order of operations: a plain `spent + R` differs from it by one step of the next number, and a cap exactly there would admit a run
+    that the meter then stops. The RL arm's bound is the sum of the same charges. Data that passes this is not taken to a cap by its own size (the `estimate` below uses a mean over 200 train items, which one long
+    item can break); the table of caps around each bound in `size_check_agrees_with_the_meters` is what holds the two together."""
     t, c, caps = cfg["train"], cfg["control"], cfg["caps_usd"]
     run_meter, meters = build_meters(cfg)
     ctx = make_ctx(cfg, data, None, codec, run_meter, meters, None, None, {}, c1s)
@@ -1565,7 +1569,8 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
         toks += sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, step, t["replay_per_step"]))
         control += meter.project(train=toks)
     final_spend = reserve - 2 * ck - 0.01                      # the evaluations themselves (the reserve also holds the two saves and 0.01)
-    out = {"stage1": stage1 + reserve, "rl": rl + reserve, "control": control + reserve, "final_eval": final_spend, "reserve": reserve}
+    last_save = lambda spent: max((spent + ck) + (reserve - 2 * ck), ((spent + ck) + ck) + (reserve - 2 * ck))      # the two checks the meter makes at an arm's two saves, in its order of operations: the second is the larger
+    out = {"stage1": last_save(stage1), "rl": rl + reserve, "control": last_save(control), "final_eval": final_spend, "reserve": reserve}
     out["total_with_unmetered_reserve"] = stage1 + rl + control + 3 * reserve + caps["unmetered_reserve"]
     out["fits"] = {"stage1": out["stage1"] <= caps["stage1_sft"], "rl": out["rl"] <= caps["rl_arm"], "control": out["control"] <= caps["control_arm"],
                    "final_eval": final_spend <= caps["final_heldout_eval_each"], "total": out["total_with_unmetered_reserve"] <= caps["total"]}
@@ -1715,11 +1720,12 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
          runs_dir: Path | None = None) -> int:
     args = build_parser().parse_args(argv)
     environ = os.environ if environ is None else environ
+    cwd_unusable = False
     try:
         problems = [_n(p) for p in c1.c0().preflight(environ, Path.cwd() if cwd is None else cwd)]       # C0's texts carry the working folder's name, raw: escaped as they come in
-    except OSError as exc:                 # e.g. a parent folder of the working folder cannot be searched (C0's inside_git_repo): as C1 does
-        problems = [f"the working folder cannot be checked for a git repository ({type(exc).__name__}: a parent folder cannot be "
-                    f"searched): run from a folder whose parents can be read"]
+    except OSError as exc:                 # the working folder was removed, or a parent of it cannot be searched (C0's inside_git_repo): the reason is the system's own, not a guess
+        cwd_unusable = True
+        problems = [f"the working folder cannot be checked for a git repository ({_exc_text(exc)}): run from a folder that exists and whose parents can be read"]
     try:
         cfg = load_config(args.config)
     except (ValueError, KeyError, OSError) as exc:
@@ -1782,7 +1788,8 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):
                 problems.append("a dry run's --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run's to C1's gate and block every paid run): use a folder outside runs/")
         except OSError as exc:                 # e.g. a relative --out-dir and a working folder that was removed or cannot be searched: where it points cannot be told, so nothing is written
-            problems.append(f"a dry run's --out-dir cannot be checked against the runs folder ({_exc_text(exc)}): run from a folder that exists and can be searched")
+            if not cwd_unusable:               # (when the working folder is already the refusal above, that one line says it: a second line would say the same)
+                problems.append(f"a dry run's --out-dir cannot be checked against the runs folder ({_exc_text(exc)}): run from a folder that exists and can be searched")
     if problems:
         for p in problems:
             _say(f"refused: {p}")

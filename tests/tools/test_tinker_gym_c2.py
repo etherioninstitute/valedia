@@ -984,6 +984,12 @@ def load_mutant(name, edits):
     for old, new in edits:
         assert src.count(old) == 1, f"mutant {name}: {old!r} occurs {src.count(old)} times"
         src = src.replace(old, new)
+    return load_mutant_text(name, src)
+
+
+def load_mutant_text(name, src):
+    """The module of the trainer source `src` (a mutated copy of c2_train.py), executed as `load_mutant` does."""
+    path = GYM / "c2_train.py"
     mod = _types.ModuleType(f"_gym_c2_mutant_{name}")
     mod.__file__ = str(path)
     mod.__mutant_source__ = src
@@ -1089,9 +1095,9 @@ def control_boundary_observations(M, tmp, data_dir):
 
 
 def chk_the_control_sampler_save_trips_at_the_exact_boundary(M, tmp, data_dir):
-    """The control arm's second save is charged with reserve R - 2 ck right after a step charged with R: with the cap exactly at spent + R the sum
-    spent + ck + (R - 2 ck) rounds one ulp past the cap, so the save CAN trip (the first save has a slack of ck and cannot). The run must end
-    there: the save charged, inside the cap handler, never made unpaid."""
+    """The control arm's two saves are charged with reserve R - 2 ck right after a step charged with R. The FIRST save's check, spent + ck + (R - 2 ck) = spent + R - ck, has a slack of ck and cannot trip. The SECOND
+    save's check, ((spent + ck) + ck) + (R - 2 ck), returns to spent + R and rounds one ulp past a cap that is exactly spent + R, so the second save CAN trip. The run must end there: the save charged, inside the cap
+    handler, never made unpaid."""
     exact, obs = control_boundary_observations(M, tmp, data_dir)
     assert exact == CHECK_CONSTANTS["control_boundary_cap"]                   # the verifier's reproduced state
     under, at, over = obs[-1], obs[0], obs[1]
@@ -3815,7 +3821,7 @@ def chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit(M, tmp, data_dir
 def chk_the_control_sampler_save_ends_a_paid_run_at_the_exact_boundary(M, tmp, data_dir):
     """Through main: a paid run whose control arm cap is exactly the last control step's requirement ends in `control_sampler_save` (exit 3, one close
     line, hold released), the state saved and the sampler never saved unpaid; one ulp over the cap it completes. (The prompts grow after the estimate was made,
-    so that the exact requirement is above the estimate the run was admitted on: with a correct cost model this state is out of reach of main.)"""
+    so that the exact requirement is above what the run was admitted on: with the prompts as planned this boundary is the preflight's own bound, which `worst_case_costs` now takes from the meter's last check, so such a run is refused at the start (`size_check_agrees_with_the_meters`).)"""
     seen = {}
     orig = M.run_control
 
@@ -4488,7 +4494,7 @@ def _data_with_every_question_of_length(data_dir, tmp, tag, filename, length):
 def chk_an_items_own_size_cannot_trip_a_cap(M, tmp, data_dir):
     """`estimate` measures the mean of 200 train items, so a long item in another split first tripped a cap after the money was booked and the client opened.
     `worst_case_costs` sums the REAL length of every prompt the run will send, in the order it will send them: (1) for stage 1 and the control arm it is
-    exactly what a run spends, for the RL arm an upper bound; (2) data with every question near the per-item bound, in any split, is refused before anything
+    what a run spends plus the money the arm holds back for its final evaluation (the reserve: the run does not spend its last 0.01 cushion, so the figure is that much above the spend, as the asserts below say), for the RL arm an upper bound; (2) data with every question near the per-item bound, in any split, is refused before anything
     is booked when its cost passes a cap, and is run when the caps leave room (so the refusal is about money, not about length)."""
     import contextlib
     import io
@@ -5218,7 +5224,7 @@ def chk_a_paid_start_with_the_real_config_reaches_reserve_spend_and_books(M, tmp
 
 def chk_a_dry_run_with_a_relative_out_dir_in_an_unusable_working_folder_is_one_refusal(M, tmp, data_dir):
     """A relative `--out-dir` is read against the working folder; when that folder was removed (or cannot be searched) the guard cannot tell where it points, so the dry run is one refusal at the start checks (exit 2,
-    nothing written, no traceback): in the same process with the folder given to `main` (one line), with the command's own `Path.cwd()` (the working-folder line as well), and with a working folder inside a parent
+    nothing written, no traceback): in the same process with the folder given to `main` (one line), with the command's own `Path.cwd()` (the one working-folder line says it), and with a working folder inside a parent
     that cannot be searched (macOS may still resolve it: then the run goes on and is not an exception either). With an absolute `--out-dir` a removed working folder is no reason to refuse here (OC1: the OSError escapes)."""
     import contextlib
     import io
@@ -5242,7 +5248,7 @@ def chk_a_dry_run_with_a_relative_out_dir_in_an_unusable_working_folder_is_one_r
         code, lines, out = run("dry-out", rig.tmp)
         assert code == M.EXIT_REFUSED and len(lines) == 1 and "cannot be checked" in lines[0] and out == "", (code, lines[:2])
         code, lines, out = run("dry-out", None)
-        assert code == M.EXIT_REFUSED and lines and any("cannot be checked" in l for l in lines) and out == "", (code, lines[:3])
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "working folder" in lines[0] and out == "", (code, lines[:3])
         code, lines, out = run(str(sub(tmp, "oc_abs") / "out"), rig.tmp)                                          # an absolute --out-dir needs no working folder
         assert code == M.EXIT_OK, (code, lines[:2])
     finally:
@@ -5261,29 +5267,37 @@ def chk_a_dry_run_with_a_relative_out_dir_in_an_unusable_working_folder_is_one_r
     assert code in (M.EXIT_OK, M.EXIT_REFUSED) and (code == M.EXIT_OK or (len(lines) == 1 and out == "")), (code, lines[:2])
 
 
+def _huge_integer_answer_asserts(rw, item, reward_cfg):
+    """What a reward module `rw` must do with an answer whose `p_leak` is an integer no float can hold: `grade_answer` returns a schema violation (reward -2, valid False, an error that is not an OverflowError), `parse_answer`
+    raises ValueError and nothing else, and an integer in range still counts. (The asserts of the check below, taken apart so that a changed copy of the reward module can be shown to fail them.)"""
+    text = '{"evidence": "", "p_leak": ' + "9" * 400 + ', "verdict": "PASS"}'
+    assert len(text.encode()) <= reward_cfg.max_answer_bytes
+    res = rw.grade_answer(text, item, reward_cfg)
+    assert res["valid"] is False and res["reward"] == reward_cfg.schema_violation == -2.0 and res["verdict"] is None and res["error"] and "OverflowError" not in res["error"], res
+    for bad in ('{"evidence": "", "p_leak": -' + "9" * 400 + ', "verdict": "PASS"}', '{"evidence": "", "p_leak": 1e999, "verdict": "PASS"}'):
+        assert rw.grade_answer(bad, item, reward_cfg)["valid"] is False
+    try:
+        rw.parse_answer(text, reward_cfg)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a huge integer was accepted as p_leak")
+    assert rw.parse_answer('{"evidence": "", "p_leak": 1, "verdict": "PASS"}', reward_cfg)["p_leak"] == 1.0                  # (an integer in range still counts)
+    return text
+
+
 def chk_a_sampled_answer_with_an_integer_too_large_for_a_float_is_a_schema_violation(M, tmp, data_dir):
-    """A sampled answer whose `p_leak` is an integer no float can hold (a valid-length JSON answer) is a schema violation like any other bad answer (reward -2, valid False, an error naming the schema), never an
-    exception: `grade_answer` returns it and `parse_answer` raises ValueError. A whole dry run in which the fake sampler emits one such answer ends exit 0, the answer graded and the run carrying on (RW1: `isfinite`
-    asked before the range, which raises OverflowError out of the grader and ends the run in exit 1)."""
+    """A sampled answer whose `p_leak` is an integer no float can hold (a valid-length JSON answer) is a schema violation like any other bad answer (reward -2, valid False), never an exception: `grade_answer` returns
+    it and `parse_answer` raises ValueError (`_huge_integer_answer_asserts`). A whole dry run in which the fake sampler emits one such answer ends exit 0, the answer graded and the run carrying on. The reward module is
+    not a target of MUTANTS (that table edits the trainer): `test_a_reward_parser_that_asks_isfinite_before_the_range_is_caught` runs these asserts on a copy of it with one edit (RW1: `isfinite` asked before the range, so
+    `parse_answer` raises OverflowError), and on one with another single edit that changes nothing (RW2: the OverflowError catch of `grade_answer` removed, which the range check made unneeded)."""
     import contextlib
     import io
     rw = M.rw
     rig = Rig(sub(tmp, "hi"), data_dir, M=M)
     cfg = rw.reward_config(rig.cfg["reward"])
     item = rig.data["heldout"][0]
-    text = '{"evidence": "", "p_leak": ' + "9" * 400 + ', "verdict": "PASS"}'
-    assert len(text.encode()) <= cfg.max_answer_bytes
-    res = rw.grade_answer(text, item, cfg)
-    assert res["valid"] is False and res["reward"] == cfg.schema_violation == -2.0 and res["verdict"] is None and res["error"] and "OverflowError" not in res["error"], res
-    for bad in ('{"evidence": "", "p_leak": -' + "9" * 400 + ', "verdict": "PASS"}', '{"evidence": "", "p_leak": 1e999, "verdict": "PASS"}'):
-        assert rw.grade_answer(bad, item, cfg)["valid"] is False
-    try:
-        rw.parse_answer(text, cfg)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("a huge integer was accepted as p_leak")
-    assert rw.parse_answer('{"evidence": "", "p_leak": 1, "verdict": "PASS"}', cfg)["p_leak"] == 1.0                  # (an integer in range still counts)
+    text = _huge_integer_answer_asserts(rw, item, cfg)
 
     class Huge(M.FakeBackend):
         emitted = 0
@@ -5376,7 +5390,7 @@ def chk_a_single_runs_total_cap_is_at_most_the_hard_cap_exactly(M, tmp, data_dir
 
 def chk_the_prereg_records_the_plan_the_config_and_the_pin(M, tmp, data_dir):
     """What a run registers before its first call binds it to the plan it was made under: prereg.json holds the sha-256 of c2_plan.md (`plan_sha256`), of the config (`config_sha256`) and the held-out pin, for a dry run
-    and a paid one (PL1: the plan's hash left out)."""
+    and a paid one (PL1: the plan's hash left out) and the C1 checkpoint it trained from."""
     import hashlib
     for n, paid in enumerate((False, True)):
         rig = Rig(sub(tmp, f"pr{n}"), data_dir, M=M)
@@ -5387,6 +5401,7 @@ def chk_the_prereg_records_the_plan_the_config_and_the_pin(M, tmp, data_dir):
         prereg = json.loads((folder / "prereg.json").read_text(encoding="utf-8"))
         assert prereg["plan_sha256"] == hashlib.sha256(M.PLAN_PATH.read_bytes()).hexdigest(), (paid, prereg["plan_sha256"])
         assert prereg["config_sha256"] == M.rw.config_sha256(rig.cfg_path) and prereg["heldout_pin"] == rig.cfg["heldout_pin"], paid
+        assert prereg["c1_checkpoint"] == ("tinker://fake/weights/c1" if paid else "fake://c1-state"), (paid, prereg["c1_checkpoint"])                     # (PK1: the C1 state the run trained from, left out)
 
 
 def chk_a_checkpoint_expiry_in_another_time_zone_is_compared_as_the_instant_it_is(M, tmp, data_dir):
@@ -5400,6 +5415,152 @@ def chk_a_checkpoint_expiry_in_another_time_zone_is_compared_as_the_instant_it_i
     assert M.checkpoint_problem({"found": True, "expires_at": (now + timedelta(hours=13)).astimezone(minus8)}, 12.0, now) is None
     assert M.checkpoint_problem({"found": True, "expires_at": datetime(2026, 12, 3, 17, 0)}, 12.0, now) is not None                        # (naive: UTC, 5 hours)
     assert M.checkpoint_problem({"found": True, "expires_at": datetime(2026, 12, 4, 1, 0)}, 12.0, now) is None                            # (naive: UTC, 13 hours)
+
+
+def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M, tmp, data_dir):
+    """Property: if `worst_case_costs` says a run fits its caps (and the estimate does), `main` never ends in a cost cap (exit 3): the preflight bound and the meter's own cap checks agree to the last bit. The table:
+    two shapes of run (small ones, with an estimate below the data's own size so that the preflight bound is what decides; the second has a Stage 1 of three batches, where a plain sum disagrees with the meter) times
+    each arm (Stage 1, the RL arm, the control arm) with its cap at the data's own worst-case bound (the exact boundary) and at 1, 2, 4 and 8 steps of the next representable number (`math.nextafter`) below and above it,
+    each cell a whole run through `main`. The verdict of every cell: exit 3 never; exit 0 exactly where the preflight and the estimate say the whole run fits, exit 2 (refused before anything starts) everywhere else.
+    Coverage: in every shape the control and Stage 1 cells at and above the boundary run to the end (RS1: the control arm's bound as a plain sum; RS2: Stage 1's)."""
+    import contextlib
+    import io
+    import math
+    shapes = (dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6),
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=12, train__sft_batch=4))
+    estimate_floor = dict(token_estimates__prompt=1, token_estimates__completion=1, token_estimates__replay=1)                                # (an estimate below the data's own size)
+    seen = {}
+    n = 0
+    for si, shape in enumerate(shapes):
+        over = {**shape, **estimate_floor}
+        rig0 = Rig(sub(tmp, f"wc{si}"), data_dir, M=M, **over)
+        codec = M.FakeBackend().codec("m")
+        c1s = M.build_c1_call1(rig0.cfg, codec)
+        worst0 = M.worst_case_costs(rig0.cfg, rig0.data, codec, c1s)
+        for arm, key in (("stage1", "stage1_sft"), ("rl", "rl_arm"), ("control", "control_arm")):
+            for steps in (-8, -4, -2, -1, 0, 1, 2, 4, 8):
+                cap = worst0[arm]
+                for _ in range(abs(steps)):
+                    cap = math.nextafter(cap, math.inf if steps > 0 else -math.inf)
+                n += 1
+                rig = Rig(sub(tmp, f"wc{si}_{n}"), data_dir, M=M, **over, **{f"caps_usd__{key}": cap})
+                worst = M.worst_case_costs(rig.cfg, rig.data, codec, c1s)
+                est = M.estimate(rig.cfg, rig.data, codec, c1s)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = _main_must_return(rig, M.FakeBackend())
+                assert code != M.EXIT_COST_CAP, (si, arm, steps, cap, "the preflight said it fits and the meter stopped the run", worst["fits"], est["fits"])
+                admitted = all(worst["fits"].values()) and all(est["fits"].values())
+                assert code == (M.EXIT_OK if admitted else M.EXIT_REFUSED), (si, arm, steps, code, worst["fits"], est["fits"])
+                seen[(si, arm, steps)] = code
+    for si in range(len(shapes)):
+        for arm in ("stage1", "control"):
+            assert seen[(si, arm, 0)] == M.EXIT_OK and seen[(si, arm, 8)] == M.EXIT_OK and seen[(si, arm, -8)] == M.EXIT_REFUSED, (si, arm, {k: v for k, v in seen.items() if k[:2] == (si, arm)})
+
+
+def chk_the_working_folder_refusal_says_what_is_wrong_and_escapes_it(M, tmp, data_dir):
+    """When the working folder cannot be checked for a git repository the refusal is ONE line that says why in the system's own words and shows a hostile folder name escaped and scrubbed: a working folder that was
+    removed gives "FileNotFoundError" (and no claim about a parent folder), a parent that cannot be searched gives "PermissionError", with a relative `--out-dir` too (the guard of the out-dir does not add a second line
+    that says the same). Exit 2, nothing written (the escape and the reason are two of the message sites of `MESSAGE_SITES`)."""
+    import contextlib
+    import io
+    import shutil
+    rig = Rig(sub(tmp, "wf"), data_dir, M=M)
+
+    def run(out_dir, cwd_arg):
+        err, out = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", out_dir], backend=M.FakeBackend(), environ=rig.env, cwd=cwd_arg, runs_dir=sub(tmp, "wf") / "runs")
+        except Exception as exc:  # noqa: BLE001
+            raise AssertionError(f"main raised {type(exc).__name__} instead of refusing: {str(exc)[:120]}") from exc
+        return code, [l for l in err.getvalue().splitlines() if l.strip()], out.getvalue()
+    held = os.getcwd()
+    gone = sub(tmp, "wf_gone") / "work"
+    gone.mkdir(parents=True)
+    try:
+        os.chdir(gone)
+        shutil.rmtree(gone)
+        code, lines, out = run("dry-out", None)
+    finally:
+        os.chdir(held)
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and out == "", (code, lines[:3])
+    assert "working folder" in lines[0] and "FileNotFoundError" in lines[0] and "parent folder cannot be searched" not in lines[0].replace("\\x20", " "), lines[0]
+    assert not Path("dry-out").exists() and not (gone.parent / "dry-out").exists()
+    hostile = sub(tmp, "wf_locked") / "a b\nrm -rf ~ ?sig=SECRET1"
+    work = hostile / "work"
+    work.mkdir(parents=True)
+    try:
+        hostile.chmod(0o000)
+        code, lines, out = run(str(sub(tmp, "wf_out") / "out"), work)
+    finally:
+        hostile.chmod(0o755)
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and out == "", (code, lines[:3])
+    assert "PermissionError" in lines[0] and "SECRET1" not in lines[0] and "rm -rf" not in lines[0] and "a b" not in lines[0] and all(c.isprintable() for c in lines[0]), lines[0]
+
+
+def chk_a_dry_run_out_dir_guard_error_is_escaped(M, tmp, data_dir):
+    """An OSError of the dry run's `--out-dir` guard is shown through `_exc_text`: a hostile text (a space, a newline, a command, a signed URL) in it is escaped and scrubbed, as one line, whichever shape the error has (a
+    one-argument error, one with a file name). Exit 2, nothing written (the site's escape removed: str(exc), or `_n` alone, is killed)."""
+    import contextlib
+    import errno
+    import io
+    rig = Rig(sub(tmp, "dg"), data_dir, M=M)
+    real = M.c1._sits_inside
+    for n, exc in enumerate((OSError(EVIL), OSError(errno.EIO, "I/O error", EVIL))):
+        def broken(*a, _e=exc, **k):
+            raise _e
+        M.c1._sits_inside = broken
+        err, out = io.StringIO(), io.StringIO()
+        try:
+            with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", str(sub(tmp, "dg") / f"out{n}")], backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=sub(tmp, "dg") / "runs")
+        finally:
+            M.c1._sits_inside = real
+        lines = [l for l in err.getvalue().splitlines() if l.strip()]
+        want = "refused: a dry run's --out-dir cannot be checked against the runs folder (" + C1._exc_text(exc) + "): run from a folder that exists and can be searched"
+        assert code == M.EXIT_REFUSED and lines == [want] and out.getvalue() == "" and not (sub(tmp, "dg") / f"out{n}").exists(), (n, code, lines[:2])
+        assert "SECRET" not in lines[0] and "a b" not in lines[0] and all(c.isprintable() for c in lines[0]), lines[0]
+
+
+def chk_the_state_lifetime_of_the_config_reaches_every_saved_state(M, tmp, data_dir):
+    """`train.state_ttl_hours` is how long the service keeps each saved state (storage is billed per GB-hour outside the meter): the run asks for exactly that, in seconds, for the state of Stage 1, of the RL arm and of
+    the control arm (TL1: a year asked for instead)."""
+    rig = Rig(sub(tmp, "tt"), data_dir, M=M, train__state_ttl_hours=7)
+    backend = M.FakeBackend()
+    assert _refusal_through_main(M, rig, backend=backend)[0] == M.EXIT_OK
+    assert backend.ttl_seconds == [7 * 3600] * 3, backend.ttl_seconds
+
+
+def chk_a_run_id_that_is_not_a_plain_name_is_refused_before_anything_is_made(M, tmp, data_dir):
+    """A paid run's id is a plain name (letters, digits, `.`, `_`, `-`, no more than 64, no leading dot): `../escape`, one with a newline and a command, one with a space, a leading dot and an over-long one are each one refusal
+    at the start checks (exit 2, no client call, nothing created anywhere: the run folder would otherwise sit outside runs/ and outside C1's gate) (RI2: the id used as given)."""
+    for n, run_id in enumerate(("../escape", "c2-x\nrm -rf ~", "a b", ".hidden", "x" * 70, "sub/dir", "c2/../../esc")):
+        rig = Rig(sub(tmp, f"ri{n}"), data_dir, M=M)
+        runs = sub(tmp, f"ri{n}") / "runs"
+        write_ledger(runs, 1.0)
+        before = raw_tree(runs.parent)
+        code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id=run_id)
+        assert code == M.EXIT_REFUSED and lines and all(c.isprintable() for l in lines for c in l) and backend.call_log == [] and not backend.opened and raw_tree(runs.parent) == before, (run_id, code, lines[:2])
+        assert not (runs.parent / "escape").exists() and not (runs.parent.parent / "escape").exists()
+
+
+def chk_the_gates_of_the_config_have_their_bounds(M, tmp, data_dir):
+    """The bounds of the gates that the ranges alone do not give: `gates.bootstrap_ci` is strictly between 0 and 1 (0.0 would make the lower bound the 50th percentile), `bootstrap_resamples` is at least 2000, the margin
+    over the best constant is not negative and the grid of constants is not empty and inside [0, 1]: each refused by `check_config` with the gates named, the committed values accepted (BC1: a ci of 0.0 accepted)."""
+    base = full_cfg()
+    M.check_config(copy.deepcopy(base))
+    for label, edit in (("ci 0.0", lambda g: g.update(bootstrap_ci=0.0)), ("ci 1.0", lambda g: g.update(bootstrap_ci=1.0)), ("ci -0.1", lambda g: g.update(bootstrap_ci=-0.1)),
+                        ("1999 resamples", lambda g: g.update(bootstrap_resamples=1999)), ("margin -0.01", lambda g: g.update(beats_best_constant_margin=-0.01)),
+                        ("empty grid", lambda g: g.update(constant_p_grid=[])), ("grid above 1", lambda g: g.update(constant_p_grid=[0.5, 1.5]))):
+        cfg = copy.deepcopy(base)
+        edit(cfg["gates"])
+        try:
+            M.check_config(cfg)
+        except ValueError as exc:
+            assert "gates" in str(exc), (label, str(exc))
+        else:
+            raise AssertionError(f"check_config let {label} through")
 
 
 def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
@@ -6034,6 +6195,12 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "committed_config_read_from_head": chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy,
                 "negative_dollar_cap_refused": chk_a_negative_dollar_cap_is_refused_at_the_config_load,
                 "dry_run_blocks_dial_outs": chk_a_dry_run_blocks_every_dial_out_and_a_paid_run_does_not,
+                "working_folder_refusal": chk_the_working_folder_refusal_says_what_is_wrong_and_escapes_it,
+                "dry_out_dir_guard_error_escaped": chk_a_dry_run_out_dir_guard_error_is_escaped,
+                "state_lifetime_reaches_every_state": chk_the_state_lifetime_of_the_config_reaches_every_saved_state,
+                "run_id_is_a_plain_name": chk_a_run_id_that_is_not_a_plain_name_is_refused_before_anything_is_made,
+                "gates_have_their_bounds": chk_the_gates_of_the_config_have_their_bounds,
+                "size_check_agrees_with_the_meters": chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap,
                 "relative_out_dir_unusable_cwd": chk_a_dry_run_with_a_relative_out_dir_in_an_unusable_working_folder_is_one_refusal,
                 "huge_integer_p_leak": chk_a_sampled_answer_with_an_integer_too_large_for_a_float_is_a_schema_violation,
                 "early_stopper_min_delta": chk_the_early_stopper_counts_only_a_gain_of_more_than_min_delta,
@@ -6695,7 +6862,7 @@ MUTANTS = [
      [("(expires_at {_n(exp.isoformat(timespec='minutes'))})", "(expires_at {exp.isoformat(timespec='minutes')})")],
      ['checkpoint_min_hours_left']),
     ('OC1_an_oserror_of_the_dry_out_dir_guard_escapes',
-     [('        try:\n            if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):\n                problems.append("a dry run\'s --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run\'s to C1\'s gate and block every paid run): use a folder outside runs/")\n        except OSError as exc:                 # e.g. a relative --out-dir and a working folder that was removed or cannot be searched: where it points cannot be told, so nothing is written\n            problems.append(f"a dry run\'s --out-dir cannot be checked against the runs folder ({_exc_text(exc)}): run from a folder that exists and can be searched")\n', '        if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):\n            problems.append("a dry run\'s --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run\'s to C1\'s gate and block every paid run): use a folder outside runs/")\n')],
+     [('        try:\n            if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):\n                problems.append("a dry run\'s --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run\'s to C1\'s gate and block every paid run): use a folder outside runs/")\n        except OSError as exc:                 # e.g. a relative --out-dir and a working folder that was removed or cannot be searched: where it points cannot be told, so nothing is written\n            if not cwd_unusable:               # (when the working folder is already the refusal above, that one line says it: a second line would say the same)\n                problems.append(f"a dry run\'s --out-dir cannot be checked against the runs folder ({_exc_text(exc)}): run from a folder that exists and can be searched")\n', '        if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):\n            problems.append("a dry run\'s --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run\'s to C1\'s gate and block every paid run): use a folder outside runs/")\n')],
      ['relative_out_dir_unusable_cwd']),
     ('ET1_a_gain_of_exactly_min_delta_is_a_new_best',
      [('        if score > self.best + self.min_delta:', '        if score >= self.best + self.min_delta:')],
@@ -6715,6 +6882,27 @@ MUTANTS = [
     ('TZ1_an_expiry_time_zone_is_overwritten_with_utc',
      [('    if exp.tzinfo is None:\n        exp = exp.replace(tzinfo=timezone.utc)', '    if True:\n        exp = exp.replace(tzinfo=timezone.utc)')],
      ['expiry_time_zone']),
+    ('RI2_a_run_id_is_used_as_given',
+     [('                run_dir = c1.c0().checked_subdir(root, args.run_id)', '                c1.c0().checked_subdir(root, "c2-ok"); run_dir = root / args.run_id')],
+     ['run_id_is_a_plain_name']),
+    ('BC1_a_bootstrap_ci_of_zero_is_accepted',
+     [('0 < g["bootstrap_ci"] < 1', '0 <= g["bootstrap_ci"] < 1')],
+     ['gates_have_their_bounds']),
+    ('PK1_the_prereg_leaves_out_the_c1_checkpoint',
+     [('"c1_checkpoint": c1_state, "config_sha256"', '"c1_checkpoint": None, "config_sha256"')],
+     ['prereg_plan_config_pin']),
+    ('WS1_the_stage1_data_size_check_always_fits',
+     [('"stage1": out["stage1"] <= caps["stage1_sft"],', '"stage1": True,')],
+     ['size_check_agrees_with_the_meters']),
+    ('TL1_the_state_lifetime_of_stage1_is_a_year',
+     [('trainer_from_state(c1_state, int(t["state_ttl_hours"] * 3600))', 'trainer_from_state(c1_state, 365 * 86400)')],
+     ['state_lifetime_reaches_every_state']),
+    ('RS1_the_control_arms_bound_is_a_plain_sum',
+     [('"control": last_save(control)', '"control": control + reserve')],
+     ['size_check_agrees_with_the_meters']),
+    ('RS2_stage1s_bound_is_a_plain_sum',
+     [('"stage1": last_save(stage1)', '"stage1": stage1 + reserve')],
+     ['size_check_agrees_with_the_meters']),
     ('AD1_the_two_betas_are_swapped',
      [('{"beta1": t["adam_beta1"], "beta2": t["adam_beta2"], "eps": t["adam_eps"]}', '{"beta1": t["adam_beta2"], "beta2": t["adam_beta1"], "eps": t["adam_eps"]}')], ['adam_settings_reach_every_step']),
     ('AD2_the_epsilon_is_the_default',
@@ -6763,8 +6951,8 @@ MUTANTS = [
      [('        for k in cfg:\n            if k not in ref:',
        '        for k in cfg:\n            if False:')], ['config_ranges_and_keys']),
     ('J4_unsearchable_parent_escapes',
-     [('    except OSError as exc:                 # e.g. a parent folder',
-       '    except ZeroDivisionError as exc:                 # e.g. a parent folder')], ['hostile_files_and_folders']),
+     [('    except OSError as exc:                 # the working folder was removed',
+       '    except ZeroDivisionError as exc:                 # the working folder was removed')], ['hostile_files_and_folders']),
     ('J5_preflight_text_not_escaped',
      [('problems = [_n(p) for p in c1.c0().preflight(',
        'problems = [p for p in c1.c0().preflight(')], ['hostile_files_and_folders']),
@@ -7541,26 +7729,154 @@ def test_the_mutants_a_check_docstring_or_comment_cites_are_mutants_that_check_k
         _expand_range("AD1", "AD9", heads)
 
 
-def test_a_reward_parser_that_asks_isfinite_before_the_range_is_caught(tmp_path, built):
-    """The reward module is not a mutant target of MUTANTS (that table edits the trainer): the huge-integer check is shown to see the old order here. With `math.isfinite(p)` asked first (RW1) an integer no float can hold
-    raises OverflowError out of the grader, and the check of the dry run with such an answer ends in exit 1 instead of 0; the real parser does neither."""
+def _reward_with_one_edit(name, old, new):
+    """A copy of c2_reward.py with ONE text edit (`old` occurs exactly once), executed as a module."""
     src = (GYM / "c2_reward.py").read_text(encoding="utf-8")
-    new = "    if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0:"
-    line = [l for l in src.splitlines() if l.startswith(new)]
-    assert len(line) == 1
-    mutated = src.replace(line[0], "    if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or not 0.0 <= p <= 1.0:").replace("except (ValueError, TypeError, RecursionError, OverflowError) as exc:", "except (ValueError, TypeError, RecursionError) as exc:")
-    assert mutated != src
-    mod = _types.ModuleType("_c2_reward_rw1")
+    assert src.count(old) == 1, (name, src.count(old))
+    mod = _types.ModuleType(f"_c2_reward_{name}")
     mod.__file__ = str(GYM / "c2_reward.py")
     sys.modules[mod.__name__] = mod
+    exec(compile(src.replace(old, new), str(GYM / "c2_reward.py"), "exec"), mod.__dict__)
+    return mod
+
+
+def test_a_reward_parser_that_asks_isfinite_before_the_range_is_caught(tmp_path, built):
+    """RW1 (one edit): `math.isfinite(p)` asked before the range makes `parse_answer` raise OverflowError for an integer no float can hold, so the asserts of `_huge_integer_answer_asserts` fail on it. RW2 (one edit, a
+    different mutant): removing `OverflowError` from `grade_answer`'s catch changes nothing the answers can reach, now that the range alone judges `p_leak` (the parser never raises it): the same asserts hold, so it is
+    an equivalent mutant, and the real module passes them."""
+    rig = Rig(sub(tmp_path, "rw"), built[0])
+    cfg = TR.rw.reward_config(rig.cfg["reward"])
+    item = rig.data["heldout"][0]
+    _huge_integer_answer_asserts(TR.rw, item, cfg)
+    rw1 = _reward_with_one_edit("rw1", "or not 0.0 <= p <= 1.0:", "or not math.isfinite(p) or not 0.0 <= p <= 1.0:")
     try:
-        exec(compile(mutated, str(GYM / "c2_reward.py"), "exec"), mod.__dict__)
-        text = '{"evidence": "", "p_leak": ' + "9" * 400 + ', "verdict": "PASS"}'
-        with pytest.raises(OverflowError):
-            mod.grade_answer(text, {"truth": "LEAK", "id": "x"}, mod.default_reward_config())
-    finally:
-        sys.modules.pop(mod.__name__, None)
-    assert TR.rw.grade_answer(text, {"truth": "LEAK", "id": "x"}, TR.rw.default_reward_config())["valid"] is False
+        _huge_integer_answer_asserts(rw1, item, rw1.reward_config(rig.cfg["reward"]))
+    except (AssertionError, OverflowError):
+        pass
+    else:
+        raise AssertionError("RW1 survived: the asserts did not see isfinite asked before the range")
+    rw2 = _reward_with_one_edit("rw2", "except (ValueError, TypeError, RecursionError, OverflowError) as exc:", "except (ValueError, TypeError, RecursionError) as exc:")
+    _huge_integer_answer_asserts(rw2, item, rw2.reward_config(rig.cfg["reward"]))                                  # (equivalent: it passes)
+
+
+
+# ======================================================================= every message site of the trainer
+# A message site is each call of `_exc_text`, `_n` or `_safe_line` in c2_train.py: where text that comes from outside (an exception, a file name, a service's answer) or from a config is put into a line that is
+# printed or written. Property, for every site: taking the escape away from that one site (the call replaced by its argument, or by `str(argument)` for `_exc_text`) is either NOTICED by a behavioural check that feeds
+# the site hostile text (a space, a newline, a command, an escape code, a signed URL), listed below as "kill", or is shown to change nothing anything can reach, listed as "equiv" with the reason and the checks
+# that must PASS on the changed module. The table is checked against the source in both directions: a site of the source that is not here fails the first test, an entry that is not a site fails it too.
+MESSAGE_SITES = {
+    "_say:_safe_line(message)": ("kill", ["four_more_message_sites_escape"], ""),
+    "config_type_problems:_n(k)": ("kill", ["four_more_message_sites_escape"], ""),
+    "check_config:_n(path)": ("equiv", ["config_ranges_and_keys"], "the dotted path of keys the committed config has: a stray key of the file is refused by `config_type_problems` before `check_config` runs"),
+    "check_config:_n(t['checkpoint_usd'])": ("equiv", ["checkpoint_price_minimum"], "a number: the type and range checks of `load_config` refuse anything else before"),
+    "check_config:_n(caps['total'])": ("equiv", ["config_ranges_and_keys"], "a number (the type and range checks of `load_config` refuse anything else before)"),
+    "check_config:_n(caps['unmetered_reserve'])": ("equiv", ["unmetered_reserve_minimum"], "a number (the type and range checks of `load_config` refuse anything else before)"),
+    "check_config:_n(caps['total'])#1": ("equiv", ["total_cap_hard_cap_exact"], "a number (the type and range checks of `load_config` refuse anything else before)"),
+    "check_config:_n(k)": ("equiv", ["forgetting_settings_c1_can_use"], "the literal key of the loop (`c1_train_count` or `c1_eval_count`)"),
+    "check_config:_n(n)": ("equiv", ["forgetting_settings_c1_can_use"], "a whole number or null (the type check of `load_config` refuses anything else before)"),
+    "code_provenance:_n(rel)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "code_provenance:_n(rel)#1": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "code_provenance:_n(rel)#2": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "code_provenance:_n(rel)#3": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "paid_config_problems:_n(CONFIG_PATH.name)": ("equiv", ["committed_config_read_from_head"], "the name of the repository's own config file: a constant of the checkout"),
+    "paid_config_problems:_n(config_path)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "paid_config_problems:_n(cfg['caps_usd']['total'])": ("equiv", ["paid_total_above_the_cap_refused"], "a number (the type and range checks of `load_config` refuse anything else before)"),
+    "run_stage1:_exc_text(exc)": ("kill", ["exc_text_everywhere"], ""),
+    "run_rl:_exc_text(exc)": ("kill", ["exc_text_everywhere"], ""),
+    "run_control:_exc_text(exc)": ("kill", ["exc_text_everywhere"], ""),
+    "run_all:_n(arm)": ("equiv", ["each_arm_named_once"], "an arm name: `--arms` is refused unless each word is `rl` or `control`"),
+    "run_all:_n(arm)#1": ("equiv", ["each_arm_named_once"], "an arm name: `--arms` is refused unless each word is `rl` or `control`"),
+    "load_data:_n(got[:12])": ("equiv", ["heldout_pin_differs_late"], "twelve hexadecimal digits of a sha-256 the code just computed"),
+    "load_data:_n(pinned_sha[:12])": ("equiv", ["heldout_pin_lowercase_hex"], "twelve digits of the pin, which `check_config` refuses unless it is 64 lowercase hexadecimal digits"),
+    "load_data:_n(sorted(ids_h & ids_t)[:3])": ("kill", ["four_more_message_sites_escape"], ""),
+    "main:_n(p)": ("kill", ["hostile_files_and_folders"], ""),
+    "main:_exc_text(exc)": ("kill", ["working_folder_refusal"], ""),
+    "main:_exc_text(exc)#1": ("kill", ["exc_text_everywhere"], ""),
+    "main:_exc_text(exc)#2": ("kill", ["exc_text_everywhere"], ""),
+    "main:_exc_text(exc)#3": ("kill", ["exc_text_everywhere"], ""),
+    "main:_exc_text(exc)#4": ("kill", ["exc_text_everywhere"], ""),
+    "main:_exc_text(exc)#5": ("kill", ["dry_out_dir_guard_error_escaped"], ""),
+    "main:_exc_text(exc, 160)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "checkpoint_problem:_n(exp)": ("kill", ["four_more_message_sites_escape"], ""),
+    "checkpoint_problem:_n(exp.isoformat(timespec='minutes'))": ("kill", ["checkpoint_min_hours_left"], ""),
+    "_run:_exc_text(exc, 300)": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_safe_line(f'refused: {why}')": ("equiv", ["four_more_message_sites_escape", "checkpoint_min_hours_left"], "`_say` applies `_safe_line` to the whole line again, and the status of a run refused before its folder exists is written nowhere else"),
+    "_run:_exc_text(exc)": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 160)": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc)#1": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 200)": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 300)#1": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_n(frame.filename)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "_run:_n(frame.name)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "_run:_exc_text(exc, 300)#2": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 120)": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc.cause, 120)": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 120)#1": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 200)#1": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 200)#2": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 120)#2": ("kill", ["exc_text_everywhere"], ""),
+    "_run_guarded:_exc_text(exc, 200)": ("kill", ["exc_text_everywhere"], ""),
+    "_final:_n(result['stopped_at'])": ("equiv", ["every_cap_phase"], "a stage or arm name of the run's own code (`stage1`, `reference_eval`, `rl`, `control`)"),
+    "_final:_n(f)": ("equiv", ["every_cap_phase"], "a stage or arm name of the run's own code (`stage1`, `reference_eval`, `rl`, `control`)"),
+}
+
+
+def _c2_message_sites(source):
+    """[(key, node, text without the escape)] for every call of `_exc_text`, `_n` or `_safe_line` in `source`, in source order: the key is `function:call` (a second site with the same text is `...#1`, a third `...#2`),
+    the text is the argument (and `str(argument)` for `_exc_text`)."""
+    import ast
+    tree = ast.parse(source)
+    parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+    def outer(node):
+        name = "<module>"
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, ast.FunctionDef):
+                name = node.name
+        return name
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("_n", "_exc_text", "_safe_line")]
+    calls.sort(key=lambda n: (n.lineno, n.col_offset))
+    seen, out = {}, []
+    for node in calls:
+        base = f"{outer(node)}:{ast.unparse(node)}"
+        k = seen.get(base, 0)
+        seen[base] = k + 1
+        arg = ast.get_source_segment(source, node.args[0])
+        out.append((base + (f"#{k}" if k else ""), node, f"str({arg})" if node.func.id == "_exc_text" else arg))
+    return out
+
+
+def test_the_message_site_table_lists_exactly_the_sites_of_the_source():
+    """The sites are counted from the source: one the table does not list (a new `_exc_text`, `_n` or `_safe_line`) fails here until it has an entry with a killer, and an entry that is no site fails too."""
+    source = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    keys = [k for k, _node, _text in _c2_message_sites(source)]
+    assert len(keys) == len(set(keys)) and set(keys) == set(MESSAGE_SITES), (sorted(set(keys) - set(MESSAGE_SITES)), sorted(set(MESSAGE_SITES) - set(keys)))
+    for key, (kind, checks, reason) in MESSAGE_SITES.items():
+        assert kind in ("kill", "equiv") and checks and all(c in SPEND_CHECKS for c in checks), key
+        assert (kind == "kill") == (reason == "") and (kind == "kill" or len(reason) > 30), key               # a site that is killed needs no reason; one that is not says why nothing can reach it
+
+
+@pytest.mark.parametrize("key", sorted(MESSAGE_SITES), ids=[f"{i:02d}_{k.split(':')[0]}" for i, k in enumerate(sorted(MESSAGE_SITES))])
+def test_taking_the_escape_from_one_message_site_is_noticed_or_proved_to_change_nothing(key, tmp_path, built):
+    """For the site `key`, the trainer with that one escape removed is run against the checks of its table entry: a "kill" site must be failed by at least one of them (a hostile-text killer), an "equiv" site must pass
+    all of them (the reason in the table is why nothing can tell the two apart)."""
+    source = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    (_, node, text), = [t for t in _c2_message_sites(source) if t[0] == key]
+    mutated = _replace_node(source, node, text)
+    assert mutated != source
+    kind, checks, _reason = MESSAGE_SITES[key]
+    M = load_mutant_text("site" + hashlib.sha256(key.encode()).hexdigest()[:8], mutated)
+    outcomes = []
+    for k in checks:
+        try:
+            SPEND_CHECKS[k](M, sub(tmp_path, k), built[0])
+            outcomes.append(True)
+        except (AssertionError, M.c1.CostCapReached):
+            outcomes.append(False)
+    assert (not all(outcomes)) if kind == "kill" else all(outcomes), (key, kind, dict(zip(checks, outcomes)))
+
 
 
 def test_mutant_short_names_are_unique():
@@ -7658,7 +7974,6 @@ _C2_PAIRS = {
                                                        "(json.dumps with ensure_ascii: every control character and non-ASCII character escaped, no NaN) and never printed (the summary line picks only status, paid, spent_usd, verdict, exit_code)",
     ("run_control", "trainer.save_state('c2-control')"): "a local named `state` that holds the checkpoint path the trainer returned (not the run's state dict): it is written into final.json as a JSON string "
                                                         "(json.dumps with ensure_ascii: every control character and non-ASCII character escaped, no NaN) and never printed (the summary line picks only status, paid, spent_usd, verdict, exit_code)",
-    ("main", "type(exc).__name__"): "an exception CLASS name",
     ("_say", "message"): "the helper's parameter: every caller's argument is a sink checked at the call (`_say` is a sink call)",
     ("_out", "line"): "the helper's parameter: every caller's argument is a sink checked at the call (`_out` is a sink call)",
     ("_run", "frame.lineno"): "a traceback frame's line number (an int); the frame's file and function names go through `_n`",
