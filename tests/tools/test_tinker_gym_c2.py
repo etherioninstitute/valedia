@@ -1265,7 +1265,7 @@ def chk_dry_run_never_opens_the_runs_folder(M, tmp, data_dir):
             code = rig.main(backend, runs=None)                                  # a dry run, no runs dir given: the default root
     finally:
         M.c1.RUNS_DIR = saved
-    assert code == M.EXIT_OK and hits == [] and tree(sentinel.parent) == before
+    assert code == M.EXIT_OK and [h for h in hits if h != ("stat", str(sentinel))] == [] and len(hits) <= 1 and tree(sentinel.parent) == before        # (one `stat` of the runs folder itself is allowed: the `--out-dir` containment guard compares its identity; nothing is listed, opened or read)
     assert backend.checkpoint_calls == []                                        # a dry run makes no SDK call, preflight included
 
 
@@ -1892,7 +1892,7 @@ def chk_no_client_call_follows_a_failed_charge_in_any_phase(M, tmp, data_dir):
             except M.c1.CostCapReached:
                 n_capped += 1
             stepped.append(sum(1 for c in backend.call_log if c[0] == "step"))
-        assert n_capped == 3 and stepped == [0, 1, 1], stepped                       # (V7, `continue`, trains 1, 2, 2: a paid step after the failed charge)
+        assert n_capped == 3 and stepped == [0, 1, 1], stepped                       # (G8, `continue` for `break`, trains 1, 2, 2: a paid step after the failed charge)
         for chk in (chk_a_stage1_cap_hit_ends_the_run, chk_a_cap_in_any_arm_ends_the_whole_run, chk_a_cap_inside_an_evaluation_reports_every_finished_stage,
                     chk_a_cap_inside_a_dev_eval_and_inside_the_control_final_eval, chk_one_long_prompt_trips_the_cap_and_later_costs_would_fit,
                     chk_every_cap_phase_ends_the_run_there, chk_the_control_sampler_save_trips_at_the_exact_boundary):
@@ -2365,9 +2365,12 @@ def chk_the_stage1_sampler_save_trips_at_the_exact_boundary(M, tmp, data_dir):
 
 
 def chk_code_loaded_late_is_compared_with_head_too(M, tmp, data_dir):
-    """C1's modules `pit_audit.py` and `kalshi_traps.py` are first imported while the Call-1 slice is built, AFTER the first two provenance scans: only the third scan, right before the
-    reservation, can see an uncommitted edit of them. A fresh process is simulated by hiding the two files from the first two scans (they are loaded in this process already); an edit of
-    either must still end in one refusal (exit 2) with nothing booked, nothing opened and every file as it was; the unedited code runs."""
+    import contextlib
+    import io
+    """C1's modules `pit_audit.py` and `kalshi_traps.py` are first imported while the Call-1 slice is built, AFTER the first two provenance scans: the third scan, right after the slice is built and BEFORE
+    the checkpoint listing, the tokenizer and the plan line, is the first that can see an uncommitted edit of them (LP1: it comes after those). A fresh process is simulated by hiding the two files from the
+    scans before it (they are loaded in this process already); an edit of either must end in one refusal (exit 2) with no client call (no checkpoint listing, no tokenizer), nothing printed, nothing booked,
+    nothing opened and every file as it was. The fourth scan, right before the reservation, still sees code first revealed to it; the unedited code runs through all four."""
     rig = Rig(sub(tmp, "ll"), data_dir, M=M)
     root = sub(tmp, "llw")
     runs = root / "runs"
@@ -2381,22 +2384,29 @@ def chk_code_loaded_late_is_compared_with_head_too(M, tmp, data_dir):
     def files_as_in_a_fresh_process(root_):
         scans.append(1)
         files = [f for f in real_files(root_) if Path(f).name not in late]
-        return files if len(scans) <= 2 else sorted(set(files) | {str(M.HERE / n) for n in late})
+        return files if len(scans) < reveal_at[0] else sorted(set(files) | {str(M.HERE / n) for n in late})
+    reveal_at = [3]
     try:
         M.loaded_repo_files = files_as_in_a_fresh_process
-        for name in late:
-            del scans[:]
+        for reveal in (3, 4):                                                                                     # the scan that first sees the two files: the one after the slice, or the one before the reservation
+            reveal_at[0] = reveal
+            for name in late:
+                del scans[:]
 
-            def edited(rel, name=name):
-                data = (GYM / rel).read_bytes()
-                return data + b"\n# an uncommitted edit\n" if rel == name else data
-            b = M.FakeBackend()
-            with stubbed_git(M, rig.cfg_path, show=edited):
-                code = M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs)
-            assert code == M.EXIT_REFUSED and not b.opened and raw_tree(root) == before and len(scans) == 3, (name, code, len(scans))
+                def edited(rel, name=name):
+                    data = (GYM / rel).read_bytes()
+                    return data + b"\n# an uncommitted edit\n" if rel == name else data
+                b = M.FakeBackend()
+                out, err = io.StringIO(), io.StringIO()
+                with stubbed_git(M, rig.cfg_path, show=edited), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs)
+                assert code == M.EXIT_REFUSED and not b.opened and raw_tree(root) == before and len(scans) == reveal, (reveal, name, code, len(scans))
+                if reveal == 3:                                                                                   # refused by the scan right after the slice: no client call, no plan line
+                    assert b.checkpoint_calls == [] and b.codec_calls == 0 and b.call_log == [] and out.getvalue() == "", (name, b.call_log, out.getvalue()[:80])
         del scans[:]
+        reveal_at[0] = 3
         with stubbed_git(M, rig.cfg_path):
-            assert M.main(argv, backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_OK and len(scans) == 3          # unedited: the third scan passes
+            assert M.main(argv, backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_OK and len(scans) == 4          # unedited: all four scans pass
     finally:
         M.loaded_repo_files = real_files
 
@@ -2456,13 +2466,13 @@ def _refusal_through_main(M, rig, *extra, backend=None, **kw):
 
 def chk_a_paid_run_needs_a_tinker_checkpoint_path(M, tmp, data_dir):
     """`--paid --run-id X` with no `--c1-checkpoint`, or one that is not a `tinker://` path, is one refusal at the start checks (exit 2, no client call, nothing created); the other
-    refusals mask a deleted check when the id is missing too (P6)."""
+    refusals mask a deleted check when the id is missing too (P6; CS1: a path that only contains `tinker://` accepted)."""
     rig = Rig(sub(tmp, "ck"), data_dir, M=M)
     root = sub(tmp, "ckw")
     runs = root / "runs"
     write_ledger(runs, 1.0)
     before = raw_tree(root)
-    for n, ckpt in enumerate((None, "http://not-tinker/state", "file:///etc/passwd", "")):
+    for n, ckpt in enumerate((None, "http://not-tinker/state", "file:///etc/passwd", "", "http://evil.example/tinker://fake/weights/c1", " tinker://fake/weights/c1", "x tinker://fake/weights/c1", "TINKER://fake/weights/c1")):
         argv = ["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--paid", "--run-id", f"c2-ck-{n}"] + (["--c1-checkpoint", ckpt] if ckpt is not None else [])
         b = M.FakeBackend()
         import contextlib
@@ -2556,7 +2566,7 @@ def chk_the_checkpoint_count_budget_ends_a_run(M, tmp, data_dir):
 
 
 def chk_the_second_provenance_scan_refuses_before_any_client_call(M, tmp, data_dir):
-    """The paid run scans its code twice more after `main`'s scan (first thing in `_run`, before the one SDK call; and before the reservation). A file that changed after `main`'s scan, simulated by a
+    """The paid run scans its code three more times after `main`'s scan (first thing in `_run`, before the one SDK call; right after the slice is built; and before the reservation). A file that changed after `main`'s scan, simulated by a
     second scan that finds a problem, is one refusal (exit 2) BEFORE the checkpoint listing and the tokenizer: no client call, nothing created (P13)."""
     rig = Rig(sub(tmp, "pv"), data_dir, M=M)
     root = sub(tmp, "pvw")
@@ -3137,7 +3147,7 @@ def chk_an_unknown_loss_function_and_a_boolean_in_a_number_are_refused(M, tmp, d
 
 
 def chk_gate_g3_needs_the_brier_below_the_reference_and_below_c1s(M, tmp, data_dir):
-    """G3's calibration gate has two Brier clauses and each binds alone: a Brier below C1's bound but not below the Stage-1 reference's fails it (P35), one below the reference's but not below C1's fails it (P36)
+    """The calibration gate (gate 3) has two Brier clauses and each binds alone: a Brier below C1's bound but not below the Stage-1 reference's fails it (P35), one below the reference's but not below C1's fails it (P36)
     (the earlier cases failed both clauses at once, so dropping either clause passed them)."""
     g = full_cfg()["gates"]
     good = {"balanced_accuracy": 0.9, "confident_miss_rate": 0.01, "ece": 0.04, "brier": 0.1, "abstain_unclear": 0.8, "abstain_clear": 0.1}
@@ -3901,6 +3911,10 @@ def _write_bad_data(data_dir, tmp, which):
         man["files"] = []
     elif which == "manifest entry is a list":
         man["files"]["train.jsonl"] = [1]
+    elif which == "manifest replay entry is a list":
+        man["files"]["replay.jsonl"] = [1]
+    elif which == "manifest replay entry is null":
+        man["files"]["replay.jsonl"] = None
     elif which == "manifest sha256 is a number":
         man["files"]["dev.jsonl"] = {"sha256": 12, "items": 1}
     elif which == "manifest is a string":
@@ -3914,7 +3928,7 @@ def _write_bad_data(data_dir, tmp, which):
 
 DATA_SHAPES = ("train line is a list", "dev line is a string", "held-out line is a list", "replay line is null", "train template is a list (unhashable)",
                "train truth is a number", "held-out question is null", "replay choices is a string", "replay answer is not a label",
-               "manifest is a list", "manifest is a string", "manifest files is a list", "manifest entry is a list", "manifest sha256 is a number")
+               "manifest is a list", "manifest is a string", "manifest files is a list", "manifest entry is a list", "manifest sha256 is a number", "manifest replay entry is a list", "manifest replay entry is null")
 
 
 DROP = object()                                                  # "the key is missing"
@@ -4077,15 +4091,24 @@ COUNT_KEYS = (("train", "eval_every"), ("train", "sampler_refresh_every"), ("tra
               ("train", "state_ttl_hours"), ("control", "steps"), ("control", "batch"), ("caps_usd", "max_checkpoints"), ("forgetting_eval", "eval_n"))
 
 
+# What each count may be at least, written here from what the trainer does with it (not read from the module under test): 1 for every count the run divides by or loops over (eval_every 0 divides by zero, max_tokens
+# below 1 makes empty answers, control.steps 0 makes no control arm, max_checkpoints 0 refuses the first save after the client opened), 0 for the replay items per step (none is a run without replay), and 2 for
+# forgetting_eval.eval_n (C1 takes twin pairs).
+EXPECTED_MINIMA = {("train", "eval_every"): 1, ("train", "sampler_refresh_every"): 1, ("train", "max_tokens"): 1, ("train", "rl_max_steps"): 1, ("train", "prompts_per_step"): 1,
+                   ("train", "sft_examples"): 1, ("train", "sft_batch"): 1, ("train", "dev_n"): 1, ("train", "early_stop_patience"): 1, ("train", "replay_per_step"): 0,
+                   ("train", "state_ttl_hours"): 1, ("control", "steps"): 1, ("control", "batch"): 1, ("caps_usd", "max_checkpoints"): 1, ("forgetting_eval", "eval_n"): 2}
+
+
 def chk_a_config_value_below_its_minimum_is_one_refusal(M, tmp, data_dir):
     """eval_every 0 divides by zero in the loop, max_tokens below 1 makes empty answers, control.steps 0 makes no control arm: each of them (and the
     other counts the run divides by or loops over) is refused at the config load (`config_range_problems`, called by `load_config`) as exit 2 with one line, dry and paid, before anything is reserved; and a value exactly
-    at the minimum is not refused for that reason (AX21: a strict minimum)."""
+    at the minimum is not refused for that reason. The minima are the table `EXPECTED_MINIMA` of this file, not the module's own (AX21: a strict minimum; MN1: a minimum of 0 for max_tokens; MN2: for eval_every; MX1: for max_checkpoints)."""
     import contextlib
     import io
     rig = Rig(sub(tmp, "min"), data_dir, M=M)
     n = 0
-    minima = [(sec, key, M._CONFIG_RANGES[f"{sec}.{key}"][0]) for sec, key in COUNT_KEYS]
+    minima = [(sec, key, EXPECTED_MINIMA[(sec, key)]) for sec, key in COUNT_KEYS]
+    assert set(COUNT_KEYS) == set(EXPECTED_MINIMA)
     for sec, key, lowest in minima:
         for value in (lowest - 1, lowest - 1000, -7):
             cfg = copy.deepcopy(rig.cfg)
@@ -4102,11 +4125,12 @@ def chk_a_config_value_below_its_minimum_is_one_refusal(M, tmp, data_dir):
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     code = _main_must_return(rig, backend, paid=paid, runs=runs, config=path)
                 _one_refusal(M, rig, code, out.getvalue(), err.getvalue(), backend, runs if paid else None, before if paid else None, f"{sec}.{key}")
-    assert all(low >= 0 for _, _, low in minima) and {(a, b) for a, b, _ in minima} >= {("train", "eval_every"), ("train", "max_tokens"), ("control", "steps"), ("caps_usd", "max_checkpoints")}
-    for sec, key, lowest in minima:                                                  # two-way: exactly the minimum is not refused by the range check
+    for sec, key, lowest in minima:                                                  # two-way: exactly the minimum is not refused by the range check, one below it is, whatever the module's own table says
         edge = copy.deepcopy(rig.cfg)
         edge[sec][key] = lowest
         assert not [p for p in M.config_range_problems(edge) if f"config {sec}.{key} " in p], (sec, key, M.config_range_problems(edge))
+        edge[sec][key] = lowest - 1
+        assert [p for p in M.config_range_problems(edge) if f"config {sec}.{key} " in p], (sec, key, "one below the minimum was not refused")
 
 
 def chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps(M, tmp=None, data_dir=None):
@@ -4235,7 +4259,7 @@ def chk_a_partial_ledger_write_exits_4_with_one_escaped_line(M, tmp, data_dir):
     final3 = json.loads((sub(tmp, "plcap") / "runs" / "c2-test-a" / "final.json").read_text())
     assert code3 == M.EXIT_PARTIAL and final3["exit_code"] == M.EXIT_PARTIAL and final3["run_exit_code"] == M.EXIT_COST_CAP and final3["cap_hit"] is True
     assert final3["ledger_partial"] is True and "COST CAP" in final3["verdict"]
-    # (4) the close line is in, the backup is fine, and the PIN refresh fails: PARTLY DONE, exit 4 (V5 deleted the call, and nothing noticed)
+    # (4) the close line is in, the backup is fine, and the PIN refresh fails: PARTLY DONE, exit 4 (G9 deleted the call, and nothing noticed)
     real_pin = M.c1.update_pin
 
     def pin_fails_on_close(ledger):
@@ -4850,7 +4874,7 @@ def chk_a_run_id_that_is_only_part_of_a_ledger_id_is_a_new_id(M, tmp, data_dir):
 def chk_a_loaded_module_that_is_a_symbolic_link_to_a_file_outside_the_repository_is_still_listed(M, tmp, data_dir):
     """The provenance scan lists a loaded repo module by the path it was loaded from even when that path is a symbolic link to a file outside the repository (it is then a symbolic-link problem and a difference from HEAD),
     lists one loaded through a link outside the repository whose target is inside it, and leaves out a module that lives outside the repository altogether (PV1: only the link's target is looked at; NM5: only the path it was
-    loaded from is looked at)."""
+    loaded from is looked at; IN1: a folder whose name merely starts with the repository's counts as inside it)."""
     base = sub(tmp, "ln").resolve()
     repo = base / "repo"
     repo.mkdir(parents=True, exist_ok=True)
@@ -4862,10 +4886,13 @@ def chk_a_loaded_module_that_is_a_symbolic_link_to_a_file_outside_the_repository
     real.write_text("x = 1\n", encoding="utf-8")
     elsewhere = base / "elsewhere.py"
     elsewhere.write_text("x = 2\n", encoding="utf-8")
+    sibling = base / "repo-venv" / "pkg.py"                                                                  # a sibling folder whose name only STARTS with the repo's: no part of the repository
+    sibling.parent.mkdir()
+    sibling.write_text("x = 3\n", encoding="utf-8")
     inward = base / "inward_grade.py"                                                                        # outside the repository, a link to a repository file: listed by the path it was loaded from
     inward.symlink_to(real)
-    mods = {name: _types.ModuleType(name) for name in ("_c2_ln_link", "_c2_ln_real", "_c2_ln_else", "_c2_ln_inward")}
-    for mod, path in zip(mods.values(), (link, real, elsewhere, inward)):
+    mods = {name: _types.ModuleType(name) for name in ("_c2_ln_link", "_c2_ln_real", "_c2_ln_else", "_c2_ln_inward", "_c2_ln_sibling")}
+    for mod, path in zip(mods.values(), (link, real, elsewhere, inward, sibling)):
         mod.__file__ = str(path)
         sys.modules[mod.__name__] = mod
     try:
@@ -4873,7 +4900,7 @@ def chk_a_loaded_module_that_is_a_symbolic_link_to_a_file_outside_the_repository
     finally:
         for name in mods:
             sys.modules.pop(name, None)
-    assert str(link) in found and str(real) in found and str(elsewhere) not in found and str(inward) in found, found
+    assert str(link) in found and str(real) in found and str(elsewhere) not in found and str(inward) in found and str(sibling) not in found, found
 
 
 def chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy(M, tmp, data_dir):
@@ -4960,6 +4987,111 @@ def chk_a_prior_spend_of_15_1603_leaves_room_for_the_booking_and_17_01_does_not(
             assert code == M.EXIT_OK and lines == [] and backend.opened, (prior, code, lines[:2])
         else:
             assert code == M.EXIT_REFUSED and len(lines) == 1 and "prior spend $" in lines[0] and "over the owner's $30" in lines[0] and backend.call_log == [] and not backend.opened and raw_tree(runs.parent) == before, (prior, code, lines[:2])
+
+
+def chk_a_checkpoint_price_below_the_guards_minimum_is_refused(M, tmp, data_dir):
+    """`train.checkpoint_usd` is at least C1's guard minimum (MIN_PAID_CHECKPOINT_USD): a price of 0.015 (a quarter below it), of the minimum less a cent and of 0.01 is one refusal at the config load (exit 2, no client call,
+    naming the key), the minimum itself runs (CK1: three quarters of the minimum accepted)."""
+    low = M.c1.MIN_PAID_CHECKPOINT_USD
+    for n, value in enumerate((0.015, low - 0.001, 0.01)):
+        rig = Rig(sub(tmp, f"cp{n}"), data_dir, M=M, train__checkpoint_usd=value)
+        code, lines, out, backend = _refusal_through_main(M, rig)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "checkpoint_usd" in lines[0] and "minimum" in lines[0] and backend.call_log == [] and not backend.opened, (value, code, lines[:2])
+    assert _refusal_through_main(M, Rig(sub(tmp, "cp_ok"), data_dir, M=M, train__checkpoint_usd=low))[0] == M.EXIT_OK
+
+
+def chk_a_dry_run_out_dir_in_the_runs_folder_is_refused(M, tmp, data_dir):
+    """A dry run writes prereg.json and final.json into its `--out-dir`; in the runs folder (or below it) they would look like a paid run's to C1's gate and block every paid run: such an `--out-dir` is one refusal at the
+    start checks (exit 2, nothing written, no client call), for the folder itself, a folder in it and one reached through a link; an `--out-dir` beside the runs folder runs (OD1: the guard removed)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "od"), data_dir, M=M)
+    runs = sub(tmp, "od") / "runs"
+    write_ledger(runs, 1.0)
+    link = sub(tmp, "od") / "link-to-runs"
+    link.symlink_to(runs)
+    for n, out_dir in enumerate((runs, runs / "c2-dry-x", runs / "deeper" / "still", link / "via-link")):
+        before = raw_tree(runs.parent)
+        backend = M.FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", str(out_dir)], backend=backend, environ=rig.env, cwd=rig.tmp, runs_dir=runs)
+        lines = [l for l in err.getvalue().splitlines() if l.strip()]
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "--out-dir" in lines[0] and "runs folder" in lines[0] and backend.call_log == [] and out.getvalue() == "" and raw_tree(runs.parent) == before, (n, code, lines[:2])
+    beside = sub(tmp, "od") / "beside" / "out"
+    with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        assert M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", str(beside)], backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=runs) == M.EXIT_OK
+    assert (beside / "final.json").exists()
+
+
+def chk_a_prereg_that_is_gone_at_the_end_of_a_run_makes_it_invalid(M, tmp, data_dir):
+    """A run whose prereg.json is deleted (or replaced by a link to nothing) during the run does not end with a clean verdict: its final report says INVALID and that the file is missing, as a changed one says it changed; an
+    untouched run is not invalid (PR1: only an existing file was compared). Dry and paid."""
+    import contextlib
+    import io
+
+    class Deleting(M.FakeBackend):
+        def __init__(self, folder, how):
+            super().__init__()
+            self.folder, self.how = folder, how
+
+        def open(self):
+            target = self.folder / "prereg.json"
+            target.unlink()
+            if self.how == "link":
+                target.symlink_to(self.folder / "nowhere.json")
+            super().open()
+    for n, (how, paid) in enumerate((("delete", False), ("link", False), ("delete", True), ("none", True), ("none", False))):
+        rig = Rig(sub(tmp, f"pg{n}"), data_dir, M=M)
+        runs = sub(tmp, f"pg{n}") / "runs"
+        write_ledger(runs, 1.0)
+        folder = runs / "c2-test-a" if paid else rig.tmp / "out"
+        backend = M.FakeBackend() if how == "none" else Deleting(folder, how)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=paid, runs=runs)
+        assert (folder / "final.json").exists() and code == M.EXIT_OK, (how, paid, code, err.getvalue()[:200])
+        final = json.loads((folder / "final.json").read_text(encoding="utf-8"))
+        if how == "none":
+            assert "INVALID" not in final["verdict"], (paid, final["verdict"])
+        else:
+            assert final["verdict"].startswith("INVALID: prereg.json is missing"), (how, paid, final["verdict"])
+
+
+def chk_a_non_finite_metric_of_any_training_step_ends_the_run(M, tmp, data_dir):
+    """The divergence guard looks at the metrics of EVERY optimizer step, not only the RL policy step: a NaN loss from Stage 1's step, the RL arm's replay step, the control arm's step or its replay step ends the run at once (exit 1,
+    "training metric loss is nan" as its error, the close line written, final.json INVALID) and no step is submitted after it (SM1-SM4: the check dropped at one of the four sites)."""
+    import contextlib
+    import io
+    # (trainer number in the order the run makes them: Stage 1, the RL arm, the control arm; the n-th step call of that trainer)
+    cases = {"Stage 1's step": (0, 1), "the RL arm's replay step": (1, 2), "the control arm's step": (2, 1), "the control arm's replay step": (2, 2)}
+    for n, (label, (which, nth)) in enumerate(cases.items()):
+        class Diverging(M.FakeBackend):
+            made = 0
+
+            def trainer_from_state(self, state_path, ttl_seconds):
+                trainer = super().trainer_from_state(state_path, ttl_seconds)
+                index, real_step, calls = self.made, trainer.step, []
+                self.made += 1
+
+                def step(datums, loss_fn, lr, **adam):
+                    calls.append(loss_fn)
+                    self.log.append((index, len(calls)))
+                    out = real_step(datums, loss_fn, lr, **adam)
+                    return {**out, "loss": float("nan")} if (index, len(calls)) == (which, nth) else out
+                trainer.step = step
+                return trainer
+        rig = Rig(sub(tmp, f"nm{n}"), data_dir, M=M)
+        runs = sub(tmp, f"nm{n}") / "runs"
+        write_ledger(runs, 1.0)
+        backend = Diverging()
+        backend.log = []
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=True, runs=runs)
+        final = json.loads((runs / "c2-test-a" / "final.json").read_text(encoding="utf-8"))
+        assert code == M.EXIT_ERROR and backend.log[-1] == (which, nth) and "training metric loss is" in final["status"].replace("\\x20", " "), (label, code, backend.log[-3:], final["status"])
+        assert final["verdict"].startswith("INVALID") and len(closes(runs, "c2-test-a")) == 1, (label, final["verdict"])
 
 
 def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
@@ -5451,6 +5583,29 @@ def chk_an_arm_cap_prints_once(M, tmp, data_dir):
     assert [l for l in out.splitlines() if l.strip() == "cost cap reached"] == ["cost cap reached"]
 
 
+def chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M, tmp=None, data_dir=None):
+    """`rl_dev_and_saves` was `rl_dev_evals + 7 * ck`, then `steps // every + 1` evaluations: right only when eval_every divides rl_max_steps. The dev
+    evaluations are the steps 0 .. rl_max_steps with `step % eval_every == 0`, plus the last point; the estimate counts them with the same helper the
+    loop uses, and (when a data folder is given) a real RL run makes exactly that many."""
+    for steps, every, want in ((60, 10, 7), (40, 8, 6), (12, 5, 4), (7, 3, 4), (30, 30, 2), (5, 7, 2), (1, 1, 2)):
+        cfg = full_cfg()
+        cfg["train"].update({"rl_max_steps": steps, "eval_every": every})
+        n = len([k for k in range(steps + 1) if k % every == 0 or k == steps])             # (spelled out here, independently of the code's helper)
+        assert n == want
+        e = M.estimate(cfg, _stub_data(cfg), None, {"tokens": PLAN_INPUTS["call1_tokens"], "n": _call1_items(cfg)}, mean_prompt_tokens=PLAN_INPUTS["mean_prompt"])
+        ck = cfg["train"]["checkpoint_usd"]
+        assert e["n_dev_evals"] == n and M.dev_eval_steps(cfg["train"]) == [k for k in range(steps + 1) if k % every == 0 or k == steps]
+        assert e["rl_dev_and_saves"] == pytest.approx(e["rl_dev_evals"] + n * ck, abs=1e-12)
+        assert e["rl_arm"] == pytest.approx(e["rl_steps_total"] + e["rl_dev_and_saves"] + e["final_eval_each"], abs=1e-12)
+    if data_dir is not None:                                                                   # the real loop evaluates at exactly those steps
+        for steps, every in ((7, 3), (6, 4), (4, 5)):
+            rig = Rig(sub(tmp, f"sched{steps}_{every}"), data_dir, M=M, train__rl_max_steps=steps, train__eval_every=every, train__early_stop_patience=99,
+                      train__checkpoint_usd=0.02)
+            res = M.run_rl(rig.ctx(M.FakeBackend(skill=0.5)), stage1_stub())
+            assert [h["step"] for h in res["dev_history"]] == M.dev_eval_steps(rig.cfg["train"]) and res["stop"] == "max_steps"
+    assert {s // e + 1 for s, e in ((60, 10), (12, 5), (7, 3))} != {s // e + 1 + (s % e != 0) for s, e in ((60, 10), (12, 5), (7, 3))}   # the old count was wrong for 12/5 and 7/3
+
+
 SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
@@ -5552,9 +5707,9 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "hostile_files_and_folders": chk_hostile_files_and_folders_are_one_refusal,
                 "config_ranges_and_keys": chk_every_numeric_config_value_has_a_range_and_no_other_key_is_accepted,
                 "config_minima": chk_a_config_value_below_its_minimum_is_one_refusal,
-                "item_fields_checked": lambda M, tmp, data_dir: chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call(M, tmp, data_dir),
+                "item_fields_checked": chk_a_wrong_kind_in_any_item_field_is_refused_before_any_client_call,
                 "failing_close_keeps_exit_code": chk_a_failing_client_close_is_recorded_and_keeps_the_exit_code,
-                "dev_and_saves_follow_n_dev": lambda M, tmp, data_dir: chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M, tmp, data_dir),   # (defined further down)
+                "dev_and_saves_follow_n_dev": chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations,
                 "reserve_arguments": chk_every_reserve_argument_is_the_final_eval_money,
                 "dev_eval_holds_back_final_eval_money": chk_the_dev_eval_holds_back_the_final_eval_money,
                 "control_sampler_save_boundary": chk_the_control_sampler_save_trips_at_the_exact_boundary,
@@ -5571,6 +5726,10 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "committed_config_read_from_head": chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy,
                 "negative_dollar_cap_refused": chk_a_negative_dollar_cap_is_refused_at_the_config_load,
                 "dry_run_blocks_dial_outs": chk_a_dry_run_blocks_every_dial_out_and_a_paid_run_does_not,
+                "checkpoint_price_minimum": chk_a_checkpoint_price_below_the_guards_minimum_is_refused,
+                "dry_out_dir_in_runs_refused": chk_a_dry_run_out_dir_in_the_runs_folder_is_refused,
+                "prereg_gone_is_invalid": chk_a_prereg_that_is_gone_at_the_end_of_a_run_makes_it_invalid,
+                "nan_metric_of_any_step": chk_a_non_finite_metric_of_any_training_step_ends_the_run,
                 "owner_total_of_thirty": chk_a_prior_spend_of_15_1603_leaves_room_for_the_booking_and_17_01_does_not,
                 "provenance_through_a_symlinked_folder": chk_a_clean_checkout_reached_through_a_symlinked_folder_is_not_refused_by_the_provenance_scan,
                 "paid_config_same_name_elsewhere": chk_a_paid_config_with_the_repos_file_name_in_another_folder_is_refused,
@@ -5685,7 +5844,8 @@ MUTANTS = [
        "        return None")], ["refused_attempts_leave_nothing"]),
     ("M31_uncommitted_code_accepted", [('        problems += prov["problems"]\n', "        pass\n"),
                                        ('            prov = code_provenance()\n            if prov["problems"]:\n', '            prov = code_provenance()\n            if False:\n'),
-                                       ("(decisions, pit_audit ...) are loaded\n            if prov[\"problems\"]:\n", "(decisions, pit_audit ...) are loaded\n            if False:\n")],
+                                       ("loaded since\n            if prov[\"problems\"]:\n", "loaded since\n            if False:\n"),
+                                       ("the plan line\n            if prov[\"problems\"]:\n", "the plan line\n            if False:\n")],
      ["uncommitted_code_refused"]),
     ("M32_the_run_folder_is_made_before_the_reservation_which_a_racing_refusal_leaves_behind",
      [("            try:                                                    # the reservation: before the session opens, before any training call and before the run folder (the checkpoint's expiry listing came first)\n",
@@ -5899,7 +6059,7 @@ MUTANTS = [
        '            ctx.state["stage1_stop"] = "cost_cap_reached"\n            continue\n')], ['no_client_call_after_a_failed_charge']),
     ('G9_the_close_does_not_update_the_pin',
      [('                        c1.backup_ledger(ledger)\n                        c1.update_pin(ledger)\n',
-       '                        c1.backup_ledger(ledger)\n')], ['pin_follows_every_close']),
+       '                        c1.backup_ledger(ledger)\n')], ['pin_follows_every_close', 'partial_ledger_write_exits_4']),
     ('G3_ledger_missing_reason_skipped',
      [('            why = c1.ledger_missing_reason(root, ledger)\n',
        '            why = None\n')], ['unhealthy_ledger_refused_before_any_client_call']),
@@ -5937,8 +6097,10 @@ MUTANTS = [
      [('    meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n    sampler = trainer.save_sampler("c2-stage1-sampler")\n',
        '    try:\n        meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n    except c1.CostCapReached:\n        pass\n    sampler = trainer.save_sampler("c2-stage1-sampler")\n')],
      ['stage1_sampler_save_boundary']),
-    ('P2_third_provenance_scan_refusal_skipped',
-     [('(decisions, pit_audit ...) are loaded\n            if prov["problems"]:', '(decisions, pit_audit ...) are loaded\n            if False:')], ['late_loaded_code_compared_with_head']),
+    ('P2_the_provenance_scan_before_the_reservation_refusal_skipped',
+     [('loaded since\n            if prov["problems"]:', 'loaded since\n            if False:')], ['late_loaded_code_compared_with_head']),
+    ('LP2_the_provenance_scan_after_the_slice_refusal_skipped',
+     [('the plan line\n            if prov["problems"]:', 'the plan line\n            if False:')], ['late_loaded_code_compared_with_head']),
     ('P3_paid_run_without_run_id_accepted',
      [('    if args.paid and not args.run_id:\n        problems.append("--paid needs an explicit --run-id")', '    if False:\n        problems.append("--paid needs an explicit --run-id")')],
      ['paid_run_needs_a_run_id']),
@@ -5960,7 +6122,7 @@ MUTANTS = [
      [('        if hashlib.sha256((data_dir / (f"{name}.jsonl")).read_bytes()).hexdigest() != manifest["files"][f"{name}.jsonl"]["sha256"]:',
        '        if False:')], ['heldout_lock_and_split_hashes']),
     ('P10_prereg_post_registration_hash_pin_skipped',
-     [('    elif prereg_path.exists() and c1.sha256_file(prereg_path) != state.get("prereg_sha256"):', '    elif False:')], ['prereg_changed_during_the_run']),
+     [('    elif c1.sha256_file(prereg_path) != state.get("prereg_sha256"):', '    elif False:')], ['prereg_changed_during_the_run']),
     ('P11_preflight_min_hours_zero_accepted',
      [('    if not cfg.get("preflight", {}).get("c1_checkpoint_min_hours_left", 0) > 0:\n        raise ValueError("preflight.c1_checkpoint_min_hours_left must be above 0")',
        '    if False:\n        raise ValueError("preflight.c1_checkpoint_min_hours_left must be above 0")')], ['preflight_window_of_zero_refused']),
@@ -6149,6 +6311,48 @@ MUTANTS = [
     ('PA1_a_file_loaded_through_a_linked_folder_is_asked_of_git_by_its_unresolved_path',
      [("        if root is not None and not os.path.islink(ap) and not _inside(ap, root) and _inside(os.path.realpath(ap), root):\n            rel = os.path.relpath(os.path.realpath(ap), HERE)       # loaded through a link in a folder above it (`/tmp` -> `/private/tmp`): git is asked about its real place; a link that IS the file is still a problem, just below\n", "")],
      ['provenance_through_a_symlinked_folder']),
+    ('LP1_the_third_provenance_scan_runs_after_the_checkpoint_listing_and_the_tokenizer',
+     [('        if args.paid:\n            prov = code_provenance()                                # again, now that C1\'s modules (decisions, pit_audit, kalshi_traps ...) are loaded by `build_c1_slices`: BEFORE the checkpoint listing, the tokenizer and the plan line\n            if prov["problems"]:\n                state["status"] = "refused: " + "; ".join(prov["problems"])\n                _say(state["status"])\n                code = EXIT_REFUSED\n                raise _Stop()\n', '        if args.paid:\n')],
+     ['late_loaded_code_compared_with_head']),
+    ('CK1_a_checkpoint_price_a_quarter_below_the_guards_minimum_is_accepted',
+     [('    if t["checkpoint_usd"] < c1.MIN_PAID_CHECKPOINT_USD:', '    if t["checkpoint_usd"] < c1.MIN_PAID_CHECKPOINT_USD * 0.75:')],
+     ['checkpoint_price_minimum']),
+    ('MX1_zero_checkpoints_are_in_range',
+     [('"caps_usd.max_checkpoints": (1, 100000,', '"caps_usd.max_checkpoints": (0, 100000,')],
+     ['config_minima']),
+    ('MN1_zero_completion_tokens_are_in_range',
+     [('"train.max_tokens": (1, 100000,', '"train.max_tokens": (0, 100000,')],
+     ['config_minima']),
+    ('MN2_an_eval_every_of_zero_is_in_range',
+     [('"train.eval_every": (1, 100000,', '"train.eval_every": (0, 100000,')],
+     ['config_minima']),
+    ('CS1_a_c1_checkpoint_that_only_contains_the_scheme_is_accepted',
+     [('args.c1_checkpoint.startswith("tinker://")', '"tinker://" in args.c1_checkpoint')],
+     ['paid_run_needs_a_tinker_checkpoint']),
+    ('MR1_the_manifests_replay_entry_is_not_checked',
+     [('    T.check_manifest(manifest, ("train.jsonl", "dev.jsonl", "replay.jsonl", T.HELDOUT_NAME))', '    T.check_manifest(manifest, ("train.jsonl", "dev.jsonl", T.HELDOUT_NAME))')],
+     ['config_and_data_shapes']),
+    ('IN1_a_folder_whose_name_only_starts_with_the_repositorys_is_inside_it',
+     [('    return path == str(root) or path.startswith(str(root) + os.sep)', '    return path.startswith(str(root))')],
+     ['provenance_lists_an_outside_link']),
+    ('OD1_a_dry_run_out_dir_in_the_runs_folder_is_accepted',
+     [('        if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):', '        if False:')],
+     ['dry_out_dir_in_runs_refused']),
+    ('PR1_a_prereg_that_is_gone_is_not_invalid',
+     [('    elif not prereg_path.exists():                            # (a run that got here wrote it before the first call: a missing one, or a dangling link, was removed during the run)\n        final["verdict"] = "INVALID: prereg.json is missing (it was registered before the run)"\n', '    elif False:\n        pass\n')],
+     ['prereg_gone_is_invalid']),
+    ('SM1_stage1_steps_metrics_are_not_checked',
+     [('c1.check_step_metrics(trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t)))', 'trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t))')],
+     ['nan_metric_of_any_step']),
+    ('SM2_the_rl_replay_steps_metrics_are_not_checked',
+     [('        c1.check_step_metrics(trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t)))\n        metrics["replay"]', '        trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t))\n        metrics["replay"]')],
+     ['nan_metric_of_any_step']),
+    ('SM3_the_control_steps_metrics_are_not_checked',
+     [('c1.check_step_metrics(trainer.step(datums, "cross_entropy", t["lr_rl"], **_adam(t)))', 'trainer.step(datums, "cross_entropy", t["lr_rl"], **_adam(t))')],
+     ['nan_metric_of_any_step']),
+    ('SM4_the_control_replay_steps_metrics_are_not_checked',
+     [('                c1.check_step_metrics(trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t)))\n            steps += 1', '                trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t))\n            steps += 1')],
+     ['nan_metric_of_any_step']),
     ('AD1_the_two_betas_are_swapped',
      [('{"beta1": t["adam_beta1"], "beta2": t["adam_beta2"], "eps": t["adam_eps"]}', '{"beta1": t["adam_beta2"], "beta2": t["adam_beta1"], "eps": t["adam_eps"]}')], ['adam_settings_reach_every_step']),
     ('AD2_the_epsilon_is_the_default',
@@ -6158,11 +6362,11 @@ MUTANTS = [
     ('AD4_the_rl_step_uses_the_default_beta2',
      [('out = trainer.step(datums, t["loss_fn"], t["lr_rl"], **_adam(t))', 'out = trainer.step(datums, t["loss_fn"], t["lr_rl"], **{**_adam(t), "beta2": 0.95})')], ['adam_settings_reach_every_step']),
     ('AD5_the_rl_replay_step_uses_the_default_beta2',
-     [('        trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t))\n        metrics["replay"]', '        trainer.step(rd, "cross_entropy", t["lr_rl"], **{**_adam(t), "beta2": 0.95})\n        metrics["replay"]')], ['adam_settings_reach_every_step']),
+     [('trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t)))\n        metrics["replay"]', 'trainer.step(rd, "cross_entropy", t["lr_rl"], **{**_adam(t), "beta2": 0.95}))\n        metrics["replay"]')], ['adam_settings_reach_every_step']),
     ('AD6_the_control_step_uses_the_default_beta2',
      [('trainer.step(datums, "cross_entropy", t["lr_rl"], **_adam(t))', 'trainer.step(datums, "cross_entropy", t["lr_rl"], **{**_adam(t), "beta2": 0.95})')], ['adam_settings_reach_every_step']),
     ('AD7_the_control_replay_step_uses_the_default_beta2',
-     [('                trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t))\n            steps += 1', '                trainer.step(rd, "cross_entropy", t["lr_rl"], **{**_adam(t), "beta2": 0.95})\n            steps += 1')], ['adam_settings_reach_every_step']),
+     [('trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t)))\n            steps += 1', 'trainer.step(rd, "cross_entropy", t["lr_rl"], **{**_adam(t), "beta2": 0.95}))\n            steps += 1')], ['adam_settings_reach_every_step']),
     ('AD8_the_client_step_uses_its_own_beta2',
      [('tinker.AdamParams(learning_rate=lr, beta1=beta1, beta2=beta2, eps=eps)', 'tinker.AdamParams(learning_rate=lr, beta1=beta1, beta2=0.95, eps=eps)')], ['tinker_trainer_passes_adam']),
     ('GM1_the_arm_is_charged_before_the_run_counts_the_checkpoint',
@@ -6770,8 +6974,8 @@ def test_the_plan_follows_the_code_and_the_config():
 
 
 def test_the_dry_run_table_is_what_the_dry_run_prints():
-    """Every figure the dry run prints in its plan line is a row of the plan's dry-run table with the printed value: each estimate key under its label (`_ESTIMATE_ROWS`), each fit as `Fits its cap: NAME`
-    with its printed value, and the mean prompt tokens, which are never below the config's own token_estimates.prompt (the floor `estimate` applies). The table comes from a real dry run."""
+    """Every figure the dry run prints in its plan line is a row of the plan: each estimate key under its label in the dry-run table (`_ESTIMATE_ROWS`), each fit as `Fits its cap: NAME` with its printed value, the mean prompt
+    tokens (never below the config's own token_estimates.prompt: the floor `estimate` applies) and, in the caps table, each of the line's `caps_usd` figures, whose `total` is the line's `run_cap_booked_usd`. The dry-run table comes from a real dry run."""
     cfg = full_cfg()
     printed = _dry_run_plan_line(json.dumps(cfg, sort_keys=True))
     plan = PLAN_FILE.read_text(encoding="utf-8")
@@ -6784,6 +6988,9 @@ def test_the_dry_run_table_is_what_the_dry_run_prints():
     assert str(printed["estimate_usd"]["total_upper_bound"]) == "8.211" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "8.711"
     assert printed["mean_prompt_tokens"] >= cfg["token_estimates"]["prompt"] and _exact(printed["mean_prompt_tokens"]) in shown
     assert all(printed["fits"].values()) and all((f"Fits its cap: {name}", _exact(ok)) in rows for name, ok in printed["fits"].items())      # each fit with its printed value
+    for key, value in printed["caps_usd"].items():                                                   # the line's other numbers: the caps, which are the rows of the caps table, and the booking
+        assert f"| {key} | {_exact(value)} |" in plan, (key, value)
+    assert printed["run_cap_booked_usd"] == printed["caps_usd"]["total"] == cfg["caps_usd"]["total"]
     for label, key in _ESTIMATE_ROWS:
         if key in printed["estimate_usd"]:
             assert (label, _exact(printed["estimate_usd"][key])) in rows, (label, key)          # each estimate row under its own label
@@ -6871,37 +7078,78 @@ def test_no_test_text_says_a_refusal_after_the_checkpoint_listing_made_no_client
         assert phrase not in text, phrase
 
 
-def _cited_mutant_heads(doc, heads):
-    """(each mutant head a docstring cites, each range it cites as (first, last)): a head is a short name (`P43`, `AX10`, `M3a`) as a word of the text, alone (`(P43: ...)`, `P22, P23`, `killed by AW4`) or as a range (`AX6-AX8`)
-    whose two ends must both be heads. `C1` and `C2` are the experiments, not mutants, wherever they stand."""
-    ranges = [(m.group(1) + m.group(2), m.group(3) + m.group(4)) for m in re.finditer(r"(?<![\w`.'])([A-Z]{1,3})(\d{1,2})-([A-Z]{1,3})(\d{1,2})(?![\w'])", doc)]
-    rest = re.sub(r"(?<![\w`.'])[A-Z]{1,3}\d{1,2}-[A-Z]{1,3}\d{1,2}(?![\w'])", " ", doc)
-    singles = [m.group(1) for m in re.finditer(r"(?<![\w`.'])([A-Z]{1,3}\d{1,2}[a-z]?)(?![\w'])", rest) if m.group(1) in heads and m.group(1) not in ("C1", "C2")]
+_HEAD_RE = r"[A-Z]{1,3}\d{1,2}[a-z]?"
+_RANGE_RE = re.compile(rf"(?<![\w.])({_HEAD_RE})-({_HEAD_RE})(?![\w])")
+_SINGLE_RE = re.compile(rf"(?<![\w.])({_HEAD_RE})(?![\w])")
+
+
+def _head_key(head):
+    m = re.fullmatch(r"([A-Z]{1,3})(\d{1,2})([a-z]?)", head)
+    return m.group(1), int(m.group(2)), m.group(3)
+
+
+def _cited_mutant_heads(text, heads):
+    """(each mutant head `text` cites, each range it cites as (first, last)). A head is a short name of MUTANTS (`P43`, `AX10`, `M3a`) as a word: bare, in backticks or quotes, with a possessive (`AD5's`), or as the two ends of a
+    range (`AX6-AX8`, `M3a-M3c`). `C1` and `C2` are the experiments as well as two mutants: they count as a citation only where written with a colon (`(C2: ...)`), and a range of the two (`C1-C2`) is the experiments."""
+    ranges = [(a, b) for a, b in _RANGE_RE.findall(text) if (a, b) != ("C1", "C2")]
+    rest = _RANGE_RE.sub(" ", text)
+    singles = []
+    for m in _SINGLE_RE.finditer(rest):
+        head = m.group(1)
+        if head in heads and not (head in ("C1", "C2") and rest[m.end():m.end() + 1] != ":"):
+            singles.append(head)
     return singles, ranges
 
 
-def test_the_mutants_a_check_docstring_cites_are_mutants_that_check_kills():
-    """A docstring that cites a mutant by its short name (`(P43: ...)`, `AD1-AD2: ...`, `; SS1: ...`, `killed by AW4`, `M3a`) names a mutant of MUTANTS that lists this very check as a killer; a range (`AX6-AX8`) has two ends
-    that are mutants, and names each mutant between them. Every form of citation counts, with or without a colon. Two ways to be wrong are caught: a name another mutant owns (S1 for SS1) and a range that is not what the table holds."""
+def _expand_range(first, last, heads):
+    """Every head of `heads` from `first` to `last` (same letters, the number and then the suffix in order): `M3a-M3c` is M3a, M3b and M3c; both ends must be heads."""
+    assert first in heads and last in heads, (first, last, "a range with an end that is no mutant")
+    (pf, nf, sf), (pl, nl, sl) = _head_key(first), _head_key(last)
+    assert pf == pl and (nf, sf) <= (nl, sl), (first, last)
+    return [h for h in heads if _head_key(h)[0] == pf and (nf, sf) <= _head_key(h)[1:] <= (nl, sl)]
+
+
+def _comments_of(fn):
+    """The text of every comment in the source of `fn`."""
+    import inspect
+    import io
+    import tokenize
+    return "\n".join(t.string for t in tokenize.generate_tokens(io.StringIO(inspect.getsource(fn)).readline) if t.type == tokenize.COMMENT)
+
+
+def _citations_of_checks(killers_of):
+    """[(check key, where, head)] for every mutant cited in the docstring or in an inline comment of a check of SPEND_CHECKS."""
+    out = []
+    for key, fn in SPEND_CHECKS.items():
+        for where, text in (("docstring", getattr(fn, "__doc__", None) or ""), ("comment", _comments_of(fn))):
+            singles, ranges = _cited_mutant_heads(text, killers_of)
+            cited = list(singles)
+            for first, last in ranges:
+                cited += _expand_range(first, last, killers_of)
+            out += [(key, where, head) for head in cited]
+    return out
+
+
+def test_the_mutants_a_check_docstring_or_comment_cites_are_mutants_that_check_kills():
+    """A docstring or an inline comment of a check that cites a mutant by its short name (`(P43: ...)`, `AD1-AD2`, `` `AD5` ``, `AD5's`, `; SS1:`, `killed by AW4`, `M3a-M3c`) names a mutant of MUTANTS that lists this very check as a killer; a range has
+    two ends that are mutants and names each mutant between them (M3b too). Every form of citation counts, with or without a colon. No check is a lambda (a lambda hides its docstring). Two ways to be wrong are caught: a
+    name another mutant owns (S1 for SS1) and a range that is not what the table holds."""
     killers_of = {}
     for name, _edits, killers in MUTANTS:
         killers_of.setdefault(name.split("_")[0], set()).update(killers)
-    checked = 0
-    for key, fn in SPEND_CHECKS.items():
-        doc = getattr(fn, "__doc__", None) or ""
-        singles, ranges = _cited_mutant_heads(doc, killers_of)
-        cited = list(singles)
-        for first, last in ranges:
-            assert first in killers_of and last in killers_of, (key, first, last, "a range with an end that is no mutant")
-            prefix, lo, hi = re.match(r"[A-Z]+", first).group(0), int(re.search(r"\d+", first).group(0)), int(re.search(r"\d+", last).group(0))
-            assert re.match(r"[A-Z]+", last).group(0) == prefix and lo <= hi, (key, first, last)
-            cited += [f"{prefix}{n}" for n in range(lo, hi + 1) if f"{prefix}{n}" in killers_of]
-        for head in cited:
-            assert key in killers_of[head], (key, head, "is cited here but does not list this check as a killer", sorted(killers_of[head]))
-        checked += len(cited)
-    assert checked >= 95, checked                                                                              # (the colon-only reading of repair 30 saw 29 of them)
+    assert not [k for k, fn in SPEND_CHECKS.items() if getattr(fn, "__name__", "") == "<lambda>"]
+    cites = _citations_of_checks(killers_of)
+    for key, where, head in cites:
+        assert key in killers_of[head], (key, where, head, "is cited here but does not list this check as a killer", sorted(killers_of[head]))
+    assert len(cites) >= 100, len(cites)                                                                        # (repair 30's parser saw 100 of the docstring ones; this one also reads comments, quotes, backticks and ranges of suffixed heads)
     assert "SS1" in killers_of and "S1" in killers_of and "stage1_save_charged_before_the_call" not in killers_of["S1"]               # (the case that went wrong: S1 is another mutant)
-    assert _cited_mutant_heads("kills (M3a: x), AW4 and AX6-AX8 but not C1 or C2", {"M3a", "AW4", "AX6", "AX8", "C1"}) == (["M3a", "AW4"], [("AX6", "AX8")])      # (the parser sees a letter-suffixed head, a bare one and a range)
+    # the parser itself, form by form
+    heads = {"M3a", "M3b", "M3c", "AD1", "AD2", "AD5", "S1", "AW4", "AX6", "AX8", "C1", "C2"}
+    assert _cited_mutant_heads("kills (M3a: x), AW4 and AX6-AX8 but not C1 or C2", heads) == (["M3a", "AW4"], [("AX6", "AX8")])
+    assert _cited_mutant_heads("the `AD5` and AD5's and 'S1' and `AD1-AD2` and (C2: a mutant) and C1-C2 the experiments", heads) == (["AD5", "AD5", "S1", "C2"], [("AD1", "AD2")])
+    assert _expand_range("M3a", "M3c", sorted(heads)) == ["M3a", "M3b", "M3c"]
+    with pytest.raises(AssertionError):
+        _expand_range("AD1", "AD9", heads)
 
 
 def test_mutant_short_names_are_unique():
@@ -6910,29 +7158,6 @@ def test_mutant_short_names_are_unique():
     assert len(heads) == len(set(heads)), sorted(h for h in set(heads) if heads.count(h) > 1)
 
 
-
-
-def chk_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(M, tmp=None, data_dir=None):
-    """`rl_dev_and_saves` was `rl_dev_evals + 7 * ck`, then `steps // every + 1` evaluations: right only when eval_every divides rl_max_steps. The dev
-    evaluations are the steps 0 .. rl_max_steps with `step % eval_every == 0`, plus the last point; the estimate counts them with the same helper the
-    loop uses, and (when a data folder is given) a real RL run makes exactly that many."""
-    for steps, every, want in ((60, 10, 7), (40, 8, 6), (12, 5, 4), (7, 3, 4), (30, 30, 2), (5, 7, 2), (1, 1, 2)):
-        cfg = full_cfg()
-        cfg["train"].update({"rl_max_steps": steps, "eval_every": every})
-        n = len([k for k in range(steps + 1) if k % every == 0 or k == steps])             # (spelled out here, independently of the code's helper)
-        assert n == want
-        e = M.estimate(cfg, _stub_data(cfg), None, {"tokens": PLAN_INPUTS["call1_tokens"], "n": _call1_items(cfg)}, mean_prompt_tokens=PLAN_INPUTS["mean_prompt"])
-        ck = cfg["train"]["checkpoint_usd"]
-        assert e["n_dev_evals"] == n and M.dev_eval_steps(cfg["train"]) == [k for k in range(steps + 1) if k % every == 0 or k == steps]
-        assert e["rl_dev_and_saves"] == pytest.approx(e["rl_dev_evals"] + n * ck, abs=1e-12)
-        assert e["rl_arm"] == pytest.approx(e["rl_steps_total"] + e["rl_dev_and_saves"] + e["final_eval_each"], abs=1e-12)
-    if data_dir is not None:                                                                   # the real loop evaluates at exactly those steps
-        for steps, every in ((7, 3), (6, 4), (4, 5)):
-            rig = Rig(sub(tmp, f"sched{steps}_{every}"), data_dir, M=M, train__rl_max_steps=steps, train__eval_every=every, train__early_stop_patience=99,
-                      train__checkpoint_usd=0.02)
-            res = M.run_rl(rig.ctx(M.FakeBackend(skill=0.5)), stage1_stub())
-            assert [h["step"] for h in res["dev_history"]] == M.dev_eval_steps(rig.cfg["train"]) and res["stop"] == "max_steps"
-    assert {s // e + 1 for s, e in ((60, 10), (12, 5), (7, 3))} != {s // e + 1 + (s % e != 0) for s, e in ((60, 10), (12, 5), (7, 3))}   # the old count was wrong for 12/5 and 7/3
 
 
 def test_the_rl_dev_and_save_figure_follows_the_number_of_dev_evaluations(tmp_path, built):

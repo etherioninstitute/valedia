@@ -847,7 +847,7 @@ class FakeBackend:
         self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
 
     def codec(self, model: str) -> FakeCodec:
-        self.codec_calls += 1                                       # the real one loads a tokenizer: a paid run refused at the checkpoint preflight or by the provenance check must not get here (an estimate refusal does: it needs the prompt lengths)
+        self.codec_calls += 1                                       # the real one loads a tokenizer: a paid run refused at a start check, by a provenance scan or at the checkpoint preflight must not get here (an estimate refusal does: it needs the prompt lengths)
         return self._codec
 
     def checkpoint_status(self, path: str) -> dict:
@@ -1169,7 +1169,7 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
             log.warning("stage 1: cost cap reached: %s", _exc_text(exc))
             ctx.state["stage1_stop"] = "cost_cap_reached"
             break
-        trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t))
+        c1.check_step_metrics(trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t)))      # (a non-finite metric of ANY step ends the run, as the RL step's does)
         steps += 1
         ctx.writer.write({"kind": "stage1_step", "step": steps, "n": len(datums), "replay": len(rep_d), "tokens": toks,
                           "spent_usd": meter.spent})
@@ -1319,7 +1319,7 @@ def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj:
         metrics.update({"kl_policy_ref": avg, "sequences": len(datums), "optim": out})
     if rep:
         rd = [ctx.codec.replay_datum(i)[0] for i in rep]
-        trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t))
+        c1.check_step_metrics(trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t)))
         metrics["replay"] = len(rd)
     ctx.writer.write(metrics)
     return metrics
@@ -1352,9 +1352,9 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
                 rd.append(d)
                 toks += n
             meter.charge("control_step", train=toks, reserve_usd=final_reserve)
-            trainer.step(datums, "cross_entropy", t["lr_rl"], **_adam(t))
+            c1.check_step_metrics(trainer.step(datums, "cross_entropy", t["lr_rl"], **_adam(t)))
             if rd:
-                trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t))
+                c1.check_step_metrics(trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t)))
             steps += 1
             ctx.writer.write({"kind": "control_step", "step": steps, "n": len(datums), "tokens": toks, "spent_usd": meter.spent})
         stop = "steps_done"
@@ -1777,6 +1777,10 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                     problems.append(f"run id {args.run_id} is already in the spend ledger: an id is never reused")      # (args.run_id: validated by checked_subdir just above)
             except (ValueError, RuntimeError, OSError) as exc:         # OSError: e.g. an unsearchable runs folder (C1 exits 2 there too)
                 problems.append(_exc_text(exc))
+    if not args.paid and args.out_dir:
+        runs_root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
+        if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):
+            problems.append("a dry run's --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run's to C1's gate and block every paid run): use a folder outside runs/")
     if problems:
         for p in problems:
             _say(f"refused: {p}")
@@ -1850,6 +1854,12 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             code = EXIT_REFUSED
             raise _Stop()
         if args.paid:
+            prov = code_provenance()                                # again, now that C1's modules (decisions, pit_audit, kalshi_traps ...) are loaded by `build_c1_slices`: BEFORE the checkpoint listing, the tokenizer and the plan line
+            if prov["problems"]:
+                state["status"] = "refused: " + "; ".join(prov["problems"])
+                _say(state["status"])
+                code = EXIT_REFUSED
+                raise _Stop()
             why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
             if why:                                                 # before the reservation: nothing booked, nothing created
                 state["status"] = _safe_line(f"refused: {why}")
@@ -1875,7 +1885,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             code = EXIT_REFUSED
             raise _Stop()
         if args.paid:
-            prov = code_provenance()                                # again, now that C1's modules (decisions, pit_audit ...) are loaded
+            prov = code_provenance()                                # once more, for code the tokenizer, the estimate or the size check loaded since
             if prov["problems"]:
                 state["status"] = "refused: " + "; ".join(prov["problems"])
                 _say(state["status"])
@@ -1885,7 +1895,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 token = c1.reserve_spend(ledger, run_id, model, caps["total"])
                 reserved = True
             except (c1.LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:
-                partial = isinstance(exc, c1.LedgerPartial)             # the reservation WAS appended (only the backup or the pin failed): not a refusal
+                partial = isinstance(exc, c1.LedgerPartial)             # C1 raises it once the ledger is DIFFERENT: the reservation was appended and only its backup or pin failed, or a half line landed and the rollback failed: not a refusal, exit 4 either way
                 if partial:
                     state["ledger_partial"] = True                      # set before any message that can fail: the run's ending is exit 4 whatever the message does
                 code = EXIT_PARTIAL if partial else EXIT_REFUSED
@@ -2008,7 +2018,9 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
     elif code not in (EXIT_OK, EXIT_COST_CAP):
         final["verdict"] = "INVALID: run errored or refused"
         final["stage1"], final["reference"] = result.get("stage1"), result.get("reference")
-    elif prereg_path.exists() and c1.sha256_file(prereg_path) != state.get("prereg_sha256"):
+    elif not prereg_path.exists():                            # (a run that got here wrote it before the first call: a missing one, or a dangling link, was removed during the run)
+        final["verdict"] = "INVALID: prereg.json is missing (it was registered before the run)"
+    elif c1.sha256_file(prereg_path) != state.get("prereg_sha256"):
         final["verdict"] = "INVALID: prereg.json changed after it was registered"
     else:
         arms = result.get("arms", {})
