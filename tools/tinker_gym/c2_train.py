@@ -12,7 +12,8 @@ the rules of the trainer are tests in tests/tools/test_tinker_gym_c2.py; the num
               plus C1's own held-out Call-1 slice (no-forgetting gate). Gates come from c2_config.json "gates".
 
 Money. A paid run (`--paid`) goes through C1's spend guard: this file imports c1_train.py and calls its own
-`reserve_spend` BEFORE any client exists, `CostMeter` for every call (each charged before it is made, the whole step
+`reserve_spend` before it opens the session, makes a training call or creates a run folder (one read-only REST call, the C1 checkpoint's
+expiry listing, comes first), `CostMeter` for every call (each charged before it is made, the whole step
 projected first, so a step that would cross a cap never starts), and writes the same CLOSE line under `ledger_lock`.
 A per-arm cap sits inside the run's cap; the sum of the arm caps plus the unmetered reserve must fit the run cap.
 Default is a dry run with a fake client and the network blocked. TINKER_TELEMETRY must be "0" (train.preflight).
@@ -154,7 +155,7 @@ def _leaf_problem(v, ref) -> str | None:
 
 def config_type_problems(cfg, ref, path: str = "") -> list[str]:
     """Every place where `cfg` has the wrong kind of value or lacks a key the committed config has (the types come from c2_config.json itself): a
-    string where a number goes, a list where a section goes, a top-level list. One entry per place; keys are the committed file's own."""
+    string where a number goes, a list where a section goes, a top-level list, a key the committed config does not have (shown through `_n`: it is the file's text, not ours). One entry per place."""
     if isinstance(ref, dict):
         if not isinstance(cfg, dict):
             return [f"config {path or 'root'} must be an object, not {type(cfg).__name__}"]
@@ -178,6 +179,7 @@ def config_type_problems(cfg, ref, path: str = "") -> list[str]:
 _R_PAY = "a payoff in reward units; the committed ones are within +-3"
 _R_COUNT = "a count of items, steps or tokens; far above anything the caps could pay for"
 _R_FRAC = "a fraction or probability"
+_R_C1_TASKS = "tasks C1's generator makes (clean and leaky twins): an even number from 2 to 200000, or null for C1's own default"
 _R_USD = "a dollar amount; the owner's total cap for C1 and C2 together is $25"
 _R_SEED = "a random seed; any 63-bit whole number"
 _R_LEN = "a length of generated data; the committed ones are at most 2,500 points"
@@ -216,11 +218,11 @@ _CONFIG_RANGES = {
     "gates.abstain_unclear_min": (0, 1, _R_FRAC), "gates.abstain_clear_max": (0, 1, _R_FRAC), "gates.c1_pit_audit_heldout_brier": (0, 1, _R_FRAC),
     "gates.beats_best_constant_margin": (0, 1, _R_FRAC), "gates.bootstrap_resamples": (2000, 1000000, "bootstrap resamples; a million is already hours"),
     "gates.bootstrap_seed": (0, 2 ** 63, _R_SEED), "gates.bootstrap_ci": (0, 1, _R_FRAC), "gates.constant_p_grid": (0, 1, _R_FRAC + " (each item of the list)"),
-    "forgetting_eval.c1_seed": (0, 2 ** 31, "a random seed; a whole number up to 2**31"), "forgetting_eval.c1_train_count": (1, 1000000, _R_COUNT), "forgetting_eval.c1_eval_count": (1, 1000000, _R_COUNT),
-    "forgetting_eval.eval_n": (1, 100000, _R_COUNT), "heldout_pin.items": (0, 1000000, _R_COUNT),
+    "forgetting_eval.c1_seed": (0, 2 ** 31, "a random seed; a whole number up to 2**31"), "forgetting_eval.c1_train_count": (2, 200000, _R_C1_TASKS), "forgetting_eval.c1_eval_count": (2, 200000, _R_C1_TASKS),
+    "forgetting_eval.eval_n": (2, 100000, "items per family in each slice, taken by C1 as twin pairs: at least 2"), "heldout_pin.items": (0, 1000000, _R_COUNT),
     "preflight.c1_checkpoint_min_hours_left": (0, 8760, "hours of checkpoint life a run needs left"),
 }
-_CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is its model id (33) and a 64-character hash
+_CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is a 64-character hash (its model id is 31 characters)
 
 
 def _numeric_leaves(cfg, path=""):
@@ -325,8 +327,12 @@ def check_config(cfg: dict) -> None:
         raise ValueError("kl_coef, lr_rl, lr_sft out of range")
     if t["loss_fn"] not in ("importance_sampling", "ppo", "cispo"):
         raise ValueError("loss_fn must be importance_sampling, ppo or cispo")
-    if t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"] + 1:
+    if t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"]:
         raise ValueError("the control arm must see at least as many train prompts as the RL arm")
+    for k in ("c1_train_count", "c1_eval_count"):                          # (null: C1's own default count; a number: C1's generator takes clean and leaky twins, so an even one)
+        n = cfg["forgetting_eval"][k]
+        if n is not None and n % 2:
+            raise ValueError(f"forgetting_eval.{_n(k)} {_n(n)} must be even or null (C1's generator makes clean and leaky twins)")
 
 
 def git_show(rel: str) -> bytes | None:
@@ -630,7 +636,7 @@ def compute_gates(heldout: dict, reference: dict, call1_ba: float | None, g: dic
 
 class GuardedMeter:
     """Charges an arm's CostMeter and the run's CostMeter together, or neither: every charge is checked against both
-    caps first (CostCapReached before anything is added). `require` checks a cost without charging it (a step projects
+    caps first (CostCapReached before anything is added), and a checkpoint against the run's checkpoint count budget too (CheckpointBudgetExceeded before anything is added). `require` checks a cost without charging it (a step projects
     its whole cost first, so a step that would cross a cap never starts)."""
 
     def __init__(self, run_meter, arm_meter):
@@ -656,8 +662,15 @@ class GuardedMeter:
 
     def charge_checkpoint(self, call: str, reserve_usd: float = 0.0) -> float:
         self.require(self.run.checkpoint_usd, reserve_usd)
+        if self.run.max_checkpoints is not None and self.run.checkpoints >= self.run.max_checkpoints:
+            self.run.charge_checkpoint(call, reserve_usd=reserve_usd)           # (refuses, before it adds anything: the run's own count budget, checked before the arm is charged)
         self.arm.charge_checkpoint(call, reserve_usd=reserve_usd)
         return self.run.charge_checkpoint(call, reserve_usd=reserve_usd)
+
+
+def _adam(t: dict) -> dict:
+    """The Adam settings of `cfg["train"]`, as the keywords every `trainer.step` takes (every optimizer step of the run gets them)."""
+    return {"beta1": t["adam_beta1"], "beta2": t["adam_beta2"], "eps": t["adam_eps"]}
 
 
 def step_projection(meter, prompt_lens: list[int], group: int, max_tokens: int, replay_tokens: int, checkpoint: bool) -> dict:
@@ -774,13 +787,13 @@ class FakeTrainer:
         self.b = backend
         self.state_saves, self.sampler_saves = [], []
 
-    def step(self, datums: list, loss_fn: str, lr: float) -> dict:
+    def step(self, datums: list, loss_fn: str, lr: float, *, beta1: float, beta2: float, eps: float) -> dict:
         self.b.call_log.append(("step", loss_fn))
         if self.b.fail_step_at == len(self.b.steps) + 1:
             raise RuntimeError("the fake client failed partway")
         if self.b.interrupt_step_at == len(self.b.steps) + 1:
             raise KeyboardInterrupt()
-        self.b.steps.append({"loss_fn": loss_fn, "lr": lr, "n": len(datums), "datums": datums})
+        self.b.steps.append({"loss_fn": loss_fn, "lr": lr, "adam": {"beta1": beta1, "beta2": beta2, "eps": eps}, "n": len(datums), "datums": datums})
         if self.b.burst_on_step and len(self.b.steps) == self.b.burst_on_step[0]:
             self.b._codec.burst = self.b.burst_on_step[1]
         if loss_fn != "cross_entropy" and datums:
@@ -977,7 +990,7 @@ class _TinkerTrainer:
                   "advantages": T.from_torch(torch.tensor(d["advantages"], dtype=torch.float32))}
         return tinker.Datum(model_input=inp, loss_fn_inputs=li)
 
-    def step(self, datums: list, loss_fn: str, lr: float, beta1: float = 0.9, beta2: float = 0.95, eps: float = 1e-8) -> dict:
+    def step(self, datums: list, loss_fn: str, lr: float, *, beta1: float, beta2: float, eps: float) -> dict:
         import tinker
         fb = self.tc.forward_backward([self._datum(d) for d in datums], loss_fn=loss_fn)
         opt = self.tc.optim_step(tinker.AdamParams(learning_rate=lr, beta1=beta1, beta2=beta2, eps=eps))
@@ -1154,7 +1167,7 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
             log.warning("stage 1: cost cap reached: %s", _exc_text(exc))
             ctx.state["stage1_stop"] = "cost_cap_reached"
             break
-        trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"])
+        trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t))
         steps += 1
         ctx.writer.write({"kind": "stage1_step", "step": steps, "n": len(datums), "replay": len(rep_d), "tokens": toks,
                           "spent_usd": meter.spent})
@@ -1299,12 +1312,12 @@ def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj:
         else:
             tok_adv, avg = [[a] * len(s) for a, s in zip(seq_adv, seq_tokens)], 0.0
         datums = [rl_datum(p, s, lp, a) for p, s, lp, a in zip(seq_prompts, seq_tokens, seq_lps, tok_adv)]
-        out = trainer.step(datums, t["loss_fn"], t["lr_rl"])
+        out = trainer.step(datums, t["loss_fn"], t["lr_rl"], **_adam(t))
         c1.check_step_metrics(out) if out else None
         metrics.update({"kl_policy_ref": avg, "sequences": len(datums), "optim": out})
     if rep:
         rd = [ctx.codec.replay_datum(i)[0] for i in rep]
-        trainer.step(rd, "cross_entropy", t["lr_rl"])
+        trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t))
         metrics["replay"] = len(rd)
     ctx.writer.write(metrics)
     return metrics
@@ -1337,9 +1350,9 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
                 rd.append(d)
                 toks += n
             meter.charge("control_step", train=toks, reserve_usd=final_reserve)
-            trainer.step(datums, "cross_entropy", t["lr_rl"])
+            trainer.step(datums, "cross_entropy", t["lr_rl"], **_adam(t))
             if rd:
-                trainer.step(rd, "cross_entropy", t["lr_rl"])
+                trainer.step(rd, "cross_entropy", t["lr_rl"], **_adam(t))
             steps += 1
             ctx.writer.write({"kind": "control_step", "step": steps, "n": len(datums), "tokens": toks, "spent_usd": meter.spent})
         stop = "steps_done"
@@ -1413,8 +1426,8 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
 
 # ------------------------------------------------------------------------------------------------ data, plan, main
 
-# The longest text of the committed data is a 668-character question; these are the bounds an item may have (a sixfold margin over it and over the
-# plan's mean prompt of 309 tokens). The cost of the items that pass is then checked as a whole by `worst_case_costs`, so no item's own size can trip a cap.
+# The longest question of the committed data is 668 characters; these are the bounds an item may have (a question up to 4000 characters: just under six times that one).
+# The cost of the items that pass is then checked as a whole by `worst_case_costs`, so no item's own size can trip a cap.
 _FIELD_MAX = {"id": 100, "split": 20, "template": 100, "family": 100, "question": 4000, "answer": 100, "leaky_line": 400}
 _CHOICE_MAX, _LABEL_MAX, _DESC_MAX = 26, 100, 600
 
@@ -1673,13 +1686,19 @@ def make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, stat
     return ctx
 
 
-def build_c1_call1(cfg: dict, codec) -> dict:
-    """C1's held-out Call-1 slice (b) with the token counts C1 itself charges by (`len(Rendered.tokens)` per item, c1_train.py
-    `evaluate_slices`): {"slices", "renders", "tokens", "n"}. Evaluation data only; built offline."""
+def build_c1_slices(cfg: dict) -> dict:
+    """C1's four held-out evaluation slices for the forgetting gate, built offline (no client, no tokenizer): C1's data for the config's seed and counts,
+    its leakage check, then its slices. A ValueError (`c1.LeakageError` is one) says the split leaks or the counts cannot make the slices."""
     f = cfg["forgetting_eval"]
     data = c1.build_data(f["c1_seed"], f["c1_train_count"], f["c1_eval_count"])
     c1.check_leakage(data)
-    slices = c1.build_eval_slices(data, f["eval_n"], f["c1_seed"])
+    return c1.build_eval_slices(data, f["eval_n"], f["c1_seed"])
+
+
+def build_c1_call1(cfg: dict, codec, slices: dict | None = None) -> dict:
+    """C1's held-out Call-1 slice (b) with the token counts C1 itself charges by (`len(Rendered.tokens)` per item, c1_train.py
+    `evaluate_slices`): {"slices", "renders", "tokens", "n"}. Evaluation data only; built offline (from `slices`, or from `build_c1_slices`)."""
+    slices = build_c1_slices(cfg) if slices is None else slices
     renders = c1.RenderCache(codec._c1 if hasattr(codec, "_c1") else codec)
     items = slices[c1.SLICE_B]
     return {"slices": slices, "renders": renders, "tokens": sum(len(renders.get(it).tokens) for it in items), "n": len(items)}
@@ -1821,6 +1840,14 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 _say(state["status"])
                 code = EXIT_REFUSED
                 raise _Stop()
+        try:                                                        # C1's forgetting-evaluation data, offline, before any client call (the checkpoint's REST call, the tokenizer): a split that leaks, or counts C1's builder cannot use, is a refusal
+            slices = build_c1_slices(cfg)
+        except ValueError as exc:                                   # (`c1.LeakageError` is a ValueError)
+            state["status"] = f"refused: C1's forgetting-evaluation data cannot be built: {_exc_text(exc, 300)}"
+            _say(state["status"])
+            code = EXIT_REFUSED
+            raise _Stop()
+        if args.paid:
             why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
             if why:                                                 # before the reservation: nothing booked, nothing created
                 state["status"] = _safe_line(f"refused: {why}")
@@ -1828,7 +1855,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 code = EXIT_REFUSED
                 raise _Stop()
         codec = backend.codec(model)                                # the tokenizer (bundled with the cookbook: offline)
-        c1s = build_c1_call1(cfg, codec)                            # real prompt lengths of C1's Call-1 slice (offline)
+        c1s = build_c1_call1(cfg, codec, slices)                    # real prompt lengths of C1's Call-1 slice (offline)
         est = estimate(cfg, data, codec, c1s)
         _out(json.dumps({"plan": {"paid": bool(args.paid), "arms": list(arms), "model": model, "mean_prompt_tokens":
                                   round(est["mean_prompt_tokens"], 1),
@@ -1852,7 +1879,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 _say(state["status"])
                 code = EXIT_REFUSED
                 raise _Stop()
-            try:                                                    # the reservation: before any client exists
+            try:                                                    # the reservation: before the session opens, before any training call and before the run folder (the checkpoint's expiry listing came first)
                 token = c1.reserve_spend(ledger, run_id, model, caps["total"])
                 reserved = True
             except (c1.LedgerRefused, OSError, ValueError, TypeError, OverflowError) as exc:
@@ -1939,7 +1966,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             code = EXIT_ERROR
             _say("writing the final report failed: " + _exc_text(exc, 200))
         try:
-            if writer is not None:                                   # a client exists only past the reservation
+            if writer is not None:                                   # `backend.open()` is called only after `writer` is made, which on a paid run is past the reservation
                 try:
                     backend.close(c1.session_status(code, interrupted))
                 except Exception as exc:  # noqa: BLE001           # a close that fails is recorded; it never replaces the run's own ending
@@ -1954,7 +1981,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
 
 
 def _run_guarded(args, *rest) -> int:
-    """`_run`, and nothing it raises leaves `main`: an unexpected error is one escaped line and exit 1, or exit 4 when the ledger is partly done (the run's own state says so)."""
+    """`_run`, and no `Exception` it raises leaves `main`: an unexpected error is one escaped line and exit 1, or exit 4 when the ledger is partly done (the run's own state says so). A `KeyboardInterrupt` or a `SystemExit`
+    is not an `Exception`: it passes through (after the close line, `_run`'s own handler) to `_entry`, which settles the std streams."""
     try:
         return _run(args, *rest)
     except Exception as exc:  # noqa: BLE001

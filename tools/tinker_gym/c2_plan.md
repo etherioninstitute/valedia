@@ -4,7 +4,7 @@ This run asks one question: does reinforcement learning on the calibrated, absta
 
 The money is booked once, before anything is paid: the run reserves 13 US dollars on the spend ledger, inside the owner's 25 US dollar cap for the supervised auditor, and the arm caps plus the unmetered reserve add up to less than that booking.
 
-The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in tests/tools/test_tinker_gym_c2.py. Everything below is rendered from the code and the config by that file, so it cannot disagree with them.
+The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in tests/tools/test_tinker_gym_c2.py. The three tables below are rendered by that file from the code, the config and the generated data, and it fails when the plan on disk differs from what it renders; the only figures it holds by hand are the mean prompt length and the token count of the held-out slice of the supervised auditor's first call, which only the real tokenizer gives (the first table says so).
 
 ## What the run costs, with the real tokenizer
 
@@ -25,7 +25,7 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 | Everything metered plus the unmetered reserve | 8.34919571 |
 | Mean prompt tokens, measured offline with the real tokenizer | 309.355 |
 | Tokens of the Call-1 slice, measured the same way | 117861 |
-| Items of the Call-1 slice | 400 |
+| Items of the Call-1 slice, counted from C1's own slices | 400 |
 | Fits its cap: stage1 | yes |
 | Fits its cap: rl | yes |
 | Fits its cap: control | yes |

@@ -4,7 +4,7 @@ This run asks one question: does reinforcement learning on the calibrated, absta
 
 The money is booked once, before anything is paid: the run reserves {{USD.total}} US dollars on the spend ledger, inside the owner's {{USD.owner_cap}} US dollar cap for the supervised auditor, and the arm caps plus the unmetered reserve add up to less than that booking.
 
-The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in {{TEXT.test_file}}. Everything below is rendered from the code and the config by that file, so it cannot disagree with them.
+The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in {{TEXT.test_file}}. The three tables below are rendered by that file from the code, the config and the generated data, and it fails when the plan on disk differs from what it renders; the only figures it holds by hand are the mean prompt length and the token count of the held-out slice of the supervised auditor's first call, which only the real tokenizer gives (the first table says so).
 
 ## What the run costs, with the real tokenizer
 
