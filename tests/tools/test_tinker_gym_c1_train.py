@@ -3714,12 +3714,14 @@ def test_the_free_spend_ledger_inside_runs_is_found_by_identity_not_by_spelling(
     real_stat = os.stat
     want = real_stat(runs)
 
+    (tmp_path / "otherdev").mkdir()
+    otherdev = os.path.realpath(tmp_path / "otherdev")                        # (by real path: a symlinked --basetemp spells it another way)
+
     def fake_stat(p, *a, **k):                                                # the same inode number on ANOTHER device is another folder
         st = real_stat(p, *a, **k)
-        if str(p) == str(tmp_path / "otherdev"):
+        if os.path.realpath(str(p)) == otherdev:
             return types.SimpleNamespace(st_dev=want.st_dev + 1, st_ino=want.st_ino)
         return st
-    (tmp_path / "otherdev").mkdir()
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(c1.os, "stat", fake_stat)
         assert not c1._sits_inside(tmp_path / "otherdev" / "x.jsonl", runs)
@@ -7850,8 +7852,12 @@ def test_reserve_spend_refuses_a_huge_int_without_crashing_and_names_the_type_of
             c1.reserve_spend(ledger, "c1-huge", PAID, huge)
         assert "\n" not in str(ei.value) and _dir_state(tmp_path) == before
     assert c1._n(10**5000) == f"int-of-{(10**5000).bit_length()}-bits" and c1._n(10**400) == str(10**400)     # _n itself never crashes
+    assert c1._n([10**5000]) == "list-too-long-to-print"                               # (not an int: no bit_length to ask for)
+    with pytest.raises(c1.LedgerRefused, match="a run's cap must be a finite number") as ei:
+        c1.reserve_spend(ledger, "c1-huge", PAID, [10**5000])
+    assert "list '" in str(ei.value) and "\n" not in str(ei.value) and _dir_state(tmp_path) == before
     import decimal
-    for bad, shown in (("13.0", "str '13.0'"), (None, "NoneType 'None'"), (True, "bool 'True'"), (decimal.Decimal("13.0"), "Decimal '13.0'"),
+    for bad, shown in (("13.0", "str '13.0'"), (None, "NoneType 'None'"), (True, "bool 'True'"), (decimal.Decimal("13.0"), "Decimal '13.0'"), (False, "bool 'False'"),
                        ("5\nrecord it", "str '5\\x0arecord\\x20it'")):
         with pytest.raises(c1.LedgerRefused) as ei:
             c1.reserve_spend(ledger, "c1-bad", PAID, bad)
@@ -7865,14 +7871,17 @@ def test_reserve_spend_refuses_a_huge_int_without_crashing_and_names_the_type_of
 
 
 def test_reserve_spend_refuses_a_run_id_or_model_that_would_corrupt_or_not_count_and_writes_nothing(tmp_path):
-    """The ledger is JSON lines read back strictly: a run id that is no string, or a model that is none, would leave it unreadable
-    (and its backup too); a FREE model books $0, so a reservation for it would count nothing."""
+    """A run id that is no string would be written to the ledger as it is: 123 or ["c1-x"] leave the ledger (and its backup, which
+    is copied from it) unreadable on the next read; None and "" are readable but are skipped by the run-id reuse check; b"c1-x"
+    is written as its text (default=str), another id than the one passed. A model that is none or unknown cannot be priced, and
+    a FREE model books $0, so a reservation for it would count nothing. Each is refused before the lock, with one true line."""
     ledger = _unpinned_healthy(tmp_path)
     before = _dir_state(tmp_path)
     for run_id in ("", None, 123, b"c1-x", ["c1-x"]):
         with pytest.raises(c1.LedgerRefused, match="a run id must be a non-empty string") as ei:
             c1.reserve_spend(ledger, run_id, PAID, 1.0)
         assert not isinstance(ei.value, c1.LedgerPartial) and "\n" not in str(ei.value), run_id
+        assert f"(this one is {type(run_id).__name__} '{c1._n(run_id)}')" in str(ei.value), (run_id, str(ei.value))     # the type is named
         assert _dir_state(tmp_path) == before, run_id
     for model, words in (("", "needs the name of a paid model"), (None, "needs the name of a paid model"), (123, "needs the name of a paid model"),
                          ("someone/else-1T", "is not a known model id"), (FREE, "is free: only a paid model's cap is reserved"),
@@ -7977,22 +7986,45 @@ def test_sits_inside_knows_a_path_that_will_be_inside_a_folder_that_is_not_made_
     (tmp_path / "dangling").symlink_to(later)
     assert c1._sits_inside(tmp_path / "dangling" / "x.jsonl", later) and c1._sits_inside(later / "x.jsonl", tmp_path / "dangling")
     assert not c1._sits_inside(tmp_path / "x.jsonl", later) and not later.exists()
+    deep = tmp_path / "a" / "a"                                                          # missing names are compared in order and with repeats
+    pq = tmp_path / "p" / "q"
+    assert not (tmp_path / "a").exists() and not (tmp_path / "p").exists() and not (tmp_path / "q").exists()
+    assert c1._sits_inside(deep / "x.jsonl", deep) and not c1._sits_inside(tmp_path / "a" / "x.jsonl", deep)
+    assert c1._sits_inside(pq / "x.jsonl", pq) and not c1._sits_inside(tmp_path / "q" / "p" / "x.jsonl", pq)
+    assert c1._sits_inside(str(tmp_path / "dangling") + "/", later)                      # a path that names the missing folder (through a link)
     assert c1._anchor(str(tmp_path / "NoSuchFolder" / "Deeper")) == c1._anchor(str(tmp_path / "nosuchfolder" / "deeper"))   # a name below the deepest part that exists: case does not tell two apart
 
 
-def test_sits_inside_follows_a_link_into_runs_and_not_a_link_out_of_it(tmp_path):
+def test_sits_inside_counts_a_path_as_inside_when_either_its_spelling_or_its_real_place_is(tmp_path):
+    """Inside runs/ if EITHER the path as spelled (`..` collapsed by name, no link followed) OR the path as it really is (links on
+    the way followed) is: a link from elsewhere that leads IN is inside, and so is a link inside runs/ that leads OUT (the folder
+    scan follows it in). A `..` that really leaves runs/ and is spelled outside too stays outside; the last name is not followed."""
     runs = tmp_path / "runs"
-    runs.mkdir()
+    (runs / "sub").mkdir(parents=True)
     other = tmp_path / "other"
     other.mkdir()
-    (tmp_path / "into").symlink_to(runs)
+    (tmp_path / "into").symlink_to(runs)                                                 # a link outside that leads in
+    (tmp_path / "into_sub").symlink_to(runs / "sub")
+    (other / "back").symlink_to(runs)
     (runs / "out").symlink_to(other)                                                     # a link in runs/ that leads out
-    (other / "back").symlink_to(runs)                                                    # a link outside that leads back in
+    (tmp_path / "away").symlink_to(other)                                                # a link outside that leads out
     assert c1._sits_inside(tmp_path / "into" / "x.jsonl", runs) and c1._sits_inside(tmp_path / "into" / "d" / "x.jsonl", runs)
     assert c1._sits_inside(other / "back" / "x.jsonl", runs) and c1._sits_inside(other / "back" / "sub" / ".." / "x.jsonl", runs)
-    assert not c1._sits_inside(runs / "out" / "x.jsonl", runs) and not c1._sits_inside(runs / "out" / "deeper" / "x.jsonl", runs)
-    assert not c1._sits_inside(runs / "out" / ".." / "x.jsonl", runs)
-    assert not c1._sits_inside(tmp_path / "into" / ".." / "x.jsonl", runs)              # `into/..` is the parent of runs/, not runs/
+    assert c1._sits_inside(runs / "out" / "x.jsonl", runs) and c1._sits_inside(runs / "out" / "deeper" / "x.jsonl", runs)   # spelled inside
+    assert c1._sits_inside(runs / "out" / ".." / "x.jsonl", runs)                       # spelled runs/x (really tmp/x): inside either way round
+    assert not c1._sits_inside(tmp_path / "away" / "x.jsonl", runs) and not c1._sits_inside(other / "x.jsonl", runs)
+    assert not c1._sits_inside(tmp_path / "into" / ".." / "x.jsonl", runs)              # `into/..` is spelled tmp and really is tmp: the parent of runs/
+    assert not c1._sits_inside(tmp_path / "away" / ".." / "x.jsonl", runs)
+    # a path that names a folder (ends in `..`, `.` or a slash) is judged as that folder, spelled and real
+    assert c1._sits_inside(tmp_path / "into_sub" / "..", runs)                           # really runs/ (spelled tmp)
+    assert c1._sits_inside(runs / "out" / "..", runs)                                    # spelled runs/ (really tmp)
+    assert c1._sits_inside(str(tmp_path / "into") + "/", runs) and c1._sits_inside(str(runs / "sub") + "/.", runs)
+    assert not c1._sits_inside(runs / "..", runs) and not c1._sits_inside(runs / "sub" / ".." / "..", runs)
+    assert not c1._sits_inside(str(runs) + "/..", runs) and not c1._sits_inside(str(tmp_path / "away") + "/", runs)
+    # the last name of the path itself is not followed: a file is judged by the folder it sits in
+    (other / "leaf.jsonl").symlink_to(runs / "free.jsonl")
+    (runs / "outleaf.jsonl").symlink_to(other / "free.jsonl")
+    assert not c1._sits_inside(other / "leaf.jsonl", runs) and c1._sits_inside(runs / "outleaf.jsonl", runs)
 
 
 def test_a_free_spend_ledger_is_judged_where_it_really_is_by_the_command_line(tmp_path, capsys):
@@ -8000,7 +8032,7 @@ def test_a_free_spend_ledger_is_judged_where_it_really_is_by_the_command_line(tm
     not exist yet is still inside it (the refusal does not wait for the folder)."""
     runs = tmp_path / "runs"
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(runs / "free.jsonl"), *SMALL], run_id="c1-f1")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "may not sit inside the runs folder" in capsys.readouterr().err
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "may not be the runs folder or sit inside the runs folder" in capsys.readouterr().err
     assert not runs.exists()                                                             # nothing was made by the refusal
     runs.mkdir()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(runs / ".." / "outside.jsonl"), *SMALL],
@@ -8009,3 +8041,23 @@ def test_a_free_spend_ledger_is_judged_where_it_really_is_by_the_command_line(tm
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(runs / "sub" / ".." / "inside.jsonl"), *SMALL],
                           run_id="c1-f3")
     assert code == c1.EXIT_REFUSED and backend.opened == 0 and not (runs / "inside.jsonl").exists()
+
+
+def test_a_free_spend_ledger_that_is_the_runs_folder_or_behind_a_link_in_it_is_refused_at_the_gate_with_nothing_written(tmp_path, capsys):
+    """N6: the runs folder itself, spelled with or without a slash, is no place for a free log (it used to pass the gate and fail at
+    the close); N2: a link INSIDE runs/ that leads out is still inside it (the folder scan follows it), so a free log behind it
+    would poison the paid gate."""
+    runs = tmp_path / "runs"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    runs.mkdir()
+    (runs / "out").symlink_to(outside)
+    before = _dir_state(tmp_path)
+    for n, spelled in enumerate((str(runs), str(runs) + "/", str(runs) + "/.", str(runs / "sub" / ".."), str(runs / "out" / "free.jsonl"),
+                                 str(runs / "out" / ".." / "x.jsonl"))):
+        capsys.readouterr()
+        code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", spelled, *SMALL], run_id=f"c1-r{n}")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and "may not be the runs folder or sit inside the runs folder" in capsys.readouterr().err, spelled
+        assert not run_dir.exists() and _dir_state(tmp_path) == before, spelled              # exit 2: nothing written
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(outside / "free.jsonl"), *SMALL], run_id="c1-ok")
+    assert code == 0 and backend.opened == 1 and lines(outside / "free.jsonl")         # the control: a path really outside is allowed

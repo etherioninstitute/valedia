@@ -260,8 +260,9 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   id the price table does not know is counted, never skipped. Refused before any client exists: an unreadable ledger,
   any amount that is not a finite non-negative number (a bool, a string or 10**400 is not), a model, run id or token that
   is not a string, a ledger or folder that is a symlink or a ledger with a second hard link, and a reservation that cannot
-  be written. If the ledger is gone: restore it from `.bak` or from the run folders' `final.json`; if no paid run ever
-  spent money, delete the prereg.json of the run folder that blocks it. A CLOSE line that cannot be written stamps
+  be written. If the ledger is gone: restore it from `.bak` or from the run folders' `final.json`; the gate names, for
+  the run folder that blocks it, the command that clears it (`--mode clear-orphan --run-id X` for a paid run that stopped
+  before it reserved, when the ledger is healthy and pinned, else `--mode adopt-folder --run-id X`); nothing is deleted. A CLOSE line that cannot be written stamps
   final.json `INVALID_LEDGER` and exits non-zero. A paid run may not lower `--checkpoint-usd` below 0.02 or
   `--unmetered-reserve-usd` below 0.25. `reserve_spend` itself, which C2 calls directly, checks before it takes the lock, so a
   refusal writes nothing (no pin, no lock): a cap that is a finite number above 0 and not above $25 (a whole number counts),
@@ -326,11 +327,14 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   `nohup.out`, `*.log`) only while they are plain, readable files whose first bytes are not an archive or compression
   magic (zip, gzip, bzip2, xz, zstd, 7z, rar, or tar's `ustar` at offset 257): a zip renamed `.log` or `.DS_Store`, a hidden
   `.x.zip`, an unreadable file, archives, data files (`.json`, `.jsonl`, `.txt`, `.bak`, ...), files with no extension and
-  any symlink block it. A free run's `--spend-ledger` may not sit inside `runs/` (a stray `.jsonl` there looks like a
-  copied ledger); this is judged on where the path really is (every `..` collapsed and every link followed, then each
-  parent compared by device and inode), so a `/System/Volumes/Data` spelling, a `..` that comes back into `runs/` or a symlink
-  does not get around it, while a `..` that leaves `runs/` is outside it. The same holds before `runs/` exists: a path that
-  will be inside it is inside now.
+  any symlink block it. A free run's `--spend-ledger` may not be `runs/` itself or sit inside it (a stray `.jsonl` there looks like a
+  copied ledger). A path counts as inside when EITHER reading of it is: as it is spelled (every `..` collapsed by name, no
+  link followed) or as it really is (every `..` collapsed and every link on the way followed, the last name itself not
+  followed), each parent compared with `runs/` by device and inode. So a `/System/Volumes/Data` spelling, a `..` that comes
+  back into `runs/`, a symlink into `runs/` and a link inside `runs/` that leads out (the folder scan follows it in) are all
+  inside, while a `..` that leaves `runs/` (`runs/../x`, or `../x` from inside it) is outside. The same holds before `runs/`
+  exists: a path that will be inside it is inside now. A leaf symlink (a file name that is itself a link) is not followed by
+  this check; `O_NOFOLLOW` on the free log write refuses it later, with a close error and no write through the link.
 - **Free runs never touch the paid ledger.** A free run writes its zero-spend close line to `free_log.jsonl` in its own
   run folder (or to an explicit `--spend-ledger` that is not one of the protected names). It takes no lock, makes no
   backup and writes no pin, so it cannot create, append to or touch the ledger, `.bak`, pin or lock.

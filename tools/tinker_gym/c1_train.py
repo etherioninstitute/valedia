@@ -1849,24 +1849,27 @@ def _anchor(path: str):
 
 
 def _sits_inside(path, folder) -> bool:
-    """Whether `path` is in `folder` or below it, judged on where the path REALLY is: every `..` is collapsed and every symbolic
-    link on the way is followed first (os.path.realpath; the last name of `path` itself is not followed: a file is judged by the
-    folder it sits in, and a path that ends in `.` or `..` or a slash is judged as the folder it names), then each ancestor is
-    compared with `folder` by identity (device and inode), so a /System/Volumes/Data spelling, a case variant or a symlink to
-    the folder or to a folder below it all resolve. Neither side has to exist: a folder (or a path) that is not made yet is
-    judged by its name below the deepest part that does exist, so a path that WILL be inside `folder` once it is made is
-    inside now. A path that only LOOKS inside (`runs/../x`, or `../x` from inside runs/) is outside."""
+    """Whether `path` is in `folder` or below it. It is, when EITHER of two readings of it is: as it is SPELLED (every `..`
+    collapsed by name, no link followed: what a person sees under runs/, and what the folder scan follows into) or as it REALLY
+    is (os.path.realpath: every `..` collapsed and every link on the way followed). So a link inside runs/ that leads out still
+    counts as inside, and a link from elsewhere that leads in does too. The last name of `path` itself is not followed (a file is
+    judged by the folder it sits in; a leaf link is caught later by O_NOFOLLOW on the free log write); a path that ends in `.`,
+    `..` or a slash is judged as the folder it names. Each ancestor is compared with `folder` by identity (device and inode),
+    so a /System/Volumes/Data spelling or a case variant is the same place. Neither side has to exist: a folder (or a path) that
+    is not made yet is judged by its name below the deepest part that does, so a path that WILL be inside `folder` once it is
+    made is inside now. A path that only LOOKS inside (`runs/../x`, or `../x` from inside runs/) is outside."""
     p = os.fspath(path)
-    where = os.path.realpath(p) if os.path.basename(p) in ("", ".", "..") else os.path.realpath(os.path.dirname(p) or ".")
     root = _anchor(os.path.realpath(folder))
-    cur = where
-    while True:
-        if _anchor(cur) == root:
-            return True
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return False
-        cur = parent
+    for fix in (os.path.abspath, os.path.realpath):
+        cur = fix(p) if os.path.basename(p) in ("", ".", "..") else fix(os.path.dirname(p) or ".")
+        while True:
+            if _anchor(cur) == root:
+                return True
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return False
 
 
 _ARCHIVE_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd",
@@ -1908,8 +1911,8 @@ def _n(name) -> str:
     or \\UNNNNNNNN escape (so a newline, a space or an escape code in a name can never make a line, or a command, of its own)."""
     try:
         text = str(name)
-    except ValueError:                              # an int too long for Python to print (over 4300 digits): say how big it is
-        text = f"int-of-{name.bit_length()}-bits"
+    except ValueError:                              # a value too long for Python to print (an int over 4300 digits, or a container of one): say what is left
+        text = f"int-of-{name.bit_length()}-bits" if isinstance(name, int) else f"{type(name).__name__}-too-long-to-print"
     out = []
     for c in text:
         if c.isascii() and (c.isalnum() or c in "._-/"):
@@ -1997,7 +2000,7 @@ def _c0_words(folder: Path) -> str:
 
 def _remedy(d: Path, ledger: Path) -> str:
     """The command that actually clears a folder the ledger has no line for. Never clear-orphan unless the ledger is
-    healthy and pinned (otherwise a cut reservation looks like an orphan): then adopt-folder, which books the run cap."""
+    healthy and pinned (otherwise a cut reservation looks like an orphan): then adopt-folder, which books what the folder's own files show, or its run cap when they are incomplete."""
     link = _link_state(d)
     if link == "loop":
         return ("it is a symbolic link loop: the owner decides what it led to (this gate never advises removing the link "
@@ -3474,8 +3477,8 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         dl = default_ledger(root)
         protected = [dl, dl.with_name(dl.name + ".bak"), dl.with_name(dl.name + ".bak.tmp"), dl.parent / LOCK_NAME,
                      pin_path(dl), pin_path(dl).with_name(PIN_NAME + ".tmp")]
-        if _sits_inside(args.spend_ledger, root):
-            problems.append("a free --spend-ledger may not sit inside the runs folder (a stray .jsonl there is "
+        if _sits_inside(args.spend_ledger, root) or same_path(args.spend_ledger, root):
+            problems.append("a free --spend-ledger may not be the runs folder or sit inside the runs folder (a stray .jsonl there is "
                             "indistinguishable from a copied ledger and blocks every paid gate): use the default (the run's "
                             "own folder) or a path outside runs/")
         if any(same_path(args.spend_ledger, q) for q in protected):
