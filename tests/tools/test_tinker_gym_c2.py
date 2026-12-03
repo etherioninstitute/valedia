@@ -867,12 +867,41 @@ def test_the_dry_run_makes_zero_network_calls_and_never_touches_the_ledger(rig, 
     assert len(attempts) == 1
 
 
-def test_the_dry_run_check_has_teeth_for_a_backend_that_dials_out(rig, monkeypatch):
-    class Dialer(TR.FakeBackend):
+def chk_a_dry_run_blocks_every_dial_out_and_a_paid_run_does_not(M, tmp, data_dir):
+    """A dry run's network block (`c1.network_blocked()`) stops a client that dials out: its connection and name lookup (stand-in functions that only record the call, so no socket is ever made) are replaced by the
+    block, so the run ends with C1's "network access is blocked in dry mode" as its error (exit 1) and the stand-ins are never reached; without the block (a paid run, which has none) the same client reaches them (PM1: the
+    block removed from the dry run)."""
+    import contextlib
+    import io
+    reached = []
+    real_cc, real_gai = socket.create_connection, socket.getaddrinfo
+    socket.create_connection = lambda *a, **k: reached.append(("create_connection", a[0] if a else None))
+    socket.getaddrinfo = lambda *a, **k: reached.append(("getaddrinfo", a[0] if a else None)) or []
+
+    class Dialer(M.FakeBackend):
         def open(self):
-            socket.create_connection(("example.invalid", 80))
-    code = rig.main(Dialer())
-    assert code == TR.EXIT_ERROR                                                            # the blocked network stops it
+            socket.create_connection(("127.0.0.1", 1))
+            socket.getaddrinfo("127.0.0.1", 1)
+            super().open()
+    try:
+        rig = Rig(sub(tmp, "nb"), data_dir, M=M)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = rig.main(Dialer())
+        final = json.loads((rig.tmp / "out" / "final.json").read_text(encoding="utf-8"))
+        assert code == M.EXIT_ERROR and "network\\x20access\\x20is\\x20blocked\\x20in\\x20dry\\x20mode" in final["status"] and reached == [], (code, final["status"], reached)
+        rig2 = Rig(sub(tmp, "nb_paid"), data_dir, M=M)                                                       # two-way: no block on a paid run, so the stand-ins are reached
+        runs = sub(tmp, "nb_paid") / "runs"
+        write_ledger(runs, 1.0)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code2 = rig2.main(Dialer(), paid=True, runs=runs)
+        assert code2 == M.EXIT_OK and [r[0] for r in reached] == ["create_connection", "getaddrinfo"], (code2, reached)
+    finally:
+        socket.create_connection, socket.getaddrinfo = real_cc, real_gai
+
+
+def test_the_dry_run_check_has_teeth_for_a_backend_that_dials_out(tmp_path, built):
+    chk_a_dry_run_blocks_every_dial_out_and_a_paid_run_does_not(TR, tmp_path, built[0])
 
 
 def test_both_arms_start_from_stage1_and_use_the_right_losses_and_weights(rig):
@@ -1847,7 +1876,7 @@ class _CapWatch:
 
 def chk_no_client_call_follows_a_failed_charge_in_any_phase(M, tmp, data_dir):
     """A paid step after a failed charge is money spent past a cap the run had already hit. Stage 1's loop used `break`; with `continue` a SMALLER last batch fits after a
-    batch that did not, and is trained on (the verifier's V7): this needs unequal batches (20 items in batches of 8: 8, 8, 4). Every other phase leaves its loop through
+    batch that did not, and is trained on (an earlier verifier's finding): this needs unequal batches (20 items in batches of 8: 8, 8, 4). Every other phase leaves its loop through
     an exception, and the same property is checked on the phases the existing cap scenarios trip a cap in (stage 1 through main, the RL and control phases of `PHASE_CASES`, the dev evaluation, the control
     final evaluation, the control sampler save at its boundary): over every client call after a failed charge. A cap inside an evaluation that a scenario raises by patching `final_eval` trips no meter and is not counted."""
     with _CapWatch(M) as watch:
@@ -1961,7 +1990,7 @@ def chk_an_unhealthy_ledger_is_refused_before_any_client_call(M, tmp, data_dir):
 
 
 def chk_the_pin_follows_every_close(M, tmp, data_dir):
-    """The close's `update_pin` was never tested (the verifier's V5 deleted it): after a clean close and after a cost-cap close the pin holds exactly the ledger's line count,
+    """The close's `update_pin` was never tested (an earlier verifier deleted it): after a clean close and after a cost-cap close the pin holds exactly the ledger's line count,
     the closed floor and the recorded spend, and `pin_problem` is None."""
     for name, kw in (("clean", dict(inflate=1)), ("cap", dict(inflate=10, caps_usd__rl_arm=0.43))):
         rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, f"pin_{name}", **kw)
@@ -1976,7 +2005,7 @@ def chk_the_pin_follows_every_close(M, tmp, data_dir):
 
 def chk_a_rolled_back_append_at_the_reservation_is_a_refusal_not_an_error(M, tmp, data_dir):
     """C1's `append_ledger` rolls a failed write back and re-raises the plain error (the ledger is as it was). At the reservation that is a REFUSAL (exit 2, one line,
-    on a runs folder that already has a ledger: the ledger as it was, no run folder, no client opened; C1's lock file may be created), not an unexpected error (exit 1): the verifier's V8 dropped OSError from the handler."""
+    on a runs folder that already has a ledger: the ledger as it was, no run folder, no client opened; C1's lock file may be created), not an unexpected error (exit 1): an earlier verifier's mutant dropped OSError from the handler."""
     import contextlib
     import io
     rig = Rig(sub(tmp, "ro"), data_dir, M=M)
@@ -2117,7 +2146,9 @@ def chk_a_stage1_cap_hit_ends_the_run(M, tmp, data_dir):
     assert capped >= 2 and completed >= 2 and spent_some >= 1                      # the sweep crossed the boundary both ways
 
 
-def chk_a_refused_paid_run_never_loads_the_tokenizer(M, tmp, data_dir):
+def chk_the_tokenizer_is_loaded_only_after_the_cheap_paid_checks_have_passed(M, tmp, data_dir):
+    """A paid run refused at the checkpoint preflight or by the provenance check has loaded no tokenizer (no codec call; the provenance refusal makes no checkpoint listing either); a clean run loads it once those pass, and an
+    estimate refusal, which needs the real prompt lengths, has loaded it too (K1: the tokenizer loaded before the cheap checks)."""
     rig = Rig(sub(tmp, "k"), data_dir, M=M)
     runs = sub(tmp, "w") / "runs"
     write_ledger(runs, 1.0)
@@ -2621,7 +2652,7 @@ def _paid_run_on_streams(M, tmp, data_dir, name, out_stream, err_stream, backend
 
 def chk_a_message_that_cannot_be_written_never_changes_how_the_run_ends(M, tmp, data_dir):
     """A write to stderr (a full disk behind a redirected stderr) or to stdout (a broken pipe), at any line, never changes the exit code, the cap state, final.json, the close line or the client's
-    status, never skips the cleanup after it, and never prints the false "writing the final report failed". Each case is compared with the same run on healthy streams (F2, F4: AX1, AX2, AX6-AX8)."""
+    status, never skips the cleanup after it, and never prints the false "writing the final report failed". Each case is compared with the same run on healthy streams (findings 2 and 4: AX1, AX2, AX6-AX8)."""
     import io
     class FailingClose(M.FakeBackend):                                                 # a client whose close fails: a message is printed after the run's own ending is known
         def close(self, status):
@@ -2648,7 +2679,7 @@ def chk_a_message_that_cannot_be_written_never_changes_how_the_run_ends(M, tmp, 
 
 def chk_a_partly_done_ledger_ends_in_exit_4_even_when_no_message_can_be_written(M, tmp, data_dir):
     """The close line half-landed (the pin could not be refreshed), or the reservation's backup or pin failed (`LedgerPartial`), while stderr cannot be written: the run still ends in exit 4 with the
-    client closed, and a last-resort handler with a dead stderr still returns 1 or 4, never an exception out of `main` (F2: AX1, AX3, AX4)."""
+    client closed, and a last-resort handler with a dead stderr still returns 1 or 4, never an exception out of `main` (finding 2: AX1, AX3, AX4)."""
     import contextlib
     import io
     real_pin, real_reserve = M.c1.update_pin, M.c1.reserve_spend
@@ -2703,7 +2734,7 @@ def chk_a_partly_done_ledger_ends_in_exit_4_even_when_no_message_can_be_written(
 
 
 def chk_a_dry_run_whose_temporary_folder_cannot_be_made_is_one_line_and_exit_1(M, tmp, data_dir):
-    """`tempfile.mkdtemp` fails (a full disk, a read-only or missing temporary folder): a dry run without --out-dir is one escaped stderr line and exit 1, nothing opened (F3: AX5)."""
+    """`tempfile.mkdtemp` fails (a full disk, a read-only or missing temporary folder): a dry run without --out-dir is one escaped stderr line and exit 1, nothing opened (finding 3: AX5)."""
     import contextlib
     import io
     import tempfile
@@ -2729,7 +2760,7 @@ def chk_a_dry_run_whose_temporary_folder_cannot_be_made_is_one_line_and_exit_1(M
 
 
 def chk_an_unhealthy_ledger_is_one_refusal_line_and_is_read_once(M, tmp, data_dir):
-    """A paid run on a ledger that fails its own checks is exactly ONE refusal line (exit 2, nothing created, no client call) and the ledger's spend is not read again afterwards (F5: AX9): C1's
+    """A paid run on a ledger that fails its own checks is exactly ONE refusal line (exit 2, nothing created, no client call) and the ledger's spend is not read again afterwards (finding 5: AX9): C1's
     unhealthy states, a half line appended to a pinned ledger, and a backup that is ahead of a ledger that already holds more than the cap leaves room for."""
     import contextlib
     import io
@@ -2774,7 +2805,7 @@ def chk_an_unhealthy_ledger_is_one_refusal_line_and_is_read_once(M, tmp, data_di
 
 def chk_a_run_id_that_is_a_runs_folder_file_name_is_refused_in_any_case(M, tmp, data_dir):
     """The ledger's own file names (spend_ledger.jsonl, .bak, .bak.tmp, the lock) are no run id, whatever the case: on a case-insensitive disk SPEND_LEDGER.JSONL.BAK.TMP is the same file, and a
-    run under it would open the client and wedge the gate. A refusal (exit 2) that names the file, on one line, or on two for a name that already exists as a file in the runs folder; nothing created, no client call (F1: AW4, AX10)."""
+    run under it would open the client and wedge the gate. A refusal (exit 2) that names the file, on one line, or on two for a name that already exists as a file in the runs folder; nothing created, no client call (finding 1: AW4, AX10)."""
     import contextlib
     import io
     for n, base in enumerate(M.c1.KNOWN_RUNS_FILES):
@@ -4887,6 +4918,27 @@ def chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy(M, 
         assert M.paid_config_problems(config, json.loads(text)) == []
 
 
+def chk_a_clean_checkout_reached_through_a_symlinked_folder_is_not_refused_by_the_provenance_scan(M, tmp, data_dir):
+    """A clean, committed checkout whose parent folder is reached through a symbolic link (`/tmp` is one on macOS) is not refused: the scan finds the module loaded by the path it was loaded from (through the link), reads it,
+    and compares it with HEAD by its real path, so no problem is reported; a module file that is itself a link stays a problem (the check of links outside the repository is unchanged); and an edit through the link is
+    seen (PA1: the unresolved path compared with HEAD, a false refusal)."""
+    with tmp_repo(M, tmp, "sa") as (mod, repo, dst, git):
+        alias = sub(tmp, "sa_alias") / "alias"
+        alias.symlink_to(repo)
+        spec = importlib.util.spec_from_file_location("_gym_c2_tmprepo_alias", alias / "tools" / "tinker_gym" / "c2_train.py")
+        through = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = through
+        spec.loader.exec_module(through)
+        assert str(through.__file__).startswith(str(alias)) and through.HERE == dst.resolve()                      # loaded through the link; its folder is the real one
+        listed = through.loaded_repo_files(repo.resolve())
+        assert str(alias / "tools" / "tinker_gym" / "c2_train.py") in listed                                       # (listed by the path it was loaded from)
+        assert through.code_provenance()["problems"] == [], through.code_provenance()["problems"]
+        (dst / "c2_reward.py").write_text((dst / "c2_reward.py").read_text() + "\n# an uncommitted edit\n")
+        assert [x for x in through.code_provenance()["problems"] if "c2_reward.py" in x]                              # an edit is still seen
+        git("checkout", "HEAD", "--", "tools/tinker_gym/c2_reward.py")
+        assert through.code_provenance()["problems"] == []
+
+
 def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
     """Every dollar cap of `caps_usd` is at least 0: a negative one is one refusal at the config load (exit 2, no client call), also when it would make the sum of the others fit the total (a control cap of -5 with an RL cap of
     16 inside a total of 13: the arm caps then add up to less than the total) (NM4: a negative control cap in range)."""
@@ -4898,6 +4950,67 @@ def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
     rig = Rig(sub(tmp, "nc_sum"), data_dir, M=M, caps_usd__control_arm=-5.0, caps_usd__rl_arm=16.0)
     code, lines, out, backend = _refusal_through_main(M, rig)
     assert code == M.EXIT_REFUSED and len(lines) == 1 and "caps_usd.control_arm" in lines[0] and backend.call_log == [], (code, lines[:2])
+
+
+def chk_a_paid_config_with_the_repos_file_name_in_another_folder_is_refused(M, tmp, data_dir):
+    """A paid run uses the repo's own config file, not another file of the same name: a copy of the committed bytes called like it, in another folder, is one refusal at the start checks (exit 2, nothing called or created);
+    the file itself runs (PM2: the base name compared, not the path)."""
+    rig = Rig(sub(tmp, "pc"), data_dir, M=M)
+    elsewhere = sub(tmp, "pc_other") / rig.cfg_path.name
+    elsewhere.write_bytes(rig.cfg_path.read_bytes())
+    runs = sub(tmp, "pc") / "runs"
+    write_ledger(runs, 1.0)
+    before = raw_tree(runs.parent)
+    import contextlib
+    import io
+    backend = M.FakeBackend()
+    out, err = io.StringIO(), io.StringIO()
+    with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):                 # (the rig's file stands in for the repo's own; `rig.main(config=...)` would stand in the other one)
+        code = M.main(["--data-dir", str(data_dir), "--config", str(elsewhere), "--paid", "--run-id", "c2-test-a", "--c1-checkpoint", "tinker://fake/weights/c1"],
+                      backend=backend, environ=rig.env, cwd=rig.tmp, runs_dir=runs)
+    lines = [l for l in err.getvalue().splitlines() if l.strip()]
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and "uses the repo's own" in lines[0] and backend.call_log == [] and not backend.opened and raw_tree(runs.parent) == before, (code, lines[:2])
+    assert _refusal_through_main(M, rig, paid=True, runs=runs)[0] == M.EXIT_OK
+
+
+def chk_a_held_out_pin_that_differs_in_a_late_digit_is_refused(M, tmp, data_dir):
+    """The held-out hash must equal the pin in all 64 digits: a pin that differs from the real hash only in digit 13, 41 or 64 is one refusal at the data load (exit 2, no client call), the real pin runs (PM3: only the first
+    12 digits compared)."""
+    rig = Rig(sub(tmp, "hl"), data_dir, M=M)
+    real = rig.cfg["heldout_pin"]["sha256"]
+    for n, idx in enumerate((12, 40, 63)):
+        flipped = real[:idx] + ("0" if real[idx] != "0" else "1") + real[idx + 1:]
+        cfg = copy.deepcopy(rig.cfg)
+        cfg["heldout_pin"]["sha256"] = flipped
+        path = sub(tmp, "hl") / f"c{n}.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        code, lines, out, backend = _refusal_through_main(M, rig, config=path)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "is\\x20not\\x20the\\x20pinned" in lines[0] and backend.call_log == [] and not backend.opened, (idx, code, lines[:2])
+    assert _refusal_through_main(M, rig)[0] == M.EXIT_OK
+
+
+def chk_a_ledger_id_with_capitals_is_never_reused_in_any_case(M, tmp, data_dir):
+    """The reused-id check folds the case of BOTH sides: with `C2-Upper-1` in the ledger, a paid run named `c2-upper-1`, `C2-Upper-1` or `C2-UPPER-1` is one refusal at the start checks (exit 2, no client call, nothing
+    created) (PM4: the ledger's ids not folded)."""
+    for n, run_id in enumerate(("c2-upper-1", "C2-Upper-1", "C2-UPPER-1")):
+        rig = Rig(sub(tmp, f"up{n}"), data_dir, M=M)
+        runs = sub(tmp, f"up{n}") / "runs"
+        write_ledger(runs, 1.0, run_id="C2-Upper-1")
+        before = raw_tree(runs.parent)
+        code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id=run_id)
+        assert code == M.EXIT_REFUSED and lines and any("already\\x20in\\x20the\\x20spend\\x20ledger" in l or "already in the spend ledger" in l for l in lines) and backend.call_log == [] and not backend.opened and raw_tree(runs.parent) == before, (run_id, code, lines[:2])
+
+
+def chk_an_unmetered_reserve_below_the_guards_minimum_is_refused(M, tmp, data_dir):
+    """`caps_usd.unmetered_reserve` is at least C1's guard minimum (MIN_PAID_UNMETERED_RESERVE_USD): a reserve of 0.2 or just under the minimum is one refusal at the config load (exit 2, no client call, naming the key), the
+    minimum itself runs (PM5: half the minimum accepted)."""
+    low = M.c1.MIN_PAID_UNMETERED_RESERVE_USD
+    for n, value in enumerate((0.2, low - 0.01, low / 2)):
+        rig = Rig(sub(tmp, f"ur{n}"), data_dir, M=M, caps_usd__unmetered_reserve=value)
+        code, lines, out, backend = _refusal_through_main(M, rig)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "unmetered_reserve" in lines[0] and "below" in lines[0] and "minimum" in lines[0], (value, code, lines[:2])
+        assert backend.call_log == [] and not backend.opened, value
+    assert _refusal_through_main(M, Rig(sub(tmp, "ur_ok"), data_dir, M=M, caps_usd__unmetered_reserve=low))[0] == M.EXIT_OK
 
 
 def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
@@ -4974,7 +5087,7 @@ def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
     finally:
         M.FakeBackend.close = orig
     assert code == M.EXIT_OK and _one_line(err, "closing the client failed: ").endswith(want(200))
-    # the other seven of the 22 sites (the fifteen above, and these): the dry run's temporary folder, the reservation that half-landed, the close line's backup or pin, the close line's failed append, the metrics file's close,
+    # seven more of the 22 sites (the four cost-cap log lines are checked after these): the dry run's temporary folder, the reservation that half-landed, the close line's backup or pin, the close line's failed append, the metrics file's close,
     # the last-resort handler and the refusal of C1's forgetting data. Each is fed hostile exceptions (the temporary folder: two OSErrors, one carrying the text as its only argument and one as its file name; the reservation: a
     # LedgerPartial; the close backup, the close append, the metrics close and the last-resort handler: a ValueError, an OSError carrying it as its only argument and one carrying it as its file name; the forgetting
     # data: a ValueError and C1's LeakageError) and must print exactly `_exc_text` of it: escaped, and no signed URL
@@ -5339,7 +5452,7 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "provenance_real_git": chk_provenance_against_a_real_git_repository,
                 "dry_run_deletes_temp_root": chk_a_dry_run_deletes_its_own_temp_root,
                 "stage1_cap_hit_ends_the_run": chk_a_stage1_cap_hit_ends_the_run,
-                "refused_paid_run_never_loads_tokenizer": chk_a_refused_paid_run_never_loads_the_tokenizer,
+                "tokenizer_only_after_the_cheap_paid_checks": chk_the_tokenizer_is_loaded_only_after_the_cheap_paid_checks_have_passed,
                 "cap_in_any_arm_ends_the_run": chk_a_cap_in_any_arm_ends_the_whole_run,
                 "cap_in_an_evaluation_reports_stages": chk_a_cap_inside_an_evaluation_reports_every_finished_stage,
                 "cap_inside_dev_and_control_final_eval": chk_a_cap_inside_a_dev_eval_and_inside_the_control_final_eval,
@@ -5433,7 +5546,13 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "run_id_part_of_a_ledger_id": chk_a_run_id_that_is_only_part_of_a_ledger_id_is_a_new_id,
                 "provenance_lists_an_outside_link": chk_a_loaded_module_that_is_a_symbolic_link_to_a_file_outside_the_repository_is_still_listed,
                 "committed_config_read_from_head": chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy,
-                "negative_dollar_cap_refused": chk_a_negative_dollar_cap_is_refused_at_the_config_load}
+                "negative_dollar_cap_refused": chk_a_negative_dollar_cap_is_refused_at_the_config_load,
+                "dry_run_blocks_dial_outs": chk_a_dry_run_blocks_every_dial_out_and_a_paid_run_does_not,
+                "provenance_through_a_symlinked_folder": chk_a_clean_checkout_reached_through_a_symlinked_folder_is_not_refused_by_the_provenance_scan,
+                "paid_config_same_name_elsewhere": chk_a_paid_config_with_the_repos_file_name_in_another_folder_is_refused,
+                "heldout_pin_differs_late": chk_a_held_out_pin_that_differs_in_a_late_digit_is_refused,
+                "ledger_id_with_capitals_reused": chk_a_ledger_id_with_capitals_is_never_reused_in_any_case,
+                "unmetered_reserve_minimum": chk_an_unmetered_reserve_below_the_guards_minimum_is_refused}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -5841,7 +5960,7 @@ MUTANTS = [
     ('AW3_the_last_resort_forgets_a_partial_ledger',
      [('        return EXIT_PARTIAL if getattr(args, "c2_state", {}).get("ledger_partial") else EXIT_ERROR', '        return EXIT_ERROR')], ['last_resort_handler']),
     ('AW4_a_runs_folder_file_name_is_accepted_as_a_run_id',
-     [('                if args.run_id.casefold() in {name.casefold() for name in c1.KNOWN_RUNS_FILES}:', '                if False:')], ['run_id_is_a_runs_file']),
+     [('                if args.run_id.casefold() in {name.casefold() for name in c1.KNOWN_RUNS_FILES}:', '                if False:')], ['run_id_is_a_runs_file', 'runs_file_name_run_id_any_case']),
     ('P16_worst_case_rl_cap_check_skipped',
      [('"rl": out["rl"] <= caps["rl_arm"],', '"rl": True,')], ['every_arm_checked_by_estimate_and_size', 'long_late_item_refused_by_size_check']),
     ('P17_estimate_control_cap_check_skipped',
@@ -5993,6 +6112,19 @@ MUTANTS = [
      [('"caps_usd.control_arm": (0, 1000, _R_USD)', '"caps_usd.control_arm": (-1000, 1000, _R_USD)')], ['negative_dollar_cap_refused']),
     ('NM5_a_module_loaded_through_an_outside_link_to_a_repository_file_is_not_listed',
      [('            if _inside(ap, root) or _inside(os.path.realpath(f), root):', '            if _inside(ap, root):')], ['provenance_lists_an_outside_link']),
+    ('PM1_the_dry_run_has_no_network_block',
+     [('        with c1.network_blocked():\n', '        if True:\n')], ['dry_run_blocks_dial_outs']),
+    ('PM2_a_paid_config_may_be_any_file_of_the_repos_file_name',
+     [('    if Path(config_path).resolve() != CONFIG_PATH.resolve():', '    if Path(config_path).name != CONFIG_PATH.name:')], ['paid_config_same_name_elsewhere']),
+    ('PM3_only_the_first_twelve_digits_of_the_held_out_pin_are_compared',
+     [('        if got != pinned_sha:', '        if got[:12] != pinned_sha[:12]:')], ['heldout_pin_differs_late']),
+    ('PM4_the_ledgers_ids_are_not_case_folded_in_the_reused_id_check',
+     [('if args.run_id.casefold() in {i.casefold() for i in c1.ledger_run_ids(ledger)}:', 'if args.run_id.casefold() in c1.ledger_run_ids(ledger):')], ['ledger_id_with_capitals_reused']),
+    ('PM5_half_the_guards_unmetered_reserve_minimum_is_accepted',
+     [('    if caps["unmetered_reserve"] < c1.MIN_PAID_UNMETERED_RESERVE_USD:', '    if caps["unmetered_reserve"] < c1.MIN_PAID_UNMETERED_RESERVE_USD / 2:')], ['unmetered_reserve_minimum']),
+    ('PA1_a_file_loaded_through_a_linked_folder_is_asked_of_git_by_its_unresolved_path',
+     [("        if root is not None and not os.path.islink(ap) and not _inside(ap, root) and _inside(os.path.realpath(ap), root):\n            rel = os.path.relpath(os.path.realpath(ap), HERE)       # loaded through a link in a folder above it (`/tmp` -> `/private/tmp`): git is asked about its real place; a link that IS the file is still a problem, just below\n", "")],
+     ['provenance_through_a_symlinked_folder']),
     ('AD1_the_two_betas_are_swapped',
      [('{"beta1": t["adam_beta1"], "beta2": t["adam_beta2"], "eps": t["adam_eps"]}', '{"beta1": t["adam_beta2"], "beta2": t["adam_beta1"], "eps": t["adam_eps"]}')], ['adam_settings_reach_every_step']),
     ('AD2_the_epsilon_is_the_default',
@@ -6109,7 +6241,7 @@ MUTANTS = [
     ("K1_tokenizer_loaded_before_the_paid_checks",
      [("        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache\n",
        "        backend.codec(model)\n        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache\n")],
-     ["refused_paid_run_never_loads_tokenizer"]),
+     ["tokenizer_only_after_the_cheap_paid_checks"]),
 ]
 
 
@@ -6715,29 +6847,37 @@ def test_no_test_text_says_a_refusal_after_the_checkpoint_listing_made_no_client
         assert phrase not in text, phrase
 
 
+def _cited_mutant_heads(doc, heads):
+    """(each mutant head a docstring cites, each range it cites as (first, last)): a head is a short name (`P43`, `AX10`, `M3a`) as a word of the text, alone (`(P43: ...)`, `P22, P23`, `killed by AW4`) or as a range (`AX6-AX8`)
+    whose two ends must both be heads. `C1` and `C2` are the experiments, not mutants, wherever they stand."""
+    ranges = [(m.group(1) + m.group(2), m.group(3) + m.group(4)) for m in re.finditer(r"(?<![\w`.'])([A-Z]{1,3})(\d{1,2})-([A-Z]{1,3})(\d{1,2})(?![\w'])", doc)]
+    rest = re.sub(r"(?<![\w`.'])[A-Z]{1,3}\d{1,2}-[A-Z]{1,3}\d{1,2}(?![\w'])", " ", doc)
+    singles = [m.group(1) for m in re.finditer(r"(?<![\w`.'])([A-Z]{1,3}\d{1,2}[a-z]?)(?![\w'])", rest) if m.group(1) in heads and m.group(1) not in ("C1", "C2")]
+    return singles, ranges
+
+
 def test_the_mutants_a_check_docstring_cites_are_mutants_that_check_kills():
-    """A docstring that cites a mutant by its short name (`(P43: ...)`, `AD1-AD2: ...`, `; SS1: ...`) names a mutant of MUTANTS that lists this very check as a killer; a range (`AD1-AD2`) names each mutant between
-    its ends (the ones that exist). Two ways to be wrong are caught: a name another mutant owns (S1 for SS1) and a range that is not what the table holds."""
+    """A docstring that cites a mutant by its short name (`(P43: ...)`, `AD1-AD2: ...`, `; SS1: ...`, `killed by AW4`, `M3a`) names a mutant of MUTANTS that lists this very check as a killer; a range (`AX6-AX8`) has two ends
+    that are mutants, and names each mutant between them. Every form of citation counts, with or without a colon. Two ways to be wrong are caught: a name another mutant owns (S1 for SS1) and a range that is not what the table holds."""
     killers_of = {}
     for name, _edits, killers in MUTANTS:
         killers_of.setdefault(name.split("_")[0], set()).update(killers)
-    cite = re.compile(r"(?<![\w`])([A-Z]{1,3})(\d{1,2})(?:-([A-Z]{1,3})?(\d{1,2}))?[a-z]?:")
     checked = 0
     for key, fn in SPEND_CHECKS.items():
         doc = getattr(fn, "__doc__", None) or ""
-        for m in cite.finditer(doc):
-            prefix, lo = m.group(1), int(m.group(2))
-            if prefix == "F":                                                                        # (`F1: AW4, AX10`: a numbered finding of an earlier round, with its mutants after the colon; not a mutant)
-                continue
-            hi = int(m.group(4)) if m.group(4) else lo
-            assert m.group(3) in (None, prefix), (key, m.group(0))
-            names = [f"{prefix}{n}" for n in range(lo, hi + 1) if f"{prefix}{n}" in killers_of]
-            assert names, (key, m.group(0), "cites no mutant of MUTANTS")
-            for head in names:
-                assert key in killers_of[head], (key, head, "is cited here but does not list this check as a killer", sorted(killers_of[head]))
-            checked += 1
-    assert checked >= 20, checked
+        singles, ranges = _cited_mutant_heads(doc, killers_of)
+        cited = list(singles)
+        for first, last in ranges:
+            assert first in killers_of and last in killers_of, (key, first, last, "a range with an end that is no mutant")
+            prefix, lo, hi = re.match(r"[A-Z]+", first).group(0), int(re.search(r"\d+", first).group(0)), int(re.search(r"\d+", last).group(0))
+            assert re.match(r"[A-Z]+", last).group(0) == prefix and lo <= hi, (key, first, last)
+            cited += [f"{prefix}{n}" for n in range(lo, hi + 1) if f"{prefix}{n}" in killers_of]
+        for head in cited:
+            assert key in killers_of[head], (key, head, "is cited here but does not list this check as a killer", sorted(killers_of[head]))
+        checked += len(cited)
+    assert checked >= 95, checked                                                                              # (the colon-only reading of repair 30 saw 29 of them)
     assert "SS1" in killers_of and "S1" in killers_of and "stage1_save_charged_before_the_call" not in killers_of["S1"]               # (the case that went wrong: S1 is another mutant)
+    assert _cited_mutant_heads("kills (M3a: x), AW4 and AX6-AX8 but not C1 or C2", {"M3a", "AW4", "AX6", "AX8", "C1"}) == (["M3a", "AW4"], [("AX6", "AX8")])      # (the parser sees a letter-suffixed head, a bare one and a range)
 
 
 def test_mutant_short_names_are_unique():

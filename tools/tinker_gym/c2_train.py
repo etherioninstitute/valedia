@@ -402,6 +402,8 @@ def code_provenance() -> dict:
         files = loaded_repo_files(root)
     for ap in files:
         rel = os.path.relpath(ap, HERE)
+        if root is not None and not os.path.islink(ap) and not _inside(ap, root) and _inside(os.path.realpath(ap), root):
+            rel = os.path.relpath(os.path.realpath(ap), HERE)       # loaded through a link in a folder above it (`/tmp` -> `/private/tmp`): git is asked about its real place; a link that IS the file is still a problem, just below
         if os.path.islink(ap):
             problems.append(f"{_n(rel)} is a symbolic link: a paid run executes only real, committed files")
         try:
@@ -845,7 +847,7 @@ class FakeBackend:
         self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
 
     def codec(self, model: str) -> FakeCodec:
-        self.codec_calls += 1                                       # the real one loads a tokenizer: a refused paid run must not get here
+        self.codec_calls += 1                                       # the real one loads a tokenizer: a paid run refused at the checkpoint preflight or by the provenance check must not get here (an estimate refusal does: it needs the prompt lengths)
         return self._codec
 
     def checkpoint_status(self, path: str) -> dict:
