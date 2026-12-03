@@ -4986,7 +4986,7 @@ def chk_a_prior_spend_of_15_1603_leaves_room_for_the_booking_and_17_01_does_not(
         if fits:
             assert code == M.EXIT_OK and lines == [] and backend.opened, (prior, code, lines[:2])
         else:
-            assert code == M.EXIT_REFUSED and len(lines) == 1 and "prior spend $" in lines[0] and "over the owner's $30" in lines[0] and backend.call_log == [] and not backend.opened and raw_tree(runs.parent) == before, (prior, code, lines[:2])
+            assert code == M.EXIT_REFUSED and len(lines) == 1 and "prior spend $" in lines[0] and "over the owner's $30 for C1 and C2 together" in lines[0].replace("\\x20", " ") and backend.call_log == [] and not backend.opened and raw_tree(runs.parent) == before, (prior, code, lines[:2])
 
 
 def chk_a_checkpoint_price_below_the_guards_minimum_is_refused(M, tmp, data_dir):

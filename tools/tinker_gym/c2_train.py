@@ -1763,7 +1763,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 ledger_ok = True
                 if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:
                     problems.append(f"prior spend ${prior:.4f} + this cap ${cfg['caps_usd']['total']:.2f} is over the owner's "
-                                    f"${c1.OWNER_C1_CAP_USD:g} for C1. " + c1._OWNER_DECIDES)
+                                    f"${c1.OWNER_C1_CAP_USD:g} for C1 and C2 together. " + c1._OWNER_DECIDES)
         except (OSError, ValueError, TypeError, OverflowError, c1.LedgerRefused) as exc:
             problems.append(f"the spend ledger cannot be used: {_exc_text(exc)}")
         if args.run_id and ledger_ok:                            # (a ledger problem is already one refusal line: the folder is not touched and the ledger not read again)
