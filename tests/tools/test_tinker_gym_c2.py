@@ -1122,13 +1122,13 @@ def chk_ledger_room_and_booking(M, tmp, data_dir):
     rig = Rig(sub(tmp, "r"), data_dir, M=M)
     total, reserve = rig.cfg["caps_usd"]["total"], rig.cfg["caps_usd"]["unmetered_reserve"]
     runs = sub(tmp, "hi") / "runs"
-    write_ledger(runs, 11.7)                                                     # 12.2 booked: 12.2 + 13.0 is over $25
+    write_ledger(runs, 16.6)                                                     # 17.1 booked: 17.1 + 13.0 is over $30
     b = M.FakeBackend()
     assert rig.main(b, paid=True, runs=runs) == M.EXIT_REFUSED
     assert not b.opened and not (runs / "c2-test-a").exists()                    # nothing created
     assert b.checkpoint_calls == []                                              # refused at the start checks: no SDK call for a doomed run
     runs2 = sub(tmp, "lo") / "runs"
-    write_ledger(runs2, 11.4)                                                    # 11.9 booked: 11.9 + 13.0 = 24.9 fits
+    write_ledger(runs2, 16.4)                                                    # 16.9 booked: 16.9 + 13.0 = 29.9 fits
     b2 = M.FakeBackend()
     assert rig.main(b2, paid=True, runs=runs2) == M.EXIT_OK
     lines = [json.loads(x) for x in C1.default_ledger(runs2).read_text().splitlines()]
@@ -1921,7 +1921,7 @@ def _unhealthy_ledgers():
 
     def open_reservation(runs):
         led = write_ledger(runs, 1.0)
-        C1.append_ledger(led, {"event": "reserve", "run_id": "c1-open", "model": C1.PAID_MODEL, "reserved_usd": 14.0, "status": "open", "token": "tok-open"})
+        C1.append_ledger(led, {"event": "reserve", "run_id": "c1-open", "model": C1.PAID_MODEL, "reserved_usd": 17.0, "status": "open", "token": "tok-open"})
         C1.backup_ledger(led)
         C1.write_pin(led, update=True)
 
@@ -2268,7 +2268,7 @@ def chk_each_arm_is_named_once(M, tmp, data_dir):
 def chk_c1s_close_evidence_reads_every_c2_folder_state_right(M, tmp, data_dir):
     """Repair 20, finding 5. C1's `close_evidence` (what `adopt-folder` books) sums every `kind == "cost"` line of metrics.jsonl (C2 wrote each one TWICE: from the arm meter and the run
     meter: 2x the spend), reads the reserve from final.json or prereg `caps` (C2 wrote neither, so it fell back to $0.25 for a real $0.50) and the cap from prereg `caps.cost_cap_usd`
-    (C2 wrote `caps_usd`, so an incomplete folder was booked at C1's $25). For a paid fake run that ends clean, at a cost cap, failing at open, and for a folder killed before final.json
+    (C2 wrote `caps_usd`, so an incomplete folder was booked at C1's $25 hard cap for one run). For a paid fake run that ends clean, at a cost cap, failing at open, and for a folder killed before final.json
     (and before metrics.jsonl): the evidence equals the real close line where one was written, is never less than the real spend, and for the killed folders is the run's own $13."""
     import contextlib
     import io
@@ -2772,7 +2772,7 @@ def chk_an_unhealthy_ledger_is_one_refusal_line_and_is_read_once(M, tmp, data_di
             fh.write('{"event": "reserve", "run_id": "c2-prev"')
 
     def bak_ahead_over_the_cap(runs):
-        led = write_ledger(runs, 12.5)
+        led = write_ledger(runs, 17.5)                                                    # 18.0 on the ledger: 18.0 + 13.0 is over the owner's $30
         with open(led.with_name(led.name + ".bak"), "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"event": "close", "run_id": "c1-ghost", "model": C1.PAID_MODEL, "token": "tok-ghost", "metered_spent_usd": 3.0,
                                  "unmetered_reserve_usd": 0.5, "recorded_usd": 3.5, "status": "closed", "exit_code": 0}) + "\n")
@@ -4939,6 +4939,29 @@ def chk_a_clean_checkout_reached_through_a_symlinked_folder_is_not_refused_by_th
         assert through.code_provenance()["problems"] == []
 
 
+def chk_a_prior_spend_of_15_1603_leaves_room_for_the_booking_and_17_01_does_not(M, tmp, data_dir):
+    """The owner's total is $30 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`): with $15.1603 already on the ledger a paid run's $13 booking passes the owner-total check and runs (a fake client), $17 is exactly the last
+    prior that fits (17 + 13 = 30), and $17.01 is one refusal at C2's own start check (exit 2, one line naming the prior spend, no client call, nothing created)."""
+    import contextlib
+    import io
+    assert M.c1.OWNER_C1_CAP_USD == 30.0 and M.PAID_TOTAL_CAP == 13.0
+    for n, (prior, fits) in enumerate(((15.1603, True), (17.0, True), (17.01, False))):
+        rig = Rig(sub(tmp, f"ow{n}"), data_dir, M=M)
+        runs = sub(tmp, f"ow{n}") / "runs"
+        write_ledger(runs, prior - 0.5)                                                                           # (a close of `prior - 0.5` plus C1's $0.50 reserve is `prior` on the ledger)
+        assert M.c1.prior_paid_spend(M.c1.default_ledger(runs)) == pytest.approx(prior)
+        before = raw_tree(runs.parent)
+        backend = M.FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, paid=True, runs=runs)
+        lines = [l for l in err.getvalue().splitlines() if l.strip()]
+        if fits:
+            assert code == M.EXIT_OK and lines == [] and backend.opened, (prior, code, lines[:2])
+        else:
+            assert code == M.EXIT_REFUSED and len(lines) == 1 and "prior spend $" in lines[0] and "over the owner's $30" in lines[0] and backend.call_log == [] and not backend.opened and raw_tree(runs.parent) == before, (prior, code, lines[:2])
+
+
 def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
     """Every dollar cap of `caps_usd` is at least 0: a negative one is one refusal at the config load (exit 2, no client call), also when it would make the sum of the others fit the total (a control cap of -5 with an RL cap of
     16 inside a total of 13: the arm caps then add up to less than the total) (NM4: a negative control cap in range)."""
@@ -5548,6 +5571,7 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "committed_config_read_from_head": chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy,
                 "negative_dollar_cap_refused": chk_a_negative_dollar_cap_is_refused_at_the_config_load,
                 "dry_run_blocks_dial_outs": chk_a_dry_run_blocks_every_dial_out_and_a_paid_run_does_not,
+                "owner_total_of_thirty": chk_a_prior_spend_of_15_1603_leaves_room_for_the_booking_and_17_01_does_not,
                 "provenance_through_a_symlinked_folder": chk_a_clean_checkout_reached_through_a_symlinked_folder_is_not_refused_by_the_provenance_scan,
                 "paid_config_same_name_elsewhere": chk_a_paid_config_with_the_repos_file_name_in_another_folder_is_refused,
                 "heldout_pin_differs_late": chk_a_held_out_pin_that_differs_in_a_late_digit_is_refused,
@@ -5651,7 +5675,7 @@ MUTANTS = [
     ("M26_unmetered_reserve_minimum_unchecked",
      [('    if caps["unmetered_reserve"] < c1.MIN_PAID_UNMETERED_RESERVE_USD:', "    if False:")], ["own_money_checks"]),
     ("M27_hard_cap_unchecked", [('    if caps["total"] > c1.HARD_CAP_USD:', "    if False:")], ["own_money_checks"]),
-    ("M28_total_over_25_unchecked", [('            if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:', "            if False:")], ["own_money_checks"]),
+    ("M28_total_over_the_owners_cap_unchecked", [('            if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:', "            if False:")], ["own_money_checks", "owner_total_of_thirty"]),
     ("M29_call1_holdback_guessed_per_item",
      [('ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["tokens"], sample=c1s["n"])',
        'ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["n"] * cfg["token_estimates"]["replay"], sample=c1s["n"])')],
@@ -6671,7 +6695,7 @@ def render_table(name, cfg):
         caps = cfg["caps_usd"]
         parts = (caps["stage1_sft"], caps["rl_arm"], caps["control_arm"], caps["unmetered_reserve"])
         rows = [[k, _exact(v)] for k, v in caps.items()] + [["the arm caps and the unmetered reserve, added", _exact(math.fsum(parts))],
-                                                             ["the owner's cap for the supervised auditor", _exact(C1.OWNER_C1_CAP_USD)]]
+                                                             ["the owner's cap for the supervised auditor and the reinforcement-learning run together", _exact(C1.OWNER_C1_CAP_USD)]]
         return _table(["Cap (US dollars, or a count)", "Value"], rows)
     raise KeyError(name)
 
@@ -6765,7 +6789,7 @@ def test_the_dry_run_table_is_what_the_dry_run_prints():
             assert (label, _exact(printed["estimate_usd"][key])) in rows, (label, key)          # each estimate row under its own label
 
 
-_BOOKING_SENTENCE = "the run reserves {{USD.total}} US dollars on the spend ledger, inside the owner's {{USD.owner_cap}} US dollar cap for the supervised auditor"
+_BOOKING_SENTENCE = "the run reserves {{USD.total}} US dollars on the spend ledger, inside the owner's {{USD.owner_cap}} US dollar cap for the supervised auditor and the reinforcement-learning run together"
 
 
 def _booking_problems(template, plan, cfg):
