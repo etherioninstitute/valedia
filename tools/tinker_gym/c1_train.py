@@ -1802,7 +1802,7 @@ def ledger_healthy(ledger: Path) -> bool:
 
 def ensure_pin(ledger: Path) -> bool:
     """A live install with a healthy, non-blank ledger and no pin is pinned by the paid gate once every refusal of the gate has
-    passed (a gate refusal pins nothing; reserve_spend pins before its own cap check), so renaming runs/ cannot reset the cap
+    passed (a gate refusal pins nothing; reserve_spend pins before its own owner-total cap check, though after its single-run cap check), so renaming runs/ cannot reset the cap
     just because no reservation has been made since the pin existed. Under the lock."""
     if pin_path(ledger).exists() or not Path(ledger).exists():      # nothing to pin: never create a folder or a lock here
         return False
@@ -1829,27 +1829,44 @@ def _final_is_exempt(folder: Path) -> bool:
     return st == "INVALID_LEDGER" or (st is not None and st.startswith(PRE_OPEN_STATUSES))
 
 
+def _anchor(path: str):
+    """Where a fully resolved path stands: the identity (device, inode) of the deepest part of it that exists, and the names
+    (case-folded) of the parts below that do not exist yet. A folder that is not made yet is thereby found by its name, and one
+    that exists by its identity (so a case variant or a /System/Volumes/Data spelling is the same place)."""
+    tail = []
+    cur = path
+    while True:
+        try:
+            st = os.stat(cur)
+            return (st.st_dev, st.st_ino), tuple(tail)
+        except OSError:
+            pass
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, tuple(tail)                      # not even the top can be examined
+        tail.insert(0, os.path.basename(cur).casefold())
+        cur = parent
+
+
 def _sits_inside(path, folder) -> bool:
-    """Whether `path` is in `folder` or below it, judged by IDENTITY (device and inode) of every ancestor, taken both from
-    the path as typed and from its real path (symlinks resolved), so a /System/Volumes/Data spelling, a `..`, a symlink to
-    the folder or to a folder below it, or a case variant all resolve."""
-    try:
-        want = os.stat(folder)
-    except OSError:
-        return False
-    for start in (Path(path).parent, Path(os.path.realpath(Path(path).parent))):
-        cur = start
-        while True:
-            try:
-                st = os.stat(cur)
-                if (st.st_dev, st.st_ino) == (want.st_dev, want.st_ino):
-                    return True
-            except OSError:
-                pass
-            if cur.parent == cur:
-                break
-            cur = cur.parent
-    return False
+    """Whether `path` is in `folder` or below it, judged on where the path REALLY is: every `..` is collapsed and every symbolic
+    link on the way is followed first (os.path.realpath; the last name of `path` itself is not followed: a file is judged by the
+    folder it sits in, and a path that ends in `.` or `..` or a slash is judged as the folder it names), then each ancestor is
+    compared with `folder` by identity (device and inode), so a /System/Volumes/Data spelling, a case variant or a symlink to
+    the folder or to a folder below it all resolve. Neither side has to exist: a folder (or a path) that is not made yet is
+    judged by its name below the deepest part that does exist, so a path that WILL be inside `folder` once it is made is
+    inside now. A path that only LOOKS inside (`runs/../x`, or `../x` from inside runs/) is outside."""
+    p = os.fspath(path)
+    where = os.path.realpath(p) if os.path.basename(p) in ("", ".", "..") else os.path.realpath(os.path.dirname(p) or ".")
+    root = _anchor(os.path.realpath(folder))
+    cur = where
+    while True:
+        if _anchor(cur) == root:
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
 
 
 _ARCHIVE_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd",
@@ -1889,8 +1906,12 @@ MAX_WALK_DEPTH = 8                                      # sub-folders below runs
 def _n(name) -> str:
     """A folder name made safe to print in a refusal: anything but letters, digits and . _ - / becomes a \\xNN, \\uNNNN
     or \\UNNNNNNNN escape (so a newline, a space or an escape code in a name can never make a line, or a command, of its own)."""
+    try:
+        text = str(name)
+    except ValueError:                              # an int too long for Python to print (over 4300 digits): say how big it is
+        text = f"int-of-{name.bit_length()}-bits"
     out = []
-    for c in str(name):
+    for c in text:
         if c.isascii() and (c.isalnum() or c in "._-/"):
             out.append(c)
         elif ord(c) < 0x100:
@@ -2638,7 +2659,7 @@ def _cost_evidence(folder: Path) -> float | None:
 def adopt_folder(runs_root: Path, ledger: Path, run_id: str) -> float:
     """Record a run folder that the ledger has no line for (a C0-era checkpoint folder, a folder whose lines were lost).
     Under the lock, with the ledger healthy (the clear-orphan health rule), a close-style line is appended for it: its
-    spend is what the folder's own cost evidence shows (0 if none), under its own model (an unknown folder is booked as
+    spend is what the folder's own cost evidence shows (0 if none and complete; its run cap when the evidence is incomplete), under its own model (an unknown folder is booked as
     the paid model). It can only RAISE the prior (a closed amount is never negative), the backup is refreshed, and an
     existing pin is moved. Refused for a folder that already has a line, or whose evidence cannot be read. Returns the
     amount."""
@@ -3041,12 +3062,25 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
     total, then append a RESERVATION of the whole cap (unmetered reserve included) with a fresh unique token, and back
     the ledger up. Returns the token (the close line must carry it). Raises LedgerRefused or OSError; nothing is spent.
     The reads are INSIDE the lock, so two runs cannot both pass on the same old total. A direct caller is held to the same
-    single-run ceiling as the command line: cap_usd must be a finite number above 0 and not above HARD_CAP_USD, checked
-    before the lock is taken, so a refused cap writes nothing."""
-    if (isinstance(cap_usd, bool) or not isinstance(cap_usd, (int, float)) or not math.isfinite(cap_usd)
-            or cap_usd <= 0 or cap_usd > HARD_CAP_USD):
+    single-run ceiling as the command line: cap_usd must be a finite number above 0 and not above HARD_CAP_USD (an int is a
+    number), run_id a non-empty string and model the name of a PAID model (a free model books $0, so a reservation for it
+    would count nothing), all checked before the lock is taken, so a refusal of any of them writes nothing."""
+    if (isinstance(cap_usd, bool) or not isinstance(cap_usd, (int, float))
+            or cap_usd <= 0 or cap_usd > HARD_CAP_USD or not math.isfinite(cap_usd)):       # (the range first: an int of 10**400 has no float)
+        shown = (_n(cap_usd) if isinstance(cap_usd, (int, float)) and not isinstance(cap_usd, bool)
+                 else f"{_n(type(cap_usd).__name__)} '{_n(cap_usd)}'")
         raise LedgerRefused(f"a run's cap must be a finite number above 0 and not above ${HARD_CAP_USD:g} "
-                            f"(this one is {_n(cap_usd)}): nothing was reserved")
+                            f"(this one is {shown}): nothing was reserved")
+    if not isinstance(run_id, str) or not run_id:
+        raise LedgerRefused(f"a run id must be a non-empty string (this one is {_n(type(run_id).__name__)} '{_n(run_id)}'): nothing was reserved")
+    if not isinstance(model, str) or not model:
+        raise LedgerRefused(f"a reservation needs the name of a paid model, a non-empty string (this one is "
+                            f"{_n(type(model).__name__)} '{_n(model)}'): nothing was reserved")
+    if model not in PRICES:
+        raise LedgerRefused(f"model {_n(model)} is not a known model id: nothing was reserved")
+    if not is_paid(model):
+        raise LedgerRefused(f"model {_n(model)} is free: only a paid model's cap is reserved (a free run books nothing): "
+                            f"nothing was reserved")
     if RESERVE_TEST_HOOK is not None:
         RESERVE_TEST_HOOK()
     with ledger_lock(ledger):

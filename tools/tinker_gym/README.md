@@ -247,7 +247,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   (default 48, 1 to 168) sets how long each saved state and sampler is kept; nothing is deleted remotely by this driver.
 - **Spend ledger.** `<runs folder>/spend_ledger.jsonl`, append-only. A paid run (bench or train on a priced model)
   ALWAYS uses this one ledger: `--spend-ledger` is refused on paid runs, and a free run may not name the default ledger
-  either (it may log its zero line elsewhere, and only appends to the default ledger when it already exists). Before
+  either (it logs its zero line in its own run folder, or in an explicit `--spend-ledger` elsewhere, and never touches the default ledger). Before
   opening any client a paid run takes an exclusive `flock` on `spend_ledger.lock` in the ledger's real folder and, inside
   the lock, re-reads everything: it refuses a missing or empty ledger when `spend_ledger.jsonl.bak` holds records ("restore
   from .bak") or a run folder shows a paid run, refuses a run id that is already on any ledger line, and refuses a total
@@ -263,11 +263,13 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   be written. If the ledger is gone: restore it from `.bak` or from the run folders' `final.json`; if no paid run ever
   spent money, delete the prereg.json of the run folder that blocks it. A CLOSE line that cannot be written stamps
   final.json `INVALID_LEDGER` and exits non-zero. A paid run may not lower `--checkpoint-usd` below 0.02 or
-  `--unmetered-reserve-usd` below 0.25.
+  `--unmetered-reserve-usd` below 0.25. `reserve_spend` itself, which C2 calls directly, checks before it takes the lock, so a
+  refusal writes nothing (no pin, no lock): a cap that is a finite number above 0 and not above $25 (a whole number counts),
+  a non-empty string run id, and the name of a PAID model (a free model books $0, so its reservation would count nothing).
 - **The pin is a high-water mark of the ledger** (`spend_ledger.pin`, beside the runs folder, version 2). It stores the
   ledger's place, its line count, the sha256 of those lines in order, the recorded spend (open reservations plus closed)
   and the closed floor. Only a reservation or a close moves it, under the lock, after its ledger write (and
-  `ensure_pin` creates it for a healthy, non-blank, unpinned ledger at the paid gate, after every refusal of the gate: a gate refusal pins nothing, while `reserve_spend` pins before its own cap check). A paid run
+  `ensure_pin` creates it for a healthy, non-blank, unpinned ledger at the paid gate, after every refusal of the gate: a gate refusal pins nothing, while `reserve_spend` pins before its own owner-total cap check, though after its single-run cap check). A paid run
   is refused if the ledger is at another place (a moved or renamed runs folder), is missing or empty, has fewer lines
   than were pinned, has first lines that no longer hash to the pin, or has closed less than the floor (a close can
   lower an open reservation, so the floor is the closed part only; the open reservations are guarded by the line count
@@ -290,7 +292,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   or a symlink whose target is gone, counts as spend. A refusal names the folder. So deleting the pin, swapping in an
   older one, or cutting the ledger and `.bak` to a common prefix is refused as long as the run folders are there, and
   `ensure_pin` never pins a ledger the folders refute. (A paid run that stopped before it reserved is such a folder
-  too: clear it with `--mode clear-orphan` when the ledger is healthy and pinned, else adopt it, which books its cap.) The closed-spend floor of the pin only catches a forged or swapped pin.
+  too: clear it with `--mode clear-orphan` when the ledger is healthy and pinned, else adopt it, which books what its own files show, or its run cap when they are incomplete.) The closed-spend floor of the pin only catches a forged or swapped pin.
 - **C0 folders, strays and `adopt-folder`.** A run folder with no prereg but C0's own marks (a `tasks.jsonl` and a
   `train.log` whose first line names its model) is free when that model is on C0's free allowlist, so C0's folders
   (`c0-*`, with their checkpoint files) need no ledger line; one that names another model, or whose log is garbled, counts as
@@ -300,7 +302,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   clears it: `--mode clear-orphan --run-id X` for a paid run that stopped before it reserved, and
   `--mode adopt-folder --run-id X` for any other folder the ledger has no line for. `adopt-folder`, under the lock and
   only on a healthy ledger, appends a close-style line for it (its spend is the larger of its cost lines and its
-  final.json, 0 if none; an unknown folder is booked under the paid model), refreshes the backup and moves an existing pin.
+  final.json, 0 if none and its evidence is complete, else the rule below; an unknown folder is booked under the paid model), refreshes the backup and moves an existing pin.
   It can only raise the prior, refuses a folder that already has a close or any other line, and closes a finished run
   whose reservation survived but whose close was cut at no less than that reservation. The asking run's own folder is
   skipped only while it holds nothing but a fresh prereg (no cost line, `final.json` or checkpoint).
@@ -325,8 +327,10 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   magic (zip, gzip, bzip2, xz, zstd, 7z, rar, or tar's `ustar` at offset 257): a zip renamed `.log` or `.DS_Store`, a hidden
   `.x.zip`, an unreadable file, archives, data files (`.json`, `.jsonl`, `.txt`, `.bak`, ...), files with no extension and
   any symlink block it. A free run's `--spend-ledger` may not sit inside `runs/` (a stray `.jsonl` there looks like a
-  copied ledger); this is judged by identity (device and inode of each parent), so a `/System/Volumes/Data` spelling,
-  a `..` or a symlink does not get around it.
+  copied ledger); this is judged on where the path really is (every `..` collapsed and every link followed, then each
+  parent compared by device and inode), so a `/System/Volumes/Data` spelling, a `..` that comes back into `runs/` or a symlink
+  does not get around it, while a `..` that leaves `runs/` is outside it. The same holds before `runs/` exists: a path that
+  will be inside it is inside now.
 - **Free runs never touch the paid ledger.** A free run writes its zero-spend close line to `free_log.jsonl` in its own
   run folder (or to an explicit `--spend-ledger` that is not one of the protected names). It takes no lock, makes no
   backup and writes no pin, so it cannot create, append to or touch the ledger, `.bak`, pin or lock.
@@ -339,7 +343,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   above zero, even with no prereg) blocks a paid run. A free run's all-zero cost lines do not.
 - **Recovery of a paid run that stopped before it reserved:** `c1_train.py --mode clear-orphan --run-id <id>`. Under the
   ledger lock it refuses unless the ledger is healthy and pinned (has lines, matches its `.bak` and its pin; otherwise a cut
-  reservation looks like an orphan, and the gate names `adopt-folder`, which books the whole run cap instead, never
+  reservation looks like an orphan, and the gate names `adopt-folder`, which books what the folder's files show, or its run cap when they are incomplete, instead, never
   clear-orphan) and the run has NO ledger line of any kind (an open reservation or a close is never cleared),
   its folder shows no spend (no cost, eval or train line, no checkpoint, `final.json` at 0), and every other paid run
   folder missing from the ledger also shows none. It then logs an `orphan_cleared` line in the ledger (the id is never

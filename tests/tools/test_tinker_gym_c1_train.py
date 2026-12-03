@@ -1746,7 +1746,7 @@ def test_the_default_ledger_lives_in_the_runs_folder(tmp_path):
     code = c1.main(["--mode", "bench", "--base-model", PAID, "--run-id", "c1-dl", *SMALL], backend=backend, environ=ENV,
                    cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
     assert code == 0 and (tmp_path / "runs" / "spend_ledger.jsonl").exists()
-    # a free run logs its zero line to an existing default ledger but never creates one (that would hide a deleted ledger)
+    # a free run logs its zero line in its own run folder and never touches the default ledger (that would hide a deleted ledger)
     solo = tmp_path / "solo"
     b2 = FakeBackend()
     b2.run_dir = solo / "c1-fr"
@@ -2014,7 +2014,7 @@ def test_a_paid_run_that_stopped_before_reserving_can_be_cleared_on_a_healthy_pi
 
 def test_clear_orphan_is_refused_unless_the_ledger_is_healthy_and_pinned_and_the_gate_names_adopt_instead(tmp_path, monkeypatch, capsys):
     """A first-ever orphan (no ledger) or any damaged ledger: a cut reservation looks the same as an orphan, so clear-orphan
-    is never named and refuses; adopt-folder books the whole run cap (it can only add)."""
+    is never named and refuses; adopt-folder books what the folder's files show, or its run cap when they are incomplete (it can only add)."""
     real = c1.reserve_spend
     monkeypatch.setattr(c1, "reserve_spend", lambda *a, **k: (_ for _ in ()).throw(OSError("killed before the reservation")))
     code, _, orph = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-orph")
@@ -3238,7 +3238,7 @@ def test_adopt_folder_records_the_folders_own_spend_and_clears_the_refusal(tmp_p
     code = c1.main(["--mode", "adopt-folder", "--run-id", "c1-lost"], backend=FakeBackend(), environ=ENV, cwd=tmp_path,
                    runs_dir=runs, git=GIT)
     assert code == c1.EXIT_REFUSED and len(lines(ledger)) == 2                    # a folder with a close is never adopted twice
-    # a folder that shows no spend is adopted at $0: the prior does not move
+    # a folder whose evidence is a bare checkpoint (no cost line, no prereg) is adopted: the prior may only rise, here by its largest cap
     z = runs / "c0-old"
     z.mkdir()
     (z / "checkpoint_path.txt").write_text("tinker://x\n")
@@ -7803,3 +7803,209 @@ def test_a_finished_link_is_not_adoptable(tmp_path):
     (case / "runs" / "c1-link").symlink_to(out2)
     rows = [(a, m) for a, rel, _d, m in c1._scan_folders(case / "runs", _ledger(case)) if rel == "c1-link"]
     assert rows and rows[0][0] is False and "finished paid run" in rows[0][1]
+
+
+# ------------------------------------------------------------------ repair 37: Neon's five surviving mutants, the direct caller, `_sits_inside`
+
+def _unpinned_healthy(case, prior=24.5):
+    """A healthy ledger with room-limited prior spend and no pin (a legacy install): the paid gate pins it only when a run goes ahead."""
+    _seed(case, {**_reserve("c1-old", 25.0), "token": "d" * 32}, {**_close("c1-old", prior - 0.5, 0.5), "token": "d" * 32})
+    _bak(case).write_bytes(_ledger(case).read_bytes())
+    assert not (case / "spend_ledger.pin").exists()
+    return _ledger(case)
+
+
+def test_reserve_spend_accepts_a_whole_number_cap_as_c2_passes_it(tmp_path):
+    """Neon's ver36_reserve_cap_int_rejected: an int is a number. C2 books 13 (or 13.0) after a closed 15.1603."""
+    for n, cap in enumerate((13, 25)):
+        case = tmp_path / f"int{cap}"
+        token = c1.reserve_spend(_ledger(case), f"c1-int{n}", PAID, cap)
+        rec = lines(_ledger(case))[-1]
+        assert token and rec["reserved_usd"] == cap and rec["run_id"] == f"c1-int{n}" and rec["token"] == token, cap
+    for cap in (13, 13.0):
+        case = tmp_path / f"c2-{cap!r}"
+        _seed(case, _close("c2-prior", 15.1603, 0.0))
+        c1.reserve_spend(_ledger(case), "c2-run", PAID, cap)                         # 15.1603 + 13 = 28.1603 <= 30
+        assert lines(_ledger(case))[-1]["reserved_usd"] == cap, cap
+
+
+def test_a_refused_cap_on_an_unpinned_ledger_leaves_no_pin_and_no_lock(tmp_path):
+    """Neon's ver36_reserve_cap_pins_unpinned_ledger_before_refusal: the single-run cap is checked before anything is written."""
+    ledger = _unpinned_healthy(tmp_path)
+    before = _dir_state(tmp_path)
+    for bad in (30.0, 25.01, 0, -1.0, float("nan"), float("inf"), True, None, "13.0", 10**400):
+        with pytest.raises(c1.LedgerRefused, match="a run's cap must be a finite number"):
+            c1.reserve_spend(ledger, "c1-bad", PAID, bad)
+        assert _dir_state(tmp_path) == before, bad
+        assert not (tmp_path / "spend_ledger.pin").exists() and not (tmp_path / "runs" / "spend_ledger.lock").exists(), bad
+    c1.reserve_spend(ledger, "c1-good", PAID, 1.0)                                      # the control: a cap that passes DOES pin this ledger
+    assert (tmp_path / "spend_ledger.pin").exists()
+
+
+def test_reserve_spend_refuses_a_huge_int_without_crashing_and_names_the_type_of_a_value_that_is_no_number(tmp_path):
+    ledger = _unpinned_healthy(tmp_path)
+    before = _dir_state(tmp_path)
+    for huge in (10**400, -10**400, 10**5000, -10**5000):                                # (10**400 has no float: math.isfinite alone would raise)
+        with pytest.raises(c1.LedgerRefused, match="a run's cap must be a finite number above 0 and not above \\$25") as ei:
+            c1.reserve_spend(ledger, "c1-huge", PAID, huge)
+        assert "\n" not in str(ei.value) and _dir_state(tmp_path) == before
+    assert c1._n(10**5000) == f"int-of-{(10**5000).bit_length()}-bits" and c1._n(10**400) == str(10**400)     # _n itself never crashes
+    import decimal
+    for bad, shown in (("13.0", "str '13.0'"), (None, "NoneType 'None'"), (True, "bool 'True'"), (decimal.Decimal("13.0"), "Decimal '13.0'"),
+                       ("5\nrecord it", "str '5\\x0arecord\\x20it'")):
+        with pytest.raises(c1.LedgerRefused) as ei:
+            c1.reserve_spend(ledger, "c1-bad", PAID, bad)
+        assert f"(this one is {shown})" in str(ei.value), (bad, str(ei.value))
+        assert "\n" not in str(ei.value)
+    for bad, shown in ((26, "26"), (0, "0"), (-0.5, "-0.5"), (float("nan"), "nan"), (float("inf"), "inf")):    # a number is shown as itself, no type
+        with pytest.raises(c1.LedgerRefused) as ei:
+            c1.reserve_spend(ledger, "c1-bad", PAID, bad)
+        assert f"(this one is {shown})" in str(ei.value), (bad, str(ei.value))
+    assert _dir_state(tmp_path) == before
+
+
+def test_reserve_spend_refuses_a_run_id_or_model_that_would_corrupt_or_not_count_and_writes_nothing(tmp_path):
+    """The ledger is JSON lines read back strictly: a run id that is no string, or a model that is none, would leave it unreadable
+    (and its backup too); a FREE model books $0, so a reservation for it would count nothing."""
+    ledger = _unpinned_healthy(tmp_path)
+    before = _dir_state(tmp_path)
+    for run_id in ("", None, 123, b"c1-x", ["c1-x"]):
+        with pytest.raises(c1.LedgerRefused, match="a run id must be a non-empty string") as ei:
+            c1.reserve_spend(ledger, run_id, PAID, 1.0)
+        assert not isinstance(ei.value, c1.LedgerPartial) and "\n" not in str(ei.value), run_id
+        assert _dir_state(tmp_path) == before, run_id
+    for model, words in (("", "needs the name of a paid model"), (None, "needs the name of a paid model"), (123, "needs the name of a paid model"),
+                         ("someone/else-1T", "is not a known model id"), (FREE, "is free: only a paid model's cap is reserved"),
+                         ("bad\nname", "is not a known model id")):
+        with pytest.raises(c1.LedgerRefused, match=words) as ei:
+            c1.reserve_spend(ledger, "c1-new", model, 1.0)
+        assert not isinstance(ei.value, c1.LedgerPartial) and "\n" not in str(ei.value), model
+        assert _dir_state(tmp_path) == before, model
+    prior = c1.prior_paid_spend(ledger)
+    token = c1.reserve_spend(ledger, "c1-new", PAID, 1.0)                              # the real caller shapes still pass: C1 main and C2
+    assert token and c1.prior_paid_spend(ledger) == pytest.approx(prior + 1.0)
+    assert lines(ledger)[-1]["model"] == PAID and lines(ledger)[-1]["run_id"] == "c1-new"
+
+
+def test_a_paid_train_run_over_the_total_or_on_a_damaged_ledger_is_refused_by_the_gate_with_nothing_made(tmp_path, capsys):
+    """Neon's ver36_paid_train_skips_main_ledger_and_cap_gate: --mode train gets the same read-only gate as bench (no run folder,
+    no pin, no prereg), not a refusal from inside the run after the folder, the pin and the prereg exist."""
+    argv = ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL]
+    _unpinned_healthy(tmp_path)                                                         # 24.5 + 10 > 30
+    before = _dir_state(tmp_path)
+    capsys.readouterr()
+    code, backend, run_dir = go(tmp_path, argv, run_id="c1-over")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's" in capsys.readouterr().err
+    assert not run_dir.exists() and not (tmp_path / "spend_ledger.pin").exists() and _dir_state(tmp_path) == before
+    assert not list(tmp_path.rglob("prereg.json"))
+    damaged = tmp_path / "damaged"                                                      # a ledger that lacks lines its backup holds
+    _seed(damaged, {**_reserve("c1-old", 5.0), "token": "e" * 32}, {**_close("c1-old", 1.0, 0.5), "token": "e" * 32})
+    _bak(damaged).write_bytes(_ledger(damaged).read_bytes())
+    _ledger(damaged).write_text(_ledger(damaged).read_text().splitlines()[0] + "\n")
+    before = _dir_state(damaged)
+    code, backend, run_dir = go(damaged, ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", "1", *RES0, *SMALL], run_id="c1-dmg")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and capsys.readouterr().err.startswith("refused")
+    assert not run_dir.exists() and not (damaged / "spend_ledger.pin").exists() and _dir_state(damaged) == before
+    assert not list(damaged.rglob("prereg.json"))
+
+
+def test_a_paid_train_run_with_a_reused_run_id_is_refused_before_any_folder_or_pin(tmp_path, capsys):
+    """Neon's ver36_paid_train_skips_main_runid_reuse_gate: the pre-mkdir refusal covers --mode train as it covers bench."""
+    for mode in ("bench", "train"):
+        case = tmp_path / mode
+        _unpinned_healthy(case)
+        before = _dir_state(case)
+        capsys.readouterr()
+        code, backend, run_dir = go(case, ["--mode", mode, "--base-model", PAID, "--cost-cap-usd", "1", *RES0, *SMALL], run_id="c1-old")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and "already in the spend ledger" in capsys.readouterr().err, mode
+        assert not run_dir.exists() and not (case / "spend_ledger.pin").exists() and _dir_state(case) == before, mode
+        assert not list(case.rglob("prereg.json")), mode
+
+
+def test_a_paid_train_run_that_stops_before_it_reserves_still_pins_a_healthy_ledger_and_a_failed_pin_rolls_the_folder_back(tmp_path, monkeypatch):
+    """Neon's ver36_ensure_pin_skips_train_mode: main pins after every refusal, for train as for bench (a run that stops in run()
+    before its reservation leaves the ledger pinned), and a pin that cannot be written leaves no run folder behind."""
+    argv = ["--cost-cap-usd", "1", *RES0, *SMALL]
+    for mode in ("bench", "train"):
+        case = tmp_path / f"abort-{mode}"
+        _unpinned_healthy(case)
+        with monkeypatch.context() as mp:
+            mp.setattr(c1, "run", lambda *a, **k: c1.EXIT_ERROR)                          # the run stops at once, before any reservation
+            code, backend, run_dir = go(case, ["--mode", mode, "--base-model", PAID, *argv], run_id="c1-abort")
+        assert code == c1.EXIT_ERROR and (case / "spend_ledger.pin").exists() and run_dir.is_dir() and backend.opened == 0, mode
+        assert len(lines(_ledger(case))) == 2, mode                                       # no reservation was made
+        case = tmp_path / f"nopin-{mode}"
+        _unpinned_healthy(case)
+        with monkeypatch.context() as mp:
+            mp.setattr(c1, "ensure_pin", lambda *a, **k: (_ for _ in ()).throw(OSError("the disk said no")))
+            code, backend, run_dir = go(case, ["--mode", mode, "--base-model", PAID, *argv], run_id="c1-nopin")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and not run_dir.exists(), mode      # the empty folder this call made is gone
+        assert not (case / "spend_ledger.pin").exists(), mode
+
+
+def test_sits_inside_judges_where_a_path_really_is_not_how_it_is_spelled(tmp_path, monkeypatch):
+    """C2 verifier RF-02: `runs/../x` and (from inside runs/) `../x` are OUTSIDE runs/; a `..` that returns into it is inside."""
+    runs = tmp_path / "runs"
+    (runs / "sub").mkdir(parents=True)
+    assert not c1._sits_inside(runs / ".." / "x.jsonl", runs)
+    assert not c1._sits_inside(runs / "sub" / ".." / ".." / "x.jsonl", runs)
+    assert not c1._sits_inside(str(runs) + "/../x.jsonl", runs)
+    assert c1._sits_inside(runs / "sub" / ".." / "x.jsonl", runs) and c1._sits_inside(runs / ".." / "runs" / "x.jsonl", runs)
+    monkeypatch.chdir(runs)
+    assert not c1._sits_inside("../x.jsonl", runs) and not c1._sits_inside(Path("..") / "x.jsonl", runs)
+    assert not c1._sits_inside("..", runs)                                              # a path that ends in `..` is the folder it names
+    assert c1._sits_inside("x.jsonl", runs) and c1._sits_inside("./sub/../x.jsonl", runs) and c1._sits_inside("../runs/x.jsonl", runs)
+    assert c1._sits_inside("sub/x.jsonl", runs) and c1._sits_inside("sub/..", runs)
+    monkeypatch.chdir(tmp_path)
+    assert c1._sits_inside("runs/x.jsonl", runs) and not c1._sits_inside("x.jsonl", runs) and not c1._sits_inside("runs/../x.jsonl", runs)
+
+
+def test_sits_inside_knows_a_path_that_will_be_inside_a_folder_that_is_not_made_yet(tmp_path, monkeypatch):
+    """C2 verifier RF-01: with no runs/ folder yet, a path that WILL be inside it is inside now (it used to be judged outside)."""
+    runs = tmp_path / "home" / "runs"
+    assert not runs.exists() and not runs.parent.exists()
+    assert c1._sits_inside(runs / "x.jsonl", runs) and c1._sits_inside(runs / "a" / "b" / "x.jsonl", runs)
+    assert c1._sits_inside(runs / "a" / ".." / "x.jsonl", runs) and c1._sits_inside(runs / "x" / "..", runs)
+    assert not c1._sits_inside(runs / ".." / "x.jsonl", runs) and not c1._sits_inside(tmp_path / "home" / "other" / "x.jsonl", runs)
+    assert not c1._sits_inside(tmp_path / "x.jsonl", runs) and not c1._sits_inside(tmp_path / "home" / "runsx" / "x.jsonl", runs)
+    runs.parent.mkdir()                                                                  # the parent exists, runs/ still does not
+    assert c1._sits_inside(runs / "x.jsonl", runs) and not c1._sits_inside(runs.parent / "x.jsonl", runs)
+    monkeypatch.chdir(runs.parent)
+    assert c1._sits_inside("runs/x.jsonl", runs) and not c1._sits_inside("x.jsonl", runs) and not c1._sits_inside("runs/../x.jsonl", runs)
+    assert not runs.exists()                                                             # judging a path made nothing
+    later = tmp_path / "later"                                                           # a link to a folder that is not there yet
+    (tmp_path / "dangling").symlink_to(later)
+    assert c1._sits_inside(tmp_path / "dangling" / "x.jsonl", later) and c1._sits_inside(later / "x.jsonl", tmp_path / "dangling")
+    assert not c1._sits_inside(tmp_path / "x.jsonl", later) and not later.exists()
+    assert c1._anchor(str(tmp_path / "NoSuchFolder" / "Deeper")) == c1._anchor(str(tmp_path / "nosuchfolder" / "deeper"))   # a name below the deepest part that exists: case does not tell two apart
+
+
+def test_sits_inside_follows_a_link_into_runs_and_not_a_link_out_of_it(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    (tmp_path / "into").symlink_to(runs)
+    (runs / "out").symlink_to(other)                                                     # a link in runs/ that leads out
+    (other / "back").symlink_to(runs)                                                    # a link outside that leads back in
+    assert c1._sits_inside(tmp_path / "into" / "x.jsonl", runs) and c1._sits_inside(tmp_path / "into" / "d" / "x.jsonl", runs)
+    assert c1._sits_inside(other / "back" / "x.jsonl", runs) and c1._sits_inside(other / "back" / "sub" / ".." / "x.jsonl", runs)
+    assert not c1._sits_inside(runs / "out" / "x.jsonl", runs) and not c1._sits_inside(runs / "out" / "deeper" / "x.jsonl", runs)
+    assert not c1._sits_inside(runs / "out" / ".." / "x.jsonl", runs)
+    assert not c1._sits_inside(tmp_path / "into" / ".." / "x.jsonl", runs)              # `into/..` is the parent of runs/, not runs/
+
+
+def test_a_free_spend_ledger_is_judged_where_it_really_is_by_the_command_line(tmp_path, capsys):
+    """The command line's caller of _sits_inside: `runs/../x` is a legitimate place outside runs/; a path in a runs/ that does
+    not exist yet is still inside it (the refusal does not wait for the folder)."""
+    runs = tmp_path / "runs"
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(runs / "free.jsonl"), *SMALL], run_id="c1-f1")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "may not sit inside the runs folder" in capsys.readouterr().err
+    assert not runs.exists()                                                             # nothing was made by the refusal
+    runs.mkdir()
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(runs / ".." / "outside.jsonl"), *SMALL],
+                          run_id="c1-f2")
+    assert code == 0 and backend.opened == 1 and lines(tmp_path / "outside.jsonl")
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(runs / "sub" / ".." / "inside.jsonl"), *SMALL],
+                          run_id="c1-f3")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0 and not (runs / "inside.jsonl").exists()
