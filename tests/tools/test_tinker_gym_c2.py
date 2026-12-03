@@ -569,13 +569,29 @@ import contextlib as _contextlib
 
 
 @_contextlib.contextmanager
-def stubbed_git(M, cfg_path, show=None):
+def stubbed_git(M, cfg_path, show=None, config_repo=None):
     """This rig's own config stands in for "the committed c2_config.json", and the working copy of every code file for "HEAD's" (the real
-    checks read git; the real-git tests below build a temporary repository instead)."""
+    checks read git; the real-git tests below build a temporary repository instead). With `config_repo` (a folder of a real git repository
+    holding a file named like the config) the committed config is NOT stubbed: the module's own `committed_config_bytes` and `git_show` read it with real git from that folder."""
     names = ("CONFIG_PATH", "committed_config_bytes", "git_show", "git_head", "repo_root")
     saved = {n: getattr(M, n) for n in names}
-    M.CONFIG_PATH, M.committed_config_bytes = cfg_path, (lambda: cfg_path.read_bytes())
-    M.git_show, M.git_head, M.repo_root = (show or (lambda rel: (GYM / rel).read_bytes())), (lambda: "a" * 40), (lambda: GYM.parents[1])
+    code_show = show or (lambda rel: (GYM / rel).read_bytes())
+    M.CONFIG_PATH = cfg_path
+    if config_repo is None:
+        M.committed_config_bytes, M.git_show = (lambda: cfg_path.read_bytes()), code_show
+    else:
+        real_show = saved["git_show"]
+
+        def git_show(rel):
+            if rel != cfg_path.name:
+                return code_show(rel)
+            held, M.HERE = M.HERE, config_repo
+            try:
+                return real_show(rel)
+            finally:
+                M.HERE = held
+        M.git_show = git_show
+    M.git_head, M.repo_root = (lambda: "a" * 40), (lambda: GYM.parents[1])
     try:
         yield
     finally:
@@ -793,20 +809,33 @@ def test_the_ledger_total_after_a_paid_run_counts_this_run(rig):
     assert after <= 4.5 + rig.cfg["caps_usd"]["total"]
 
 
-def test_refusals_before_any_client_exists(rig):
+def test_start_check_refusals_make_no_client_call_at_all(rig):
+    """Three refusals at main's own start checks (telemetry on, `--spend-ledger`, no run id or checkpoint): no client is asked anything (no checkpoint listing, no tokenizer, nothing in the call log), nothing is opened."""
     b = TR.FakeBackend()
     rig.env["TINKER_TELEMETRY"] = "1"
-    assert rig.main(b, paid=True) == TR.EXIT_REFUSED and not b.opened                       # telemetry must be "0"
+    assert rig.main(b, paid=True) == TR.EXIT_REFUSED                                       # telemetry must be "0"
     rig.env["TINKER_TELEMETRY"] = "0"
-    assert rig.main(b, "--spend-ledger", "x", paid=True) == TR.EXIT_REFUSED and not b.opened
+    assert rig.main(b, "--spend-ledger", "x", paid=True) == TR.EXIT_REFUSED
     argv = ["--data-dir", str(rig.data_dir), "--config", str(rig.cfg_path), "--paid"]      # no run id, no checkpoint
-    assert TR.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=rig.tmp / "r") == TR.EXIT_REFUSED and not b.opened
+    assert TR.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=rig.tmp / "r") == TR.EXIT_REFUSED
+    assert not b.opened and b.call_log == [] and b.checkpoint_calls == [] and b.codec_calls == 0 and not b.steps
+
+
+def test_an_estimate_refusal_comes_after_the_checkpoint_listing_and_the_tokenizer_but_before_any_booking_or_session(rig):
+    """A paid run whose estimate cannot fit a cap passes the start checks, so it makes the one read-only checkpoint listing and loads the tokenizer before the estimate refuses it (exit 2); it never opens a session,
+    takes no step, and reserves nothing (the ledger keeps its two lines)."""
+    b = TR.FakeBackend()
     tiny = dict(rig.cfg, caps_usd=dict(rig.cfg["caps_usd"], rl_arm=0.001))
     rig.cfg_path.write_text(json.dumps(tiny), encoding="utf-8")                             # the estimate cannot fit this cap
     runs = rig.tmp / "tiny" / "runs"
     write_ledger(runs, 1.0)
-    assert rig.main(b, paid=True, runs=runs) == TR.EXIT_REFUSED and not b.opened and not b.steps
+    assert rig.main(b, paid=True, runs=runs) == TR.EXIT_REFUSED
+    assert b.checkpoint_calls == ["tinker://fake/weights/c1"] and b.codec_calls == 1 and [c[0] for c in b.call_log] == ["checkpoint_status"]
+    assert not b.opened and not b.steps
     assert len(C1.default_ledger(runs).read_text().splitlines()) == 2                      # and nothing was reserved
+
+
+def test_arm_caps_over_the_total_are_refused_by_check_config(rig):
     bad = copy.deepcopy(rig.cfg)
     bad["caps_usd"]["rl_arm"] = 99.0                                                        # arm caps over the total
     with pytest.raises(ValueError):
@@ -1496,39 +1525,37 @@ def chk_call1_holdback_comes_from_the_real_prompt_lengths(M, tmp, data_dir):
     assert est["final_eval_each"] > est0["final_eval_each"]                      # the plan's estimate moves with the real lengths
 
 
-def chk_no_pin_refused_attempt_creates_only_the_pin(M, tmp, data_dir):
+def chk_a_refused_paid_attempt_creates_nothing_with_or_without_a_pin(M, tmp, data_dir):
     """What a refused paid attempt leaves behind, from the RAW directory listing (nothing filtered out). C2 no longer pins at its start checks (C1 repair 26: the
     pin and the lock only after every refusal), so a refusal BEFORE the reservation (the checkpoint preflight, the estimate, the data's size ...) creates nothing at
     all, even with no `spend_ledger.pin`; a reused run id is refused at the start checks too (nothing created); only a refusal INSIDE C1's `reserve_spend` (a race) takes the lock and pins first."""
     rig = Rig(sub(tmp, "n"), data_dir, M=M)
-    lock_rel = str(Path("runs") / C1.LOCK_NAME)
 
     def attempt(name, backend, ledger_id="c1-old", pin=False):
         root = sub(tmp, name)
         runs = root / "runs"
         write_ledger(runs, 1.0, run_id=ledger_id, pin=pin)
-        pin_rel = str(C1.pin_path(C1.default_ledger(runs)).relative_to(root))
         before = raw_tree(root)
         assert rig.main(backend, paid=True, runs=runs) == M.EXIT_REFUSED
         after = raw_tree(root)
         assert {k: v for k, v in after.items() if k in before} == before          # nothing it knew changed
         assert not (runs / "c2-test-a").exists()                                  # no run folder, no prereg, no metrics
-        return sorted(set(after) - set(before)), pin_rel
+        return sorted(set(after) - set(before))
 
     gone = M.FakeBackend()                                                        # refused at the checkpoint preflight
     gone.checkpoint = {"found": False, "expires_at": None}
-    created, pin_rel = attempt("w", gone)
+    created = attempt("w", gone)
     assert created == [], created                                                 # no pin, no lock: nothing at all
-    created, pin_rel = attempt("w2", M.FakeBackend(), ledger_id="c2-test-a")      # the id is already in the ledger: refused at the START checks now, nothing created
+    created = attempt("w2", M.FakeBackend(), ledger_id="c2-test-a")      # the id is already in the ledger: refused at the START checks now, nothing created
     assert created == [], created
     real_reserve = M.c1.reserve_spend                                             # refused AT the reservation (a race: the id appeared after the start checks)
     M.c1.reserve_spend = lambda *a, **k: (_ for _ in ()).throw(M.c1.LedgerRefused("the id appeared meanwhile"))
     try:
-        created, _ = attempt("w4", M.FakeBackend())
+        created = attempt("w4", M.FakeBackend())
     finally:
         M.c1.reserve_spend = real_reserve
     assert created == [], created                                                # (the mutants that make the run folder before the reservation leave it behind here)
-    created, _ = attempt("w3", gone, pin=True)                                    # a pinned install: nothing is created
+    created = attempt("w3", gone, pin=True)                                    # a pinned install: nothing is created
     assert created == [], created
     assert gone.opened is False
 
@@ -2421,7 +2448,7 @@ def chk_a_paid_run_needs_a_tinker_checkpoint_path(M, tmp, data_dir):
 
 def chk_an_estimate_over_a_cap_is_refused_though_the_real_items_fit(M, tmp, data_dir):
     """The estimate is checked against the caps BEFORE the data's own item lengths are (`worst_case_costs`): a run whose estimate does not fit an arm cap is refused as such, exit 2, named
-    "the estimate does not fit the caps", before any client call or booking. Real code names the estimate; a mutant without that refusal either runs or is refused by the data's own size, with
+    "the estimate does not fit the caps", before any booking (a dry run here: no client call at all). Real code names the estimate; a mutant without that refusal either runs or is refused by the data's own size, with
     another message (P7). The RL arm's cap is lowered until the estimate no longer fits (the first of a few caps that makes the refusal)."""
     found = None
     for n, cap in enumerate((3.0, 1.5, 0.8, 0.4, 0.2, 0.1)):
@@ -2532,7 +2559,7 @@ def chk_train_and_heldout_templates_may_not_overlap(M, tmp, data_dir):
 
 def chk_every_arm_is_checked_against_its_cap_by_the_estimate_and_by_the_data_size(M, tmp, data_dir):
     """Both pre-booking checks look at every arm: the estimate (`the estimate does not fit the caps`) and `worst_case_costs`, the data's own item lengths (`the data's own size would pass a cap`). Each is
-    given a cap the arm cannot meet, for Stage 1, the RL arm and the control arm in turn, and the run is one refusal (exit 2, naming the arm as False, before any booking or client call): the
+    given a cap the arm cannot meet, for Stage 1, the RL arm and the control arm in turn, and the run is one refusal (exit 2, naming the arm as False, dry runs: before any client call; a paid run would first make the checkpoint listing and load the tokenizer): the
     other caps are the committed ones, so only that arm's check can refuse (P15, P16, P17)."""
     caps_key = {"stage1": "stage1_sft", "rl": "rl_arm", "control": "control_arm"}
     for n, (func, text) in enumerate((("worst_case_costs", "own size would pass a cap"), ("estimate", "estimate does not fit the caps"))):
@@ -3431,9 +3458,10 @@ def chk_a_duplicate_id_in_the_held_out_file_is_refused(M, tmp, data_dir):
 
 
 def chk_the_held_out_pin_must_be_64_lowercase_hex_characters(M, tmp, data_dir):
-    """`heldout_pin.sha256` is 64 lowercase hex characters: 64 capital letters and 64 non-hex letters are refused with the short value `xyz` (one refusal, exit 2, no client call) (P46: the hex check dropped)."""
+    """`heldout_pin.sha256` is 64 lowercase hex characters: 64 capital letters, 64 non-hex letters, the short value `xyz`, the empty string, `deadbeef` (lowercase hex, too short) and 63 and 65 hex characters are each one refusal (exit 2, no client call) (P46: the hex check
+    dropped; NM3: the length check dropped)."""
     rig = Rig(sub(tmp, "pn"), data_dir, M=M)
-    for n, value in enumerate(("A" * 64, "z" * 64, "xyz")):
+    for n, value in enumerate(("A" * 64, "z" * 64, "xyz", "", "deadbeef", "a" * 63, "a" * 65)):
         cfg = copy.deepcopy(rig.cfg)
         cfg["heldout_pin"]["sha256"] = value
         path = sub(tmp, "pn") / f"c{n}.json"
@@ -3444,7 +3472,7 @@ def chk_the_held_out_pin_must_be_64_lowercase_hex_characters(M, tmp, data_dir):
 
 def chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_check(M, tmp, data_dir):
     """A real-data repro for the RL arm's data-size check (P16): the estimate takes its mean prompt from the first 200 train items, so train items after the 200th that are long make the data's own size exceed an RL cap
-    the estimate fits. With the cap between the two, the run is one refusal naming `'rl': False` (exit 2, no client opened, nothing booked): the estimate cannot refuse it, only `worst_case_costs` can."""
+    the estimate fits. With the cap between the two, the run is one refusal naming `'rl': False` (exit 2, no session opened, nothing booked): the estimate cannot refuse it, only `worst_case_costs` can."""
     bad = Path(tmp) / "data_long_late"
     big = small_cfg()
     big["data"]["pairs"]["train"], big["data"]["unclear"]["train"] = 110, 20                  # 240 train items (the held-out set is the same: its pin holds)
@@ -4109,7 +4137,7 @@ def chk_the_run_cap_check_in_require_is_implied_by_the_arm_caps(M, tmp=None, dat
 def chk_a_partial_ledger_write_exits_4_with_one_escaped_line(M, tmp, data_dir):
     """C1's ledger now says when it changed something and then failed (`LedgerPartial`, exit 4: PARTLY DONE, not a refusal). C2 books and closes through
     the same functions, so it must say the same: (1) the reservation appended but its backup or pin refresh failed: exit 4, one escaped line, the reservation
-    stays in the ledger (it counts its whole cap), no folder, no client; (2) the close line appended but its backup or pin refresh failed: the ledger is
+    stays in the ledger (it counts its whole cap), no folder, no session opened; (2) the close line appended but its backup or pin refresh failed: the ledger is
     complete, the run's own result stands (`ledger_partial` is set, the run's exit code is kept as `run_exit_code`, final.json says exit 4), the client is closed with the run's status,
     one escaped line, exit 4."""
     import contextlib
@@ -4217,8 +4245,9 @@ def chk_a_partial_ledger_write_exits_4_with_one_escaped_line(M, tmp, data_dir):
 
 
 def _refuse(M, rig, tmp, tag, *, cfg=None, text=None, data_dir=None, paid_too=True, mention=None, cwd=None, absent=(), plan_line=False):
-    """Run main on a config object (or raw config text) and/or a data folder, dry and paid: exit 2, one escaped line, no client, no ledger, folder or
-    run change (paid), and the message names the wrong thing (`mention`); nothing in `absent` may appear in the output."""
+    """Run main on a config object (or raw config text) and/or a data folder, dry and paid: exit 2, one escaped line, no ledger, folder or
+    run change (paid), no session opened, and the message names the wrong thing (`mention`); nothing in `absent` may appear in the output. A paid run that passes the start checks (an estimate or data-size refusal, `plan_line`) has
+    asked the client for the checkpoint listing and loaded the tokenizer first: nothing else is in its call log."""
     import contextlib
     import io
     base = sub(tmp, f"rf_{tag}")
@@ -4450,7 +4479,7 @@ def _one_refusal(M, rig, code, out, err, backend, runs=None, before=None, mentio
     lines = err.splitlines()
     assert len(lines) == 1 and lines[0].startswith("refused: ") and "Traceback" not in err, err                 # one escaped line, never a traceback
     assert all(c.isprintable() for c in lines[0])
-    assert ((out == "" and backend.codec_calls == 0 and backend.call_log == []) or (plan_line and out.startswith('{"plan"') and out.count("\n") == 1)) and all(c[0] == "checkpoint_status" for c in backend.call_log) and not backend.opened   # nothing printed (but a plan line, where the estimate was made), no client opened or called
+    assert ((out == "" and backend.codec_calls == 0 and backend.call_log == []) or (plan_line and out.startswith('{"plan"') and out.count("\n") == 1 and backend.codec_calls == 1 and len(backend.call_log) <= 1)) and all(c[0] == "checkpoint_status" for c in backend.call_log) and not backend.opened   # nothing printed (but a plan line, where the estimate was made), no session opened; the call log holds at most the checkpoint listing, and the tokenizer was loaded only where the plan line is
     if mention:
         wanted = (mention,) if isinstance(mention, str) else tuple(mention)                    # the REASON: the message names the field (any of these) that was wrong
         assert any(m in err for m in wanted), (wanted, err)
@@ -4664,7 +4693,7 @@ def chk_the_names_and_values_put_into_four_more_messages_are_escaped(M, tmp, dat
 
 def chk_the_adam_settings_of_the_config_reach_every_optimizer_step(M, tmp, data_dir):
     """`train.adam_beta1`, `adam_beta2` and `adam_eps` are the settings of every optimizer step the run makes (Stage 1's, the RL step's and its replay step, the control's and its replay step): a run whose config
-    sets other values than the defaults hands exactly those to the client with each step, and the client takes them as required arguments (AD1-AD6: one step site, or the whole helper, hands over something else)."""
+    sets other values than the defaults hands exactly those to the client with each step, and the client takes them as required arguments (AD1-AD2: the helper hands over swapped betas or the default epsilon; AD3-AD7: one of the five step sites hands over the default beta2)."""
     rig = Rig(sub(tmp, "ad"), data_dir, M=M, train__adam_beta1=0.8, train__adam_beta2=0.9, train__adam_eps=1e-06, train__replay_per_step=2)
     backend = M.FakeBackend()
     assert _refusal_through_main(M, rig, backend=backend)[0] == M.EXIT_OK
@@ -4682,7 +4711,7 @@ def chk_the_adam_settings_of_the_config_reach_every_optimizer_step(M, tmp, data_
 
 def chk_the_tinker_trainers_step_passes_the_adam_settings_to_the_service(M, tmp, data_dir):
     """The real client's `step` builds its optimizer step from the settings it is given (not from defaults of its own): a fake training client records the `AdamParams` it is handed (the `tinker` module is a stand-in
-    for the call: nothing is imported from the SDK and nothing reaches a network)."""
+    for the call: nothing is imported from the SDK and nothing reaches a network) (AD8: the client's step uses a beta2 of its own)."""
     seen = []
     stand_in = _types.ModuleType("tinker")
     stand_in.AdamParams = lambda **kw: _types.SimpleNamespace(**kw)
@@ -4737,7 +4766,7 @@ def chk_a_checkpoint_over_the_count_budget_is_charged_to_neither_meter(M, tmp, d
 
 def chk_the_stage1_state_save_is_charged_before_the_call(M, tmp, data_dir):
     """Stage 1's state save fails (the service errors after taking the call): the checkpoint count of the run's report and of its CLOSE line is the number of save calls the client was sent, the failed one included
-    (S1: charged only after the call returns)."""
+    (SS1: charged only after the call returns)."""
     import contextlib
     import io
 
@@ -4777,7 +4806,7 @@ def chk_a_paid_run_books_exactly_the_cap_not_more(M, tmp, data_dir):
 
 
 def chk_a_run_id_that_is_only_part_of_a_ledger_id_is_a_new_id(M, tmp, data_dir):
-    """The reused-id check compares whole ids (in any case): a first run named `c2-run` is accepted when the ledger holds `c2-run-2`, and one named `c2-run-2` when it holds `c2-run` (R3: containment of one id in another)."""
+    """The reused-id check compares whole ids (in any case): a first run named `c2-run` is accepted when the ledger holds `c2-run-2`, and one named `c2-run-2` when it holds `c2-run` (RI1: containment of one id in another)."""
     for n, (new, old) in enumerate((("c2-run", "c2-run-2"), ("c2-run-2", "c2-run"), ("c2-r", "C2-RUN"))):
         rig = Rig(sub(tmp, f"pi{n}"), data_dir, M=M)
         runs = sub(tmp, f"pi{n}") / "runs"
@@ -4789,7 +4818,8 @@ def chk_a_run_id_that_is_only_part_of_a_ledger_id_is_a_new_id(M, tmp, data_dir):
 
 def chk_a_loaded_module_that_is_a_symbolic_link_to_a_file_outside_the_repository_is_still_listed(M, tmp, data_dir):
     """The provenance scan lists a loaded repo module by the path it was loaded from even when that path is a symbolic link to a file outside the repository (it is then a symbolic-link problem and a difference from HEAD),
-    and leaves out a module that lives outside the repository altogether (PV1: only the link's target is looked at)."""
+    lists one loaded through a link outside the repository whose target is inside it, and leaves out a module that lives outside the repository altogether (PV1: only the link's target is looked at; NM5: only the path it was
+    loaded from is looked at)."""
     base = sub(tmp, "ln").resolve()
     repo = base / "repo"
     repo.mkdir(parents=True, exist_ok=True)
@@ -4801,8 +4831,10 @@ def chk_a_loaded_module_that_is_a_symbolic_link_to_a_file_outside_the_repository
     real.write_text("x = 1\n", encoding="utf-8")
     elsewhere = base / "elsewhere.py"
     elsewhere.write_text("x = 2\n", encoding="utf-8")
-    mods = {name: _types.ModuleType(name) for name in ("_c2_ln_link", "_c2_ln_real", "_c2_ln_else")}
-    for mod, path in zip(mods.values(), (link, real, elsewhere)):
+    inward = base / "inward_grade.py"                                                                        # outside the repository, a link to a repository file: listed by the path it was loaded from
+    inward.symlink_to(real)
+    mods = {name: _types.ModuleType(name) for name in ("_c2_ln_link", "_c2_ln_real", "_c2_ln_else", "_c2_ln_inward")}
+    for mod, path in zip(mods.values(), (link, real, elsewhere, inward)):
         mod.__file__ = str(path)
         sys.modules[mod.__name__] = mod
     try:
@@ -4810,7 +4842,62 @@ def chk_a_loaded_module_that_is_a_symbolic_link_to_a_file_outside_the_repository
     finally:
         for name in mods:
             sys.modules.pop(name, None)
-    assert str(link) in found and str(real) in found and str(elsewhere) not in found, found
+    assert str(link) in found and str(real) in found and str(elsewhere) not in found and str(inward) in found, found
+
+
+def chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy(M, tmp, data_dir):
+    """A paid run uses the committed c2_config.json byte for byte, and "committed" is what `git show HEAD:` holds, read with real git (only the code files are stubbed): in a real temporary repository holding a config, an
+    edit of the working copy is one refusal at the start checks of a paid run (exit 2, nothing called or created) and `committed_config_bytes` still gives the committed bytes; the restored file is accepted (NM1: the
+    working copy read instead of HEAD)."""
+    import contextlib
+    import io
+    import subprocess
+    repo = sub(tmp, "cc_repo")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], capture_output=True, text=True, check=True)
+    rig = Rig(sub(tmp, "cc_rig"), data_dir, M=M)
+    text = rig.cfg_path.read_text(encoding="utf-8")
+    config = repo / "c2_config.json"
+    config.write_text(text, encoding="utf-8")
+    git("init", "-q")
+    git("add", "c2_config.json")
+    git("commit", "-qm", "the config under test")
+
+    def paid_main(tag):
+        runs = sub(tmp, tag) / "runs"
+        write_ledger(runs, 1.0)
+        before = raw_tree(runs.parent)
+        backend = M.FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        with stubbed_git(M, config, config_repo=repo), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = M.main(["--data-dir", str(data_dir), "--config", str(config), "--paid", "--run-id", "c2-test-a", "--c1-checkpoint", "tinker://fake/weights/c1"],
+                          backend=backend, environ=rig.env, cwd=rig.tmp, runs_dir=runs)
+        return code, [l for l in err.getvalue().splitlines() if l.strip()], backend, raw_tree(runs.parent) == before
+    with stubbed_git(M, config, config_repo=repo):
+        assert M.committed_config_bytes() == text.encode("utf-8") and M.paid_config_problems(config, json.loads(text)) == []
+    config.write_text(text + " ", encoding="utf-8")                                                           # an uncommitted edit of the working copy
+    with stubbed_git(M, config, config_repo=repo):
+        assert M.committed_config_bytes() == text.encode("utf-8")
+        assert [p for p in M.paid_config_problems(config, json.loads(text)) if "differs from the committed" in p]
+    code, lines, backend, untouched = paid_main("cc_edit")
+    assert code == M.EXIT_REFUSED and any("differs from the committed one" in l for l in lines) and backend.call_log == [] and not backend.opened and untouched, (code, lines[:3])
+    git("checkout", "HEAD", "--", "c2_config.json")
+    with stubbed_git(M, config, config_repo=repo):
+        assert M.paid_config_problems(config, json.loads(text)) == []
+
+
+def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
+    """Every dollar cap of `caps_usd` is at least 0: a negative one is one refusal at the config load (exit 2, no client call), also when it would make the sum of the others fit the total (a control cap of -5 with an RL cap of
+    16 inside a total of 13: the arm caps then add up to less than the total) (NM4: a negative control cap in range)."""
+    keys = ("stage1_sft", "rl_arm", "control_arm", "unmetered_reserve", "total", "final_heldout_eval_each")
+    for n, key in enumerate(keys):
+        rig = Rig(sub(tmp, f"nc{n}"), data_dir, M=M, **{f"caps_usd__{key}": -0.5})
+        code, lines, out, backend = _refusal_through_main(M, rig)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and f"caps_usd.{key}" in lines[0] and "must be between" in lines[0].replace("\\x20", " ") and backend.call_log == [] and not backend.opened, (key, code, lines[:2])
+    rig = Rig(sub(tmp, "nc_sum"), data_dir, M=M, caps_usd__control_arm=-5.0, caps_usd__rl_arm=16.0)
+    code, lines, out, backend = _refusal_through_main(M, rig)
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and "caps_usd.control_arm" in lines[0] and backend.call_log == [], (code, lines[:2])
 
 
 def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
@@ -4887,8 +4974,10 @@ def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
     finally:
         M.FakeBackend.close = orig
     assert code == M.EXIT_OK and _one_line(err, "closing the client failed: ").endswith(want(200))
-    # the other six of the 21 sites: the dry run's temporary folder, the reservation that half-landed, the close line's backup or pin, the close line's failed append, the metrics file's close and the last-resort handler.
-    # Each is fed two shapes of exception (a ValueError with the hostile text, an OSError carrying it as its only argument) and must print exactly `_exc_text` of it: escaped, and no signed URL
+    # the other seven of the 22 sites (the fifteen above, and these): the dry run's temporary folder, the reservation that half-landed, the close line's backup or pin, the close line's failed append, the metrics file's close,
+    # the last-resort handler and the refusal of C1's forgetting data. Each is fed hostile exceptions (the temporary folder: two OSErrors, one carrying the text as its only argument and one as its file name; the reservation: a
+    # LedgerPartial; the close backup, the close append, the metrics close and the last-resort handler: a ValueError, an OSError carrying it as its only argument and one carrying it as its file name; the forgetting
+    # data: a ValueError and C1's LeakageError) and must print exactly `_exc_text` of it: escaped, and no signed URL
     import errno
     import tempfile
     real_mkdtemp = tempfile.mkdtemp
@@ -4933,6 +5022,17 @@ def chk_every_exception_text_goes_through_exc_text(M, tmp, data_dir):
             raise _make()
         code, err = paid(f"lastresort{k}", build_meters=(M, no_meters))
         assert code == M.EXIT_ERROR and _one_line(err, "the run ended with an unexpected error: ").endswith(C1._exc_text(make(), 200)), (code, err[:300])
+    real_slices = M.build_c1_slices
+    for k, make in enumerate((lambda: ValueError(EVIL), lambda: M.c1.LeakageError(EVIL))):
+        M.build_c1_slices = lambda cfg, _make=make: (_ for _ in ()).throw(_make())
+        try:
+            code, err = paid(f"slices{k}", )
+            dry_code, dry_err = _stderr_of(lambda: rig.main(M.FakeBackend()))
+        finally:
+            M.build_c1_slices = real_slices
+        want_line = C1._safe_line("refused: C1's forgetting-evaluation data cannot be built: " + C1._exc_text(make(), 300))
+        for c, e in ((code, err), (dry_code, dry_err)):
+            assert c == M.EXIT_REFUSED and [l for l in e.splitlines() if l.strip()] == [want_line] and "SECRET" not in e and "\x1b" not in e and "rm -rf" not in e, (c, e[:300])
     # every cost-cap log line (Stage 1, the RL arm, the control arm, the top-level handler) carries the cap text escaped: no raw space in it
     import re
     with _Logs(M) as logs:
@@ -5231,7 +5331,7 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "g6_bootstrap_paired": chk_g6_bootstrap_is_paired, "existing_run_folder_refused": chk_an_existing_run_folder_is_refused_before_anything_else,
                 "close_under_lock": chk_the_close_line_is_written_under_the_ledger_lock, "own_money_checks": chk_c2s_own_money_checks,
                 "call1_holdback_real_lengths": chk_call1_holdback_comes_from_the_real_prompt_lengths,
-                "no_pin_attempt_creates_only_the_pin": chk_no_pin_refused_attempt_creates_only_the_pin,
+                "refused_paid_attempt_creates_nothing": chk_a_refused_paid_attempt_creates_nothing_with_or_without_a_pin,
                 "uncommitted_code_refused": chk_a_paid_run_refuses_uncommitted_code,
                 "step_requirement_exact": chk_the_step_requirement_is_exact,
                 "rl_step_charge_holds_back_reserve": chk_the_rl_step_charge_holds_back_the_final_eval_money,
@@ -5331,7 +5431,9 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "stage1_save_charged_before_the_call": chk_the_stage1_state_save_is_charged_before_the_call,
                 "paid_total_above_the_cap_refused": chk_a_paid_run_books_exactly_the_cap_not_more,
                 "run_id_part_of_a_ledger_id": chk_a_run_id_that_is_only_part_of_a_ledger_id_is_a_new_id,
-                "provenance_lists_an_outside_link": chk_a_loaded_module_that_is_a_symbolic_link_to_a_file_outside_the_repository_is_still_listed}
+                "provenance_lists_an_outside_link": chk_a_loaded_module_that_is_a_symbolic_link_to_a_file_outside_the_repository_is_still_listed,
+                "committed_config_read_from_head": chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy,
+                "negative_dollar_cap_refused": chk_a_negative_dollar_cap_is_refused_at_the_config_load}
 
 _REQ = "            if m.spent + usd + reserve_usd > m.cap:"
 _CHARGE = ("        self.arm.charge(call, prefill=prefill, sample=sample, train=train, reserve_usd=reserve_usd)\n"
@@ -5442,12 +5544,12 @@ MUTANTS = [
                                        ('            prov = code_provenance()\n            if prov["problems"]:\n', '            prov = code_provenance()\n            if False:\n'),
                                        ("(decisions, pit_audit ...) are loaded\n            if prov[\"problems\"]:\n", "(decisions, pit_audit ...) are loaded\n            if False:\n")],
      ["uncommitted_code_refused"]),
-    ("M32_no_pin_attempt_also_creates_the_run_folder",
+    ("M32_the_run_folder_is_made_before_the_reservation_which_a_racing_refusal_leaves_behind",
      [("            try:                                                    # the reservation: before the session opens, before any training call and before the run folder (the checkpoint's expiry listing came first)\n",
        "            run_dir.parent.mkdir(parents=True, exist_ok=True)\n            run_dir.mkdir(exist_ok=False)\n"
        "            try:                                                    # the reservation: before the session opens, before any training call and before the run folder (the checkpoint's expiry listing came first)\n"),
       ("            run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked\n"
-       "            run_dir.mkdir(exist_ok=False)\n", "")], ["no_pin_attempt_creates_only_the_pin"]),
+       "            run_dir.mkdir(exist_ok=False)\n", "")], ["refused_paid_attempt_creates_nothing"]),
     ("C1_save_state_cost_left_out_of_the_step_requirement",
      [('                need = proj["usd"] + ((dev_cost + ck) if at_eval else 0.0)', '                need = proj["usd"] + (dev_cost if at_eval else 0.0)')],
      ["step_requirement_exact"]),
@@ -5879,6 +5981,18 @@ MUTANTS = [
      [('the write of the close line to the ledger failed (" + _exc_text(exc.cause, 120)', 'the write of the close line to the ledger failed (" + _n(str(exc.cause)[:120])')], ['exc_text_everywhere']),
     ('EB8_the_last_resort_message_is_escaped_but_not_scrubbed',
      [('"the run ended with an unexpected error: " + _exc_text(exc, 200)', '"the run ended with an unexpected error: " + _n(str(exc)[:200])')], ['exc_text_everywhere']),
+    ('EL1_the_forgetting_data_refusal_shows_the_raw_exception',
+     [('cannot be built: {_exc_text(exc, 300)}"', 'cannot be built: {str(exc)}"')], ['exc_text_everywhere']),
+    ('EL2_the_forgetting_data_refusal_is_escaped_but_not_scrubbed',
+     [('cannot be built: {_exc_text(exc, 300)}"', 'cannot be built: {_n(str(exc)[:300])}"')], ['exc_text_everywhere']),
+    ('NM1_the_committed_config_is_read_from_the_working_copy',
+     [('    return git_show(CONFIG_PATH.name)', '    return CONFIG_PATH.read_bytes()')], ['committed_config_read_from_head']),
+    ('NM3_the_held_out_pin_may_be_short_or_empty',
+     [('len(pin["sha256"]) == 64 and all(c in "0123456789abcdef" for c in pin["sha256"])', 'all(c in "0123456789abcdef" for c in pin["sha256"])')], ['heldout_pin_lowercase_hex']),
+    ('NM4_a_negative_control_arm_cap_is_in_range',
+     [('"caps_usd.control_arm": (0, 1000, _R_USD)', '"caps_usd.control_arm": (-1000, 1000, _R_USD)')], ['negative_dollar_cap_refused']),
+    ('NM5_a_module_loaded_through_an_outside_link_to_a_repository_file_is_not_listed',
+     [('            if _inside(ap, root) or _inside(os.path.realpath(f), root):', '            if _inside(ap, root):')], ['provenance_lists_an_outside_link']),
     ('AD1_the_two_betas_are_swapped',
      [('{"beta1": t["adam_beta1"], "beta2": t["adam_beta2"], "eps": t["adam_eps"]}', '{"beta1": t["adam_beta2"], "beta2": t["adam_beta1"], "eps": t["adam_eps"]}')], ['adam_settings_reach_every_step']),
     ('AD2_the_epsilon_is_the_default',
@@ -6591,6 +6705,39 @@ def test_the_reasons_of_the_config_ranges_say_what_the_checks_enforce():
             assert hi == 2 ** 31, (key, hi, why)
     assert ranges["forgetting_eval.c1_seed"][1] == 2 ** 31 and "63-bit" not in ranges["forgetting_eval.c1_seed"][2]
     assert "decoy_every" not in (GYM / "c2_tasks.py").read_text(encoding="utf-8") and "every n-th" not in ranges["data.decoy_every"][2]
+
+
+def test_no_test_text_says_a_refusal_after_the_checkpoint_listing_made_no_client_call_or_that_a_refused_attempt_creates_a_pin():
+    """The wordings that were false are not in this file: a refusal that comes after the checkpoint listing and the tokenizer (an estimate or a data-size refusal of a paid run) is not "with no client", and a refused
+    paid attempt creates nothing (C2 pins nothing at its start checks), so no check, key or mutant says it creates the pin. (Each phrase is built in two parts here so that this test does not contain it.)"""
+    text = Path(__file__).read_text(encoding="utf-8")
+    for phrase in ("no client opened" + " or called", "no client," + " no ledger", "before any client call" + " or booking", "before any booking" + " or client call", "creates_" + "only_the_pin", "_attempt_also" + "_creates"):
+        assert phrase not in text, phrase
+
+
+def test_the_mutants_a_check_docstring_cites_are_mutants_that_check_kills():
+    """A docstring that cites a mutant by its short name (`(P43: ...)`, `AD1-AD2: ...`, `; SS1: ...`) names a mutant of MUTANTS that lists this very check as a killer; a range (`AD1-AD2`) names each mutant between
+    its ends (the ones that exist). Two ways to be wrong are caught: a name another mutant owns (S1 for SS1) and a range that is not what the table holds."""
+    killers_of = {}
+    for name, _edits, killers in MUTANTS:
+        killers_of.setdefault(name.split("_")[0], set()).update(killers)
+    cite = re.compile(r"(?<![\w`])([A-Z]{1,3})(\d{1,2})(?:-([A-Z]{1,3})?(\d{1,2}))?[a-z]?:")
+    checked = 0
+    for key, fn in SPEND_CHECKS.items():
+        doc = getattr(fn, "__doc__", None) or ""
+        for m in cite.finditer(doc):
+            prefix, lo = m.group(1), int(m.group(2))
+            if prefix == "F":                                                                        # (`F1: AW4, AX10`: a numbered finding of an earlier round, with its mutants after the colon; not a mutant)
+                continue
+            hi = int(m.group(4)) if m.group(4) else lo
+            assert m.group(3) in (None, prefix), (key, m.group(0))
+            names = [f"{prefix}{n}" for n in range(lo, hi + 1) if f"{prefix}{n}" in killers_of]
+            assert names, (key, m.group(0), "cites no mutant of MUTANTS")
+            for head in names:
+                assert key in killers_of[head], (key, head, "is cited here but does not list this check as a killer", sorted(killers_of[head]))
+            checked += 1
+    assert checked >= 20, checked
+    assert "SS1" in killers_of and "S1" in killers_of and "stage1_save_charged_before_the_call" not in killers_of["S1"]               # (the case that went wrong: S1 is another mutant)
 
 
 def test_mutant_short_names_are_unique():
