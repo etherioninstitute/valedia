@@ -469,6 +469,7 @@ def test_prereg_is_written_before_step_0_with_margins_caps_seed_model_and_head(t
     assert prereg["pass_margins"]["clean_twin_false_flag_max_increase"] == 0.02
     assert prereg["seed"] == 3 and prereg["base_model"] == FREE and prereg["git"]["head"] == GIT["head"]
     assert prereg["caps"]["cost_cap_usd"] == 10.0 and prereg["caps"]["max_steps"] == 2 and prereg["caps"]["epochs"] == 1
+    assert prereg["caps"]["owner_c1_cap_usd"] == 30.0 and prereg["caps"]["hard_cost_cap_usd"] == 25.0    # the owner's total, not a run's ceiling
     assert prereg["caps"]["unmetered_reserve_usd"] == 0.5 and prereg["caps"]["metered_budget_usd"] == 9.5
     assert prereg["rendering"]["effort"] == 0.0
     assert prereg["adapter"] == {"rank": 16, "train_mlp": False, "train_attn": True, "train_unembed": False}
@@ -1342,7 +1343,7 @@ def test_a_prior_spend_of_15_1603_leaves_room_for_a_13_booking_and_17_01_does_no
         if fits:
             c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, 13.0)
         else:
-            with pytest.raises(c1.LedgerRefused, match="over the owner's \\$30 for C1"):
+            with pytest.raises(c1.LedgerRefused, match="over the owner's \\$30 for C1 and C2 together"):
                 c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, 13.0)
         other = tmp_path / f"m{n}"
         _seed(other, _reserve("c1-old", prior), _close("c1-old", prior - 0.5, 0.5))
@@ -1352,7 +1353,60 @@ def test_a_prior_spend_of_15_1603_leaves_room_for_a_13_booking_and_17_01_does_no
         if fits:
             assert code == 0 and backend.opened == 1, (prior, code)
         else:
-            assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's $30 for C1" in err, (prior, code, err[-200:])
+            assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's $30 for C1 and C2 together" in err, (prior, code, err[-200:])
+
+
+def _dir_state(root):
+    """Every file under root with its bytes (and every folder): what a refusal must leave exactly as it was."""
+    return sorted((str(q.relative_to(root)), q.read_bytes() if q.is_file() else None) for q in Path(root).rglob("*"))
+
+
+def test_reserve_spend_refuses_a_cap_that_is_not_a_finite_number_above_zero_and_within_one_runs_ceiling_and_writes_nothing(tmp_path):
+    """A direct caller (C2 calls it directly) gets the command line's single-run ceiling: the owner's total (30) is not a run's cap."""
+    _seed(tmp_path, _reserve("old", 1.0), _close("old", 0.5, 0.5))
+    _pin_seeded(tmp_path)
+    ledger = _ledger(tmp_path)
+    before = _dir_state(tmp_path)
+    assert any(name.endswith("spend_ledger.pin") for name, _ in before) and any(name.endswith(".bak") for name, _ in before)
+    for bad in (25.01, 30.0, 26, 0, 0.0, -5.0, -0.01, float("nan"), float("inf"), -float("inf"), True, None, "5"):
+        with pytest.raises(c1.LedgerRefused, match="a run's cap must be a finite number above 0 and not above \\$25") as ei:
+            c1.reserve_spend(ledger, "c1-bad", PAID, bad)
+        assert not isinstance(ei.value, c1.LedgerPartial) and c1._n(bad) in str(ei.value), bad
+        assert _dir_state(tmp_path) == before, bad                    # the ledger, .bak and .pin byte-unchanged; no lock, no file made
+    token = c1.reserve_spend(ledger, "c1-top", PAID, 25.0)                # the largest cap one run may have is accepted ...
+    assert token and lines(ledger)[-1]["reserved_usd"] == 25.0 and lines(ledger)[-1]["run_id"] == "c1-top"
+    assert c1.prior_paid_spend(ledger) == pytest.approx(26.0)
+    c1.reserve_spend(_ledger(tmp_path / "second"), "c1-small", PAID, 0.01)     # ... and so is a small positive one (a fresh install)
+    assert lines(_ledger(tmp_path / "second"))[-1]["reserved_usd"] == 0.01
+
+
+def test_a_paid_train_run_may_not_choose_its_own_spend_ledger_any_more_than_a_bench_run(tmp_path):
+    outside = tmp_path / "elsewhere" / "free_looking.jsonl"
+    for mode in ("bench", "train"):
+        code, backend, run_dir = go(tmp_path, ["--mode", mode, "--base-model", PAID, "--spend-ledger", str(outside), *SMALL],
+                                    run_id=f"c1-{mode}")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and not run_dir.exists(), mode
+        assert not outside.exists() and not outside.parent.exists() and not _ledger(tmp_path).exists(), mode
+
+
+def test_reserve_spend_counts_the_prior_spend_of_a_paid_model_it_is_not_booking_for(tmp_path):
+    odd = "someone/else-1T"
+    _seed(tmp_path, _reserve("u1", 29.0, odd))
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 29.0 and c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0
+    with pytest.raises(c1.LedgerRefused, match="over the owner's \\$30 for C1 and C2 together"):
+        c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.01)            # 29 + 1.01 > 30, whatever model the 29 was booked for
+    c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.0)                  # 29 + 1 = 30 is the last that fits
+    assert lines(_ledger(tmp_path))[-1]["run_id"] == "c1-direct"
+
+
+def test_the_main_gate_counts_a_foreign_models_prior_spend_and_a_refusal_there_makes_no_run_folder_and_no_pin(tmp_path):
+    odd = "someone/else-1T"
+    _seed(tmp_path, _reserve("u1", 29.0, odd))
+    before = _ledger(tmp_path).read_bytes()
+    code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1.01", *SMALL], run_id="c1-u")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 29 + 1.01 > 30
+    assert not run_dir.exists() and not (tmp_path / "spend_ledger.pin").exists()  # refused at the gate: before any folder, before any pin
+    assert _ledger(tmp_path).read_bytes() == before and not _bak(tmp_path).exists()
 
 
 def test_the_ledger_lock_is_exclusive_and_the_check_and_reservation_are_one_step(tmp_path):
@@ -2456,7 +2510,7 @@ def test_every_file_the_guard_writes_or_trusts_must_be_a_regular_file_or_absent(
     c1.check_ledger_path(ledger)                                           # all regular or absent: fine
 
 
-def test_the_paid_gate_pins_a_healthy_unpinned_ledger_before_it_decides(tmp_path, capsys):
+def test_the_paid_gate_pins_a_healthy_unpinned_ledger_only_after_it_has_decided_to_go_ahead(tmp_path, capsys):
     ledger = _ledger(tmp_path)
     _seed(tmp_path, _close("old", 29.5, 0.5))                                # a live install: a close, no pin, no backup
     pin = tmp_path / "spend_ledger.pin"
@@ -5845,8 +5899,9 @@ def test_an_incomplete_free_folder_with_only_a_checkpoint_is_not_counted_as_spen
     (free / "checkpoint_path.txt").write_text("tinker://x\n")                              # a free run's checkpoint costs nothing
     assert c1.close_evidence(free, "free") == {"metered": 0.0, "unmetered": 0.0, "recorded": 0.0}
     assert _adopt(tmp_path, "c1-freeckpt") == 0 and lines(_ledger(tmp_path))[-1]["recorded_usd"] == 0.0
-    # F7: a folder holding only a checkpoint is booked at the hard cap, which locks the install: the message says who decides
-    for name in ("c1-only-ckpt", "c1-only-ckpt2"):                                          # (two of them: one hard-cap booking, $25, no longer fills the owner's $30)
+    # F7: a folder holding only a checkpoint is booked at the hard cap ($25): one leaves $5 of the owner's $30, two lock the
+    # install, and then the message says who decides
+    for name in ("c1-only-ckpt", "c1-only-ckpt2"):
         only = runs / name
         only.mkdir()
         (only / "checkpoint_path.txt").write_text("tinker://x\n")

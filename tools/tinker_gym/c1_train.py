@@ -1311,7 +1311,7 @@ def is_paid(model: str) -> bool:
 
 
 class LedgerRefused(ValueError):
-    """The owner's total for C1 would be passed (or the ledger cannot be trusted): the run does not start."""
+    """The owner's total for C1 and C2 together would be passed (or the ledger cannot be trusted): the run does not start."""
 
 
 class LedgerPartial(LedgerRefused):
@@ -1801,8 +1801,9 @@ def ledger_healthy(ledger: Path) -> bool:
 
 
 def ensure_pin(ledger: Path) -> bool:
-    """A live install with a healthy, non-blank ledger and no pin is pinned by the paid gate before it decides, so
-    renaming runs/ cannot reset the cap just because no reservation has been made since the pin existed. Under the lock."""
+    """A live install with a healthy, non-blank ledger and no pin is pinned by the paid gate once every refusal of the gate has
+    passed (a gate refusal pins nothing; reserve_spend pins before its own cap check), so renaming runs/ cannot reset the cap
+    just because no reservation has been made since the pin existed. Under the lock."""
     if pin_path(ledger).exists() or not Path(ledger).exists():      # nothing to pin: never create a folder or a lock here
         return False
     with ledger_lock(ledger):
@@ -3039,7 +3040,13 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
     already in the ledger, read the ledger and re-check that prior spend + this run's full cap stays within the owner's
     total, then append a RESERVATION of the whole cap (unmetered reserve included) with a fresh unique token, and back
     the ledger up. Returns the token (the close line must carry it). Raises LedgerRefused or OSError; nothing is spent.
-    The reads are INSIDE the lock, so two runs cannot both pass on the same old total."""
+    The reads are INSIDE the lock, so two runs cannot both pass on the same old total. A direct caller is held to the same
+    single-run ceiling as the command line: cap_usd must be a finite number above 0 and not above HARD_CAP_USD, checked
+    before the lock is taken, so a refused cap writes nothing."""
+    if (isinstance(cap_usd, bool) or not isinstance(cap_usd, (int, float)) or not math.isfinite(cap_usd)
+            or cap_usd <= 0 or cap_usd > HARD_CAP_USD):
+        raise LedgerRefused(f"a run's cap must be a finite number above 0 and not above ${HARD_CAP_USD:g} "
+                            f"(this one is {_n(cap_usd)}): nothing was reserved")
     if RESERVE_TEST_HOOK is not None:
         RESERVE_TEST_HOOK()
     with ledger_lock(ledger):
@@ -3053,7 +3060,7 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
             raise LedgerRefused(f"run id {_n(run_id)} is already in the ledger: an id is never reused")
         prior = prior_paid_spend(ledger)
         if prior + cap_usd > OWNER_C1_CAP_USD:
-            raise LedgerRefused(f"prior ${prior:.4f} + cap ${cap_usd:.2f} is over the owner's ${OWNER_C1_CAP_USD:g} for C1. "
+            raise LedgerRefused(f"prior ${prior:.4f} + cap ${cap_usd:.2f} is over the owner's ${OWNER_C1_CAP_USD:g} for C1 and C2 together. "
                                 + _OWNER_DECIDES)
         token = uuid.uuid4().hex
         _append_checked(ledger, {"event": "reserve", "run_id": run_id, "model": model, "reserved_usd": cap_usd,
@@ -3428,7 +3435,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             else:
                 if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:
                     problems.append(f"prior spend ${prior:.4f} + this cap ${args.cost_cap_usd:.2f} is over the owner's "
-                                    f"${OWNER_C1_CAP_USD:g} for C1. " + _OWNER_DECIDES)
+                                    f"${OWNER_C1_CAP_USD:g} for C1 and C2 together. " + _OWNER_DECIDES)
     elif args.spend_ledger:
         dl = default_ledger(root)
         protected = [dl, dl.with_name(dl.name + ".bak"), dl.with_name(dl.name + ".bak.tmp"), dl.parent / LOCK_NAME,

@@ -267,7 +267,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
 - **The pin is a high-water mark of the ledger** (`spend_ledger.pin`, beside the runs folder, version 2). It stores the
   ledger's place, its line count, the sha256 of those lines in order, the recorded spend (open reservations plus closed)
   and the closed floor. Only a reservation or a close moves it, under the lock, after its ledger write (and
-  `ensure_pin` creates it for a healthy, non-blank, unpinned ledger at the paid gate, before the gate decides). A paid run
+  `ensure_pin` creates it for a healthy, non-blank, unpinned ledger at the paid gate, after every refusal of the gate: a gate refusal pins nothing, while `reserve_spend` pins before its own cap check). A paid run
   is refused if the ledger is at another place (a moved or renamed runs folder), is missing or empty, has fewer lines
   than were pinned, has first lines that no longer hash to the pin, or has closed less than the floor (a close can
   lower an open reservation, so the floor is the closed part only; the open reservations are guarded by the line count
