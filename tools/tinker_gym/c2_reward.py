@@ -155,7 +155,7 @@ def parse_answer(text: str, cfg: RewardConfig | None = None) -> dict:
     v, p, e = obj["verdict"], obj["p_leak"], obj["evidence"]
     if not isinstance(v, str) or v not in VERDICTS:
         raise ValueError("verdict is PASS, FAIL_LEAK or ABSTAIN")
-    if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or not 0.0 <= p <= 1.0:
+    if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0:        # (the range alone: NaN and infinity fail it, and it is exact for an integer too large for a float, where `math.isfinite` raises OverflowError)
         raise ValueError("p_leak is a number from 0 to 1")
     if not isinstance(e, str) or not _clean_evidence(e, cfg.evidence_max_chars):
         raise ValueError("evidence is plain text within the length cap")
@@ -224,7 +224,7 @@ def grade_answer(text: str, item: dict, cfg: RewardConfig | None = None, *, time
         parsed = parse_answer(text, cfg)
     except (_grade.GradeTimeout, TimeoutError):
         return {**base, "error": "timed out"}
-    except (ValueError, TypeError, RecursionError) as exc:
+    except (ValueError, TypeError, RecursionError, OverflowError) as exc:
         return {**base, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
     out = score_parsed(parsed, item, cfg)
     return {**out, "valid": True, "error": None, "verdict": parsed["verdict"], "p_leak": parsed["p_leak"]}

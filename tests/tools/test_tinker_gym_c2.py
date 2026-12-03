@@ -5018,7 +5018,7 @@ def chk_a_checkpoint_price_below_the_guards_minimum_is_refused(M, tmp, data_dir)
 def chk_a_dry_run_out_dir_in_the_runs_folder_is_refused(M, tmp, data_dir):
     """A dry run writes prereg.json and final.json into its `--out-dir`; in the runs folder (or below it) they would look like a paid run's to C1's gate and block every paid run: such an `--out-dir` is one refusal at the
     start checks (exit 2, nothing written, no client call), for the folder itself, a folder in it and one reached through a link; an `--out-dir` beside the runs folder runs (OD1: the guard removed). The same for a runs folder that does not exist yet, a path with `..` that only looks inside it (`runs/../x`, `../x` from inside it) which is accepted,
-    and the real command's default root (`runs_dir` None: C1's RUNS_DIR; OD2: the working folder's own `runs`)."""
+    and the real command's default root (`runs_dir` None: C1's RUNS_DIR; OD2: the working folder's own `runs`) and a folder of the runs folder that is a link leading out of it (refused: it is judged as spelled too)."""
     import contextlib
     import io
     rig = Rig(sub(tmp, "od"), data_dir, M=M)
@@ -5078,6 +5078,13 @@ def chk_a_dry_run_out_dir_in_the_runs_folder_is_refused(M, tmp, data_dir):
         assert code == M.EXIT_OK, (code, lines[:2])
     finally:
         M.c1.RUNS_DIR = saved
+    # (C1 repair 38) a folder of the runs folder that is a link leading OUT of it is judged by where it is spelled as well as where it leads: a dry run there is refused, and nothing is written at the target
+    outside = sub(tmp, "od_target") / "elsewhere"
+    outside.mkdir(parents=True)
+    (runs / "linked-out").symlink_to(outside)
+    before_link = raw_tree(sub(tmp, "od_target"))
+    code, lines, out = dry(runs / "linked-out", runs)
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and "runs folder" in lines[0] and out == "" and raw_tree(sub(tmp, "od_target")) == before_link and list(outside.iterdir()) == [], (code, lines[:2])
 
 
 def chk_a_prereg_that_is_gone_at_the_end_of_a_run_makes_it_invalid(M, tmp, data_dir):
@@ -5207,6 +5214,192 @@ def chk_a_paid_start_with_the_real_config_reaches_reserve_spend_and_books(M, tmp
     assert calls == [("c2-real-a", cfg["train"]["base_model"], 13.0)] and M.c1.is_paid(calls[0][1]) and isinstance(calls[0][0], str) and 0 < calls[0][2] <= M.c1.HARD_CAP_USD
     reserves = [json.loads(l) for l in M.c1.default_ledger(runs).read_text().splitlines() if '"event": "reserve"' in l and "c2-real-a" in l]
     assert len(reserves) == 1 and reserves[0]["reserved_usd"] == 13.0 and len(closes(runs, "c2-real-a")) == 1
+
+
+def chk_a_dry_run_with_a_relative_out_dir_in_an_unusable_working_folder_is_one_refusal(M, tmp, data_dir):
+    """A relative `--out-dir` is read against the working folder; when that folder was removed (or cannot be searched) the guard cannot tell where it points, so the dry run is one refusal at the start checks (exit 2,
+    nothing written, no traceback): in the same process with the folder given to `main` (one line), with the command's own `Path.cwd()` (the working-folder line as well), and with a working folder inside a parent
+    that cannot be searched (macOS may still resolve it: then the run goes on and is not an exception either). With an absolute `--out-dir` a removed working folder is no reason to refuse here (OC1: the OSError escapes)."""
+    import contextlib
+    import io
+    import shutil
+    rig = Rig(sub(tmp, "oc"), data_dir, M=M)
+
+    def run(out_dir, cwd_arg):
+        err, out = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", out_dir], backend=M.FakeBackend(), environ=rig.env, cwd=cwd_arg, runs_dir=sub(tmp, "oc") / "runs")
+        except Exception as exc:  # noqa: BLE001
+            raise AssertionError(f"main raised {type(exc).__name__} instead of refusing: {str(exc)[:120]}") from exc
+        return code, [l for l in err.getvalue().splitlines() if l.strip()], out.getvalue()
+    held = os.getcwd()
+    gone = sub(tmp, "oc_gone") / "work"
+    gone.mkdir(parents=True)
+    try:
+        os.chdir(gone)
+        shutil.rmtree(gone)                                                                                       # the working folder no longer exists
+        code, lines, out = run("dry-out", rig.tmp)
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and "cannot be checked" in lines[0] and out == "", (code, lines[:2])
+        code, lines, out = run("dry-out", None)
+        assert code == M.EXIT_REFUSED and lines and any("cannot be checked" in l for l in lines) and out == "", (code, lines[:3])
+        code, lines, out = run(str(sub(tmp, "oc_abs") / "out"), rig.tmp)                                          # an absolute --out-dir needs no working folder
+        assert code == M.EXIT_OK, (code, lines[:2])
+    finally:
+        os.chdir(held)
+    assert not (gone.parent / "dry-out").exists() and not Path("dry-out").exists()
+    locked = sub(tmp, "oc_locked") / "locked"
+    work = locked / "work"
+    work.mkdir(parents=True)
+    try:
+        os.chdir(work)
+        locked.chmod(0o000)
+        code, lines, out = run("dry-out", rig.tmp)
+    finally:
+        os.chdir(held)
+        locked.chmod(0o755)
+    assert code in (M.EXIT_OK, M.EXIT_REFUSED) and (code == M.EXIT_OK or (len(lines) == 1 and out == "")), (code, lines[:2])
+
+
+def chk_a_sampled_answer_with_an_integer_too_large_for_a_float_is_a_schema_violation(M, tmp, data_dir):
+    """A sampled answer whose `p_leak` is an integer no float can hold (a valid-length JSON answer) is a schema violation like any other bad answer (reward -2, valid False, an error naming the schema), never an
+    exception: `grade_answer` returns it and `parse_answer` raises ValueError. A whole dry run in which the fake sampler emits one such answer ends exit 0, the answer graded and the run carrying on (RW1: `isfinite`
+    asked before the range, which raises OverflowError out of the grader and ends the run in exit 1)."""
+    import contextlib
+    import io
+    rw = M.rw
+    rig = Rig(sub(tmp, "hi"), data_dir, M=M)
+    cfg = rw.reward_config(rig.cfg["reward"])
+    item = rig.data["heldout"][0]
+    text = '{"evidence": "", "p_leak": ' + "9" * 400 + ', "verdict": "PASS"}'
+    assert len(text.encode()) <= cfg.max_answer_bytes
+    res = rw.grade_answer(text, item, cfg)
+    assert res["valid"] is False and res["reward"] == cfg.schema_violation == -2.0 and res["verdict"] is None and res["error"] and "OverflowError" not in res["error"], res
+    for bad in ('{"evidence": "", "p_leak": -' + "9" * 400 + ', "verdict": "PASS"}', '{"evidence": "", "p_leak": 1e999, "verdict": "PASS"}'):
+        assert rw.grade_answer(bad, item, cfg)["valid"] is False
+    try:
+        rw.parse_answer(text, cfg)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a huge integer was accepted as p_leak")
+    assert rw.parse_answer('{"evidence": "", "p_leak": 1, "verdict": "PASS"}', cfg)["p_leak"] == 1.0                  # (an integer in range still counts)
+
+    class Huge(M.FakeBackend):
+        emitted = 0
+
+        def sampler(self, path):
+            inner = super().sampler(path)
+            backend = self
+
+            class Wrapped:
+                def __getattr__(self, name):
+                    return getattr(inner, name)
+
+                def submit(self, *a, **k):
+                    res = inner.submit(*a, **k)
+                    if backend.emitted == 0:
+                        seqs = res.result()
+                        toks = list(text.encode("utf-8"))
+                        seqs[0] = M.Seq(toks, [-0.5] * len(toks), True)
+                        backend.emitted += 1
+                        return M._Done(seqs)
+                    return res
+            return Wrapped()
+    backend = Huge()
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = _main_must_return(rig, backend)
+    assert backend.emitted == 1 and code == M.EXIT_OK, (backend.emitted, code, err.getvalue()[:200])
+
+
+def chk_the_early_stopper_counts_only_a_gain_of_more_than_min_delta(M, tmp=None, data_dir=None):
+    """`update` returns True for a score above the best by MORE than `min_delta`: a score exactly `min_delta` above does not count (it adds to the bad evaluations), one a hair above does, and with a `min_delta` of 0
+    any rise counts and an equal score does not (ET1: `>=`)."""
+    es = M.EarlyStopper(patience=3, min_delta=0.25)
+    assert es.update(1.0, 0) and es.best == 1.0
+    assert not es.update(1.25, 1) and es.best == 1.0 and es.bad == 1                                              # exactly min_delta above: not a new best
+    assert es.update(1.2500001, 2) and es.best == 1.2500001 and es.bad == 0
+    flat = M.EarlyStopper(patience=2, min_delta=0.0)
+    assert flat.update(0.5, 0) and not flat.update(0.5, 1) and flat.update(0.5000001, 2) and flat.bad == 0
+
+
+def chk_a_dry_run_without_an_environment_or_working_folder_uses_the_processs_own(M, tmp, data_dir):
+    """The real command passes no `environ` and no `cwd`: `main` then reads the process's own environment and working folder, so the preflight refuses a telemetry setting of 1 and a working folder inside a git
+    repository, exactly as when they are passed in (EN1: a fixed clean environment instead; CW1: a fixed working folder instead)."""
+    import contextlib
+    import io
+    import subprocess
+    rig = Rig(sub(tmp, "pe"), data_dir, M=M)
+    argv = ["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", str(rig.tmp / "out")]
+
+    def go(**kw):
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = M.main(argv, backend=M.FakeBackend(), runs_dir=rig.tmp / "runs", **kw)
+        return code, [l for l in err.getvalue().splitlines() if l.strip()]
+    saved = os.environ.get("TINKER_TELEMETRY")
+    held = os.getcwd()
+    repo = sub(tmp, "pe_repo")
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, capture_output=True)
+    try:
+        os.environ["TINKER_TELEMETRY"] = "1"
+        os.chdir(rig.tmp)
+        code, lines = go(cwd=rig.tmp)
+        assert code == M.EXIT_REFUSED and lines and any("TINKER_TELEMETRY" in l for l in lines), (code, lines[:2])
+        os.environ["TINKER_TELEMETRY"] = "0"
+        os.chdir(repo)
+        code, lines = go(environ={"TINKER_TELEMETRY": "0", "HOME": str(rig.tmp)})
+        assert code == M.EXIT_REFUSED and lines, (code, lines[:2])
+    finally:
+        os.chdir(held)
+        if saved is None:
+            os.environ.pop("TINKER_TELEMETRY", None)
+        else:
+            os.environ["TINKER_TELEMETRY"] = saved
+    assert not (rig.tmp / "out").exists()
+
+
+def chk_a_single_runs_total_cap_is_at_most_the_hard_cap_exactly(M, tmp, data_dir):
+    """`caps_usd.total` may not pass C1's hard cap for one run: 25.5 is refused by `check_config` (naming the hard cap) as 26 is, and 25.0 is not refused for that reason (HC1: half a dollar of slack)."""
+    base = full_cfg()
+    for total, refused in ((25.5, True), (25.01, True), (M.c1.HARD_CAP_USD, False)):
+        cfg = copy.deepcopy(base)
+        cfg["caps_usd"].update({"total": total, "stage1_sft": 1.0, "rl_arm": 1.0, "control_arm": 1.0})
+        try:
+            M.check_config(cfg)
+            raised = None
+        except ValueError as exc:
+            raised = str(exc)
+        assert (raised is not None and "hard cap" in raised) == refused, (total, raised)
+
+
+def chk_the_prereg_records_the_plan_the_config_and_the_pin(M, tmp, data_dir):
+    """What a run registers before its first call binds it to the plan it was made under: prereg.json holds the sha-256 of c2_plan.md (`plan_sha256`), of the config (`config_sha256`) and the held-out pin, for a dry run
+    and a paid one (PL1: the plan's hash left out)."""
+    import hashlib
+    for n, paid in enumerate((False, True)):
+        rig = Rig(sub(tmp, f"pr{n}"), data_dir, M=M)
+        runs = sub(tmp, f"pr{n}") / "runs"
+        write_ledger(runs, 1.0)
+        assert _refusal_through_main(M, rig, paid=paid, runs=runs)[0] == M.EXIT_OK
+        folder = runs / "c2-test-a" if paid else rig.tmp / "out"
+        prereg = json.loads((folder / "prereg.json").read_text(encoding="utf-8"))
+        assert prereg["plan_sha256"] == hashlib.sha256(M.PLAN_PATH.read_bytes()).hexdigest(), (paid, prereg["plan_sha256"])
+        assert prereg["config_sha256"] == M.rw.config_sha256(rig.cfg_path) and prereg["heldout_pin"] == rig.cfg["heldout_pin"], paid
+
+
+def chk_a_checkpoint_expiry_in_another_time_zone_is_compared_as_the_instant_it_is(M, tmp, data_dir):
+    """A checkpoint's `expires_at` with a time-zone offset is the instant it names: 5 hours left in a +08:00 reading is 5 hours (refused under a 12 hour minimum, not 13), and 13 hours left in a -08:00 reading is 13
+    (accepted, not 5); a time without a zone is read as UTC (TZ1: any zone overwritten with UTC)."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+    plus8, minus8 = timezone(timedelta(hours=8)), timezone(timedelta(hours=-8))
+    soon = M.checkpoint_problem({"found": True, "expires_at": (now + timedelta(hours=5)).astimezone(plus8)}, 12.0, now)
+    assert soon is not None and "expires in 5.0 h" in soon, soon
+    assert M.checkpoint_problem({"found": True, "expires_at": (now + timedelta(hours=13)).astimezone(minus8)}, 12.0, now) is None
+    assert M.checkpoint_problem({"found": True, "expires_at": datetime(2026, 12, 3, 17, 0)}, 12.0, now) is not None                        # (naive: UTC, 5 hours)
+    assert M.checkpoint_problem({"found": True, "expires_at": datetime(2026, 12, 4, 1, 0)}, 12.0, now) is None                            # (naive: UTC, 13 hours)
 
 
 def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
@@ -5841,6 +6034,13 @@ SPEND_CHECKS = {"arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_k
                 "committed_config_read_from_head": chk_the_committed_config_is_read_from_git_head_not_from_the_working_copy,
                 "negative_dollar_cap_refused": chk_a_negative_dollar_cap_is_refused_at_the_config_load,
                 "dry_run_blocks_dial_outs": chk_a_dry_run_blocks_every_dial_out_and_a_paid_run_does_not,
+                "relative_out_dir_unusable_cwd": chk_a_dry_run_with_a_relative_out_dir_in_an_unusable_working_folder_is_one_refusal,
+                "huge_integer_p_leak": chk_a_sampled_answer_with_an_integer_too_large_for_a_float_is_a_schema_violation,
+                "early_stopper_min_delta": chk_the_early_stopper_counts_only_a_gain_of_more_than_min_delta,
+                "process_environment_and_cwd": chk_a_dry_run_without_an_environment_or_working_folder_uses_the_processs_own,
+                "total_cap_hard_cap_exact": chk_a_single_runs_total_cap_is_at_most_the_hard_cap_exactly,
+                "prereg_plan_config_pin": chk_the_prereg_records_the_plan_the_config_and_the_pin,
+                "expiry_time_zone": chk_a_checkpoint_expiry_in_another_time_zone_is_compared_as_the_instant_it_is,
                 "final_eval_charges_the_run_meter": chk_every_final_evaluation_charge_reaches_the_run_meter_the_metrics_and_the_ledger,
                 "real_config_reaches_reserve_spend": chk_a_paid_start_with_the_real_config_reaches_reserve_spend_and_books,
                 "checkpoint_price_minimum": chk_a_checkpoint_price_below_the_guards_minimum_is_refused,
@@ -6494,6 +6694,27 @@ MUTANTS = [
     ('EX1_the_expiry_time_is_not_escaped',
      [("(expires_at {_n(exp.isoformat(timespec='minutes'))})", "(expires_at {exp.isoformat(timespec='minutes')})")],
      ['checkpoint_min_hours_left']),
+    ('OC1_an_oserror_of_the_dry_out_dir_guard_escapes',
+     [('        try:\n            if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):\n                problems.append("a dry run\'s --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run\'s to C1\'s gate and block every paid run): use a folder outside runs/")\n        except OSError as exc:                 # e.g. a relative --out-dir and a working folder that was removed or cannot be searched: where it points cannot be told, so nothing is written\n            problems.append(f"a dry run\'s --out-dir cannot be checked against the runs folder ({_exc_text(exc)}): run from a folder that exists and can be searched")\n', '        if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):\n            problems.append("a dry run\'s --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run\'s to C1\'s gate and block every paid run): use a folder outside runs/")\n')],
+     ['relative_out_dir_unusable_cwd']),
+    ('ET1_a_gain_of_exactly_min_delta_is_a_new_best',
+     [('        if score > self.best + self.min_delta:', '        if score >= self.best + self.min_delta:')],
+     ['early_stopper_min_delta']),
+    ('EN1_the_default_environment_is_a_clean_one',
+     [('    environ = os.environ if environ is None else environ', '    environ = {"TINKER_TELEMETRY": "0", "HOME": "/tmp"} if environ is None else environ')],
+     ['process_environment_and_cwd']),
+    ('CW1_the_default_working_folder_is_a_fixed_one',
+     [('Path.cwd() if cwd is None else cwd', 'Path("/tmp") if cwd is None else cwd')],
+     ['process_environment_and_cwd']),
+    ('HC1_a_total_half_a_dollar_over_the_hard_cap_is_accepted',
+     [('    if caps["total"] > c1.HARD_CAP_USD:', '    if caps["total"] > c1.HARD_CAP_USD + 0.5:')],
+     ['total_cap_hard_cap_exact']),
+    ('PL1_the_prereg_does_not_hold_the_plans_hash',
+     [('            "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,', '            "plan_sha256": None,')],
+     ['prereg_plan_config_pin']),
+    ('TZ1_an_expiry_time_zone_is_overwritten_with_utc',
+     [('    if exp.tzinfo is None:\n        exp = exp.replace(tzinfo=timezone.utc)', '    if True:\n        exp = exp.replace(tzinfo=timezone.utc)')],
+     ['expiry_time_zone']),
     ('AD1_the_two_betas_are_swapped',
      [('{"beta1": t["adam_beta1"], "beta2": t["adam_beta2"], "eps": t["adam_eps"]}', '{"beta1": t["adam_beta2"], "beta2": t["adam_beta1"], "eps": t["adam_eps"]}')], ['adam_settings_reach_every_step']),
     ('AD2_the_epsilon_is_the_default',
@@ -7250,6 +7471,11 @@ def _expand_range(first, last, heads):
     return [h for h in heads if _head_key(h)[0] == pf and (nf, sf) <= _head_key(h)[1:] <= (nl, sl)]
 
 
+def inspect_source(fn):
+    import inspect
+    return inspect.getsource(fn)
+
+
 def _comments_of(fn):
     """The text of every comment in the source of `fn`."""
     import inspect
@@ -7293,7 +7519,18 @@ def test_the_mutants_a_check_docstring_or_comment_cites_are_mutants_that_check_k
                                                                                                                                        and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str)):
             misplaced.append(key)
     assert misplaced == [], misplaced
-    assert "G8" in _comments_of(chk_no_client_call_follows_a_failed_charge_in_any_phase) and "G9" in _comments_of(chk_a_partial_ledger_write_exits_4_with_one_escaped_line)      # (the comment reader itself reads the two inline citations)                                                                        # (repair 30's parser saw 100 of the docstring ones; this one also reads comments, quotes, backticks and ranges of suffixed heads)
+    inline = {h for _k, where, h in cites if where == "comment"}
+    assert {"G8", "EX1", "G9", "OD2"} <= inline, sorted(inline)                                                        # the four inline citations of the checks (the comment reader sees them)
+    # `_comments_of` itself, two ways: it returns the comments of a function (and nothing of its code), and nothing for a function without any
+    def _with_one_comment():
+        value = 1                                                                                                 # a comment (G8)
+        return value
+
+    def _without_a_comment():
+        return "text with a # inside a string"
+    assert _comments_of(_with_one_comment).strip() == "# a comment (G8)" and _comments_of(_without_a_comment) == ""
+    big = _comments_of(chk_no_client_call_follows_a_failed_charge_in_any_phase)
+    assert "G8" in big and "def chk_no_client_call" not in big and "assert " not in big and len(big) < len(inspect_source(chk_no_client_call_follows_a_failed_charge_in_any_phase)) // 2
     assert "SS1" in killers_of and "S1" in killers_of and "stage1_save_charged_before_the_call" not in killers_of["S1"]               # (the case that went wrong: S1 is another mutant)
     # the parser itself, form by form
     heads = {"M3a", "M3b", "M3c", "AD1", "AD2", "AD5", "S1", "AW4", "AX6", "AX8", "C1", "C2"}
@@ -7302,6 +7539,28 @@ def test_the_mutants_a_check_docstring_or_comment_cites_are_mutants_that_check_k
     assert _expand_range("M3a", "M3c", sorted(heads)) == ["M3a", "M3b", "M3c"]
     with pytest.raises(AssertionError):
         _expand_range("AD1", "AD9", heads)
+
+
+def test_a_reward_parser_that_asks_isfinite_before_the_range_is_caught(tmp_path, built):
+    """The reward module is not a mutant target of MUTANTS (that table edits the trainer): the huge-integer check is shown to see the old order here. With `math.isfinite(p)` asked first (RW1) an integer no float can hold
+    raises OverflowError out of the grader, and the check of the dry run with such an answer ends in exit 1 instead of 0; the real parser does neither."""
+    src = (GYM / "c2_reward.py").read_text(encoding="utf-8")
+    new = "    if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0:"
+    line = [l for l in src.splitlines() if l.startswith(new)]
+    assert len(line) == 1
+    mutated = src.replace(line[0], "    if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p) or not 0.0 <= p <= 1.0:").replace("except (ValueError, TypeError, RecursionError, OverflowError) as exc:", "except (ValueError, TypeError, RecursionError) as exc:")
+    assert mutated != src
+    mod = _types.ModuleType("_c2_reward_rw1")
+    mod.__file__ = str(GYM / "c2_reward.py")
+    sys.modules[mod.__name__] = mod
+    try:
+        exec(compile(mutated, str(GYM / "c2_reward.py"), "exec"), mod.__dict__)
+        text = '{"evidence": "", "p_leak": ' + "9" * 400 + ', "verdict": "PASS"}'
+        with pytest.raises(OverflowError):
+            mod.grade_answer(text, {"truth": "LEAK", "id": "x"}, mod.default_reward_config())
+    finally:
+        sys.modules.pop(mod.__name__, None)
+    assert TR.rw.grade_answer(text, {"truth": "LEAK", "id": "x"}, TR.rw.default_reward_config())["valid"] is False
 
 
 def test_mutant_short_names_are_unique():

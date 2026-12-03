@@ -486,7 +486,7 @@ def sft_datum(prompt: list[int], answer: list[int], weight: float = 1.0) -> dict
 
 
 class EarlyStopper:
-    """Dev-set early stopping: `update(score)` returns True when the score is a new best (by at least `min_delta`);
+    """Dev-set early stopping: `update(score)` returns True when the score is a new best (by MORE than `min_delta`: a gain of exactly `min_delta` is not one);
     `should_stop` after `patience` evaluations in a row with no new best."""
 
     def __init__(self, patience: int, min_delta: float):
@@ -1778,8 +1778,11 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 problems.append(_exc_text(exc))
     if not args.paid and args.out_dir:
         runs_root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
-        if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):
-            problems.append("a dry run's --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run's to C1's gate and block every paid run): use a folder outside runs/")
+        try:
+            if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):
+                problems.append("a dry run's --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run's to C1's gate and block every paid run): use a folder outside runs/")
+        except OSError as exc:                 # e.g. a relative --out-dir and a working folder that was removed or cannot be searched: where it points cannot be told, so nothing is written
+            problems.append(f"a dry run's --out-dir cannot be checked against the runs folder ({_exc_text(exc)}): run from a folder that exists and can be searched")
     if problems:
         for p in problems:
             _say(f"refused: {p}")
@@ -2002,7 +2005,7 @@ def _run_guarded(args, *rest) -> int:
 
 
 class _Stop(Exception):
-    """An early, orderly end (a refusal before any money moved)."""
+    """An early, orderly end of `_run`: a refusal before any money moved (exit 2), or the exit 4 of a reservation whose ledger write half-landed (`LedgerPartial`: the ledger is different now, and `state["ledger_partial"]` says so)."""
 
 
 def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, code: int, unmetered_reserve: float) -> dict:
