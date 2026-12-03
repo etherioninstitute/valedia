@@ -16,7 +16,7 @@ Run it from ~/valedia-data/tinker_gym (see README.md), always with TINKER_TELEME
 Rails: it refuses to start unless TINKER_TELEMETRY is "0", the working folder is outside any git repository, and
 TINKER_CREDENTIAL_CMD / TINKER_BASE_URL / TINKER_API_KEY are unset (train.preflight). It never reads or prints a
 credential or an environment value (the SDK finds its own stored one under HOME). Every paid number is capped:
-`--cost-cap-usd` (default 10, above 25 refused at parse time) is checked BEFORE each call against that call's projected
+`--cost-cap-usd` (default 10, a run's cap above 25 refused at parse time; the owner's total over all runs is 30) is checked BEFORE each call against that call's projected
 cost. Held-out classes never reach a train item, and no twin pair straddles train and eval (refused before any run
 folder is made). tinker and tinker_cookbook are imported only inside the functions that need them.
 
@@ -74,7 +74,7 @@ FREE_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 PAID_MODEL = "thinkingmachines/Inkling-2-Mini"
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP, EXIT_PARTIAL = 0, 1, 2, 3, 4
-HARD_CAP_USD = 25.0                      # a --cost-cap-usd above this is refused at parse time
+HARD_CAP_USD = 25.0                      # a --cost-cap-usd above this is refused at parse time (the ceiling of ONE run's cap; the owner's total over all runs is OWNER_C1_CAP_USD below)
 DEFAULT_CAP_USD = 10.0
 DEFAULT_STATE_TTL_HOURS = 48           # saved states and samplers expire after this (storage is billed per GB-hour)
 MIN_PAID_CHECKPOINT_USD = 0.02          # a paid run may not lower the placeholder checkpoint price
@@ -83,7 +83,7 @@ EXPORT_TTL_S = 3600
 RESULT_TIMEOUT_S = 900.0
 NLL_FLOOR = 1e-12                        # a probability below this counts as this in the mean NLL (finite JSON)
 EVAL_CUSHION_USD = 1e-5                  # added to the reserve for the final eval: float drift must not trip the cap
-OWNER_C1_CAP_USD = 25.0                 # the owner's total for C1: prior metered spend + this run's cap may not pass it
+OWNER_C1_CAP_USD = 30.0                 # the owner's total for C1 and C2 together: prior metered spend + this run's cap may not pass it (not HARD_CAP_USD above, which is the ceiling of ONE run's cap)
 DEFAULT_CHECKPOINT_USD = 0.02           # PLACEHOLDER per checkpoint: see the README (no published price)
 DEFAULT_MAX_CHECKPOINTS, HARD_MAX_CHECKPOINTS = 30, 60
 SAVES_PER_EVAL_POINT = 2                # save_state + save_weights_for_sampler
@@ -396,7 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Bad arguments exit with code 2 (argparse): a cap above 25, epochs other than 1 or 2, an unknown model id."""
+    """Bad arguments exit with code 2 (argparse): a run cap above 25 (HARD_CAP_USD), epochs other than 1 or 2, an unknown model id."""
     ap = build_parser()
     args = ap.parse_args(argv)
     if args.mode in ("bench", "train") and is_paid(args.base_model) and args.checkpoint_usd < MIN_PAID_CHECKPOINT_USD:

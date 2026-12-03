@@ -1291,12 +1291,12 @@ def test_every_paid_run_appends_a_reservation_and_a_close_and_an_error_exit_stil
 
 
 def test_an_open_reservation_counts_at_its_full_value_and_a_closed_run_at_actual_plus_reserve(tmp_path):
-    _seed(tmp_path, _reserve("crashed", 20.0))                                  # a crash or a kill: never closed
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 20.0
+    _seed(tmp_path, _reserve("crashed", 25.0))                                  # a crash or a kill: never closed
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 25.0
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5.01", *SMALL], run_id="c1-a")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 20 + 5.01 > 25
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 25 + 5.01 > 30
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *SMALL], run_id="c1-b")
-    assert code == 0                                                             # 20 + 5 = 25
+    assert code == 0                                                             # 25 + 5 = 30
     _seed(tmp_path, _reserve("r1", 10.0), _close("r1", 3.0, 0.5))                 # closed: 3 + 0.5, not the 10
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5
     _seed(tmp_path, _reserve("r1", 10.0), _close("r1", -1.0, 0.5))                # a negative spend is not a record at all
@@ -1313,15 +1313,46 @@ def test_an_open_reservation_counts_at_its_full_value_and_a_closed_run_at_actual
 
 
 def test_the_recorded_total_includes_the_unmetered_reserve(tmp_path):
-    _seed(tmp_path, _reserve("r", 25.0), _close("r", 24.5, 0.5))                  # 24.50 + 0.50 = 25.00 is all of it
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 25.0
+    _seed(tmp_path, _reserve("r", 30.0), _close("r", 29.5, 0.5))                  # 29.50 + 0.50 = 30.00 is all of it
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 30.0
     for cap in ("10", "1", "0.51"):
         code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", cap, *SMALL], run_id="c1-z")
         assert code == c1.EXIT_REFUSED and backend.opened == 0, cap
-    _seed(tmp_path, _reserve("r", 25.0), _close("r", 24.0, 0.5))                  # 24.50: room for a cap of 0.5
+    _seed(tmp_path, _reserve("r", 30.0), _close("r", 29.0, 0.5))                  # 29.50: room for a cap of 0.5
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "0.51", *SMALL, "--unmetered-reserve-usd", "0.25"],
                     run_id="c1-zz")
-    assert code == c1.EXIT_REFUSED                                               # 24.5 + 0.51 > 25
+    assert code == c1.EXIT_REFUSED                                               # 29.5 + 0.51 > 30
+
+
+def test_the_owners_total_is_thirty_for_c1_and_c2_together_and_a_single_runs_cap_stays_at_twenty_five():
+    """The owner raised the total to $30 (C1 and C2 together); the ceiling of ONE run's cap is a separate number and did not move."""
+    assert c1.OWNER_C1_CAP_USD == 30.0 and c1.HARD_CAP_USD == 25.0
+    assert c1.parse_args(["--mode", "dry", "--cost-cap-usd", "25"]).cost_cap_usd == 25.0
+    with pytest.raises(SystemExit):
+        c1.parse_args(["--mode", "dry", "--cost-cap-usd", "25.01"])
+
+
+def test_a_prior_spend_of_15_1603_leaves_room_for_a_13_booking_and_17_01_does_not(tmp_path, capsys):
+    """C2's booking is $13: with $15.1603 already spent the owner's $30 holds it (15.1603 + 13 = 28.1603), with $17.01 it does not (30.01), and $17 is exactly the last prior that fits (17 + 13 = 30). Both through the real ledger
+    check (`reserve_spend`) and through the paid start check of a run (no network, a fake client)."""
+    for n, (prior, fits) in enumerate(((15.1603, True), (17.0, True), (17.01, False))):
+        case = tmp_path / f"c{n}"
+        _seed(case, _reserve("c1-old", prior), _close("c1-old", prior - 0.5, 0.5))
+        assert c1.prior_paid_spend(_ledger(case)) == pytest.approx(prior)
+        if fits:
+            c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, 13.0)
+        else:
+            with pytest.raises(c1.LedgerRefused, match="over the owner's \\$30 for C1"):
+                c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, 13.0)
+        other = tmp_path / f"m{n}"
+        _seed(other, _reserve("c1-old", prior), _close("c1-old", prior - 0.5, 0.5))
+        capsys.readouterr()
+        code, backend, _ = go(other, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "13", *SMALL], run_id=f"c1-run{n}")
+        err = capsys.readouterr().err
+        if fits:
+            assert code == 0 and backend.opened == 1, (prior, code)
+        else:
+            assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's $30 for C1" in err, (prior, code, err[-200:])
 
 
 def test_the_ledger_lock_is_exclusive_and_the_check_and_reservation_are_one_step(tmp_path):
@@ -1363,8 +1394,8 @@ def test_two_paid_runs_at_once_cannot_together_pass_the_total(tmp_path):
         inner.append((code, b2.opened))
     backend = FakeBackend()
     backend.open_hook = start_second_run
-    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "16", *SMALL], backend=backend)
-    assert code == 0 and inner == [(c1.EXIT_REFUSED, 0)]                         # 16 reserved + 10 > 25
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "21", *SMALL], backend=backend)
+    assert code == 0 and inner == [(c1.EXIT_REFUSED, 0)]                         # 21 reserved + 10 > 30
 
 
 def test_a_failed_reservation_write_refuses_the_run_before_any_client(tmp_path, monkeypatch):
@@ -1583,9 +1614,9 @@ def test_a_model_the_price_table_does_not_know_is_counted_not_skipped(tmp_path):
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5
     _seed(tmp_path, {"event": "close", "run_id": "u2", "model": odd, "metered_spent_usd": 1.0, "recorded_usd": 4.0})
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 4.0                            # the larger of the two figures
-    _seed(tmp_path, _reserve("u1", 24.0, odd))
+    _seed(tmp_path, _reserve("u1", 29.0, odd))
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1.01", *SMALL], run_id="c1-u")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                          # 24 + 1.01 > 25
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                          # 29 + 1.01 > 30
     assert c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0                      # a one-model view still filters
 
 
@@ -1668,7 +1699,7 @@ def test_the_default_ledger_lives_in_the_runs_folder(tmp_path):
     assert c1.main(["--mode", "bench", "--run-id", "c1-fr", *SMALL], backend=b2, environ=ENV, cwd=tmp_path,
                    runs_dir=solo, git=GIT) == 0
     assert not (solo / "spend_ledger.jsonl").exists()
-    assert c1.OWNER_C1_CAP_USD == 25.0
+    assert c1.OWNER_C1_CAP_USD == 30.0
 
 
 # ------------------------------------------------------------------ repair round 5: tokens, backup, overflow
@@ -2427,11 +2458,11 @@ def test_every_file_the_guard_writes_or_trusts_must_be_a_regular_file_or_absent(
 
 def test_the_paid_gate_pins_a_healthy_unpinned_ledger_before_it_decides(tmp_path, capsys):
     ledger = _ledger(tmp_path)
-    _seed(tmp_path, _close("old", 24.5, 0.5))                                # a live install: a close, no pin, no backup
+    _seed(tmp_path, _close("old", 29.5, 0.5))                                # a live install: a close, no pin, no backup
     pin = tmp_path / "spend_ledger.pin"
     assert not pin.exists()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *SMALL], run_id="c1-g1")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                    # 25 + 1 > 25: the gate says no ...
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                    # 30 + 1 > 30: the gate says no ...
     assert not pin.exists() and not (tmp_path / "runs" / "c1-g1").exists()    # ... and a refusal creates no pin and no run folder
     other = tmp_path / "ahead"                                                # a healthy unpinned ledger with room: the run goes ahead
     _seed(other, _close("old", 1.0, 0.5))
@@ -2823,7 +2854,7 @@ def test_a_symlink_planted_between_the_check_and_the_open_is_refused_by_the_excl
 def test_the_reservation_pins_a_healthy_ledger_before_it_decides_and_never_an_unhealthy_one(tmp_path):
     ledger = _ledger(tmp_path)
     pin = tmp_path / "spend_ledger.pin"
-    _seed(tmp_path, _close("old", 24.5, 0.5))                              # healthy, unpinned, full
+    _seed(tmp_path, _close("old", 29.5, 0.5))                              # healthy, unpinned, full
     with pytest.raises(c1.LedgerRefused):
         c1.reserve_spend(ledger, "c1-n", PAID, 1.0)                        # refused on cap ...
     assert pin.exists() and json.loads(pin.read_text())["version"] == 2     # ... but pinned first, inside the reservation
@@ -2853,7 +2884,7 @@ def test_a_paid_run_moves_the_pin_with_its_close_and_the_pin_matches_the_ledger_
 
 
 def test_the_cap_total_is_refused_at_the_gate_before_any_run_folder_exists(tmp_path):
-    _seed(tmp_path, {**_reserve("c1-a", 20.0), "token": "a" * 32})
+    _seed(tmp_path, {**_reserve("c1-a", 25.0), "token": "a" * 32})
     code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5.01", *SMALL], run_id="c1-gate")
     assert code == c1.EXIT_REFUSED and backend.opened == 0
     assert not run_dir.exists()                                              # the gate said no; the run never started
@@ -5775,7 +5806,7 @@ def test_a_bench_refused_over_the_cap_creates_no_pin_and_a_good_one_does(tmp_pat
     """Repair 24 (6): exit 2 means nothing changed on disk, so ensure_pin must not run before the refusals."""
     runs = tmp_path / "runs"
     runs.mkdir()
-    _seed(tmp_path, {**_reserve("c1-big", 20.0), "token": "b" * 32}, {**_close("c1-big", 19.0, 0.5), "token": "b" * 32})
+    _seed(tmp_path, {**_reserve("c1-big", 25.0), "token": "b" * 32}, {**_close("c1-big", 24.0, 0.5), "token": "b" * 32})
     _bak(tmp_path).write_bytes(_ledger(tmp_path).read_bytes())                                    # a healthy ledger, no pin
     assert not (tmp_path / "spend_ledger.pin").exists()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-over")
@@ -5815,11 +5846,12 @@ def test_an_incomplete_free_folder_with_only_a_checkpoint_is_not_counted_as_spen
     assert c1.close_evidence(free, "free") == {"metered": 0.0, "unmetered": 0.0, "recorded": 0.0}
     assert _adopt(tmp_path, "c1-freeckpt") == 0 and lines(_ledger(tmp_path))[-1]["recorded_usd"] == 0.0
     # F7: a folder holding only a checkpoint is booked at the hard cap, which locks the install: the message says who decides
-    only = runs / "c1-only-ckpt"
-    only.mkdir()
-    (only / "checkpoint_path.txt").write_text("tinker://x\n")
-    assert _adopt(tmp_path, "c1-only-ckpt") == 0
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == pytest.approx(c1.HARD_CAP_USD)
+    for name in ("c1-only-ckpt", "c1-only-ckpt2"):                                          # (two of them: one hard-cap booking, $25, no longer fills the owner's $30)
+        only = runs / name
+        only.mkdir()
+        (only / "checkpoint_path.txt").write_text("tinker://x\n")
+        assert _adopt(tmp_path, name) == 0
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == pytest.approx(2 * c1.HARD_CAP_USD) and 2 * c1.HARD_CAP_USD > c1.OWNER_C1_CAP_USD
     capsys.readouterr()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-after")
     err = capsys.readouterr().err
