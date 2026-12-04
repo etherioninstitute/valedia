@@ -6140,9 +6140,9 @@ def _open_folder_up(folder):
 
 
 def _bytes_tree(root):
-    """{path relative to root: the bytes of a file, or None for a folder} of everything under `root` (read with every folder opened up by the caller)."""
+    """{path relative to root: the bytes of a file, ("link", target) of a link, or None for a folder} of everything under `root` (read with every folder opened up by the caller; C1's own lock file is not a run)."""
     root = Path(root)
-    return {str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None) for p in sorted(root.rglob("*")) if p.name != C1.LOCK_NAME}      # (the guard's own lock file is not a run)
+    return {str(p.relative_to(root)): (("link", os.readlink(p)) if p.is_symlink() else (p.read_bytes() if p.is_file() else None)) for p in sorted(root.rglob("*")) if p.name != C1.LOCK_NAME}
 
 
 def chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path(M, tmp, data_dir):
@@ -6195,27 +6195,56 @@ def chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path(M,
 
 
 def chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens(M, tmp, data_dir):
-    """C2's paid path writes nothing into the runs folder before it books: the run folder is made only after `reserve_spend` (so C1's `_fresh_own`, which skips an asking run's own fresh folder, never sees one). With the ledger run 2 meets (a prior of
-    23.2935 on it, this run booking 19.5, the owner's total read from C1) the run is ACCEPTED end to end when that leaves room (one reserve and one close for its id, a client opened), and REFUSED when it does not; a `runs/<run id>` that is already there
-    (an empty folder, one holding only a fresh paid prereg and train.log as `_fresh_own` would skip, a link to a folder, a plain file) is one refusal at the start checks with the client never opened and the tree and ledger as they were."""
-    import io
+    """C2's paid path writes nothing into the runs folder before it books: the run folder is made only after `reserve_spend`, so C1's `_fresh_own`, which skips an asking run's own fresh folder, never sees one. Every claim below is asserted.
+    (1) With the ledger run 2 meets (a prior of 23.2935 on it, this run booking `caps_usd.total` = 19.5 = `PAID_TOTAL_CAP`, the owner's total read from C1) the run is ACCEPTED end to end when that leaves room: `reserve_spend` is called once with the cap 19.5 and with
+    `runs/<run id>` ABSENT (a spy), the client opens, and the ledger holds exactly one reserve for the id (reserved_usd 19.5) and one close that carries its token. (2) With an owner total a cent too short the same run is one refusal line ("refused: ...", nothing on stdout, no client call, `reserve_spend`
+    never reached) and the runs tree and ledger are byte-for-byte as they were. (3) A `runs/<run id>` that is already there (an empty folder, a folder of exactly the files `_fresh_own` skips, a link to a folder, a plain file) is one such refusal at the start checks, the same bytes left, and only the
+    fresh folder is one `_fresh_own` accepts (asserted, so the case is the one C1's skip rule would let through). (4) A blank ledger beside a genuine fresh `runs/<run id>` is refused for the ledger (not as "already exists"): the start checks do not skip the asking run's own folder. (5) A `reserve_spend`
+    that refuses, on a machine with no runs folder yet, leaves no runs folder: the folder is not made before the booking."""
     total = Rig(sub(tmp, "probe"), data_dir, M=M).cfg["caps_usd"]["total"]
+    assert total == 19.5 == M.PAID_TOTAL_CAP
     prior = 23.2935
+    paid = json.dumps({"base_model": M.c1.PAID_MODEL, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
+
+    def run(rig, runs, reserve=None):
+        """(code, lines, out, backend, what reserve_spend was asked): a paid run of `c2-test-new`, `reserve_spend` watched by a spy (or replaced by `reserve`)."""
+        seen = []
+        orig = M.c1.reserve_spend
+
+        def spy(ledger, run_id, model, cap, *a, **k):
+            seen.append(((Path(ledger).parent / run_id).exists(), cap, run_id))
+            return (reserve or orig)(ledger, run_id, model, cap, *a, **k)
+        M.c1.reserve_spend = spy
+        try:
+            code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id="c2-test-new")
+        finally:
+            M.c1.reserve_spend = orig
+        return code, lines, out, backend, seen
+
+    def one_refusal(tag, code, lines, out, backend):
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and lines[0].startswith("refused: ") and out == "" and not backend.opened and backend.call_log == [] and backend.checkpoint_calls == [], (tag, code, lines[:3])
     for n, owner in enumerate((M.c1.OWNER_C1_CAP_USD, prior + total - 0.01)):          # the owner's total as C1 has it, and one that leaves a cent too little
         rig = Rig(sub(tmp, f"fit{n}"), data_dir, M=M)
         runs = sub(tmp, f"fit{n}") / "runs"
         write_ledger(runs, prior - 0.5)
+        assert (prior + total <= owner) is (n == 0), (n, owner)                           # the first case is the one that fits
+        snap = _bytes_tree(runs.parent)
         saved = M.c1.OWNER_C1_CAP_USD
         M.c1.OWNER_C1_CAP_USD = owner
         try:
-            code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id="c2-test-new")
+            code, lines, out, backend, seen = run(rig, runs)
         finally:
             M.c1.OWNER_C1_CAP_USD = saved
-        if prior + total <= owner:
-            assert code == M.EXIT_OK and backend.opened and len(closes(runs, "c2-test-new")) == 1 and (runs / "c2-test-new" / "prereg.json").exists(), (n, code, lines[:3])
+        if n == 0:
+            assert code == M.EXIT_OK and backend.opened and (runs / "c2-test-new" / "prereg.json").exists(), (n, code, lines[:3])
+            assert seen == [(False, total, "c2-test-new")], seen                         # reserve_spend asked once, for the booking, with the run's folder absent
+            led = [json.loads(l) for l in C1.default_ledger(runs).read_text().splitlines()]
+            reserves = [r for r in led if r.get("event") == "reserve" and r.get("run_id") == "c2-test-new"]
+            closed = [r for r in led if r.get("event") == "close" and r.get("run_id") == "c2-test-new"]
+            assert len(reserves) == 1 and len(closed) == 1 and reserves[0]["reserved_usd"] == total and reserves[0].get("token") and closed[0].get("token") == reserves[0]["token"], (reserves, closed)
         else:
-            assert code == M.EXIT_REFUSED and not backend.opened and not (runs / "c2-test-new").exists(), (n, code, lines[:3])
-    paid = json.dumps({"base_model": M.c1.PAID_MODEL, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
+            one_refusal(n, code, lines, out, backend)
+            assert seen == [] and _bytes_tree(runs.parent) == snap, (n, seen, "a refusal reached reserve_spend or changed the tree or the ledger")
     for kind in ("empty folder", "fresh files", "link to a folder", "plain file"):
         rig = Rig(sub(tmp, f"pre-{kind[:4]}"), data_dir, M=M)
         runs = sub(tmp, f"pre-{kind[:4]}") / "runs"
@@ -6226,19 +6255,88 @@ def chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refus
         elif kind == "fresh files":
             mine.mkdir()
             (mine / "prereg.json").write_text(paid)
-            (mine / "train.log").write_text(M.c1.PAID_MODEL + "\n")
+            (mine / "train.log").write_text(f"model={M.c1.PAID_MODEL}\n")
         elif kind == "link to a folder":
             (sub(tmp, f"pre-{kind[:4]}") / "elsewhere").mkdir()
             mine.symlink_to(sub(tmp, f"pre-{kind[:4]}") / "elsewhere")
         else:
             mine.write_text("x")
-        before = _bytes_tree(runs.parent) if kind != "link to a folder" else raw_tree(runs.parent)
-        code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id="c2-test-new")
-        assert code == M.EXIT_REFUSED and not backend.opened and backend.call_log == [] and lines, (kind, code, lines[:3])
-        assert (_bytes_tree(runs.parent) if kind != "link to a folder" else raw_tree(runs.parent)) == before, (kind, "a refusal changed the tree or the ledger")
+        assert M.c1._fresh_own(mine) is (kind == "fresh files"), kind                     # the one folder C1's skip rule accepts
+        snap = _bytes_tree(runs.parent)
+        code, lines, out, backend, seen = run(rig, runs)
+        one_refusal(kind, code, lines, out, backend)
+        assert seen == [] and _bytes_tree(runs.parent) == snap, (kind, seen, "a refusal reached reserve_spend or changed the tree or the ledger")
+    rig = Rig(sub(tmp, "blank"), data_dir, M=M)
+    runs = sub(tmp, "blank") / "runs"
+    runs.mkdir()
+    C1.default_ledger(runs).write_text("")
+    mine = runs / "c2-test-new"
+    mine.mkdir()
+    (mine / "prereg.json").write_text(paid)
+    (mine / "train.log").write_text(f"model={M.c1.PAID_MODEL}\n")
+    assert M.c1._fresh_own(mine) is True
+    snap = _bytes_tree(runs.parent)
+    code, lines, out, backend, seen = run(rig, runs)
+    one_refusal("blank ledger", code, lines, out, backend)
+    assert "already exists" not in lines[0].replace("\\x20", " ") and seen == [] and _bytes_tree(runs.parent) == snap, (lines[:2], seen)
+    rig = Rig(sub(tmp, "fresh"), data_dir, M=M)
+    runs = sub(tmp, "fresh") / "runs"                                                     # no runs folder yet
+    def refuse(ledger, run_id, model, cap, *a, **k):
+        raise M.c1.LedgerRefused("forced refusal")
+    code, lines, out, backend, seen = run(rig, runs, reserve=refuse)
+    assert code == M.EXIT_REFUSED and len(lines) == 1 and lines[0].startswith("refused: ") and out.startswith('{"plan"') and not backend.opened and not backend.steps and not backend.sample_calls, (code, lines[:3])      # (the plan is printed and the checkpoint listed before the booking)
+    assert seen and not runs.exists(), (seen, "the runs folder was made before the booking")
 
 
-SPEND_CHECKS = {"unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "run_2_shape_accepted_own_folder_refused": chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
+def chk_the_tinker_trainer_saves_carry_the_state_lifetime(M, tmp, data_dir):
+    """Checkpoint storage is billed outside the meters, so every save of the real trainer passes the config's lifetime on: `save_state` and `save_sampler` of `_TinkerTrainer` hand `ttl_seconds` to the SDK client (a stub client that records its calls; the fake backend's own lifetime is the other check)."""
+    class TC:
+        def __init__(self):
+            self.calls = []
+
+        def save_state(self, name, **kw):
+            self.calls.append(("save_state", name, kw))
+            return M._Done(_types.SimpleNamespace(path="tinker://x/" + name))
+
+        def save_weights_for_sampler(self, name, **kw):
+            self.calls.append(("save_weights_for_sampler", name, kw))
+            return M._Done(_types.SimpleNamespace(path="tinker://x/" + name))
+    tc = TC()
+    trainer = M._TinkerTrainer(None, tc, 7200)
+    assert trainer.save_state("a") == "tinker://x/a" and trainer.save_sampler("b") == "tinker://x/b"
+    assert tc.calls == [("save_state", "a", {"ttl_seconds": 7200}), ("save_weights_for_sampler", "b", {"ttl_seconds": 7200})], tc.calls
+
+
+def chk_the_checkpoint_status_is_that_of_the_path_asked(M, tmp, data_dir):
+    """The paid preflight reads the expiry of the C1 checkpoint it was GIVEN, not of the first checkpoint of that training run: a stub `tinker` client lists two checkpoints, and the status is the asked one's expiry, or not found (with the page cursor said) when the path is not listed."""
+    listing = [_types.SimpleNamespace(tinker_path="tinker://run-1/weights/other", expires_at="E-other"), _types.SimpleNamespace(tinker_path="tinker://run-1/weights/asked", expires_at="E-asked")]
+    stub = _types.ModuleType("tinker")
+    stub.types = _types.SimpleNamespace(ParsedCheckpointTinkerPath=_types.SimpleNamespace(from_tinker_path=lambda p: _types.SimpleNamespace(training_run_id="run-1")))
+    stub.RestClient = lambda: _types.SimpleNamespace(list_checkpoints=lambda run_id: M._Done(_types.SimpleNamespace(checkpoints=listing, cursor=None)))
+    held = sys.modules.get("tinker")
+    sys.modules["tinker"] = stub
+    try:
+        backend = M.TinkerC2Backend("m")
+        assert backend.checkpoint_status("tinker://run-1/weights/asked") == {"found": True, "expires_at": "E-asked"}
+        assert backend.checkpoint_status("tinker://run-1/weights/gone") == {"found": False, "expires_at": None, "more_pages": False}
+    finally:
+        if held is None:
+            sys.modules.pop("tinker", None)
+        else:
+            sys.modules["tinker"] = held
+
+
+def chk_the_kl_reference_scores_the_prompt_and_the_answer(M, tmp, data_dir):
+    """The KL leash of every RL step scores the Stage-1 reference on the prompt followed by the answer and reads the last len(answer) log-probabilities: each reference call has more tokens than its last_n, and the difference is the length of one of the train prompts."""
+    rig = Rig(sub(tmp, "kl"), data_dir, M=M)
+    backend = M.FakeBackend(skill=0.5)
+    ctx = rig.ctx(backend)
+    M.run_rl(ctx, stage1_stub())
+    prompt_lens = {len(ctx.prompt(i)) for i in ctx.train}
+    assert backend.logprob_calls and all(name == "fake://sampler/s1" and last > 0 and (n - last) in prompt_lens for name, n, last in backend.logprob_calls), backend.logprob_calls[:3]
+
+
+SPEND_CHECKS = {"tinker_saves_carry_the_ttl": chk_the_tinker_trainer_saves_carry_the_state_lifetime, "checkpoint_status_is_the_asked_path": chk_the_checkpoint_status_is_that_of_the_path_asked, "kl_reference_scores_prompt_and_answer": chk_the_kl_reference_scores_the_prompt_and_the_answer, "unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "run_2_shape_accepted_own_folder_refused": chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
                 "two_paid_runs_then_c1_preflight": chk_two_paid_runs_then_a_c1_preflight,
@@ -6982,6 +7080,16 @@ MUTANTS = [
     ('IN1_a_folder_whose_name_only_starts_with_the_repositorys_is_inside_it',
      [('    return path == str(root) or path.startswith(str(root) + os.sep)', '    return path.startswith(str(root))')],
      ['provenance_lists_an_outside_link']),
+    ('SK1_the_start_checks_skip_the_asking_runs_own_folder',
+     [('            why = c1.ledger_missing_reason(root, ledger)', '            why = c1.ledger_missing_reason(root, ledger, skip=args.run_id)')], ['run_2_shape_accepted_own_folder_refused']),
+    ('PW1_the_runs_folder_is_made_before_the_reservation',
+     [('            try:                                                    # the reservation: before the session opens', '            run_dir.parent.mkdir(parents=True, exist_ok=True)\n            try:                                                    # the reservation: before the session opens')], ['run_2_shape_accepted_own_folder_refused']),
+    ('TL2_a_tinker_state_save_drops_the_lifetime',
+     [('        return self.tc.save_state(name, ttl_seconds=self.ttl).result(timeout=c1.RESULT_TIMEOUT_S).path', '        return self.tc.save_state(name).result(timeout=c1.RESULT_TIMEOUT_S).path')], ['tinker_saves_carry_the_ttl']),
+    ('CK2_the_checkpoint_status_ignores_the_path_asked',
+     [('            if ck.tinker_path == path:', '            if True:')], ['checkpoint_status_is_the_asked_path']),
+    ('KL1_the_reference_is_scored_without_the_prompt',
+     [('            ref_futs = [ref.logprobs(p + s, len(s)) for p, s in zip(seq_prompts, seq_tokens)]', '            ref_futs = [ref.logprobs(s, len(s)) for p, s in zip(seq_prompts, seq_tokens)]')], ['kl_reference_scores_prompt_and_answer']),
     ('SL1_the_dry_out_dir_guard_scans_the_runs_folder_for_links',
      [('runs_root, scan_links=False):', 'runs_root):')],
      ['dry_run_never_opens_runs']),
