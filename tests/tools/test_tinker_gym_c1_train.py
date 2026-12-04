@@ -4846,7 +4846,7 @@ _RUN_ID_OK = "validated against the run-id pattern (checked_subdir / _command_na
 _OPERATOR = "the operator's own command-line value echoed by argparse (parked by the lead as operator input)"
 _NUM = "an argparse-typed number or a count"
 _ALLOW_PAIRS = _entries(
-    ("_clear_checks", ["run_id"], _RUN_ID_OK), ("_same_folder", ["run_id"], _RUN_ID_OK), ("_adopt_booking", ["run_id"], _RUN_ID_OK), ("_adopt_plan", ["run_id"], _RUN_ID_OK), ("clear_orphan_prereg", ["run_id"], _RUN_ID_OK),
+    ("_clear_checks", ["run_id"], _RUN_ID_OK), ("_same_folder", ["run_id"], _RUN_ID_OK), ("_adopt_booking", ["run_id"], _RUN_ID_OK), ("_adopt_blocker", ["run_id"], _RUN_ID_OK), ("_adopt_plan", ["refusal"], "the text `_adopt_blocker` returns: its names are escaped (_n) or run ids validated by _exact_run_folder"), ("clear_orphan_prereg", ["run_id"], _RUN_ID_OK),
     ("main", ["args.run_id", "rid", "args.run_id or make_run_id(root, taken=ledger_run_ids(args.ledger_path))"], _RUN_ID_OK),
     ("_remedy", ["d.name"], "guarded by `not _command_name(d.name): return _OWNER_FOLDER` above: matches the run-id pattern"),
     ("_only_regular", ["what"], "a constant label chosen by check_ledger_path"),
@@ -5153,7 +5153,7 @@ def test_a_dangling_prereg_link_in_a_folder_with_no_spend_is_unreadable_and_coun
     assert c1.folders_vs_ledger(runs, ledger) is None
 
 
-def test_restore_from_pin_validates_every_folder_before_the_first_line_and_a_partial_has_its_own_exit_code(tmp_path, capsys):
+def test_restore_from_pin_skips_a_folder_it_cannot_book_and_a_partial_has_its_own_exit_code(tmp_path, capsys):
     """Repair 22 F3 and Neon r40 F4: folder A booked, then folder B (a NaN cost) cannot be booked. The gate used to call B adoptable
     (`restore-from-pin` then refused, exit 2, restoring neither the healthy folder nor the top-up); it is not adoptable (its evidence
     cannot be read), so it is SKIPPED: A is booked, the ledger is topped up to the pin, the gate stays closed on B ("repair it first"),
@@ -5166,7 +5166,6 @@ def test_restore_from_pin_validates_every_folder_before_the_first_line_and_a_par
         (d / "metrics.jsonl").write_text('{"kind": "cost", "usd": %s}\n' % cost)
     ledger.write_text("")
     _bak(tmp_path).unlink()
-    pin_before = c1.pin_path(ledger).read_bytes()
     capsys.readouterr()
     adoptable = {rel: ok for ok, rel, _d, _m in c1._scan_folders(runs, ledger)}
     assert (adoptable["c1-20261130b"], adoptable["c1-20261130c"]) == (True, False)                                           # B is not offered to adopt-folder
@@ -9487,18 +9486,17 @@ def test_exists_strict_answers_only_no_such_file_and_raises_every_other_error_on
                             c1._exists_strict(path)
                         with pytest.raises(OSError):
                             c1._is_file_strict(path)
-                        assert c1._there_or_unknown(path) is True, label                         # a judge reads "cannot tell" as there
                     else:
                         assert c1._exists_strict(path) is exists and c1._is_file_strict(path) is is_file, label
-                        assert c1._there_or_unknown(path) is exists, label
     finally:
         sealed.chmod(0o755)
 
 
-def test_the_ledger_pin_and_run_folder_readers_never_read_an_error_as_absent_on_either_pathlib(tmp_path):
+def test_the_ledger_and_pin_readers_never_read_an_error_as_absent_on_either_pathlib(tmp_path):
     """Neon r41 F6/F7 and r42 N1: write_pin / update_pin refuse a ledger the guard refuses (a link, a folder, a ledger that cannot be
-    examined) and change nothing; prior_paid_spend, _ledger_lines, _lines_missing, ledger_run_ids and _blank never turn an error into
-    0.0 / [] / 0 / set() / blank; with a symlinked ledger folder the pin is not rewritten."""
+    examined) and change nothing; prior_paid_spend, _ledger_lines, _lines_missing and check_ledger_path RAISE on an error (never 0.0 /
+    [] / 0 / "not there") and `_blank` is never True for one; with a symlinked ledger folder the pin is not rewritten.
+    `ledger_run_ids` is documented best effort (an error gives the empty set: the start checks refuse separately), asserted as that."""
     if os.geteuid() == 0:
         pytest.skip("root reads and searches every folder")
     for swallow in (False, True):
@@ -9533,7 +9531,6 @@ def test_the_ledger_pin_and_run_folder_readers_never_read_an_error_as_absent_on_
                 assert c1._blank(ledger) is False and c1._blank(bak) is False                    # an error is not "blank" (never "nothing to restore")
                 runs.chmod(0o755)
                 assert pin.read_bytes() == pin_before
-                runs.chmod(0o755)
                 # a refused ledger (through a symlinked folder) is never pinned over
                 with pytest.raises(c1.LedgerRefused):
                     c1.write_pin(link_home / "spend_ledger.jsonl", update=True)
@@ -9704,8 +9701,7 @@ def test_folds_case_asks_the_volume_that_holds_the_names_and_changes_only_ascii_
     real_stat, real_lstat = os.stat, os.lstat
     mount = tmp_path / "Mnt"
     (mount / "Zz").mkdir(parents=True)
-    other = tmp_path / "Other"
-    other.mkdir()
+    (mount / "2026").mkdir()                                                                      # a name with no letters sorts first: it must be skipped (Neon r43 mutant 2)
 
     def fake_stat_for(parent_folds: bool, mount_folds: bool, real):
         def as_mount(st):                                                                         # everything under the mount is on device 999
@@ -9730,6 +9726,16 @@ def test_folds_case_asks_the_volume_that_holds_the_names_and_changes_only_ascii_
             mp.setattr(c1.os, "lstat", fake_stat_for(parent_folds, mount_folds, real_lstat))
             assert c1._folds_case(mount) is mount_folds, (parent_folds, mount_folds)
             assert c1._folds_case(mount / "Zz") is mount_folds, (parent_folds, mount_folds)       # a folder inside it: same volume as the mount
+    with pytest.MonkeyPatch.context() as mp:                                                      # a mount that cannot be listed: not told (Neon r43 mutant 3)
+        mp.setattr(c1.os, "stat", fake_stat_for(False, True, real_stat))
+        mp.setattr(c1.os, "lstat", fake_stat_for(False, True, real_lstat))
+        real_listdir = os.listdir
+        def deny(p, *a, **k):
+            if str(p) == str(mount):
+                raise PermissionError(13, "denied", str(p))
+            return real_listdir(p, *a, **k)
+        mp.setattr(c1.os, "listdir", deny)
+        assert c1._folds_case(mount) is None
     empty_mount = tmp_path / "Empty"
     empty_mount.mkdir()
     with pytest.MonkeyPatch.context() as mp:                                                      # a mount with no name to ask through: not told
@@ -9769,8 +9775,8 @@ def test_dry_and_the_recovery_modes_never_enter_the_free_spend_ledger_branch(tmp
 def test_a_run_folder_the_gate_calls_adoptable_is_one_adopt_folder_would_accept(tmp_path):
     """Neon r40 F4 and F6, table: every state of a top-level run folder the gate does not cover; `adoptable` (the first field of the scan)
     must equal "adopt-folder would accept it" (it books it), and a folder that it would refuse says "repair it first", whether its
-    evidence is a truncated metrics line, a cut final.json (the ENOSPC shape: a healthy ledger, an open reservation, a 0-byte
-    final.json), an unreadable bench_step0.json or a C0 train.log with no prereg."""
+    evidence is a truncated metrics line, a 0-byte or cut final.json, a bench_step0.json that is no object, or a C0 folder with no
+    prereg.json (an empty train.log that names no model, a lone tasks.jsonl). (The ENOSPC shape with an OPEN RESERVATION is the next test.)"""
     states = {
         "truncated metrics line": lambda d: (d / "metrics.jsonl").write_text('{"kind": "cost", "usd": 1.0}\n{"kind": "co'),
         "0-byte final.json (ENOSPC)": lambda d: (d / "final.json").write_text(""),
@@ -9778,6 +9784,8 @@ def test_a_run_folder_the_gate_calls_adoptable_is_one_adopt_folder_would_accept(
         "bench_step0.json that is a list": lambda d: (d / "bench_step0.json").write_text("[1]"),
         "readable cost line": lambda d: (d / "metrics.jsonl").write_text('{"kind": "cost", "usd": 1.5}\n'),
         "readable finished run": lambda d: (d / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 3.0, "unmetered_reserve_usd": 0.5})),
+        "C0 folder: empty train.log, no prereg": lambda d: ((d / "prereg.json").unlink(), (d / "train.log").write_text("")),
+        "C0 folder: lone tasks.jsonl, no prereg": lambda d: ((d / "prereg.json").unlink(), (d / "tasks.jsonl").write_text("{}\n")),
     }
     for label, plant in states.items():
         case = tmp_path / label.replace(" ", "_").replace("(", "").replace(")", "")
@@ -9796,7 +9804,8 @@ def test_a_run_folder_the_gate_calls_adoptable_is_one_adopt_folder_would_accept(
             accepted = False
         assert ok is accepted, (label, ok, accepted, msg)
         if not accepted:
-            assert "repair it first" in msg, (label, msg)                                         # the gate never advises a command that refuses
+            assert "repair it" in msg, (label, msg)
+            assert "--mode adopt-folder" not in msg.split("repair it")[0], (label, msg)             # the gate never advises a command that refuses first
         else:
             assert "adopt-folder --run-id c1-20261201a" in msg and booked > 0, (label, msg)
 
@@ -9883,3 +9892,212 @@ def test_blank_reads_only_a_missing_or_empty_file_as_blank_never_an_error_on_eit
                     assert c1._blank(path) is blank, (swallow, str(path.relative_to(tmp_path)))
     finally:
         sealed.chmod(0o755)
+
+
+def _pinned_world(case, *extra_lines):
+    """A pinned, backed-up ledger with one closed paid run (c1-old, $2) and `extra_lines` appended; returns (runs, ledger)."""
+    runs = case / "runs"
+    runs.mkdir(parents=True)
+    ledger = runs / "spend_ledger.jsonl"
+    c1.append_ledger(ledger, _close("c1-old", 2.0, 0.0))
+    for rec in extra_lines:
+        c1.append_ledger(ledger, rec)
+    c1.backup_ledger(ledger)
+    c1.write_pin(ledger)
+    return runs, ledger
+
+
+def _paid_folder(runs, name, cost=1.5, final=None):
+    d = runs / name
+    d.mkdir()
+    (d / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}}))
+    (d / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": cost}) + "\n")
+    if final is not None:
+        (d / "final.json").write_text(json.dumps(final))
+    return d
+
+
+def test_the_gate_marks_a_folder_adoptable_only_when_adopt_folder_would_book_it_over_every_ledger_line_state(tmp_path):
+    """Neon r43 F2, table over the ledger lines a top-level paid run folder can have (one source of truth, `_adopt_blocker`): none; a
+    free-model line (books no paid spend, so the scan lists the folder, but adopt-folder refuses a folder that has a line); a paid close
+    under ANOTHER CASE (the scan's exact-case sets do not cover it, same_run does); a clearing (books nothing, adoptable); an open
+    reservation of a finished run (adoptable) and of an unfinished one (covered: not listed). For each: `adoptable` equals what
+    adopt_folder does, a refused one never advises adopt-folder and says the owner decides, an accepted one names the command."""
+    rid = "c1-20261201a"
+    finished = {"status": "done", "spent_usd": 1.5, "unmetered_reserve_usd": 0.5}
+    table = (  # (label, ledger lines, folder name, final.json, listed by the scan, adoptable)
+        ("no line", [], rid, None, True, True),
+        ("free-model close line", [_close(rid, 0.0, 0.0, model=FREE)], rid, None, True, False),
+        ("free-model reservation line", [_reserve(rid, 0.0, model=FREE)], rid, None, True, False),
+        ("paid close in another case", [_close(rid, 1.0)], rid.upper(), None, True, False),
+        ("paid close in another case, a finished folder", [_close(rid, 1.0)], rid.upper(), finished, True, False),
+        ("a clearing", [{"event": "orphan_cleared", "run_id": rid, "model": PAID}], rid, None, True, True),
+        ("open reservation, finished run", [_reserve(rid, 10.0)], rid, finished, True, True),
+        ("open reservation in another case, finished run", [_reserve(rid, 10.0)], rid.upper(), finished, True, True),
+        ("open reservation, unfinished run", [_reserve(rid, 10.0)], rid, None, False, False),
+        ("paid close", [_close(rid, 1.5)], rid, None, False, False),
+    )
+    for n, (label, lines_, name, final, listed, adoptable) in enumerate(table):
+        runs, ledger = _pinned_world(tmp_path / f"c{n}", *lines_)
+        _paid_folder(runs, name, final=final)
+        scan = [(ok, msg) for ok, rel, _d, msg in c1._scan_folders(runs, ledger) if rel == name]
+        assert len(scan) == (1 if listed else 0), (label, scan)
+        if not listed:
+            continue
+        ok, msg = scan[0]
+        assert ok is adoptable, (label, ok, msg)
+        try:
+            c1.adopt_folder(runs, ledger, name)
+            booked = True
+        except c1.LedgerRefused:
+            booked = False
+        assert booked is ok, (label, "the gate and adopt-folder disagree", msg)
+        if ok:
+            assert f"--mode adopt-folder --run-id {name}" in msg, (label, msg)
+        else:
+            assert f"--mode adopt-folder --run-id {name}" not in msg and "the owner decides what it cost" in msg, (label, msg)
+
+
+def test_restore_from_pin_skips_a_folder_a_ledger_line_blocks_and_ends_in_exit_4_not_a_refusal(tmp_path, capsys):
+    """Neon r43 F2: a case-variant folder of a booked run (and a free-model line) sits beside a cut ledger; the gate called it adoptable
+    and restore-from-pin aborted with exit 2, restoring nothing. It is skipped: the other folder is booked, the ledger is topped up,
+    the pin moves, the gate stays closed on the blocked one, exit 4 (PARTLY DONE)."""
+    runs, ledger = _pinned_world(tmp_path, _close("c1-cut", 3.0, 0.0), _close("c1-fr", 0.0, 0.0, model=FREE))
+    first = ledger.read_text().splitlines()[0] + "\n"
+    ledger.write_text(first)
+    Path(str(ledger) + ".bak").write_text(first)
+    _paid_folder(runs, "C1-OLD", cost=2.0)
+    _paid_folder(runs, "c1-cut", cost=3.0)
+    ledger.write_text(first + json.dumps(_close("c1-fr", 0.0, 0.0, model=FREE)) + "\n")                # a free-model line for a paid folder
+    Path(str(ledger) + ".bak").write_text(ledger.read_text())
+    _paid_folder(runs, "c1-fr", cost=1.0)
+    capsys.readouterr()
+    code = _restore(tmp_path)
+    err = capsys.readouterr().err
+    assert code == c1.EXIT_PARTIAL and "PARTLY DONE" in err, (code, err)
+    recs = lines(ledger)
+    assert any(r["run_id"] == "c1-cut" and r["event"] == "close" for r in recs)                             # the readable one was booked
+    assert not any(r["run_id"] in ("C1-OLD",) for r in recs) and sum(1 for r in recs if r["run_id"] == "c1-fr") == 1   # the blocked ones were not
+    assert "C1-OLD" in err and "the owner decides what it cost" in err and "--mode adopt-folder --run-id C1-OLD" not in err, err
+    assert c1.pin_problem(ledger) is None                                                                   # the pin moved to the restored ledger
+
+
+def test_restore_from_pin_checks_every_plan_before_it_writes_the_first_line(tmp_path, monkeypatch):
+    """Repair 22 F3, kept as its own test: two adoptable folders, the SECOND plan refuses; nothing is written (ledger, backup and pin are
+    byte-identical) and the refusal is exit 2 / LedgerRefused, never a partly done restore."""
+    runs, ledger = _pinned_world(tmp_path, _close("c1-a", 1.0, 0.0), _close("c1-b", 1.0, 0.0))
+    first = ledger.read_text().splitlines()[0] + "\n"
+    ledger.write_text(first)
+    Path(str(ledger) + ".bak").write_text(first)
+    _paid_folder(runs, "c1-a", cost=1.0)
+    _paid_folder(runs, "c1-b", cost=1.0)
+    real = c1._adopt_plan
+    def second_refuses(runs_root, led, folder, run_id):
+        if run_id == "c1-b":
+            raise c1.LedgerRefused("the second plan refuses")
+        return real(runs_root, led, folder, run_id)
+    monkeypatch.setattr(c1, "_adopt_plan", second_refuses)
+    before = (ledger.read_bytes(), Path(str(ledger) + ".bak").read_bytes(), c1.pin_path(ledger).read_bytes())
+    with pytest.raises(c1.LedgerRefused, match="the second plan refuses"):
+        c1.restore_from_pin(runs, ledger)
+    assert (ledger.read_bytes(), Path(str(ledger) + ".bak").read_bytes(), c1.pin_path(ledger).read_bytes()) == before
+
+
+def test_a_free_run_on_a_runs_folder_that_cannot_be_examined_says_so_not_26_runs_today(tmp_path, capsys):
+    """Neon r43 F3: an empty runs/ at 0o444 or 0o000 made every automatic id look taken ("26 runs today already"), and --run-id crashed at
+    mkdir. A free bench run is refused once, saying runs/ cannot be examined, with or without --run-id; make_run_id RAISES the same
+    thing on both pathlib behaviours; with the permissions back the run goes."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder")
+    for mode in (0o444, 0o000, 0o311):
+        case = tmp_path / oct(mode)
+        runs = case / "runs"
+        runs.mkdir(parents=True)
+        try:
+            runs.chmod(mode)
+            for swallow in ((False, True) if mode != 0o311 else ()):                        # (0o311 can be searched: only main sees it cannot be listed)
+                with pytest.MonkeyPatch.context() as mp:
+                    if swallow:
+                        mp.setattr(Path, "exists", lambda self, *a, **k: os.path.exists(self))
+                    with pytest.raises(c1.LedgerRefused, match="cannot be examined"):
+                        c1.make_run_id(runs)
+            for extra in ([], ["--run-id", "c1-chosen"]):
+                capsys.readouterr()
+                backend = FakeBackend()
+                code = c1.main([*extra, "--mode", "bench", *SMALL], backend=backend, environ=ENV, cwd=case, runs_dir=runs, git=GIT)
+                err = capsys.readouterr().err
+                assert code == c1.EXIT_REFUSED and backend.opened == 0 and err.count("\n") == 1, (oct(mode), extra, err)
+                assert "runs/ cannot be examined" in err and "26 runs" not in err and "Traceback" not in err, (oct(mode), extra, err)
+        finally:
+            runs.chmod(0o755)
+    code, backend, _d = go(tmp_path / "ok", ["--mode", "bench", *SMALL], run_id="c1-chosen")             # the way back
+    assert code == 0 and backend.opened == 1
+    assert c1.make_run_id(tmp_path / "ok" / "runs").startswith("c1-")
+
+
+def test_a_link_into_a_folder_that_cannot_be_searched_and_an_empty_one_are_runs_at_depth_one_too(tmp_path):
+    """Neon r43 F1 and mutant 1: inside a free run folder, `notes/` (0o755) holds a link to a paid run inside an outside folder at 0o400
+    (nothing in it can be told from absent), or an empty folder at 0o444: both are runs (`_holds_run`, one level below the run folder,
+    through `_isdir_or_unknown` and `_examinable`), with this pathlib and one that swallows the error; with the permissions back
+    nothing holds a run."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder")
+    for swallow in (False, True):
+        for what in ("link", "empty444"):
+            case = tmp_path / f"{'s' if swallow else 'a'}-{what}"
+            runs, ledger = _pinned_world(case)
+            free = runs / "c1-free"
+            free.mkdir()
+            _plant_free_prereg(free)
+            notes = free / "notes"
+            notes.mkdir()
+            outside = case / "outside400"
+            if what == "link":
+                outside.mkdir()
+                _paid_folder(outside, "secret", cost=20.0)
+                (notes / "lnk").symlink_to(outside / "secret")
+                locked = outside
+                mode = 0o400
+            else:
+                (notes / "empty444").mkdir()
+                locked = notes / "empty444"
+                mode = 0o444
+            if what == "empty444":
+                assert c1.folders_vs_ledger(runs, ledger) is None and c1._holds_run(notes) is False        # readable and empty: nothing to hide
+            try:
+                locked.chmod(mode)
+                with pytest.MonkeyPatch.context() as mp:
+                    if swallow:
+                        mp.setattr(Path, "is_dir", lambda self, *a, **k: os.path.isdir(self))
+                    assert c1._holds_run(notes) is True, (swallow, what)
+                    said = c1.folders_vs_ledger(runs, ledger)
+                    assert said and "c1-free" in said and "treated as spend" in said, (swallow, what, said)
+            finally:
+                locked.chmod(0o755)
+            if what == "empty444":
+                assert c1._holds_run(notes) is False and c1.folders_vs_ledger(runs, ledger) is None, (swallow, what)
+
+
+def test_a_pinned_install_with_a_runs_folder_that_cannot_be_listed_says_so_and_names_no_run_folder(tmp_path):
+    """Neon r43 mutant 5 (r42 F1 on a PINNED install): runs/ at 0o311 / 0o111 with the ledger and its backup gone and a pin beside it
+    said "run runs used a paid model" and advised restore-from-pin on a folder nothing can list. It says runs/ cannot be examined, names
+    no run folder and no command, to the gate and to reserve_spend; with the permissions back the pin's own cure is named."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder")
+    for mode in (0o311, 0o111):
+        case = tmp_path / oct(mode)
+        runs, ledger, _usd = _pinned_live(case)
+        ledger.unlink()
+        _bak(case).unlink()
+        assert c1.pin_path(ledger).exists()
+        try:
+            runs.chmod(mode)
+            why = c1.ledger_missing_reason(runs, ledger)
+            assert why and "runs/ cannot be examined" in why and "owner decides" in why, (oct(mode), why)
+            assert "run runs" not in why and "restore-from-pin" not in why and "adopt-folder" not in why, (oct(mode), why)
+            with pytest.raises(c1.LedgerRefused, match="runs/ cannot be examined"):
+                c1.reserve_spend(ledger, "c1-new", PAID, 5.0)
+        finally:
+            runs.chmod(0o755)
+        back = c1.ledger_missing_reason(runs, ledger)
+        assert back and "runs/ cannot be examined" not in back and "restore-from-pin" in back, (oct(mode), back)

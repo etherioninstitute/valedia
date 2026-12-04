@@ -297,9 +297,13 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   reservation line): the only advice is a command that can raise the booked total, restoring from the backup, or asking the
   owner. `--mode restore-from-pin` is the raise-only cure for a ledger the pin proves was cut, emptied or edited: under the
   lock, only when the pin reads and disagrees with the ledger and `.bak` holds nothing the ledger lacks, it books every
-  top-level run folder the gate counts (exactly as adopt-folder does: its evidence, or its run cap when incomplete), then
-  tops the total up with ONE line to the pin's recorded spend, refreshes the backup and moves the pin. The pin is moved
-  last, so a failure in between leaves it alone and the command can be run again. The final total is at least the pin's spend
+  top-level run folder the gate counts AND marks adoptable (one `adopt-folder` would accept, with its evidence, or its run cap when
+  incomplete; a finished run missing only its close line is one), then tops the total up with ONE line to the pin's recorded spend,
+  refreshes the backup and moves the pin. A folder `adopt-folder` would refuse (a ledger line already exists for it, in any case or
+  model; its kind or cost evidence cannot be read) is skipped, not booked and not a refusal. Every plan is checked before the first
+  line is written. The pin is moved last, so a failure in between leaves it alone and the command can be run again. When the folder
+  gate is still closed afterwards (a skipped folder, an archive, a nested or unreadable folder), the ledger and pin are already
+  restored and the command ends in exit 4, PARTLY DONE, naming what is left; running it again then refuses (the ledger matches the pin). The final total is at least the pin's spend
   and at least the lines kept plus each folder's evidence, and no more than the larger of the two. The ledger's folder comes from the passwd database, not `$HOME`. Names that share an inode count as
   the same file, and names that differ only in case (or in canonical form) count as the same only where the volume holding them
   folds case (asked of the file system; when it cannot be asked, a free run's `--spend-ledger` is refused as if they matched), so on
@@ -321,10 +325,13 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   such as a zip or a stray file, blocks the gate and is named. Every refusal that names a folder names the command that
   clears it: `--mode clear-orphan --run-id X` for a paid run that stopped before it reserved, and
   `--mode adopt-folder --run-id X` for any other folder the ledger has no line for. `adopt-folder`, under the lock and
-  only on a healthy ledger, appends a close-style line for it (its spend is the larger of its cost lines and its
-  final.json, 0 if none and its evidence is complete, else the rule below; an unknown folder is booked under the paid model), refreshes the backup and moves an existing pin.
-  It can only raise the prior, refuses a folder that already has a close or any other line, and closes a finished run
-  whose reservation survived but whose close was cut at no less than that reservation. The asking run's own folder is
+  once the pin check passes and the ledger holds every line of its `.bak` (no pin and no ledger are needed), appends a close-style
+  line for it (its spend is the larger of its cost lines and its final.json, 0 if none and its evidence is complete, else the rule
+  below; booked under the model its prereg names when that is a paid model, else under the paid model), refreshes the backup and
+  moves an existing pin. It can only raise the prior and refuses a folder whose kind or cost evidence cannot be read, and one that
+  already has a line (same id, another case or the same folder, a close, a reservation or a free-model line; a clearing does not
+  count), except a finished paid run whose lines are open reservations only: that is closed at no less than its reservation.
+  The gate advises `adopt-folder` only for a folder it would accept; for one a line blocks it says the owner decides. The asking run's own folder is
   skipped only while it is a real folder (not a link) that can be examined and holds nothing but regular files of a run that has
   not opened its client (`prereg.json`, `train.log`, `anti_gaming.json`, `metrics.jsonl`), with a readable paid prereg, a log (if
   any) that can be read and names only that model, no `final.json` and no sign of spend; any other state of that folder (a hidden or
@@ -399,7 +406,8 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   a clearing never covers evidence that appeared after it. A property test generates hundreds of folder layouts from these
   signals and checks that no unbooked paid or unreadable one opens the backend.
 - **Exit codes.** 0 done; 1 error; 2 refused (NOTHING changed on disk: the ledger, `.bak` and pin are byte-identical, no pin was
-  created); the run folder is made, and the pin written, only after every refusal; 3 cost cap reached; 4 partly done (a recovery command or a reservation changed the ledger and then failed: its message
+  created); the run folder is made, and the pin written, only after every refusal; 3 cost cap reached; 4 partly done (a recovery command or a reservation changed the ledger and then failed, or `restore-from-pin` restored the
+  ledger and moved the pin but the folder gate is still closed: its message
   says what changed, names a half line if there is one, and says what is left; a paid run whose close line landed but whose
   backup or pin step failed is exit 4 too, with its final.json `ledger_partial`). A failed append is cut back to its old size; only if
   that cannot be done does it count as a change.
