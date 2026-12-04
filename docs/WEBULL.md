@@ -155,9 +155,21 @@ cancelled; the account ended with no open order and no holding):
   shares were accepted as limit orders; a market order for 0.5 filled.
 - **One holding, one row:** two fills of the same fund read as one row with the summed quantity.
 - **Selling more than held** is refused by the adapter before anything is sent.
+- **No settled quantity for shares.** A position row (recorded on the paper cash account, 2026-11-25) carries
+  only `quantity` among its units: no sellable, available or settled figure. The balance does carry `settled_cash`
+  and `unsettled_cash`. So the order step caps a sale (CF-C) at the smaller of the book's own settled lots (T+1 from
+  each lot's trade date) and the adapter's `sellable()` (the holding less open sells and sales in flight). The cap
+  is read again at the sale's last look before sending (CF-G); a sale above it then is refused, never sent.
 - **Cash after a sale.** Webull adds the proceeds to `cash` and `buying_power` at once; `settled_cash` does not
   rise the same day (and a purchase lowers it at once). The order step spends against `cash`. In a cash account
   that allows buying with unsettled proceeds; before live trading it must spend against settled cash (roadmap 4.8).
+  CF-G: a run that is not shared also spends at most `cash` less the book's sale proceeds not settled on the run's
+  calendar (the book figures' `cash_low` less `usable_cash`); nothing is bought when those figures cannot be read.
+- **Send-time checks (CF-G).** An order's quote is judged against `PRIMARY_QUOTE_MAX_AGE_SECONDS` once more after the
+  ledger's write lock, just before `submit`, and again inside `submit` (its `before_send`) after the pacer's wait,
+  just before the order request (stale: not transmitted, left over); a clock reading more than
+  `CLOCK_BACK_TOLERANCE_SECONDS` (1 s) below the run's highest stops the run at stage `clock`; `run_order_step`
+  itself refuses a live run that is not shared (ValueError, the command line's words) before any venue call.
 - **The order step, end to end.** At 09:55 New York it read the paper book (one strategy), took minute quotes
   from the price source (not from Webull), passed the risk gate, and sent two day limit orders through the order
   ledger: 146 XLE (quote 64.54, limit 65.18) and 43 XLK (quote 170.97, limit 172.67). A second run three minutes
@@ -302,8 +314,8 @@ order step's module notes.)
 usual):
 - `clock`: only from 30 minutes after the open to 30 minutes before the close (`MARKET_AFTER_OPEN`,
   `MARKET_BEFORE_CLOSE`; a half-day's close as the calendar has it), judged again at the moment of sending;
-- `quote_age`: its quote at most 120 seconds old at the moment of sending (`MARKET_QUOTE_MAX_AGE_SECONDS`; LIMIT legs keep
-  their 20 minutes), judged again at the moment of sending. In one judgment of a MARKET leg there is at most ONE ask of its
+- `quote_age`: its quote at most 120 seconds old at the moment of sending (`MARKET_QUOTE_MAX_AGE_SECONDS`; every leg,
+  LIMIT or MARKET, is priced from a quote at most `PRIMARY_QUOTE_MAX_AGE_SECONDS` old), judged again at the moment of sending. In one judgment of a MARKET leg there is at most ONE ask of its
   quote beyond the quote in hand when the judgment starts, and that count includes the ask the judgment's own refresh
   makes when the quote in hand is already older than 120 seconds. So: if the refresh asked, nothing asks again; if it did
   not (the quote was fresh when judging began) and the quote has passed 120 seconds by the moment the collar is about to
@@ -651,12 +663,12 @@ for a `units_out` or a `split`, is asked of the order step's OWN quote source (t
 one-minute bar, stamped at the bar's start) and read with the run's own reader and age rule. Inside the session
 (from the exchange's open to its close on that New York day, by the calendar the order step already reads, through
 its `_window` with no offsets) a quote more than `QUOTE_MAX_AGE_SECONDS` old, stamped more than
-`QUOTE_MAX_AHEAD_SECONDS` ahead, or missing refuses, naming the fund and why. Outside the session the last session's
+`QUOTE_MAX_AHEAD_SECONDS` (5 seconds) ahead, or missing refuses, naming the fund and why. Outside the session the last session's
 close serves: the latest close at or before the clock (today's once it has passed, else the calendar's own
 `previous_close`), and a quote is taken when the same age rule, judged AT that close, finds it usable: at most
 `QUOTE_MAX_AGE_SECONDS` before the close, and, with the order step's own allowance for a stamp ahead, at most
-`QUOTE_MAX_AHEAD_SECONDS` after it (so the last bar of the session, stamped a minute before the close, serves; a bar
-stamped 30 seconds after the close is taken, and one stamped 61 seconds after it is refused; a quote from an earlier
+`QUOTE_MAX_AHEAD_SECONDS` (5 seconds) after it (so the last bar of the session, stamped a minute before the close,
+serves; a bar stamped 4 seconds after the close is taken, and one stamped 6 seconds after it is refused; a quote from an earlier
 day does not serve); its time is shown. A book holding no units asks for no quote (the opening `cash_in` works with the
 network down). No new age limit, band or lifetime exists: only the order step's constants.
 
@@ -794,7 +806,8 @@ skipped; a fault is a fault):
    row at a run's first look, set again at each later look when it changed (as the equity row is) and after the last
    reconcile, so the next run has the marks of what this one bought.
 10. *Purchases* spend at most the smallest of the account's cash, its settled cash and the BOOK's own usable cash (its
-    cash less the proceeds of its sales that are unsettled today), each less the 1% kept; a purchase left over because
+    cash less the proceeds of its sales that are unsettled today: a sale settles on the first day after its trade date
+    that is both an exchange session and a settlement day), each less the 1% kept; a purchase left over because
     of the book's own bound says so ("the book's usable cash", `shared`; the account may hold more).
     `broker_equity` in a shared summary is the book's value (lower bound), not the account's.
 

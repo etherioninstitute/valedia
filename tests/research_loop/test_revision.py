@@ -143,3 +143,25 @@ def test_an_edge_claims_revision_lesson_states_its_own_checks_not_the_deflated_s
     rv.RevisionEngine(g, ledger, paths, k=1).revise(hid, base)
     lines = [ln for ln in ledger.get(hid)["lessons_learned"].splitlines() if re.search(r"Revision v[\d.]+: .*\. Sharpe -?\d", ln)]
     assert lines and all("one-trial Sharpe test" in ln and "timing p" in ln and "Deflated Sharpe" not in ln for ln in lines), lines
+
+
+def _spec_with(entry, market=("A", "B"), **extra):
+    return {"name": "placeholder_cal", "version": "1.0.0", "hypothesis": "Placeholder calendar idea earns a premium", "market": list(market),
+            "entry": entry, "sizing": {"rule": "equal"},
+            "risk": {"max_position_pct": 0.15, "max_open_positions": 2, "stop_loss_pct": 0.05}, **extra}
+
+
+@pytest.mark.parametrize("entry", [{"rule": "turn_of_month", "before": 1, "after": 3, "enter": 1.0, "exit": 0.0, "direction": "long"},
+                                   {"rule": "turn_of_month", "enter": 1.0, "exit": 0.0, "direction": "long"},
+                                   {"rule": "hold", "enter": 1.0, "exit": 0.0, "direction": "long"}])
+def test_the_proposer_gives_a_rule_without_a_lookback_no_lookback_move_and_no_error(entry):
+    spec = _spec_with(entry)
+    evidence = {"score": 0.1, "spec": spec, "failed_checks": ["deflated_sharpe"], "worst_symbols": {},
+                "exits": {"stop loss": {"count": 5, "mean_pnl_pct": -0.02}, "exit rule": {"count": 5, "mean_pnl_pct": 0.01}}}
+    proposer, library = rv.SpecProposer(), h2.EditLibrary()
+    edits = proposer.propose(evidence, 9, library)
+    assert edits, "the position-management edits are still proposed"
+    kinds = {e.kind for e in edits}
+    assert not kinds & {"longer_lookback", "shorter_lookback", "more_selective"}
+    for e in edits:                                                      # and every one still yields a valid strategy
+        st.RuleStrategy.from_spec(__import__("valedia_trader.agents.meta_n", fromlist=["x"]).apply_chain(spec, [e.patch]))

@@ -101,16 +101,17 @@ class SpecProposer:
 
         # ---- DOM: the signal and where it is applied
         rule = entry["rule"]
-        param = PRIMARY_LOOKBACK[rule]
-        lo, hi = st._SCORE_PARAMS[rule][param]
-        current = entry.get(param, {"momentum": 126, "breakout": 55, "reversion": 5, "ma_cross": 200, "drift": 250}[rule])
-        longer, shorter = int(min(hi, round(current * 1.5))), int(max(lo, round(current / 1.5)))
-        if rule == "ma_cross":
-            shorter = max(shorter, entry.get("fast", 50) + 1)
-        if longer != current:
-            add("DOM", "longer_lookback", f"slow the signal: {param} {current} -> {longer}", _set(f"entry.{param}", longer))
-        if shorter != current:
-            add("DOM", "shorter_lookback", f"speed up the signal: {param} {current} -> {shorter}", _set(f"entry.{param}", shorter))
+        param = PRIMARY_LOOKBACK.get(rule)       # a calendar or no-parameter rule (turn_of_month, hold, ...) has no lookback to move
+        if param is not None:
+            lo, hi = st._SCORE_PARAMS[rule][param]
+            current = entry.get(param, {"momentum": 126, "breakout": 55, "reversion": 5, "ma_cross": 200, "drift": 250}[rule])
+            longer, shorter = int(min(hi, round(current * 1.5))), int(max(lo, round(current / 1.5)))
+            if rule == "ma_cross":
+                shorter = max(shorter, entry.get("fast", 50) + 1)
+            if longer != current:
+                add("DOM", "longer_lookback", f"slow the signal: {param} {current} -> {longer}", _set(f"entry.{param}", longer))
+            if shorter != current:
+                add("DOM", "shorter_lookback", f"speed up the signal: {param} {current} -> {shorter}", _set(f"entry.{param}", shorter))
         if rule in _SELECTIVE_STEP:
             stricter = round(entry["enter"] + _SELECTIVE_STEP[rule], 6)
             add("DOM", "more_selective", f"enter only on a stronger signal: {entry['enter']} -> {stricter}", _set("entry.enter", stricter))

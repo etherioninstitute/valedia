@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 import sqlite3
 
 import numpy as np
@@ -145,7 +146,11 @@ class _Venue:
         self.calls.append("cash")
         return {"cash": 1_000_000.0}
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
+        why = before_send() if before_send is not None else None   # CF-G: as Webull asks it, just before its request
+        if why is not None:
+            from valedia_trader.venues.webull import NotTransmitted
+            raise NotTransmitted(f"not sent: {why}")
         self.calls.append("submit")
         self.book[tag] = {"symbol": symbol, "units": units, "limit": limit_price, "state": "open"}
         return {"status": "accepted"}
@@ -183,8 +188,8 @@ def order_step_project(tmp_path, monkeypatch):
         "last_day": "2026-11-12", "realized": {}, "panel_cases": []}))
     venue = _Venue()
     now = pd.Timestamp("2026-11-13 10:00", tz="America/New_York").timestamp()
-    monkeypatch.setattr(cli, "_order_step_venue", lambda: venue)
-    monkeypatch.setattr(cli, "_order_step_environment", lambda environ=None: "sandbox", raising=False)   # never the secrets file
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_venue", lambda: venue)
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_environment", lambda environ=None: "sandbox", raising=False)   # never the secrets file
     monkeypatch.setattr(order_step, "wall_clock", lambda: now)
     monkeypatch.setattr(order_step, "minute_quotes", lambda symbols: {s: (500.0, now - 60) for s in symbols})
     monkeypatch.setattr(risk_gate, "HALT_FILE", tmp_path / "no-halt.json")
@@ -217,8 +222,8 @@ def test_order_step_refuses_production_before_any_venue_call(order_step_project,
 def test_order_step_refuses_a_configured_environment_other_than_the_sandbox_before_building_anything(
         order_step_project, monkeypatch, capsys, configured):
     root, venue = order_step_project
-    monkeypatch.setattr(cli, "_order_step_environment", lambda environ=None: configured)
-    monkeypatch.setattr(cli, "_order_step_venue", lambda: pytest.fail("a venue was built"))
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_environment", lambda environ=None: configured)
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_venue", lambda: pytest.fail("a venue was built"))
     before = sorted(p.relative_to(root) for p in root.rglob("*"))
     assert cli.main(["--root", str(root), "order-step"]) == 2
     captured = capsys.readouterr()
@@ -241,8 +246,8 @@ def test_order_step_ends_with_one_plain_line_when_the_secrets_file_cannot_be_loa
             raise secrets.SecretError("/somewhere/trading.env is readable by group or others; WEBULL_APP_SECRET=Zq-from-the-file")
         raise UnicodeDecodeError("utf-8", b"Zq-from-the-file", 0, 1, "invalid start byte")
     monkeypatch.setattr(secrets, "load_env", load_env)
-    monkeypatch.setattr(cli, "_order_step_environment", REAL_ORDER_STEP_ENVIRONMENT)
-    monkeypatch.setattr(cli, "_order_step_venue", lambda: pytest.fail("a venue was built"))
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_environment", REAL_ORDER_STEP_ENVIRONMENT)
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_venue", lambda: pytest.fail("a venue was built"))
     before = sorted(p.relative_to(root) for p in root.rglob("*"))
     assert cli.main(["--root", str(root), "order-step"]) == 2
     captured = capsys.readouterr()
@@ -265,7 +270,7 @@ def test_order_step_ends_with_one_plain_line_and_creates_nothing_when_the_venue_
         if error == "webull":
             raise WebullError("could not open a session for account Zq-file in /somewhere/trading.env")
         raise PermissionError(13, "Permission denied", "/somewhere/trading.env")
-    monkeypatch.setattr(cli, "_order_step_venue", build)
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_venue", build)
     before = sorted(p.relative_to(root) for p in root.rglob("*"))
     assert cli.main(["--root", str(root), "order-step"]) == 2
     captured = capsys.readouterr()
@@ -277,7 +282,7 @@ def test_order_step_ends_with_one_plain_line_and_creates_nothing_when_the_venue_
 
 def test_order_step_lets_a_programming_error_in_building_the_venue_through(order_step_project, monkeypatch):
     root, venue = order_step_project
-    monkeypatch.setattr(cli, "_order_step_venue", lambda: (_ for _ in ()).throw(TypeError("a bug")))
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_venue", lambda: (_ for _ in ()).throw(TypeError("a bug")))
     with pytest.raises(TypeError):
         cli.main(["--root", str(root), "order-step"])
 
@@ -285,7 +290,7 @@ def test_order_step_lets_a_programming_error_in_building_the_venue_through(order
 @pytest.mark.parametrize("error", [RuntimeError, ValueError, KeyError, LookupError, ZeroDivisionError])
 def test_order_step_lets_every_error_but_webull_secrets_and_os_errors_through(order_step_project, monkeypatch, capsys, error):
     root, venue = order_step_project                                     # rev 6 outcome 4
-    monkeypatch.setattr(cli, "_order_step_venue", lambda: (_ for _ in ()).throw(error("a bug")))
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_venue", lambda: (_ for _ in ()).throw(error("a bug")))
     with pytest.raises(error):
         cli.main(["--root", str(root), "order-step"])
     assert "refused:" not in capsys.readouterr().err
@@ -362,7 +367,7 @@ def _class_run(root, monkeypatch, capsys, value, built):
         monkeypatch.delenv("WEBULL_ACCOUNT_CLASS")
     else:
         monkeypatch.setenv("WEBULL_ACCOUNT_CLASS", value)
-    monkeypatch.setattr(cli, "_order_step_venue", REAL_ORDER_STEP_VENUE)
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_venue", REAL_ORDER_STEP_VENUE)
     monkeypatch.setattr(webull.WebullVenue, "from_secrets", classmethod(lambda cls, *a, **k: built.append(1) or _Venue()))
     before = _tree(root)
     code = cli.main(["--root", str(root), "order-step"])
@@ -582,9 +587,9 @@ def live_project(order_step_project, monkeypatch, capsys):
     _followed_book(root)                                    # T32: live mode follows only what broker_book.json names
     venue = _LiveVenue()
     built, asked = [], []
-    monkeypatch.setattr(cli, "_live_environ", lambda: dict(LIVE_KEYS))             # never the secrets file
-    monkeypatch.setattr(cli, "_order_step_live_venue", lambda files, environ: built.append(files) or venue)
-    monkeypatch.setattr(cli, "_attended", lambda: True)                              # T50: a person at a terminal
+    monkeypatch.setattr(cli.order_step_cli, "_live_environ", lambda: dict(LIVE_KEYS))             # never the secrets file
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_live_venue", lambda files, environ: built.append(files) or venue)
+    monkeypatch.setattr(cli.order_step_cli, "_attended", lambda: True)                              # T50: a person at a terminal
     monkeypatch.setattr(second_quote, "second_opinion",
                         lambda price, symbol, **kw: asked.append(symbol) or {"verdict": "agree"})
     monkeypatch.setattr(webull, "ny_date", lambda t=None: date(2026, 11, 13))
@@ -623,7 +628,7 @@ def _tree(root):
                                   ["--live", "--check", "--fractional"]])       # T51 B repair2: as at 4db3192, never ignored
 def test_live_flags_that_cannot_run_are_refused_before_anything_is_read(live_project, monkeypatch, capsys, argv):
     root, venue, built, asked = live_project
-    monkeypatch.setattr(cli, "_live_environ", lambda: pytest.fail("the environment was loaded"))
+    monkeypatch.setattr(cli.order_step_cli, "_live_environ", lambda: pytest.fail("the environment was loaded"))
     before = _tree(root)
     assert cli.main(["--root", str(root), "order-step", *argv]) == 2
     err = capsys.readouterr().err
@@ -801,7 +806,7 @@ def test_the_live_venue_is_built_only_for_production_and_the_cash_account_with_t
 
 def test_a_paper_order_step_never_enters_live_mode(order_step_project, monkeypatch):
     root, venue = order_step_project
-    monkeypatch.setattr(cli, "live_order_step_command", lambda *a, **k: pytest.fail("live mode was entered"))
+    monkeypatch.setattr(cli.order_step_cli, "live_order_step_command", lambda *a, **k: pytest.fail("live mode was entered"))
     assert cli.main(["--root", str(root), "order-step"]) == 0
 
 
@@ -811,9 +816,9 @@ def test_a_paper_order_step_never_enters_live_mode(order_step_project, monkeypat
 
 def _no_reads(monkeypatch):
     from valedia_trader.execution_and_risk import go_live
-    monkeypatch.setattr(cli, "_live_environ", lambda: pytest.fail("the environment was loaded"))
+    monkeypatch.setattr(cli.order_step_cli, "_live_environ", lambda: pytest.fail("the environment was loaded"))
     monkeypatch.setattr(go_live, "judge_locks", lambda *a, **k: pytest.fail("an owner's file or the journal was read"))
-    monkeypatch.setattr(cli, "_order_step_live_venue", lambda *a, **k: pytest.fail("a venue was built"))
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_live_venue", lambda *a, **k: pytest.fail("a venue was built"))
 
 
 @pytest.mark.parametrize("argv", [["--live", "--shared", "--propose"], ["--live", "--shared", "--approve", "123456"],
@@ -847,7 +852,7 @@ def test_without_live_a_root_elsewhere_is_untouched(order_step_project, monkeypa
     from valedia_trader.venues import webull
     root, venue = order_step_project
     monkeypatch.setattr(webull, "LIVE_REPO", tmp_path_factory.mktemp("repo"), raising=False)
-    monkeypatch.setattr(cli, "live_order_step_command", lambda *a, **k: pytest.fail("live mode was entered"))
+    monkeypatch.setattr(cli.order_step_cli, "live_order_step_command", lambda *a, **k: pytest.fail("live mode was entered"))
     assert cli.main(["--root", str(root), "order-step"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "done" and venue.book
 
@@ -884,7 +889,7 @@ def test_nothing_a_caller_passes_opens_live_mode_with_every_owner_file_met_in_an
         monkeypatch.setenv(name, value)
     monkeypatch.chdir(other)
     env = {**LIVE_KEYS, **every}
-    monkeypatch.setattr(cli, "_live_environ", lambda: env)
+    monkeypatch.setattr(cli.order_step_cli, "_live_environ", lambda: env)
     before = _tree(other), _tree(repo)
     sent = []
 
@@ -924,7 +929,7 @@ def test_nothing_a_caller_passes_opens_live_mode_with_every_owner_file_met_in_an
                                      limits_file=cfg / "risk.json", state=tmp_path_factory.mktemp("st") / "s.sqlite",
                                      clock=lambda: 0.0, halt_file=None, latch_file=None, capital=100000.0,
                                      fractional=False, live=live, second_opinion=lambda *a, **k: pytest.fail("asked"),
-                                     propose=True)
+                                     propose=True, _unshared_live_test_only=True)
             assert out["status"] == "stopped" and out["stage"] == "lock", out
     finally:
         led.close()
@@ -961,7 +966,7 @@ def _capture_run_live(monkeypatch):
         seen.append(paths)
         return real(args, paths, venue, files, second_opinion)
 
-    monkeypatch.setattr(cli, "_run_live", capture)
+    monkeypatch.setattr(cli.order_step_cli, "_run_live", capture)
     return seen
 
 
@@ -1277,7 +1282,7 @@ def _secrets_watch(monkeypatch):
     from valedia_trader.core import secrets
     from valedia_trader.venues import webull
     seen = {"secret": [], "load_env": [], "from_secrets": [], "client": []}
-    monkeypatch.setattr(cli, "_order_step_live_venue", REAL_LIVE_VENUE)               # the command's own builder
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_live_venue", REAL_LIVE_VENUE)               # the command's own builder
     monkeypatch.setattr(secrets, "secret", lambda name, *a, **k: seen["secret"].append(name) or "x" * 16)
     monkeypatch.setattr(secrets, "load_env", lambda *a, **k: seen["load_env"].append(1) or [])
     monkeypatch.setattr(secrets, "read_live_pair", lambda *a, **k: seen["secret"].append("live file") or ("x" * 16,) * 2)
@@ -1381,7 +1386,7 @@ def test_t32_rev2_the_reading_function_refuses_a_strategy_without_a_plain_name(f
         odd = Odd()
         odd.name = name
         return odd, f
-    monkeypatch.setattr(cli, "_strategy_for", loaded)
+    monkeypatch.setattr(cli.order_step_cli, "_strategy_for", loaded)
     _book_file(root, {"follow": [26]})
     f = cli.broker_book_follow(cli.LoopPaths(root))
     assert f.refused == "config/broker_book.json names hypothesis 26, whose strategy has no plain name", f
@@ -2551,8 +2556,8 @@ def test_t50_attended_means_a_terminal_on_standard_input(monkeypatch):
 def test_t50_live_mode_needs_a_terminal_for_every_live_command_check_included(live_project, monkeypatch, capsys):
     import argparse as ap
     root, venue, built, asked = live_project
-    monkeypatch.setattr(cli, "_attended", lambda: False)
-    monkeypatch.setattr(cli, "_live_environ", lambda: pytest.fail("the environment was loaded"))
+    monkeypatch.setattr(cli.order_step_cli, "_attended", lambda: False)
+    monkeypatch.setattr(cli.order_step_cli, "_live_environ", lambda: pytest.fail("the environment was loaded"))
     before = _tree(root)
     for argv in LIVE_RUNS:
         assert cli.main(["--root", str(root), "order-step", *argv]) == 2
@@ -2571,7 +2576,7 @@ def test_t50_live_mode_needs_a_terminal_for_every_live_command_check_included(li
 def test_t50_live_mode_refuses_an_ordinary_environment_value_other_than_the_practice_one(live_project, monkeypatch, capsys,
                                                                                          word):
     root, venue, built, asked = live_project
-    monkeypatch.setattr(cli, "_live_environ", lambda: {**LIVE_KEYS, "WEBULL_ENV": word})
+    monkeypatch.setattr(cli.order_step_cli, "_live_environ", lambda: {**LIVE_KEYS, "WEBULL_ENV": word})
     before = _tree(root)
     for argv in LIVE_RUNS:
         assert cli.main(["--root", str(root), "order-step", *argv]) == 2
@@ -2584,7 +2589,7 @@ def test_t50_live_mode_refuses_an_ordinary_environment_value_other_than_the_prac
                                  {**LIVE_KEYS, "WEBULL_ENV": " Sandbox "}])
 def test_t50_live_mode_takes_a_missing_environment_value_as_the_practice_one(live_project, monkeypatch, capsys, env):
     root, venue, built, asked = live_project
-    monkeypatch.setattr(cli, "_live_environ", lambda: dict(env))
+    monkeypatch.setattr(cli.order_step_cli, "_live_environ", lambda: dict(env))
     assert cli.main(["--root", str(root), "order-step", "--live", "--check"]) == 0
     assert len(built) == 1
 
@@ -2593,7 +2598,7 @@ def test_t50_live_mode_takes_a_missing_environment_value_as_the_practice_one(liv
 def test_t50_live_mode_refuses_a_live_name_in_the_ordinary_file_or_the_process_environment(live_project, monkeypatch, capsys,
                                                                                            name):
     root, venue, built, asked = live_project
-    monkeypatch.setattr(cli, "_live_environ", lambda: {**LIVE_KEYS, name: T50_SECRET})
+    monkeypatch.setattr(cli.order_step_cli, "_live_environ", lambda: {**LIVE_KEYS, name: T50_SECRET})
     before = _tree(root)
     for argv in LIVE_RUNS:
         assert cli.main(["--root", str(root), "order-step", *argv]) == 2
@@ -2606,7 +2611,7 @@ def test_t50_live_mode_refuses_a_live_name_in_the_ordinary_file_or_the_process_e
 def test_t50_live_mode_loads_the_ordinary_file_and_refuses_production_or_a_live_name_found_there(live_project, monkeypatch,
                                                                                                 capsys, tmp_path):
     root, venue, built, asked = live_project
-    monkeypatch.setattr(cli, "_live_environ", REAL_LIVE_ENVIRON)
+    monkeypatch.setattr(cli.order_step_cli, "_live_environ", REAL_LIVE_ENVIRON)
     base = "ALPACA_API_KEY=a\nALPACA_SECRET_KEY=b\nFINNHUB_API_KEY=c\n"
     _t50_ordinary_file(tmp_path, monkeypatch, base + "WEBULL_ENV=production\n")
     assert cli.main(["--root", str(root), "order-step", "--live", "--check"]) == 2
@@ -2649,7 +2654,7 @@ def test_t50_a_live_value_never_reaches_stdout_stderr_the_journal_an_exception_o
         seen.append(secrets.read_live_pair(live) == (T50_KEY, T50_SECRET))
         return leaky
 
-    monkeypatch.setattr(cli, "_order_step_live_venue", build)
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_live_venue", build)
     codes = [cli.main(["--root", str(root), "order-step", "--live", "--check"]),
              cli.main(["--root", str(root), "order-step", "--live", "--shared", "--propose"])]
     captured = capsys.readouterr()
@@ -2674,7 +2679,7 @@ def test_t50_the_practice_order_step_refuses_a_live_name_in_the_process_environm
                                                                                     tmp_path, name, argv):
     root, venue = order_step_project
     _t50_no_live_file_read(monkeypatch, tmp_path)
-    monkeypatch.setattr(cli, "_order_step_venue", lambda: pytest.fail("a venue was built"))
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_venue", lambda: pytest.fail("a venue was built"))
     monkeypatch.setenv(name, T50_SECRET)
     before = _tree(root)
     assert cli.main(["--root", str(root), "order-step", *argv]) == 2
@@ -2691,7 +2696,7 @@ def test_t50_the_practice_order_step_refuses_a_live_name_in_the_ordinary_file(or
     _t50_no_live_file_read(monkeypatch, tmp_path)
     _t50_ordinary_file(tmp_path, monkeypatch, f"WEBULL_ACCOUNT_CLASS=INDIVIDUAL_CASH\n{name}={T50_SECRET}\n")
     built = []
-    monkeypatch.setattr(cli, "_order_step_venue", REAL_ORDER_STEP_VENUE)
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_venue", REAL_ORDER_STEP_VENUE)
     from valedia_trader.venues import webull
     monkeypatch.setattr(webull.WebullVenue, "from_secrets", classmethod(lambda cls, *a, **k: built.append(1) or _Venue()))
     before = _tree(root)
@@ -2716,8 +2721,8 @@ def test_t50_the_practice_order_step_runs_beside_a_live_file_it_never_opens(orde
                                    ["--propos"], ["--prop"], ["--approv", "1"], ["--capit", "100"], ["--fraction"],
                                    ["--live", "--propose", "--fractiona"]])
 def test_t50_a3_the_order_step_accepts_no_abbreviation_of_any_flag(tmp_path, monkeypatch, capsys, flags):
-    monkeypatch.setattr(cli, "live_order_step_command", lambda *a, **k: pytest.fail("live mode ran"))
-    monkeypatch.setattr(cli, "_order_step_build", lambda *a, **k: pytest.fail("the order step ran"))
+    monkeypatch.setattr(cli.order_step_cli, "live_order_step_command", lambda *a, **k: pytest.fail("live mode ran"))
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_build", lambda *a, **k: pytest.fail("the order step ran"))
     with pytest.raises(SystemExit) as exc:
         cli.main(["--root", str(tmp_path), "order-step", *flags])
     assert exc.value.code == 2 and "unrecognized arguments" in capsys.readouterr().err
@@ -2725,9 +2730,1062 @@ def test_t50_a3_the_order_step_accepts_no_abbreviation_of_any_flag(tmp_path, mon
 
 
 def test_t50_a3_the_command_lines_own_flags_take_no_abbreviation_either(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "live_order_step_command", lambda *a, **k: pytest.fail("live mode ran"))
-    monkeypatch.setattr(cli, "_order_step_build", lambda *a, **k: pytest.fail("the order step ran"))
+    monkeypatch.setattr(cli.order_step_cli, "live_order_step_command", lambda *a, **k: pytest.fail("live mode ran"))
+    monkeypatch.setattr(cli.order_step_cli, "_order_step_build", lambda *a, **k: pytest.fail("the order step ran"))
     with pytest.raises(SystemExit) as exc:
         cli.main(["--ro", str(tmp_path), "order-step", "--live"])
     assert exc.value.code == 2
     capsys.readouterr()
+
+
+class _FakeCycleLedger:
+    """Two untested ideas with a prediction each; `search` lists them newest first, the cycle works oldest first."""
+    def __init__(self, ids):
+        self.ids = ids
+
+    def search(self, market=None, status=None):
+        return [{"id": i, "variations_tried": 0} for i in self.ids]
+
+    def prediction(self, hid):
+        return object()
+
+    def summary(self):
+        return {"ideas": len(self.ids)}
+
+
+def test_one_ideas_unexpected_error_in_the_weekly_cycle_is_recorded_and_the_next_idea_is_still_developed(tmp_path, monkeypatch, capsys):
+    import types
+    from valedia_trader.research_loop import LoopPaths
+    from valedia_trader.research_loop import revision as rv
+    developed = []
+
+    class FakeGauntlet:
+        def __init__(self, *a, **k):
+            self.dev_prices = self.dev_dollar_volume = None
+
+        def develop(self, hid, strategy, file):
+            developed.append(hid)
+            return {"verdict": "fail"}
+
+    class FakeEngine:
+        def __init__(self, *a, **k):
+            pass
+
+        def revise(self, hid, strategy):
+            if hid == 1:
+                raise KeyError("placeholder_rule")
+            return {"passed": False, "revisions_used": 2}
+
+    monkeypatch.setattr(cli, "refuse_a_book_that_can_short", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_left_out_names", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_market", lambda args: (prices(), None, None))
+    monkeypatch.setattr(cli, "Gauntlet", FakeGauntlet)
+    monkeypatch.setattr(cli, "_strategy_for", lambda paths, ledger, hid, file: (strat(), f"strategies/{hid}.json"))
+    monkeypatch.setattr(cli, "strategies_to_step", lambda paths, ledger: types.SimpleNamespace(stepped=[], left_out=[], loaded={}))
+    monkeypatch.setattr(cli.critic_mod, "weekly_review", lambda *a, **k: {"path": "critic.md"})
+    monkeypatch.setattr(rv, "RevisionEngine", FakeEngine)
+    args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
+    paths = LoopPaths(tmp_path).ensure()
+    out = cli.run_cycle(args, paths, _FakeCycleLedger([2, 1]))          # newest first: idea 1 is developed first
+    assert developed == [1, 2]
+    assert re.fullmatch(r"refused: internal error: KeyError: 'placeholder_rule' at test_cli\.py:\d+", out["tested"][1])
+    captured = capsys.readouterr()
+    assert "Traceback" in captured.err and "KeyError: 'placeholder_rule'" in captured.err
+    assert "Traceback" not in captured.out
+    assert out["tested"][2] == "fail after 2 revisions"
+
+
+def test_an_internal_error_that_carries_no_traceback_is_recorded_without_a_location_and_the_next_idea_goes_on(tmp_path, monkeypatch):
+    import types
+    from valedia_trader.research_loop import LoopPaths
+    from valedia_trader.research_loop import revision as rv
+    developed = []
+
+    class NoTrace(Exception):
+        @property
+        def __traceback__(self):
+            return None
+
+    class FakeGauntlet:
+        def __init__(self, *a, **k):
+            self.dev_prices = self.dev_dollar_volume = None
+
+        def develop(self, hid, strategy, file):
+            developed.append(hid)
+            return {"verdict": "fail"}
+
+    class FakeEngine:
+        def __init__(self, *a, **k):
+            pass
+
+        def revise(self, hid, strategy):
+            if hid == 1:
+                raise NoTrace("placeholder failure")
+            return {"passed": False, "revisions_used": 2}
+
+    monkeypatch.setattr(cli, "refuse_a_book_that_can_short", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_left_out_names", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_market", lambda args: (prices(), None, None))
+    monkeypatch.setattr(cli, "Gauntlet", FakeGauntlet)
+    monkeypatch.setattr(cli, "_strategy_for", lambda paths, ledger, hid, file: (strat(), f"strategies/{hid}.json"))
+    monkeypatch.setattr(cli, "strategies_to_step", lambda paths, ledger: types.SimpleNamespace(stepped=[], left_out=[], loaded={}))
+    monkeypatch.setattr(cli.critic_mod, "weekly_review", lambda *a, **k: {"path": "critic.md"})
+    monkeypatch.setattr(rv, "RevisionEngine", FakeEngine)
+    args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
+    out = cli.run_cycle(args, LoopPaths(tmp_path).ensure(), _FakeCycleLedger([2, 1]))
+    assert developed == [1, 2]
+    assert out["tested"][1] == "refused: internal error: NoTrace: placeholder failure"
+    assert out["tested"][2] == "fail after 2 revisions"
+
+
+class _RaisingStr(Exception):
+    def __str__(self):
+        raise RuntimeError("placeholder: str fails")
+
+
+class _RaisingNameMeta(type):
+    @property
+    def __name__(cls):
+        raise RuntimeError("placeholder: name fails")
+
+
+class _RaisingName(Exception, metaclass=_RaisingNameMeta):
+    pass
+
+
+class _RaisingTraceback(Exception):
+    @property
+    def __traceback__(self):
+        raise RuntimeError("placeholder: traceback fails")
+
+
+@pytest.mark.parametrize("error, expected", [
+    (_RaisingStr, "refused: internal error: <unprintable exception>"),
+    (_RaisingName, "refused: internal error: <unprintable exception>"),
+    (_RaisingTraceback, "refused: internal error: _RaisingTraceback: placeholder failure"),
+], ids=["str raises", "type name raises", "traceback raises"])
+def test_an_exception_that_cannot_describe_itself_is_still_recorded_and_the_next_idea_goes_on(tmp_path, monkeypatch, error, expected):
+    import types
+    from valedia_trader.research_loop import LoopPaths
+    from valedia_trader.research_loop import revision as rv
+    developed = []
+
+    class FakeGauntlet:
+        def __init__(self, *a, **k):
+            self.dev_prices = self.dev_dollar_volume = None
+
+        def develop(self, hid, strategy, file):
+            developed.append(hid)
+            return {"verdict": "fail"}
+
+    class FakeEngine:
+        def __init__(self, *a, **k):
+            pass
+
+        def revise(self, hid, strategy):
+            if hid == 1:
+                raise error("placeholder failure")
+            return {"passed": False, "revisions_used": 2}
+
+    monkeypatch.setattr(cli, "refuse_a_book_that_can_short", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_left_out_names", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_market", lambda args: (prices(), None, None))
+    monkeypatch.setattr(cli, "Gauntlet", FakeGauntlet)
+    monkeypatch.setattr(cli, "_strategy_for", lambda paths, ledger, hid, file: (strat(), f"strategies/{hid}.json"))
+    monkeypatch.setattr(cli, "strategies_to_step", lambda paths, ledger: types.SimpleNamespace(stepped=[], left_out=[], loaded={}))
+    monkeypatch.setattr(cli.critic_mod, "weekly_review", lambda *a, **k: {"path": "critic.md"})
+    monkeypatch.setattr(rv, "RevisionEngine", FakeEngine)
+    args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
+    escaped, out = False, None
+    try:
+        out = cli.run_cycle(args, LoopPaths(tmp_path).ensure(), _FakeCycleLedger([2, 1]))
+    except BaseException:                        # not described, not chained: pytest would call its broken str or name
+        escaped = True
+    assert not escaped, "the exception escaped the weekly cycle"
+    assert developed == [1, 2]
+    assert out["tested"][1] == expected
+    assert out["tested"][2] == "fail after 2 revisions"
+
+
+def test_the_weekly_cycle_does_not_swallow_a_keyboard_interrupt(tmp_path, monkeypatch):
+    import types
+    from valedia_trader.research_loop import LoopPaths
+
+    class FakeGauntlet:
+        def __init__(self, *a, **k):
+            self.dev_prices = self.dev_dollar_volume = None
+
+        def develop(self, hid, strategy, file):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "refuse_a_book_that_can_short", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_left_out_names", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_market", lambda args: (prices(), None, None))
+    monkeypatch.setattr(cli, "Gauntlet", FakeGauntlet)
+    monkeypatch.setattr(cli, "_strategy_for", lambda paths, ledger, hid, file: (strat(), "s.json"))
+    args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
+    with pytest.raises(KeyboardInterrupt):
+        cli.run_cycle(args, LoopPaths(tmp_path).ensure(), _FakeCycleLedger([1]))
+
+
+# ---- RL-1b: an internal error never tombstones an idea, adds no trial, strands nothing, and is a signal
+
+def _cycle_world(tmp_path, monkeypatch, develop, seal=None):
+    """A real ledger (one placeholder idea per call to `idea`), a fake gauntlet and the cycle's other steps stubbed."""
+    import types
+    from valedia_trader.research_loop import LoopPaths
+    ledger = lg.HypothesisLedger(tmp_path / "ledger.db")
+    ledger.prediction = lambda hid: object()                # the prediction table is not what these tests are about
+    calls = {"develop": [], "seal": []}
+
+    class FakeGauntlet:
+        def __init__(self, *a, **k):
+            self.dev_prices = self.dev_dollar_volume = None
+
+        def develop(self, hid, strategy, file):
+            calls["develop"].append(hid)
+            return develop(ledger, hid)
+
+        def seal(self, hid, strategy, file):
+            calls["seal"].append(hid)
+            return (seal or (lambda hid: {"verdict": "pass"}))(hid)
+
+    monkeypatch.setattr(cli, "refuse_a_book_that_can_short", lambda *a, **k: None)
+    monkeypatch.setattr(cli, "_left_out_names", lambda *a, **k: [])
+    monkeypatch.setattr(cli, "_market", lambda args: (prices(), None, None))
+    class FakeEngine:
+        def __init__(self, *a, **k):
+            pass
+
+        def revise(self, hid, strategy):
+            return {"passed": False, "revisions_used": 2}
+
+    from valedia_trader.research_loop import revision as rv
+    monkeypatch.setattr(rv, "RevisionEngine", FakeEngine)
+    monkeypatch.setattr(cli, "Gauntlet", FakeGauntlet)
+    monkeypatch.setattr(cli, "_strategy_for", lambda paths, ledger, hid, file: (strat(), f"strategies/{hid}.json"))
+    monkeypatch.setattr(cli, "strategies_to_step", lambda paths, ledger: types.SimpleNamespace(stepped=[], left_out=[], loaded={}))
+    args = argparse.Namespace(refresh=False, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
+    paths = LoopPaths(tmp_path).ensure()
+    real_cycle = cli.run_cycle                              # bound now: a test may later patch cli.run_cycle to go through main
+    return ledger, calls, lambda signal=None: real_cycle(args, paths, ledger, signal)
+
+
+def _idea(ledger, text="placeholder idea one"):
+    return ledger.propose(text, "agent-x", cli.MARKET)
+
+
+REGIME = lg.REGIMES[0]
+
+
+def _boom(ledger, hid):
+    raise KeyError("placeholder_rule")
+
+
+def test_rl1b_an_internal_error_before_any_attempt_leaves_the_idea_untested_and_the_trial_count_unchanged(tmp_path, monkeypatch, capsys):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, _boom)
+    hid = _idea(ledger)
+    k_before = len(ledger.attempt_sharpes())
+    out = cycle()
+    capsys.readouterr()
+    assert out["tested"][hid].startswith("refused: internal error: KeyError") and out["internal_errors"] == [hid]
+    row = ledger.get(hid)
+    assert row["status"] == "untested" and row["variations_tried"] == 0       # no tombstone
+    assert row["backtest_result"] is None and row["sealed_test_result"] is None
+    assert len(ledger.attempt_sharpes()) == k_before                           # +0 K for the error itself
+
+
+def test_rl1b_a_deterministic_internal_error_after_an_attempt_adds_no_trial_in_later_cycles_and_is_stranded_and_loud(tmp_path, monkeypatch, capsys):
+    def develop(ledger, hid):                               # the error comes AFTER record_attempt, every time
+        ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {"variant": "base", "sha": "x"})
+        raise KeyError("placeholder_rule")
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    hid = _idea(ledger)
+    first = cycle()
+    capsys.readouterr()
+    assert first["internal_errors"] == [hid] and first["stranded"] == []
+    k_after_first = len(ledger.attempt_sharpes())
+    assert k_after_first == 1 and ledger.get(hid)["status"] == "untested"       # the attempt stays counted, no tombstone
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))   # the second cycle runs through main
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    second = json.loads(captured.out)
+    assert calls["develop"] == [hid]                                            # not re-developed
+    assert len(ledger.attempt_sharpes()) == k_after_first                       # K unchanged after cycle 2
+    assert second["awaiting_seal"] == [] and second["internal_errors"] == [] and hid not in second["tested"]
+    assert [x["id"] for x in second["stranded"]] == [hid]
+    assert second["stranded"][0]["why"] == "development interrupted after 1 attempts; the operator decides (re-run or retire)"
+    assert status == 3 and "1 idea(s) stranded with attempts and no result" in captured.err
+    row = ledger.get(hid)
+    assert row["status"] == "untested" and row["variations_tried"] == 1         # nothing written for it
+
+
+def test_rl1b_an_untested_idea_with_attempts_and_a_stored_pass_of_another_version_is_stranded_not_developed(tmp_path, monkeypatch):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    ledger.record_attempt(hid, "backtest", 0.05, 100, "0.9.0", {})
+    ledger.record_backtest(hid, {"verdict": "pass"}, REGIME, "strategies/x.json", "0.9.0", "untested")   # strat() is 1.0.0
+    out = cycle()
+    assert [x["id"] for x in out["stranded"]] == [hid] and out["awaiting_seal"] == [] and calls == {"develop": [], "seal": []}
+
+
+def test_rl1b_an_idea_whose_sealed_use_is_claimed_but_never_recorded_is_reported_every_cycle_and_never_rerun(tmp_path, monkeypatch):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {})
+    ledger.use_sealed(hid, "1.0.0")                          # a crash in g.seal after the claim
+    for _ in range(2):
+        out = cycle()
+        assert [s["id"] for s in out["stranded"]] == [hid] and "not run a second time" in out["stranded"][0]["why"]
+        assert out["awaiting_seal"] == [] and hid not in out["tested"]
+    assert calls == {"develop": [], "seal": []}
+    assert ledger.get(hid)["status"] == "untested"
+
+
+def _passed_by_hand(ledger, hid, verdict="pass", version="1.0.0"):
+    ledger.record_attempt(hid, "backtest", 0.05, 100, version, {})
+    ledger.record_backtest(hid, {"verdict": verdict}, REGIME, "strategies/x.json", version, "untested")
+
+
+def test_rl1b_an_idea_passed_by_hand_is_never_sealed_by_the_cycle_and_is_listed_without_changing_the_exit_code(tmp_path, monkeypatch, capsys):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    _passed_by_hand(ledger, hid)
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
+    assert calls == {"develop": [], "seal": []}                                 # no seal, no development
+    assert out["awaiting_seal"] == [{"id": hid, "why": "passed development; the operator runs seal"}]
+    assert out["stranded"] == [] and out["internal_errors"] == [] and hid not in out["tested"]
+    assert status == 0 and "research loop:" not in captured.err                 # a pass waiting for the operator is not an alarm
+    row = ledger.get(hid)
+    assert row["status"] == "untested" and row["variations_tried"] == 1 and len(ledger.attempt_sharpes()) == 1
+
+
+def test_rl1b_a_stored_non_pass_of_the_same_version_is_stranded_not_awaiting_a_seal(tmp_path, monkeypatch):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    _passed_by_hand(ledger, hid, verdict="fail")                                # same version as strat(), but no pass
+    out = cycle()
+    assert [x["id"] for x in out["stranded"]] == [hid] and out["awaiting_seal"] == [] and calls == {"develop": [], "seal": []}
+
+
+def test_rl1b_a_seal_that_failed_internally_in_the_cycle_is_not_retried_by_the_next_cycle(tmp_path, monkeypatch, capsys):
+    def develop(ledger, hid):
+        _passed_by_hand(ledger, hid)
+        return {"verdict": "pass"}
+
+    def seal(hid):
+        raise KeyError("placeholder_rule")
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop, seal)
+    hid = _idea(ledger)
+    first = cycle()
+    capsys.readouterr()
+    assert first["internal_errors"] == [hid] and ledger.get(hid)["status"] == "untested"
+    second = cycle()
+    assert calls == {"develop": [hid], "seal": [hid]}                           # the second cycle sealed nothing
+    assert [x["id"] for x in second["awaiting_seal"]] == [hid] and len(ledger.attempt_sharpes()) == 1
+
+
+def test_rl1b_a_refusal_after_the_idea_loop_still_prints_the_counts_and_the_refusal_is_the_last_word(tmp_path, monkeypatch, capsys):
+    from valedia_trader.research_loop.strategy import SpecError
+
+    def develop(ledger, hid):
+        raise KeyError("placeholder_rule")
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    stuck, broken = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    ledger.record_attempt(stuck, "backtest", 0.05, 100, "1.0.0", {})            # an interrupted idea: stranded
+    monkeypatch.setattr(cli, "strategies_to_step", lambda *a, **k: (_ for _ in ()).throw(SpecError("placeholder refusal")))
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert status == 3                                                          # RL-1c: the lists are not empty, so the signal code
+    lines = captured.err.splitlines()
+    assert "research loop: 1 idea(s) refused with an internal error; see the log" in lines
+    assert "research loop: 1 idea(s) stranded with attempts and no result; see stranded in the output" in lines
+    assert lines[-1] == "refused: placeholder refusal"                           # the refusal is still the last word
+
+
+def _stub_idea_loop(tmp_path, monkeypatch, develop=lambda ledger, hid: {"verdict": "fail"}):
+    return _cycle_world(tmp_path, monkeypatch, develop)
+
+
+def test_rl1c_a_ledger_error_in_a_per_idea_read_strands_an_idea_with_attempts_and_the_next_idea_is_still_visited(tmp_path, monkeypatch):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch)
+    with_attempts, later = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    ledger.record_attempt(with_attempts, "backtest", 0.05, 100, "1.0.0", {})
+
+    def sealed_used(hid):
+        if hid == with_attempts:
+            raise lg.LedgerError("placeholder ledger fault")
+        return False
+
+    ledger.sealed_used = sealed_used
+    out = cycle()
+    assert [x["id"] for x in out["stranded"]] == [with_attempts] and "placeholder ledger fault" in out["stranded"][0]["why"]
+    assert calls["develop"] == [later] and later in out["tested"]               # the loop went on past the failing read
+    assert ledger.get(with_attempts)["status"] == "untested" and len(ledger.attempt_sharpes()) == 1
+
+
+def test_rl1c_a_ledger_error_in_the_prediction_read_of_an_idea_without_attempts_is_only_refused(tmp_path, monkeypatch):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch)
+    first, later = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+
+    def prediction(hid):
+        if hid == first:
+            raise lg.LedgerError("placeholder ledger fault")
+        return object()
+
+    ledger.prediction = prediction
+    out = cycle()
+    assert out["tested"][first] == "refused: placeholder ledger fault" and out["stranded"] == [] and out["internal_errors"] == []
+    assert calls["develop"] == [later]
+
+
+def test_rl1c_an_unexpected_error_in_a_per_idea_read_is_an_internal_error_for_that_idea_and_the_loop_goes_on(tmp_path, monkeypatch, capsys):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch)
+    first, later = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+
+    def prediction(hid):
+        if hid == first:
+            raise KeyError("placeholder_row")
+        return object()
+
+    ledger.prediction = prediction
+    out = cycle()
+    capsys.readouterr()
+    assert out["internal_errors"] == [first] and out["tested"][first].startswith("refused: internal error: KeyError")
+    assert calls["develop"] == [later] and ledger.get(first)["status"] == "untested" and out["stranded"] == []
+
+
+@pytest.mark.parametrize("raised", [lambda: __import__("valedia_trader.research_loop.strategy", fromlist=["SpecError"]).SpecError("placeholder spec"),
+                                    lambda: cli.GauntletError("placeholder gauntlet"), lambda: lg.LedgerError("placeholder ledger")])
+def test_rl1c_an_idea_with_attempts_whose_strategy_cannot_be_loaded_is_refused_and_stranded_and_never_developed(tmp_path, monkeypatch, capsys, raised):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {})
+
+    def strategy_for(paths, ledger, hid, file):
+        raise raised()
+
+    monkeypatch.setattr(cli, "_strategy_for", strategy_for)
+    out = cycle()
+    assert out["tested"][hid].startswith("refused: placeholder") and out["awaiting_seal"] == []
+    assert [x["id"] for x in out["stranded"]] == [hid] and "placeholder" in out["stranded"][0]["why"]
+    assert calls == {"develop": [], "seal": []} and len(ledger.attempt_sharpes()) == 1
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 3                    # a stranded idea is a signal, not a clean exit
+    capsys.readouterr()
+
+
+def test_rl1c_an_idea_without_attempts_whose_strategy_cannot_be_loaded_is_only_refused_and_the_cycle_exits_0(tmp_path, monkeypatch, capsys):
+    from valedia_trader.research_loop.strategy import SpecError
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    monkeypatch.setattr(cli, "_strategy_for", lambda *a, **k: (_ for _ in ()).throw(SpecError("placeholder spec")))
+    out = cycle()
+    assert out["tested"][hid] == "refused: placeholder spec" and out["stranded"] == [] and out["internal_errors"] == []
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 0
+    capsys.readouterr()
+
+
+def test_rl1c_an_untested_idea_with_attempts_and_no_prediction_is_stranded_and_one_without_attempts_is_skipped_silently(tmp_path, monkeypatch, capsys):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    with_attempts, without = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    ledger.record_attempt(with_attempts, "backtest", 0.05, 100, "1.0.0", {})
+    ledger.prediction = lambda hid: None
+    out = cycle()
+    assert out["stranded"] == [{"id": with_attempts, "why": "attempts recorded but no prediction; the operator decides"}]
+    assert without not in out["tested"] and out["internal_errors"] == [] and calls == {"develop": [], "seal": []}
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 3
+    capsys.readouterr()
+
+
+def test_rl1c_a_refusal_after_the_idea_loop_prints_the_lists_as_json_first_and_exits_3(tmp_path, monkeypatch, capsys):
+    from valedia_trader.research_loop.strategy import SpecError
+
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=[{"id": 4, "why": "w"}], internal_errors=[7])
+        raise SpecError("placeholder refusal")
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert status == 3
+    assert json.loads(captured.out) == {"stranded": [{"id": 4, "why": "w"}], "internal_errors": [7], "incomplete": "SpecError"}
+    lines = captured.err.splitlines()
+    assert ERR.format(1) in lines and STR.format(1) in lines and lines[-1].startswith("refused: ")
+
+
+def test_rl1c_a_refusal_after_the_idea_loop_with_empty_lists_exits_2_and_prints_no_json(tmp_path, monkeypatch, capsys):
+    from valedia_trader.research_loop.strategy import SpecError
+
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=[], internal_errors=[])
+        raise SpecError("placeholder refusal")
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert status == 2 and captured.out == "" and "research loop:" not in captured.err
+    assert captured.err.splitlines()[-1].startswith("refused: ")
+
+
+@pytest.mark.parametrize("lists,code,json_first", [(([{"id": 4, "why": "w"}], [7]), 3, True), (([], []), 2, False)])
+def test_rl1c_a_short_after_step_after_the_idea_loop_reports_the_lists_then_its_own_line_and_exits_3_or_2(tmp_path, monkeypatch, capsys, lists, code, json_first):
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=lists[0], internal_errors=lists[1])
+        raise cli.ShortAfterStep("placeholder short")
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert status == code
+    if json_first:
+        assert json.loads(captured.out) == {"stranded": lists[0], "internal_errors": lists[1], "incomplete": "ShortAfterStep"}
+        assert captured.err.splitlines()[-3:] == [ERR.format(1), STR.format(1), "placeholder short"]
+    else:
+        assert captured.out == "" and captured.err.splitlines() == ["placeholder short"]
+
+
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, lambda: SystemExit(5)])
+def test_rl1c_an_interrupt_after_the_idea_loop_still_prints_the_lists_and_propagates_unchanged(tmp_path, monkeypatch, capsys, raised):
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=[{"id": 4, "why": "w"}], internal_errors=[])
+        raise raised()
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    with pytest.raises((KeyboardInterrupt, SystemExit)) as info:
+        cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert (info.type is KeyboardInterrupt) or info.value.code == 5            # unchanged: not turned into an exit code
+    assert json.loads(captured.out)["stranded"] == [{"id": 4, "why": "w"}]
+    assert json.loads(captured.out)["incomplete"] == info.type.__name__ and STR.format(1) in captured.err
+
+
+def test_rl1c_an_unexpected_error_in_a_read_of_an_idea_with_attempts_is_an_internal_error_and_stranded_and_never_developed(tmp_path, monkeypatch, capsys):
+    ledger, calls, cycle = _stub_idea_loop(tmp_path, monkeypatch)
+    with_attempts, fresh = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    ledger.record_attempt(with_attempts, "backtest", 0.05, 100, "1.0.0", {})
+
+    def sealed_used(hid):
+        if hid == with_attempts:
+            raise KeyError("placeholder_row")
+        return False
+
+    ledger.sealed_used = sealed_used
+    out = cycle()
+    capsys.readouterr()
+    assert out["internal_errors"] == [with_attempts] and [x["id"] for x in out["stranded"]] == [with_attempts]
+    assert out["stranded"][0]["why"] == out["tested"][with_attempts] and "KeyError" in out["stranded"][0]["why"]
+    assert len(ledger.attempt_sharpes()) == 1 and ledger.get(with_attempts)["status"] == "untested"
+    assert calls["develop"] == [fresh] and fresh in out["tested"]              # the idea with attempts is not developed; the other is
+
+
+class _OrderedStreams:
+    """stdout that is block-buffered (its text reaches the shared log only on flush) and stderr that is not: one ordered log."""
+    def __init__(self):
+        self.log, self.pending = [], []
+
+    def stream(self, name):
+        owner = self
+
+        class S:
+            def write(self, text):
+                (owner.pending if name == "out" else owner.log).append((name, text) if name == "err" else text)
+                return len(text)
+
+            def flush(self):
+                if name == "out":
+                    owner.log.extend(("out", t) for t in owner.pending)
+                    owner.pending.clear()
+
+        return S()
+
+
+@pytest.mark.parametrize("late_refusal", [False, True])
+def test_rl1c_the_json_reaches_stdout_before_the_stderr_lines_when_stdout_is_block_buffered(tmp_path, monkeypatch, late_refusal):
+    from valedia_trader.research_loop.strategy import SpecError
+    streams = _OrderedStreams()
+    monkeypatch.setattr(cli.sys, "stdout", streams.stream("out"))
+    monkeypatch.setattr(cli.sys, "stderr", streams.stream("err"))
+
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=[{"id": 4, "why": "w"}], internal_errors=[7])
+        if late_refusal:
+            raise SpecError("placeholder refusal")
+        return {"tested": {}, "stranded": [{"id": 4, "why": "w"}], "internal_errors": [7]}
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 3
+    assert streams.pending == []                                               # nothing is left unflushed
+    names = [n for n, t in streams.log if t.strip()]
+    assert names.count("out") >= 1 and names.index("err") > max(i for i, n in enumerate(names) if n == "out")
+
+
+class _BrokenStdout:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def write(self, text):
+        return len(text)
+
+    def flush(self):
+        raise self.exc
+
+
+@pytest.mark.parametrize("exc", [BrokenPipeError("placeholder"), ValueError("placeholder closed")])
+@pytest.mark.parametrize("mode,code", [("stranded", 3), ("late_refusal_with_lists", 3), ("late_refusal_no_lists", 2)])
+def test_rl1c_a_stdout_that_cannot_flush_costs_neither_the_operator_lines_nor_the_refusal_nor_the_exit_code(tmp_path, monkeypatch, capsys, exc, mode, code):
+    from valedia_trader.research_loop.strategy import SpecError
+    lists = ([{"id": 4, "why": "w"}], [7]) if mode != "late_refusal_no_lists" else ([], [])
+
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=lists[0], internal_errors=lists[1])
+        if mode != "stranded":
+            raise SpecError("placeholder refusal")
+        return {"tested": {}, "stranded": lists[0], "internal_errors": lists[1]}
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    monkeypatch.setattr(cli.sys, "stdout", _BrokenStdout(exc))
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    err = capsys.readouterr().err.splitlines()
+    assert status == code
+    assert (ERR.format(1) in err and STR.format(1) in err) == bool(lists[0])
+    assert (err[-1] == "refused: placeholder refusal") == (mode != "stranded")
+
+
+ERR = "research loop: {} idea(s) refused with an internal error; see the log"
+STR = "research loop: {} idea(s) stranded with attempts and no result; see stranded in the output"
+
+
+@pytest.mark.parametrize("failures,stranded,lines", [([1], [], [ERR.format(1)]), ([4, 7], [], [ERR.format(2)]),
+                                                     ([], [{"id": 3, "why": "w"}], [STR.format(1)]),
+                                                     ([4], [{"id": 3, "why": "w"}, {"id": 5, "why": "w"}], [ERR.format(1), STR.format(2)])])
+def test_rl1b_the_cycle_writes_everything_then_says_so_on_stderr_and_exits_with_the_internal_error_code(tmp_path, monkeypatch, capsys, failures, stranded, lines):
+    assert cli.EXIT_INTERNAL_ERROR == 3
+    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: {"tested": {}, "internal_errors": failures, "stranded": stranded})
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    assert status == 3
+    assert json.loads(captured.out)["internal_errors"] == failures              # the full output was written first
+    assert captured.err.strip().splitlines()[-len(lines):] == lines
+
+
+@pytest.mark.parametrize("result", [{"tested": {"1": "refused: placeholder"}, "internal_errors": [], "stranded": []}, {"tested": {}}])
+def test_rl1b_a_cycle_with_no_internal_error_keeps_its_exit_code_and_says_nothing_extra(tmp_path, monkeypatch, capsys, result):
+    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: result)
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 0
+    assert "research loop:" not in capsys.readouterr().err
+
+
+# ---- RL-1d: a stdout that cannot be written, an interrupt inside the idea loop, a late seal fault, an unprintable refusal
+
+LOST = "research loop: the output could not be written to stdout"
+
+
+class _ClosedStdout:
+    """What a closed stream does: every write and every flush raises ValueError."""
+    def write(self, text):
+        raise ValueError("I/O operation on closed file.")
+
+    def flush(self):
+        raise ValueError("I/O operation on closed file.")
+
+
+class _PipeStdout:
+    """A reader that went away: the write raises BrokenPipeError (the flush then raises as well)."""
+    def write(self, text):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    def flush(self):
+        raise BrokenPipeError(32, "Broken pipe")
+
+
+class _OSErrorStdout:
+    def write(self, text):
+        raise OSError(5, "placeholder io error")
+
+    def flush(self):
+        return None
+
+
+_STDOUTS = [pytest.param(lambda: None, id="none"), pytest.param(_ClosedStdout, id="closed"),
+            pytest.param(_PipeStdout, id="broken-pipe"), pytest.param(_OSErrorStdout, id="oserror")]
+
+
+@pytest.mark.parametrize("make_stdout", _STDOUTS)
+@pytest.mark.parametrize("lists", [([{"id": 4, "why": "w"}], [7]), ([], [])], ids=["lists", "empty"])
+def test_rl1d_a_stdout_that_cannot_be_written_keeps_the_operator_lines_and_exits_3_with_one_more_line(tmp_path, monkeypatch, capsys, make_stdout, lists):
+    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: {"tested": {}, "stranded": lists[0], "internal_errors": lists[1]})
+    monkeypatch.setattr(cli.sys, "stdout", make_stdout())
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    err = capsys.readouterr().err.splitlines()
+    assert status == 3
+    assert err.count(LOST) == 1
+    assert (ERR.format(1) in err and STR.format(1) in err) == bool(lists[0])
+
+
+def test_rl1d_a_stdout_that_works_adds_no_line_and_keeps_the_code(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "run_cycle", lambda *a, **k: {"tested": {}, "stranded": [], "internal_errors": []})
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 0
+    assert LOST not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("make_stdout", _STDOUTS)
+@pytest.mark.parametrize("lists,counts", [(([{"id": 4, "why": "w"}], [7]), True), (([], []), False)], ids=["lists", "empty"])
+def test_rl1d_a_stdout_that_cannot_be_written_costs_neither_a_late_refusal_line_nor_the_lists_code(tmp_path, monkeypatch, capsys, make_stdout, lists, counts):
+    from valedia_trader.research_loop.strategy import SpecError
+
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=lists[0], internal_errors=lists[1])
+        raise SpecError("placeholder refusal")
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    monkeypatch.setattr(cli.sys, "stdout", make_stdout())
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    err = capsys.readouterr().err.splitlines()
+    assert err[-1] == "refused: placeholder refusal"                           # a late refusal prints its own line
+    assert (status, err.count(LOST), ERR.format(1) in err) == ((3, 1, True) if counts else (2, 0, False))
+
+
+@pytest.mark.parametrize("make_stdout", _STDOUTS)
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, lambda: SystemExit(5)], ids=["keyboard", "exit"])
+def test_rl1d_an_interrupt_with_a_stdout_that_cannot_be_written_still_propagates_unchanged_after_the_lines(tmp_path, monkeypatch, capsys, make_stdout, raised):
+    def run(args, paths, ledger, signal=None):
+        signal.update(stranded=[{"id": 4, "why": "w"}], internal_errors=[7])
+        raise raised()
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    monkeypatch.setattr(cli.sys, "stdout", make_stdout())
+    with pytest.raises((KeyboardInterrupt, SystemExit)) as info:
+        cli.main(["--root", str(tmp_path), "cycle"])
+    err = capsys.readouterr().err.splitlines()
+    assert info.type is KeyboardInterrupt or info.value.code == 5
+    assert ERR.format(1) in err and STR.format(1) in err and err.count(LOST) == 1
+
+
+def test_rl1d_an_interrupt_inside_the_idea_loop_reports_what_was_stranded_before_it_and_propagates(tmp_path, monkeypatch, capsys):
+    def develop(ledger, hid):
+        raise KeyboardInterrupt
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    first, second = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    ledger.record_attempt(first, "backtest", 0.05, 100, "1.0.0", {})
+    ledger.prediction = lambda hid: None if hid == first else object()          # idea 1 is stranded, idea 2 is developed
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["--root", str(tmp_path), "cycle"])
+    captured = capsys.readouterr()
+    printed = json.loads(captured.out)
+    assert calls["develop"] == [second]
+    assert [x["id"] for x in printed["stranded"]] == [first] and printed["internal_errors"] == [] and printed["incomplete"] == "KeyboardInterrupt"
+    assert STR.format(1) in captured.err.splitlines()
+
+
+def test_rl1d_the_signal_holds_the_loops_own_lists_from_before_the_first_idea(tmp_path, monkeypatch):
+    seen = {}
+
+    def develop(ledger, hid):
+        seen["at_develop"] = dict(signal_ref)
+        raise KeyError("placeholder_rule")
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    signal_ref = {}
+    hid = _idea(ledger)
+    out = cycle(signal_ref)
+    assert seen["at_develop"].keys() == {"stranded", "internal_errors"}          # filled before the idea loop's first develop
+    assert signal_ref["internal_errors"] is out["internal_errors"] and signal_ref["stranded"] is out["stranded"]
+    assert signal_ref["internal_errors"] == [hid]
+
+
+def _seal_claims_then_fails(ledger):
+    def seal(hid):
+        ledger.use_sealed(hid, "1.0.0")                                          # the single sealed use is claimed ...
+        raise lg.LedgerError("placeholder ledger fault")                         # ... and then the seal refuses
+    return seal
+
+
+def _develop_passing(ledger, hid):
+    ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {})
+    return {"verdict": "pass"}
+
+
+def test_rl1d_a_fresh_idea_whose_seal_claims_the_use_and_then_refuses_is_stranded_in_this_cycle(tmp_path, monkeypatch, capsys):
+    holder = {}
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, _develop_passing, seal=lambda hid: holder["seal"](hid))
+    holder["seal"] = _seal_claims_then_fails(ledger)
+    hid = _idea(ledger)
+    out = cycle()
+    assert out["tested"][hid] == "refused: placeholder ledger fault" and out["internal_errors"] == []
+    assert [x["id"] for x in out["stranded"]] == [hid] and out["stranded"][0]["why"].startswith("refused: placeholder ledger fault; ")
+    assert ledger.sealed_used(hid)
+    monkeypatch.setattr(cli, "run_cycle", lambda a, p, l, signal=None: cycle(signal))
+    assert cli.main(["--root", str(tmp_path), "cycle"]) == 3                      # exit 3 and the line, in the cycle that claimed the use
+    assert "1 idea(s) stranded" in capsys.readouterr().err
+
+
+def test_rl1d_a_fresh_idea_refused_after_develop_with_only_a_claimed_use_and_no_attempt_is_stranded(tmp_path, monkeypatch):
+    def develop(ledger, hid):
+        ledger.use_sealed(hid, "1.0.0")
+        raise cli.GauntletError("placeholder refusal")
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    hid = _idea(ledger)
+    out = cycle()
+    assert [x["id"] for x in out["stranded"]] == [hid]
+
+
+def test_rl1d_a_fresh_idea_refused_after_develop_whose_ledger_cannot_be_re_read_is_stranded(tmp_path, monkeypatch):
+    def develop(ledger, hid):
+        raise cli.GauntletError("placeholder refusal")
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    hid = _idea(ledger)
+
+    def sealed_used(h):
+        raise lg.LedgerError("placeholder ledger fault")
+
+    ledger.sealed_used = sealed_used
+    out = cycle()
+    assert [x["id"] for x in out["stranded"]] == [hid] and out["tested"][hid] == "refused: placeholder refusal"
+
+
+def test_rl1d_a_fresh_idea_refused_after_develop_with_no_attempt_and_no_claim_is_refused_only(tmp_path, monkeypatch):
+    def develop(ledger, hid):
+        raise cli.GauntletError("placeholder refusal")
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    hid = _idea(ledger)
+    out = cycle()
+    assert out["stranded"] == [] and out["tested"][hid] == "refused: placeholder refusal"
+
+
+def test_rl1d_a_fresh_idea_refused_before_develop_is_refused_only(tmp_path, monkeypatch):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, lambda ledger, hid: pytest.fail("developed"))
+    hid = _idea(ledger)
+    monkeypatch.setattr(cli, "_strategy_for", lambda paths, ledger, hid, file: (_ for _ in ()).throw(cli.SpecError("placeholder spec")))
+    out = cycle()
+    assert out["stranded"] == [] and out["tested"][hid] == "refused: placeholder spec" and calls["develop"] == []
+
+
+class _UnprintableRefusal(cli.GauntletError):
+    def __str__(self):
+        raise RuntimeError("placeholder: str fails")
+
+
+@pytest.mark.parametrize("attempts", [True, False], ids=["attempts-at-start", "fresh"])
+def test_rl1d_a_refusal_that_cannot_describe_itself_is_recorded_and_the_next_idea_goes_on(tmp_path, monkeypatch, attempts):
+    def develop(ledger, hid):
+        if hid == first:
+            ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {})
+            raise _UnprintableRefusal("x")
+        return {"verdict": "fail"}
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    first, later = _idea(ledger, "placeholder idea one"), _idea(ledger, "placeholder idea two")
+    if attempts:                                                                # the refusal comes from a read: sealed_used
+        ledger.record_attempt(first, "backtest", 0.05, 100, "1.0.0", {})
+        ledger.sealed_used = lambda hid: (_ for _ in ()).throw(_UnprintableRefusal("x")) if hid == first else False
+    out = cycle()
+    assert out["tested"][first] == "refused: <unprintable exception>" and later in out["tested"]
+    assert [x["id"] for x in out["stranded"]] == [first]
+    assert out["stranded"][0]["why"] == "refused: <unprintable exception>; attempts are recorded, the operator decides"
+
+
+# ---- RL-1d repair: a REAL closed pipe or closed fd, a re-read that sees a settled status, exception texts at the other edges
+
+_ENTRY = '''
+import json, sys
+from valedia_trader.research_loop import cli
+size, lists = int(sys.argv[2]), json.loads(sys.argv[3])
+cli.run_cycle = lambda *a, **k: {"tested": {str(i): "x" * 40 for i in range(size)}, "stranded": lists[0], "internal_errors": lists[1]}
+raise SystemExit(cli.main(["--root", sys.argv[1], "cycle"]))
+'''
+
+
+def _run_entry(tmp_path, how, size, lists):
+    """The real entry (`raise SystemExit(main())`, as in __main__.py) in a child process, with run_cycle stubbed and a temp root."""
+    import os
+    import pathlib
+    import subprocess
+    import sys
+    root = pathlib.Path(cli.__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+    argv = [sys.executable, "-c", _ENTRY, str(tmp_path / "root"), str(size), json.dumps(lists)]
+    if how == "pipe":                                   # the reader is gone before the child writes: a real broken pipe
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            done = subprocess.run(argv, stdout=w, stderr=subprocess.PIPE, text=True, env=env, cwd=tmp_path, timeout=120)
+        finally:
+            os.close(w)
+    else:                                               # `>&-`: stdout is closed, sys.stdout is None
+        done = subprocess.run(["sh", "-c", 'exec "$@" >&-', "sh", *argv], stderr=subprocess.PIPE, text=True, env=env, cwd=tmp_path, timeout=120)
+    return done
+
+
+@pytest.mark.parametrize("how", ["pipe", "closed-fd"])
+@pytest.mark.parametrize("size", [1, 8000], ids=["small", "large"])
+@pytest.mark.parametrize("lists", [([{"id": 4, "why": "w"}], [7]), ([], [])], ids=["lists", "empty"])
+def test_rl1d_repair_a_real_closed_pipe_or_closed_fd_exits_3_with_exactly_the_fixed_lines(tmp_path, how, size, lists):
+    done = _run_entry(tmp_path, how, size, lists)
+    expected = ([ERR.format(1), STR.format(1)] if lists[0] else []) + [LOST]
+    assert (done.returncode, done.stderr.splitlines()) == (3, expected), done.stderr
+
+
+def test_rl1d_repair_a_stdout_that_fails_leaves_nothing_for_the_shutdown_flush(tmp_path, monkeypatch):
+    streams = []
+
+    class Stream:                                       # a buffer that keeps its text when a flush fails, like a real one
+        def __init__(self):
+            self.buffer, self.broken = [], True
+
+        def write(self, text):
+            self.buffer.append(text)
+            return len(text)
+
+        def flush(self):
+            if self.broken:
+                raise BrokenPipeError(32, "Broken pipe")
+            self.buffer.clear()
+
+    first = Stream()
+    monkeypatch.setattr(cli.sys, "stdout", first)
+    out = cli._Stdout()
+    out.say("x")
+    out.flush()
+    assert out.lost
+    after = cli.sys.stdout                              # whatever stands in sys.stdout now flushes without raising
+    after.flush()
+    after.write("later")
+    after.flush()
+
+
+def _develop_fails_and_settles(ledger, hid):
+    ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {})
+    ledger.set_status(hid, "failed", "placeholder: did not pass", "gauntlet")
+    return {"verdict": "fail"}
+
+
+def _revise_refuses(monkeypatch, error=None):
+    from valedia_trader.research_loop import revision as rv
+
+    class Engine:
+        def __init__(self, *a, **k):
+            pass
+
+        def revise(self, hid, strategy):
+            raise (error or cli.GauntletError("placeholder revision refusal"))
+
+    monkeypatch.setattr(rv, "RevisionEngine", Engine)
+
+
+def test_rl1d_repair_a_fresh_idea_that_failed_development_and_then_refused_in_revision_is_refused_only(tmp_path, monkeypatch):
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, _develop_fails_and_settles)
+    _revise_refuses(monkeypatch)
+    hid = _idea(ledger)
+    out = cycle()
+    assert ledger.get(hid)["status"] == "failed" and ledger.get(hid)["variations_tried"] == 1
+    assert out["tested"][hid] == "refused: placeholder revision refusal" and out["stranded"] == [] and out["internal_errors"] == []
+
+
+def test_rl1d_repair_a_fresh_idea_still_untested_with_attempts_after_a_revision_refusal_is_stranded(tmp_path, monkeypatch):
+    def develop(ledger, hid):
+        ledger.record_attempt(hid, "backtest", 0.05, 100, "1.0.0", {})
+        return {"verdict": "fail"}                      # the status is left untested here
+
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, develop)
+    _revise_refuses(monkeypatch)
+    hid = _idea(ledger)
+    out = cycle()
+    assert [x["id"] for x in out["stranded"]] == [hid]
+
+
+def _printable_and_not():
+    return [(lambda: ValueError("placeholder boom"), "ValueError: placeholder boom"), (lambda: _RaisingStrError("x"), "<unprintable exception>")]
+
+
+class _RaisingStrError(Exception):
+    def __str__(self):
+        raise RuntimeError("placeholder: str fails")
+
+
+@pytest.mark.parametrize("make,text", _printable_and_not(), ids=["printable", "unprintable"])
+def test_rl1d_repair_a_failed_price_refresh_with_an_exception_that_cannot_describe_itself_does_not_end_the_week(tmp_path, monkeypatch, make, text):
+    from valedia_trader.data_and_fees import prices as price_data
+    ledger, calls, cycle = _cycle_world(tmp_path, monkeypatch, lambda ledger, hid: {"verdict": "fail"})
+    monkeypatch.setattr(price_data, "refresh", lambda data: (_ for _ in ()).throw(make()))
+    from valedia_trader.research_loop import LoopPaths
+    args = argparse.Namespace(refresh=True, no_research=True, critic=False, data=None, backend=None, skeptic=None, agent_timeout=1)
+    out = cli.run_cycle(args, LoopPaths(tmp_path).ensure(), ledger)
+    assert out["prices"] == {"error": text, "note": "continuing with the stored prices"}
+
+
+class _UnprintableShort(cli.ShortAfterStep):
+    def __str__(self):
+        raise RuntimeError("placeholder: str fails")
+
+
+@pytest.mark.parametrize("raised,line", [(lambda: _UnprintableRefusal("x"), "refused: <unprintable exception>"),
+                                         (lambda: cli.GauntletError("placeholder refusal"), "refused: placeholder refusal"),
+                                         (lambda: _UnprintableShort("x"), "<unprintable exception>"),
+                                         (lambda: cli.ShortAfterStep("placeholder short"), "placeholder short")],
+                         ids=["refusal-unprintable", "refusal", "short-unprintable", "short"])
+def test_rl1d_repair_main_prints_a_refusal_or_short_line_even_when_the_exception_cannot_describe_itself(tmp_path, monkeypatch, capsys, raised, line):
+    def run(args, paths, ledger, signal=None):
+        raise raised()
+
+    monkeypatch.setattr(cli, "run_cycle", run)
+    status = cli.main(["--root", str(tmp_path), "cycle"])
+    assert status == 2 and capsys.readouterr().err.splitlines()[-1] == line
+
+
+# ---- RL-1d repair: the two warning lines that build text from an exception inside their own handler
+
+class _UnprintableConfigError(cli.risk_gate.RiskConfigError):
+    def __str__(self):
+        raise RuntimeError("placeholder: str fails")
+
+
+@pytest.mark.parametrize("make,line", [(lambda: cli.risk_gate.RiskConfigError("placeholder limits"), "warning: placeholder limits"),
+                                       (lambda: _UnprintableConfigError("x"), "warning: <unprintable exception>")],
+                         ids=["printable", "unprintable"])
+def test_rl1d_repair_the_account_limits_warning_survives_an_exception_that_cannot_describe_itself(tmp_path, monkeypatch, capsys, make, line):
+    from valedia_trader.research_loop import LoopPaths
+    monkeypatch.setattr(cli.risk_gate, "load_limits", lambda path: (_ for _ in ()).throw(make()))
+    assert cli._account_limits(LoopPaths(tmp_path).ensure()) is None
+    assert capsys.readouterr().err.splitlines() == [line]
+
+
+@pytest.mark.parametrize("make,line", [(lambda: ValueError("placeholder boom"),
+                                        "warning: team file unusable (ValueError: placeholder boom); using hermes:fallback"),
+                                       (lambda: _RaisingStrError("x"),
+                                        "warning: team file unusable (<unprintable exception>); using hermes:fallback")],
+                         ids=["printable", "unprintable"])
+def test_rl1d_repair_the_team_file_warning_survives_an_exception_that_cannot_describe_itself_and_falls_back(monkeypatch, capsys, make, line):
+    from valedia_trader.agents import team
+    monkeypatch.setattr(team, "backend", lambda role: (_ for _ in ()).throw(make()))
+    assert cli._team_backend("proposer", "hermes:fallback") == "hermes:fallback"
+    assert capsys.readouterr().err.splitlines() == [line]
+
+
+# ---- RL-1d repair: the tax-notes warning
+
+@pytest.mark.parametrize("make,detail", [(lambda: ValueError("placeholder  bad\n   rule\t one"), "ValueError: placeholder bad rule one"),
+                                         (lambda: ValueError(""), "ValueError: "),
+                                         (lambda: _RaisingStrError("x"), "<unprintable exception>")],
+                         ids=["printable-collapsed", "printable-empty", "unprintable"])
+def test_rl1d_repair_the_tax_notes_warning_collapses_whitespace_and_survives_an_exception_that_cannot_describe_itself(tmp_path, monkeypatch, capsys, make, detail):
+    from valedia_trader.research_loop import LoopPaths
+    paths = LoopPaths(tmp_path).ensure()
+    (paths.config / "tax_rules.json").write_text("{}")
+    monkeypatch.setattr(cli.TaxRules, "load", classmethod(lambda cls, path: (_ for _ in ()).throw(make())))
+    assert cli._tax_rules(paths) is None
+    assert capsys.readouterr().err == f"tax notes are off: {paths.config / 'tax_rules.json'} could not be loaded ({detail})\n"

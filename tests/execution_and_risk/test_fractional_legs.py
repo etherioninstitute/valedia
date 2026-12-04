@@ -19,6 +19,7 @@ import pytest
 
 from valedia_trader.execution_and_risk import order_step as osx
 from test_order_step import Booked, GENEROUS, approve, live_world, paper, propose, ticket_rows, ticket_world
+from test_order_step import every_lot_settled  # noqa: F401  (CF-C: the fixture, for the tests that name it)
 
 PRICES = [0.37, 3.3, 7.77, 20.0, 55.5, 101.25, 500.0]
 SIZES = [0.0, 0.0, 0.004, 0.2, 1.0 / 3, 0.37, 1.0, 1.5, 2.5, 3.99999, 7.3, 12.5, 2.004]
@@ -41,13 +42,13 @@ class LegVenue(Booked):
         self.rng, self.refuse = rng, refuse
         self.args = []
 
-    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE"):
+    def submit(self, symbol, units, tag, price=None, limit_price=None, session="CORE", before_send=None):
         self.args.append({"symbol": symbol, "units": units, "tag": tag, "price": price, "limit_price": limit_price,
                           "session": session})
         if self.rng is not None:
             r = self.rng.random()
             self.submit_mode = "refuse" if r < self.refuse / 2 else "reject" if r < self.refuse else "accept"
-        return super().submit(symbol, units, tag, price, limit_price, session)
+        return super().submit(symbol, units, tag, price, limit_price, session, before_send=before_send)
 
 
 def leg_world(tmp, rng=None, refuse=0.0, held=None, cap=40, fill=0.0):
@@ -229,6 +230,7 @@ def test_two_legs_of_one_fund_carry_two_tags_and_the_journal_keys_order_and_fill
     assert w.book() == {"SPY": 2.5}
 
 
+@pytest.mark.usefixtures("every_lot_settled")   # CF-C: its sales are of lots bought the same day; the cap: test_sale_cap.py
 def test_a_target_taken_as_zero_sells_the_ledgers_whole_holding_each_strategy_its_own_part(tmp_path):
     w = leg_world(tmp_path / "w", fill=1.0)
     w.prices["IWM"] = 2.0
@@ -541,7 +543,7 @@ def test_a_live_run_with_fractional_on_still_stops_before_anything_is_read_or_wr
                                      journal=_Untouchable(seen, "journal"), limits_file=w.limits, state=w.state_path,
                                      clock=w.clock, calendar=_Untouchable(seen, "calendar"), halt_file=w.halt,
                                      latch_file=w.latch, live=_Untouchable(seen, "live"),
-                                     second_opinion=_Untouchable(seen, "second"), **kw)
+                                     second_opinion=_Untouchable(seen, "second"), _unshared_live_test_only=True, **kw)
         finally:
             led.close()
         assert out["status"] == "stopped" and out["stage"] == "live" and words in out["reason"], out

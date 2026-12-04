@@ -32,7 +32,7 @@ answer, however hostile; it raises ValueError only for a symbol that fails the s
 
 Freshness (rev 2): a quote hours old must not approve a price now, so `compare` takes the caller's clock `now` (an aware
 datetime; `compare` never reads a clock) and says "no second quote" unless ALL of these hold:
-  (a) `last_trade_time`, read as New York time, is at most `max_age_seconds` (default 1800) before `now` and at most 300
+  (a) `last_trade_time`, read as New York time, is at most `max_age_seconds` (default 1800) before `now` and at most 5
       seconds after it;
   (b) the quote was fetched at most 120 seconds before `now` and not after it;
   (c) the answer's own snapshot `timestamp` (read as UTC, returned as `snapshot_at`) is within 120 seconds of the fetch
@@ -41,9 +41,9 @@ Repeated and missing hours: `last_trade_time` is a New York wall-clock reading w
 more than one instant. On the November change day 01:00-01:59 happens twice (two instants an hour apart); on the March
 change day 02:00-02:59 never happens (read as standard time or as daylight time, again two instants an hour apart). The
 rule is that EVERY instant the reading could mean must satisfy (a), so such a time is accepted only when it is recent under
-every reading. Under the default limit (1800 s, a window of 2100 s with the 300 s allowance for the future) that never
-happens, so a time in either hour is refused. With an age limit of 3300 s or more (the window is the limit plus the 300 s
-allowance, so from 3300 s it is as wide as the hour between the readings) a time in the missing hour, or in the repeated
+every reading. Under the default limit (1800 s, a window of 1805 s with the 5 s allowance for the future) that never
+happens, so a time in either hour is refused. With an age limit of 3595 s or more (the window is the limit plus the 5 s
+allowance, so from 3595 s it is as wide as the hour between the readings) a time in the missing hour, or in the repeated
 hour, can be accepted when both readings of it are recent.
 The quote's symbol must equal the `symbol` given to `compare`.
 
@@ -108,9 +108,9 @@ lookup, never an exception out, never a wrong number), and one function that giv
   the caller took `now`), provided the fetch is no more than 30 s after `now` and no more than 120 s before it. A BAND is usable
   only if bid and ask are valid numbers, `band_time` is at most 120 s before and 5 s after that moment, and the band is no wider
   than `BAND_MAX_WIDTH` (0.5 %) of its mid: IEX sees one exchange, and a wide band confirms nothing. Judging at the later of
-  `now` and the fetch time lets a band time up to 35 seconds and a last time up to 330 seconds ahead of the caller's `now`
-  count (5 + the 30 seconds allowed after `now`, and 300 + 30). A LAST price is usable only if
-  `last_time` is at most `max_age_seconds` (1800) before and 300 s after it. With a usable band the first price must lie inside it
+  `now` and the fetch time lets a band time and a last time up to 35 seconds ahead of the caller's `now`
+  count (5 + the 30 seconds allowed after `now`, for both). A LAST price is usable only if
+  `last_time` is at most `max_age_seconds` (1800) before and 5 s after it. With a usable band the first price must lie inside it
   widened by the tolerance, and a usable last price outside that widened band makes the quote "no second quote" (a stale last
   price is not used for this). Without a usable band the usable last price decides. A crossed pair (bid above ask) is "no second
   quote" whatever else is there, as for Cboe (the literal rule "a band is usable only if bid is not above ask" would let the last
@@ -168,7 +168,7 @@ MAX_BODY_BYTES = 65536                  # real answers are about 520 bytes
 MAX_REDIRECTS = 2
 MAX_PRICE = 1e7
 MAX_SYMBOLS = 10
-FUTURE_SLACK_SECONDS = 300              # a trade this far ahead of `now` is clock skew, more is not trusted
+FUTURE_SLACK_SECONDS = 5.0              # a trade this far ahead of max(now, fetch) is clock skew, more is not trusted
 REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 BAND_MAX_AGE_SECONDS = 120              # a licensed quote's band time is at most this long before `now`
 BAND_FUTURE_SLACK_SECONDS = 5           # ... and at most this long after it
@@ -833,7 +833,7 @@ def _why_not_fresh(second: dict, now: float, max_age: float) -> str | None:
     if instants is None:
         return "no readable trade time"
     if not all(now - max_age <= u <= now + FUTURE_SLACK_SECONDS for u in instants):
-        return "the last trade is more than %g seconds old or %d seconds ahead" % (max_age, FUTURE_SLACK_SECONDS)
+        return "the last trade is more than %g seconds old or %g seconds ahead" % (max_age, FUTURE_SLACK_SECONDS)
     return None
 
 

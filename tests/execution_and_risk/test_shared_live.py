@@ -189,7 +189,7 @@ def test_the_command_line_refuses_live_without_shared_before_anything_is_made(tm
 def test_the_live_command_hands_the_run_shared_and_no_capital_and_prints_a_shared_approve(tmp_path, monkeypatch, capsys):
     seen = {}
     monkeypatch.setattr(osx, "run_order_step", lambda **kw: (seen.update(kw), {"status": "done", "ticket_number": "123456"})[1])
-    monkeypatch.setattr(cli, "broker_book_follow", lambda *a, **k: "FOLLOW")
+    monkeypatch.setattr(cli.order_step_cli, "broker_book_follow", lambda *a, **k: "FOLLOW")
     paths = cli.LoopPaths(tmp_path)
     paths.ensure()
     assert cli._run_live(ns(live=True, shared=True, propose=True), paths, T.LiveVenue(), "FILES", None) == 0
@@ -536,7 +536,8 @@ def test_the_state_files_latch_refuses_a_live_run_that_is_not_shared_and_a_share
     assert out["status"] == "stopped" and out["stage"] == "targets" and "opening entry" in out["reason"], out
     assert lw.venue.calls == [] and out["stage"] in stake_ladder.SKIP_STAGES
     lw.open_book("10000")
-    out = lw.run(**lw.live_kw({"propose": True, "capital": 5000.0}))              # not shared: the state holds an entry
+    out = lw.run(**lw.live_kw({"propose": True, "capital": 5000.0,                # not shared: the state holds an entry
+                               "_unshared_live_test_only": True}))                # (CF-G: the library's refusal let by)
     assert out["status"] == "stopped" and out["stage"] == "state" and "--shared" in out["reason"], out
     assert lw.venue.calls == [] and lw.sql("SELECT COUNT(*) AS n FROM equity") == [{"n": 0}]
 
@@ -1321,6 +1322,7 @@ def test_an_in_run_reprice_failure_leaves_the_summary_with_the_figures_of_the_ro
     lw.later(1)
     for symbol in ("SPY", "QQQ"):
         lw.quote_age[symbol] = 19.5 * 60                  # fresh now, stale after the first send: asked again
+    T._own_answered_fresh(lw, 19.5 * 60)                  # CF-Q2: each order's own quote, asked first, answered fresh
     T._later_submit(lw, 2, then=lambda w: w.prices.update(SPY=520.0))      # the held fund moves between the two orders
     real_reprice = osx.OrderStepState.reprice_book_nav
 
