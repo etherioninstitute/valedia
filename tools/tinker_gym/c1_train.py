@@ -1576,12 +1576,34 @@ def _file_shows_money(path: Path, name: str) -> bool:
     return _record_shows_money(rec, fields) or (name == "bench_step0.json" and rec.get("model") not in _free_model_ids())
 
 
+def _examinable(folder) -> bool:
+    """True when nothing in `folder` can hide from a judge: it can be listed AND every name it lists can be examined (lstat). A
+    folder that can be listed but not searched (mode 0o444) answers "not there" to every name on a Python whose os.path.lexists,
+    exists and is_dir swallow the error, so no file in it may be taken as absent: it is unreadable, and counts as spend. A folder
+    that does not exist hides nothing (True: its callers judge a missing folder as before); a name that vanishes while the folder
+    is read, or any other error, is False (the cautious answer)."""
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        for n in names:
+            os.lstat(os.path.join(folder, n))
+    except OSError:
+        return False
+    return True
+
+
 def _post_open_records(folder: Path) -> list[str]:
     """The files of a run folder that show the run got past backend.open(), or cannot be shown not to have: every post_open file
     of RUN_FOLDER_WRITES by its presence, a metrics.jsonl with any line that is not a prereg line (or cannot be read), a
     final.json that is not the report of a run refused before the open (or cannot be read), and C0's download.json. Whatever
     prereg.json says, these need a paid booking or a free train.log that vouches for them (`_c0_evidence`)."""
     f, found = Path(folder), []
+    if not _examinable(f):
+        return ["(the folder cannot be searched)"]                                 # nothing in it can be told from absent: it counts
     for n, (_kind, post_open) in RUN_FOLDER_WRITES.items():
         if not post_open or not os.path.lexists(f / n):
             continue
@@ -1604,6 +1626,8 @@ def _post_open_records(folder: Path) -> list[str]:
 def _unreadable_files(folder: Path) -> list[str]:
     """The money files (metrics.jsonl, final.json, bench_step0.json) of a folder that exist but cannot be read or parsed."""
     f, bad = Path(folder), []
+    if not _examinable(f):
+        return list(RUN_FOLDER_MONEY_FIELDS)                                        # none of them can be read: all count
     for n in RUN_FOLDER_MONEY_FIELDS:
         if not os.path.lexists(f / n):
             continue
@@ -1631,6 +1655,8 @@ def _shows_money(folder: Path, free: bool = False) -> bool:
     above zero (cost, eval or train lines), or a final.json above zero. Anything unreadable counts as money. (A free run's
     money fields are all zero, and its records cost nothing: `free`.)"""
     try:
+        if not _examinable(folder):
+            return True
         if not free and _post_open_records(folder):
             return True
         return any(os.path.lexists(Path(folder) / n) and _file_shows_money(Path(folder) / n, n) for n in RUN_FOLDER_MONEY_FIELDS)
@@ -1641,11 +1667,9 @@ def _shows_money(folder: Path, free: bool = False) -> bool:
 def _fresh_own(folder: Path) -> bool:
     """The asking run's own folder, as a reservation sees it: a fresh prereg and nothing else (no cost, eval or train
     line, no final.json, no checkpoint). Only such a folder is skipped; any other is judged like every other folder."""
-    try:
-        os.listdir(folder)                              # a folder that cannot be listed is never "fresh and empty"
-    except OSError:
+    if not os.path.isdir(folder):
         return False
-    return _never_spent(folder) and not (Path(folder) / "final.json").exists()
+    return _never_spent(folder) and not os.path.lexists(Path(folder) / "final.json")      # (a folder that cannot be listed or searched is never "never spent": see _post_open_records)
 
 
 def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
@@ -2141,9 +2165,13 @@ def _isdir_or_unknown(path: Path) -> bool:
     """Path.is_dir(), except that an error (a parent that can be read but not searched raises PermissionError) means "cannot
     tell", which is treated as a folder: the caller then fails to list it and refuses it as spend."""
     try:
-        return path.is_dir()
-    except OSError:
-        return True
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False                                    # not there (or a dangling link): it cannot be a folder
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return False                                # a loop is no folder
+        return True                                     # any other error means "cannot tell": treated as a folder
 
 
 def _holds_run(x: Path, depth: int = 0, seen: set | None = None) -> bool:
@@ -2217,6 +2245,8 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
 
     def nested_runs(d: Path, rel: str):
         """Folders inside a run folder that hold run files: a run folder inside a run folder would never be judged."""
+        if not _examinable(d):
+            return                                                    # the folder itself is reported as unreadable by `judge`
         try:
             subs = sorted(x for x in d.iterdir() if _isdir_or_unknown(x))
         except OSError:
@@ -2242,6 +2272,12 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
             entries = sorted(base.iterdir())
         except OSError:
             yield (False, rel_base.rstrip("/") or "runs", base, f"folder {_n(rel_base) or 'runs/'} " + _UNLISTABLE)
+            return
+        if not _examinable(base):                         # listed but not searched: every entry would read as absent (or as a file)
+            first = entries[0]                            # (some entry could not be examined, so there is one)
+            yield (False, rel_base + first.name, first, f"{_n(rel_base + first.name)} cannot be examined (a folder above it can be read but "
+                                                       f"not searched): it is treated as spend; the owner decides what it holds (this gate "
+                                                       f"never advises moving it out or removing it)")
             return
         for d in entries:
             rel = rel_base + d.name
@@ -2372,7 +2408,7 @@ def _never_spent(folder: Path) -> bool:
     a checkpoint, a final.json that is not a pre-open refusal's) and no money field above zero at any depth. Anything
     unreadable counts as spend."""
     try:
-        if _post_open_records(folder):
+        if _post_open_records(folder):                    # (a folder that cannot be searched has a record: see _post_open_records)
             return False
         return not any(os.path.lexists(folder / n) and _file_shows_money(folder / n, n) for n in RUN_FOLDER_MONEY_FIELDS)
     except (OSError, ValueError, AttributeError, TypeError, RecursionError):
@@ -2411,6 +2447,8 @@ def _c0_status(folder: Path) -> tuple[str, str | None]:
     model, an id with odd characters). Whatever prereg.json says, "paid" and "unreadable" need a booking."""
     f = Path(folder)
     try:
+        if not _examinable(f):
+            return "unreadable", None                     # a folder that cannot be searched: its log cannot be told from absent
         has_log, has_tasks = os.path.lexists(f / "train.log"), os.path.lexists(f / "tasks.jsonl")
         if not has_log and not has_tasks:
             return "none", None
@@ -2469,7 +2507,7 @@ def _only_a_never_spent_run(folder: Path, model: str) -> bool:
     that appeared next to it later (a checkpoint, a second model in the log, a tasks.jsonl) is not covered."""
     f = Path(folder)
     try:
-        if os.path.lexists(f / "tasks.jsonl") or _post_open_records(f):
+        if os.path.lexists(f / "tasks.jsonl") or _post_open_records(f):     # (a folder that cannot be searched has a record: see _post_open_records)
             return False
         if os.path.lexists(f / "prereg.json"):
             if os.path.islink(f / "prereg.json") or _folder_status(f) != ("paid", model):
@@ -2497,12 +2535,8 @@ def _folder_status(folder: Path) -> tuple[str, str | None]:
     """("none", None) no prereg.json; ("free", model); ("paid", model); or ("unreadable", None) when the folder or its
     prereg cannot be read or parsed: that is treated as spend by the orphan checks, never skipped. A folder that cannot be
     listed is "unreadable" too (a folder you may enter but not list answers "no such file" to every name)."""
-    try:
-        os.listdir(folder)
-    except FileNotFoundError:
-        pass                                            # no such folder: nothing to judge (the names below say "none")
-    except OSError:
-        return "unreadable", None
+    if not _examinable(folder):                         # cannot be listed, or listed but not searched (0o444: every name would read as absent)
+        return "unreadable", None                       # (a folder that does not exist is examinable: the names below say "none")
     try:
         text = _read_run_file(Path(folder) / "prereg.json")
     except FileNotFoundError:
@@ -2528,6 +2562,8 @@ def _prereg_or_folder_unreadable(folder: Path) -> bool:
         return False
     except OSError:
         return True
+    if not _examinable(folder):
+        return True                                     # listed but not searched: a prereg.json in it would read as absent
     return os.path.lexists(Path(folder) / "prereg.json")
 
 
@@ -2643,6 +2679,8 @@ def close_evidence(folder: Path, kind: str) -> dict | None:
     ambiguous (a duplicate key)."""
     try:
         f = Path(folder)
+        if not _examinable(f):
+            return None                                       # listed but not searched: its files cannot be told from absent
         cost, seen, paid_bench = 0.0, 0.0, False
         mp = f / "metrics.jsonl"
         if os.path.lexists(mp):

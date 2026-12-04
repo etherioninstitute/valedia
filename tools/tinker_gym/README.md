@@ -369,7 +369,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   leftover temp that is a regular file is unlinked first.
 - **"The ledger looks deleted"** (the ledger is missing or empty; symlinked run folders are followed): a run folder with a paid prereg, an unreadable folder
   or prereg (garbage, unknown model, mode 000), or any real spend (a cost line above zero, a checkpoint, a final.json
-  above zero, even with no prereg) blocks a paid run. A free run's all-zero cost lines do not.
+  above zero, even with no prereg) blocks a paid run. A free run's all-zero cost lines do not. A run folder that can be listed but not searched (mode 0o444: its names show, nothing in it can be examined) is unreadable like one that cannot be listed (0o000, 0o311), and counts as spend wherever a run folder is judged (`_examinable`); the answer does not depend on how the running Python treats the permission error.
 - **Recovery of a paid run that stopped before it reserved:** `c1_train.py --mode clear-orphan --run-id <id>`. Under the
   ledger lock it refuses unless the ledger is healthy and pinned (has lines, matches its `.bak` and its pin; otherwise a cut
   reservation looks like an orphan, and the gate names `adopt-folder`, which books what the folder's files show, or its run cap when they are incomplete, instead, never

@@ -5432,6 +5432,9 @@ def test_a_readable_but_unsearchable_folder_is_judged_by_the_helpers_not_skipped
         box.chmod(0o400)
         assert c1._isdir_or_unknown(box / "child") is True                                    # is_dir() would raise here
         assert c1._holds_run(box) is True                                                     # listable, children unsearchable: refused
+        with pytest.MonkeyPatch.context() as mp:                                             # a Python whose is_dir swallows the error (3.15): the same answer
+            mp.setattr(Path, "is_dir", lambda self, *a, **k: os.path.isdir(self))
+            assert c1._isdir_or_unknown(box / "child") is True and c1._holds_run(box) is True
     finally:
         box.chmod(0o755)
     assert c1._isdir_or_unknown(box / "child") is True and c1._isdir_or_unknown(box / "nothing") is False
@@ -5443,7 +5446,8 @@ def test_a_readable_but_unsearchable_folder_is_judged_by_the_helpers_not_skipped
     try:
         host.chmod(0o400)                                                                     # the run folder itself: readable, not searchable
         found = [m for _a, _r, _d, m in c1._scan_folders(runs, ledger)]
-        assert any("holds a nested folder inner/" in m for m in found), found                 # nested_runs still looks at its sub-folders
+        assert found and "cannot be read or understood" in found[0] and "treated as spend" in found[0], found   # the true line (repair 41), first
+        assert not any("nested folder" in m or "adopt-folder" in m for m in found), found               # never the false "nested folder ... adopt" advice
     finally:
         host.chmod(0o755)
 
@@ -8836,3 +8840,164 @@ def test_link_kind_judges_the_target_itself_not_the_folders_the_scan_reaches(tmp
     assert c1._link_kind(runs / "c1-a", runs) == "outside" and c1._link_kind(runs / "c1-b", runs) == "outside"
     assert c1._link_kind(runs / "c1-in", runs) == "inside"
     assert c1._sits_inside(tmp_path / "away" / "x" / "f", runs) and not c1._sits_inside(tmp_path / "away" / "x" / "f", runs, scan_links=False)
+
+
+# ------------------------------------------------------------------ a run folder that can be listed but not searched counts as spend
+#
+# _examinable(folder) and every judge of a run folder's entries  (repair 41; the six properties)
+#   State: a run folder with a mode (0o755, 0o555, 0o444 = listable but not searchable, 0o000, 0o311 = searchable but not listable, 0o711
+#     with an unreadable file inside) and contents (spent: a cost line and a final.json; never-spent free: a free prereg; the asking
+#     run's own fresh folder: a fresh paid prereg), in a ledger folder with a closed $2 ledger, its backup and its pin.
+#   Transitions: none for the judges (they only read); reserve_spend and the paid gate may append a reservation.
+#   Preconditions: any folder; a refusal is LedgerRefused (reserve_spend) or exit 2 + one line (the gate); no judge raises.
+#   Postconditions: a folder that cannot be listed, or whose listed names cannot all be examined (lstat), is UNREADABLE and counts as
+#     spend wherever a run folder is judged; a readable, searchable folder counts exactly when it shows spend; the asking run's own
+#     fresh folder is skipped only when readable, searchable and fresh.
+#   Invariants: what is refused leaves the ledger, backup, pin and folder names byte-identical and creates no lock; the verdict does
+#     not depend on whether the Python in use raises or swallows the error that os.path.lexists/exists/is_dir meet in such a folder.
+#   Liveness: every judge returns on every row.
+
+def _run_folder_world(root, kind, mode, name):
+    runs = root / "runs"
+    runs.mkdir(parents=True)
+    ledger = runs / "spend_ledger.jsonl"
+    c1.append_ledger(ledger, _close("c1-old", 2.0, 0.0))
+    shutil.copy(ledger, str(ledger) + ".bak")
+    c1.write_pin(ledger)
+    folder = runs / name
+    folder.mkdir()
+    paid_prereg = json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
+
+    def spent_files(where):
+        (where / "prereg.json").write_text(paid_prereg)
+        (where / "metrics.jsonl").write_text(json.dumps({"kind": "train", "cost_usd": 4.0}) + "\n")
+        (where / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 4.0}))
+    if kind == "container":                                                            # an archive folder (no run marker) holding a spent run
+        (folder / "c1-y").mkdir()
+        spent_files(folder / "c1-y")
+    elif kind == "spent":
+        spent_files(folder)
+    elif kind == "free":
+        (folder / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    else:                                                                              # the asking run's own fresh folder
+        (folder / "prereg.json").write_text(paid_prereg)
+    if mode == "0o711+unreadable file":
+        hidden = folder / ("note.txt" if kind == "container" else "metrics.jsonl")
+        hidden.write_text(hidden.read_text() if hidden.exists() else "")
+        hidden.chmod(0)
+        folder.chmod(0o711)
+    else:
+        folder.chmod(int(mode, 8))
+    return runs, ledger, folder
+
+
+def _open_up(folder):
+    folder.chmod(0o755)
+    for q in folder.iterdir():
+        q.chmod(0o755 if q.is_dir() else 0o644)
+        if q.is_dir():
+            _open_up(q)
+
+
+def _ledger_folder_state(runs, folder):
+    """What a refusal must leave exactly as it was: the ledger, its backup, its pin and every name in runs/ (not the folder under test)."""
+    out = {n: (runs / n).read_bytes() for n in sorted(os.listdir(runs)) if (runs / n).is_file()}
+    out["pin"] = (runs.parent / "spend_ledger.pin").read_bytes()
+    out["names"] = sorted(os.listdir(runs))
+    out["lock"] = (runs / "spend_ledger.lock").exists()
+    return out
+
+
+def _judges(label, runs, ledger, folder, kind, blocked, hidden, spend, own, asking):
+    """The read-only judges of one run folder (kind: spent, free or own), each with its stated verdict."""
+    counted = spend and not (own and not hidden)                                       # the asking run's own fresh folder is skipped only when it is readable
+    assert c1._shows_money(folder) is counted, label
+    assert c1._shows_money(folder, free=True) is counted, label                        # (a free run's own records cost nothing, but nothing unreadable is free)
+    assert bool(c1._post_open_records(folder)) is (kind == "spent" or hidden), label
+    assert bool(c1._unreadable_files(folder)) is hidden, label
+    assert c1._prereg_or_folder_unreadable(folder) is True, label                       # (every kind here has a prereg.json: it is seen, or its absence cannot be trusted)
+    assert c1._never_spent(folder) is (kind != "spent" and not hidden), label
+    assert c1._fresh_own(folder) is (kind != "spent" and not hidden), label
+    assert c1._only_a_never_spent_run(folder, PAID) is (own and not hidden), label
+    status = c1._folder_status(folder)
+    assert status == (("unreadable", None) if blocked else (("free", FREE) if kind == "free" else ("paid", PAID))), (label, status)
+    assert (c1._c0_status(folder)[0] == "unreadable") is blocked, label
+    assert (c1.close_evidence(folder, "paid") is None) is hidden, label                  # nothing is booked from files that cannot be read
+    said = c1.folders_vs_ledger(runs, ledger, skip=asking)
+    assert (said is not None) is counted, (label, said)
+    if blocked:
+        assert "cannot be" in said and "treated as spend" in said and "nested folder" not in said and "adopt-folder" not in said, (label, said)
+
+
+def _judge_table(tmp_path, capsys, behaviour):
+    for kind in ("spent", "free", "own", "container"):
+        for mode in ("0o755", "0o555", "0o444", "0o000", "0o311", "0o711+unreadable file"):
+            label = f"{behaviour}/{kind}/{mode}"
+            blocked = mode in ("0o444", "0o000", "0o311")                                # folder-level: cannot be listed or searched
+            hidden = blocked or mode == "0o711+unreadable file"                           # something in it cannot be read
+            container = kind == "container"
+            own = kind == "own"
+            spend = container or kind == "spent" or hidden                                # the verdict every guard must reach
+            counted = spend and not (own and not hidden)
+            name = "c1-asking" if own else "c1-x"
+            asking = name if own else "other-run"
+            tag = f"{kind}-{mode}".replace("+", "_").replace(" ", "_")
+            runs, ledger, folder = _run_folder_world(tmp_path / f"j-{tag}", kind, mode, name)       # the read-only judges
+            try:
+                if container:                                                           # only the scan sees the run inside an archive folder
+                    said = c1.folders_vs_ledger(runs, ledger)
+                    assert said is not None, (label, "a container that holds spend (or cannot be examined) was passed")
+                    if blocked:                                                         # the true line: it cannot be examined (not "a stray file")
+                        words = "cannot be examined" if mode == "0o444" else "cannot be listed"        # (listable but not searchable / not listable)
+                        assert words in said and "treated as spend" in said and "not a run folder" not in said, (label, said)
+                else:
+                    _judges(label, runs, ledger, folder, kind, blocked, hidden, spend, own, asking)
+            finally:
+                _open_up(folder)
+            if not container:                                                           # ledger_looks_deleted: a blank ledger beside the folder
+                runs, ledger, folder = _run_folder_world(tmp_path / f"d-{tag}", kind, mode, name)
+                try:
+                    ledger.write_text("")
+                    assert c1.ledger_looks_deleted(runs, ledger, skip=asking) == (name if counted else None), label
+                finally:
+                    _open_up(folder)
+            runs, ledger, folder = _run_folder_world(tmp_path / f"r-{tag}", kind, mode, name)       # reserve_spend
+            try:
+                before = _ledger_folder_state(runs, folder)
+                if counted:
+                    with pytest.raises((c1.LedgerRefused, ValueError)):
+                        c1.reserve_spend(ledger, asking, PAID, 5.0)
+                    assert _ledger_folder_state(runs, folder) == before, (label, "a refusal changed the folder")
+                else:
+                    c1.reserve_spend(ledger, asking, PAID, 5.0)
+                    assert lines(ledger)[-1]["event"] == "reserve", label
+            finally:
+                _open_up(folder)
+            if not own:                                                                 # the paid gate (the asking run's own folder is made by the gate itself)
+                runs, ledger, folder = _run_folder_world(tmp_path / f"g-{tag}", kind, mode, name)
+                try:
+                    before = _ledger_folder_state(runs, folder)
+                    capsys.readouterr()
+                    code, backend, run_dir = go(tmp_path / f"g-{tag}", ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *RES0, *SMALL],
+                                                run_id="c1-new")
+                    err = capsys.readouterr().err
+                    if counted:
+                        assert code == c1.EXIT_REFUSED and backend.opened == 0 and err.count("\n") == 1, (label, code, err)
+                        assert not run_dir.exists() and _ledger_folder_state(runs, folder) == before, (label, "a refusal changed the folder")
+                    else:
+                        assert code == 0 and backend.opened == 1, (label, code, err)
+                finally:
+                    _open_up(folder)
+
+
+def test_every_judge_of_a_run_folder_counts_one_that_cannot_be_searched_as_spend_over_every_mode_and_content(tmp_path, capsys, monkeypatch):
+    """The table, run twice: with this Python's pathlib, and with pathlib made to SWALLOW the permission error the way Python 3.15's
+    exists/is_dir/is_file do (the verdict must not depend on which)."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder: the modes under test change nothing for it")
+    _judge_table(tmp_path / "as-is", capsys, "this-python")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "exists", lambda self, *a, **k: os.path.exists(self))
+        mp.setattr(Path, "is_dir", lambda self, *a, **k: os.path.isdir(self))
+        mp.setattr(Path, "is_file", lambda self, *a, **k: os.path.isfile(self))
+        _judge_table(tmp_path / "swallow", capsys, "pathlib-swallows-errors")
