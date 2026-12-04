@@ -469,7 +469,7 @@ def test_prereg_is_written_before_step_0_with_margins_caps_seed_model_and_head(t
     assert prereg["pass_margins"]["clean_twin_false_flag_max_increase"] == 0.02
     assert prereg["seed"] == 3 and prereg["base_model"] == FREE and prereg["git"]["head"] == GIT["head"]
     assert prereg["caps"]["cost_cap_usd"] == 10.0 and prereg["caps"]["max_steps"] == 2 and prereg["caps"]["epochs"] == 1
-    assert prereg["caps"]["owner_c1_cap_usd"] == 30.0 and prereg["caps"]["hard_cost_cap_usd"] == 25.0    # the owner's total, not a run's ceiling
+    assert prereg["caps"]["owner_c1_cap_usd"] == 45.0 and prereg["caps"]["hard_cost_cap_usd"] == 25.0    # the owner's total, not a run's ceiling
     assert prereg["caps"]["unmetered_reserve_usd"] == 0.5 and prereg["caps"]["metered_budget_usd"] == 9.5
     assert prereg["rendering"]["effort"] == 0.0
     assert prereg["adapter"] == {"rank": 16, "train_mlp": False, "train_attn": True, "train_unembed": False}
@@ -1292,12 +1292,12 @@ def test_every_paid_run_appends_a_reservation_and_a_close_and_an_error_exit_stil
 
 
 def test_an_open_reservation_counts_at_its_full_value_and_a_closed_run_at_actual_plus_reserve(tmp_path):
-    _seed(tmp_path, _reserve("crashed", 25.0))                                  # a crash or a kill: never closed
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 25.0
+    _seed(tmp_path, _reserve("crashed", 40.0))                                  # a crash or a kill: never closed
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 40.0
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5.01", *SMALL], run_id="c1-a")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 25 + 5.01 > 30
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 40 + 5.01 > 45
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *SMALL], run_id="c1-b")
-    assert code == 0                                                             # 25 + 5 = 30
+    assert code == 0                                                             # 40 + 5 = 45
     _seed(tmp_path, _reserve("r1", 10.0), _close("r1", 3.0, 0.5))                 # closed: 3 + 0.5, not the 10
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5
     _seed(tmp_path, _reserve("r1", 10.0), _close("r1", -1.0, 0.5))                # a negative spend is not a record at all
@@ -1314,46 +1314,82 @@ def test_an_open_reservation_counts_at_its_full_value_and_a_closed_run_at_actual
 
 
 def test_the_recorded_total_includes_the_unmetered_reserve(tmp_path):
-    _seed(tmp_path, _reserve("r", 30.0), _close("r", 29.5, 0.5))                  # 29.50 + 0.50 = 30.00 is all of it
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 30.0
+    _seed(tmp_path, _reserve("r", 45.0), _close("r", 44.5, 0.5))                  # 44.50 + 0.50 = 45.00 is all of it
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 45.0
     for cap in ("10", "1", "0.51"):
         code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", cap, *SMALL], run_id="c1-z")
         assert code == c1.EXIT_REFUSED and backend.opened == 0, cap
-    _seed(tmp_path, _reserve("r", 30.0), _close("r", 29.0, 0.5))                  # 29.50: room for a cap of 0.5
+    _seed(tmp_path, _reserve("r", 45.0), _close("r", 44.0, 0.5))                  # 44.50: room for a cap of 0.5
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "0.51", *SMALL, "--unmetered-reserve-usd", "0.25"],
                     run_id="c1-zz")
-    assert code == c1.EXIT_REFUSED                                               # 29.5 + 0.51 > 30
+    assert code == c1.EXIT_REFUSED                                               # 44.5 + 0.51 > 45
 
 
-def test_the_owners_total_is_thirty_for_c1_and_c2_together_and_a_single_runs_cap_stays_at_twenty_five():
-    """The owner raised the total to $30 (C1 and C2 together); the ceiling of ONE run's cap is a separate number and did not move."""
-    assert c1.OWNER_C1_CAP_USD == 30.0 and c1.HARD_CAP_USD == 25.0
+def test_the_owners_total_is_forty_five_for_c1_and_c2_together_and_a_single_runs_cap_stays_at_twenty_five():
+    """The owner set the total to $45 (C1 and C2 together, 2026-12-03); the ceiling of ONE run's cap is a separate number and did not move."""
+    assert c1.OWNER_C1_CAP_USD == 45.0 and c1.HARD_CAP_USD == 25.0
     assert c1.parse_args(["--mode", "dry", "--cost-cap-usd", "25"]).cost_cap_usd == 25.0
     with pytest.raises(SystemExit):
         c1.parse_args(["--mode", "dry", "--cost-cap-usd", "25.01"])
 
 
-def test_a_prior_spend_of_15_1603_leaves_room_for_a_13_booking_and_17_01_does_not(tmp_path, capsys):
-    """C2's booking is $13: with $15.1603 already spent the owner's $30 holds it (15.1603 + 13 = 28.1603), with $17.01 it does not (30.01), and $17 is exactly the last prior that fits (17 + 13 = 30). Both through the real ledger
-    check (`reserve_spend`) and through the paid start check of a run (no network, a fake client)."""
-    for n, (prior, fits) in enumerate(((15.1603, True), (17.0, True), (17.01, False))):
-        case = tmp_path / f"c{n}"
-        _seed(case, _reserve("c1-old", prior), _close("c1-old", prior - 0.5, 0.5))
-        assert c1.prior_paid_spend(_ledger(case)) == pytest.approx(prior)
-        if fits:
-            c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, 13.0)
-        else:
-            with pytest.raises(c1.LedgerRefused, match="over the owner's \\$30 for C1 and C2 together"):
-                c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, 13.0)
-        other = tmp_path / f"m{n}"
-        _seed(other, _reserve("c1-old", prior), _close("c1-old", prior - 0.5, 0.5))
-        capsys.readouterr()
-        code, backend, _ = go(other, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "13", *SMALL], run_id=f"c1-run{n}")
-        err = capsys.readouterr().err
-        if fits:
-            assert code == 0 and backend.opened == 1, (prior, code)
-        else:
-            assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's $30 for C1 and C2 together" in err, (prior, code, err[-200:])
+# reserve_spend / the paid gate, the owner's total  -- prior + cap against $45
+#   State: the prior paid spend of the ledger (closed runs at actual + reserve, open reservations at their cap) and the cap asked for.
+#   Transitions: one reservation (reserve_spend) or one paid start (the gate), each over the same ledger.
+#   Preconditions: 0 < cap <= 25 (a run's ceiling); the total is refused when prior + cap > 45 in binary64, the rule the code uses.
+#   Postconditions: a fit appends one reservation of exactly the cap; a refusal says "over the owner's $45 for C1 and C2 together" and
+#     writes nothing (no line, no lock, no pin, no folder, no run folder).
+#   Invariants: the verdict is monotone in the prior and in the cap; it is the same for the direct caller and the gate.
+#   Liveness: every row returns a verdict.
+def test_the_owners_total_boundary_is_exactly_forty_five_for_the_direct_caller_and_the_gate(tmp_path, capsys):
+    ulp = 45.0 - math.nextafter(45.0, 0.0)                                              # the spacing of binary64 at the total
+    def prior_steps(base, k):                                                           # `base` moved k representable numbers (k < 0: down)
+        x = base
+        for _ in range(abs(k)):
+            x = math.nextafter(x, math.inf if k > 0 else 0.0)
+        return x
+    rows = [  # (label, prior, cap, expected: True fits / False refused)
+        ("exactly 45 (25.5 + 19.5)", 25.5, 19.5, True), ("exactly 45 (20 + 25, the run ceiling)", 20.0, 25.0, True),
+        ("exactly 45 (32 + 13)", 32.0, 13.0, True),
+        ("a cent over (32.01 + 13)", 32.01, 13.0, False), ("a cent under (31.99 + 13)", 31.99, 13.0, True),
+        ("the old total no longer binds: 17.01 + 13", 17.01, 13.0, True), ("17 + 13", 17.0, 13.0, True),
+        ("the real ledger (c2-20261203a): 23.2935 + 19.5", 23.2935, 19.5, True), ("23.2935 + 21.71", 23.2935, 21.71, False),
+        ("23.2935 + 21.7", 23.2935, 21.7, True), ("fresh ledger, the ceiling alone", 0.0001, 25.0, True),
+        ("full ledger, the smallest cap", 45.0, 0.01, False), ("full ledger, a sliver", 45.0, 0.001, False),
+        ("a hair under full, a cap that fits", 44.99, 0.01, True), ("a hair under full, a cap that does not", 44.99, 0.011, False),
+        ("44 + 1", 44.0, 1.0, True), ("44 + 1.01", 44.0, 1.01, False)]
+    for k in (2, 3, 4):                                                                  # a few ulps above and below, 20 + 25 at the total
+        rows.append((f"{k} ulps above (prior 20 moved up {k} x ulp(20)*2)", prior_steps(20.0, 2 * k), 25.0, False))
+        rows.append((f"{k} ulps below", prior_steps(20.0, -2 * k), 25.0, True))
+    rows.append(("one step above, absorbed in the sum (20 + 3.5e-15 + 25 == 45.0)", prior_steps(20.0, 1), 25.0, prior_steps(20.0, 1) + 25.0 <= 45.0))
+    for n, (label, prior, cap, fits) in enumerate(rows):
+        for how in ("direct", "gate"):
+            if how == "gate" and cap < 1.0:
+                continue                                                                 # (the gate refuses a cap that does not leave 0.25 for the unmetered reserve: another reason)
+            case = tmp_path / f"{how}{n}"
+            _seed(case, _close("c1-old", prior, 0.0))
+            _bak(case).write_bytes(_ledger(case).read_bytes())
+            assert c1.prior_paid_spend(_ledger(case)) == prior, label
+            before = _dir_state(case)
+            if how == "direct":
+                if fits:
+                    c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, cap)
+                    assert lines(_ledger(case))[-1]["reserved_usd"] == cap, label
+                else:
+                    with pytest.raises(c1.LedgerRefused, match="over the owner's \\$45 for C1 and C2 together"):
+                        c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, cap)
+                    assert _dir_state(case) == before and not (case / "runs" / "spend_ledger.lock").exists(), label
+                    assert not (case / "spend_ledger.pin").exists(), label
+            else:
+                capsys.readouterr()
+                code, backend, run_dir = go(case, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", repr(cap), *RES0, *SMALL], run_id=f"c1-run{n}")
+                err = capsys.readouterr().err
+                if fits:
+                    assert code == 0 and backend.opened == 1, (label, code, err[-200:])
+                else:
+                    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's $45 for C1 and C2 together" in err, (label, code, err[-200:])
+                    assert not run_dir.exists() and _dir_state(case) == before, label
+    assert ulp > 0 and 45.0 + ulp > 45.0
 
 
 def _dir_state(root):
@@ -1391,20 +1427,20 @@ def test_a_paid_train_run_may_not_choose_its_own_spend_ledger_any_more_than_a_be
 
 def test_reserve_spend_counts_the_prior_spend_of_a_paid_model_it_is_not_booking_for(tmp_path):
     odd = "someone/else-1T"
-    _seed(tmp_path, _reserve("u1", 29.0, odd))
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 29.0 and c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0
-    with pytest.raises(c1.LedgerRefused, match="over the owner's \\$30 for C1 and C2 together"):
-        c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.01)            # 29 + 1.01 > 30, whatever model the 29 was booked for
-    c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.0)                  # 29 + 1 = 30 is the last that fits
+    _seed(tmp_path, _reserve("u1", 44.0, odd))
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 44.0 and c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0
+    with pytest.raises(c1.LedgerRefused, match="over the owner's \\$45 for C1 and C2 together"):
+        c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.01)            # 44 + 1.01 > 45, whatever model the 44 was booked for
+    c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.0)                  # 44 + 1 = 45 is the last that fits
     assert lines(_ledger(tmp_path))[-1]["run_id"] == "c1-direct"
 
 
 def test_the_main_gate_counts_a_foreign_models_prior_spend_and_a_refusal_there_makes_no_run_folder_and_no_pin(tmp_path):
     odd = "someone/else-1T"
-    _seed(tmp_path, _reserve("u1", 29.0, odd))
+    _seed(tmp_path, _reserve("u1", 44.0, odd))
     before = _ledger(tmp_path).read_bytes()
     code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1.01", *SMALL], run_id="c1-u")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 29 + 1.01 > 30
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 44 + 1.01 > 45
     assert not run_dir.exists() and not (tmp_path / "spend_ledger.pin").exists()  # refused at the gate: before any folder, before any pin
     assert _ledger(tmp_path).read_bytes() == before and not _bak(tmp_path).exists()
 
@@ -1444,12 +1480,12 @@ def test_two_paid_runs_at_once_cannot_together_pass_the_total(tmp_path):
     inner = []
 
     def start_second_run():                 # while the first holds its reservation and has not spent a cent
-        code, b2, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *SMALL], run_id="c1-two")
+        code, b2, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "21", *SMALL], run_id="c1-two")
         inner.append((code, b2.opened))
     backend = FakeBackend()
     backend.open_hook = start_second_run
-    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "21", *SMALL], backend=backend)
-    assert code == 0 and inner == [(c1.EXIT_REFUSED, 0)]                         # 21 reserved + 10 > 30
+    code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "25", *SMALL], backend=backend)
+    assert code == 0 and inner == [(c1.EXIT_REFUSED, 0)]                         # 25 reserved + 21 > 45
 
 
 def test_a_failed_reservation_write_refuses_the_run_before_any_client(tmp_path, monkeypatch):
@@ -1556,7 +1592,7 @@ def test_two_paid_runs_racing_past_the_unlocked_check_reserve_exactly_one(tmp_pa
     try:
         def one(run_id):
             try:
-                c1.reserve_spend(_ledger(tmp_path), run_id, PAID, 16.0)
+                c1.reserve_spend(_ledger(tmp_path), run_id, PAID, 25.0)
                 results[run_id] = "reserved"
             except c1.LedgerRefused as exc:
                 results[run_id] = "refused"
@@ -1569,7 +1605,7 @@ def test_two_paid_runs_racing_past_the_unlocked_check_reserve_exactly_one(tmp_pa
         c1.RESERVE_TEST_HOOK = None
     assert sorted(results.values()) == ["refused", "reserved"], results
     assert sum(r["event"] == "reserve" for r in lines(_ledger(tmp_path))) == 1
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 16.0 <= c1.OWNER_C1_CAP_USD
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 25.0 <= c1.OWNER_C1_CAP_USD
 
 
 def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path, capsys):
@@ -1668,9 +1704,9 @@ def test_a_model_the_price_table_does_not_know_is_counted_not_skipped(tmp_path):
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5
     _seed(tmp_path, {"event": "close", "run_id": "u2", "model": odd, "metered_spent_usd": 1.0, "recorded_usd": 4.0})
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 4.0                            # the larger of the two figures
-    _seed(tmp_path, _reserve("u1", 29.0, odd))
+    _seed(tmp_path, _reserve("u1", 44.0, odd))
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1.01", *SMALL], run_id="c1-u")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                          # 29 + 1.01 > 30
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                          # 44 + 1.01 > 45
     assert c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0                      # a one-model view still filters
 
 
@@ -1753,7 +1789,7 @@ def test_the_default_ledger_lives_in_the_runs_folder(tmp_path):
     assert c1.main(["--mode", "bench", "--run-id", "c1-fr", *SMALL], backend=b2, environ=ENV, cwd=tmp_path,
                    runs_dir=solo, git=GIT) == 0
     assert not (solo / "spend_ledger.jsonl").exists()
-    assert c1.OWNER_C1_CAP_USD == 30.0
+    assert c1.OWNER_C1_CAP_USD == 45.0
 
 
 # ------------------------------------------------------------------ repair round 5: tokens, backup, overflow
@@ -2513,11 +2549,11 @@ def test_every_file_the_guard_writes_or_trusts_must_be_a_regular_file_or_absent(
 
 def test_the_paid_gate_pins_a_healthy_unpinned_ledger_only_after_it_has_decided_to_go_ahead(tmp_path, capsys):
     ledger = _ledger(tmp_path)
-    _seed(tmp_path, _close("old", 29.5, 0.5))                                # a live install: a close, no pin, no backup
+    _seed(tmp_path, _close("old", 44.5, 0.5))                                # a live install: a close, no pin, no backup
     pin = tmp_path / "spend_ledger.pin"
     assert not pin.exists()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *SMALL], run_id="c1-g1")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                    # 30 + 1 > 30: the gate says no ...
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                    # 45 + 1 > 45: the gate says no ...
     assert not pin.exists() and not (tmp_path / "runs" / "c1-g1").exists()    # ... and a refusal creates no pin and no run folder
     other = tmp_path / "ahead"                                                # a healthy unpinned ledger with room: the run goes ahead
     _seed(other, _close("old", 1.0, 0.5))
@@ -2906,12 +2942,23 @@ def test_a_symlink_planted_between_the_check_and_the_open_is_refused_by_the_excl
         os.unlink(target)
 
 
-def test_the_reservation_pins_a_healthy_ledger_before_it_decides_and_never_an_unhealthy_one(tmp_path):
+def test_the_reservation_refuses_on_a_read_first_and_pins_only_inside_the_lock_and_never_an_unhealthy_ledger(tmp_path):
     ledger = _ledger(tmp_path)
     pin = tmp_path / "spend_ledger.pin"
-    _seed(tmp_path, _close("old", 29.5, 0.5))                              # healthy, unpinned, full
+    _seed(tmp_path, _close("old", 44.5, 0.5))                              # healthy, unpinned, full
+    before = _dir_state(tmp_path)
     with pytest.raises(c1.LedgerRefused):
-        c1.reserve_spend(ledger, "c1-n", PAID, 1.0)                        # refused on cap ...
+        c1.reserve_spend(ledger, "c1-n", PAID, 1.0)                        # refused on cap by the read-only first look ...
+    assert not pin.exists() and not (tmp_path / "runs" / "spend_ledger.lock").exists() and _dir_state(tmp_path) == before   # ... which writes nothing
+    _seed(tmp_path, _close("old", 20.0, 0.5))                              # room: the first look passes ...
+    def spend_meanwhile():                                                   # ... and another run books the room before the lock is taken
+        c1.append_ledger(ledger, _close("other", 24.0, 0.5))
+    c1.RESERVE_TEST_HOOK = spend_meanwhile
+    try:
+        with pytest.raises(c1.LedgerRefused, match="over the owner's"):
+            c1.reserve_spend(ledger, "c1-n", PAID, 1.0)                    # refused on cap under the lock ...
+    finally:
+        c1.RESERVE_TEST_HOOK = None
     assert pin.exists() and json.loads(pin.read_text())["version"] == 2     # ... but pinned first, inside the reservation
     pin.unlink()
     _bak(tmp_path).write_text(ledger.read_text() * 2)                      # unhealthy: the backup knows more than the ledger
@@ -2939,7 +2986,7 @@ def test_a_paid_run_moves_the_pin_with_its_close_and_the_pin_matches_the_ledger_
 
 
 def test_the_cap_total_is_refused_at_the_gate_before_any_run_folder_exists(tmp_path):
-    _seed(tmp_path, {**_reserve("c1-a", 25.0), "token": "a" * 32})
+    _seed(tmp_path, {**_reserve("c1-a", 40.0), "token": "a" * 32})
     code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5.01", *SMALL], run_id="c1-gate")
     assert code == c1.EXIT_REFUSED and backend.opened == 0
     assert not run_dir.exists()                                              # the gate said no; the run never started
@@ -5866,7 +5913,7 @@ def test_a_bench_refused_over_the_cap_creates_no_pin_and_a_good_one_does(tmp_pat
     _seed(tmp_path, {**_reserve("c1-big", 25.0), "token": "b" * 32}, {**_close("c1-big", 24.0, 0.5), "token": "b" * 32})
     _bak(tmp_path).write_bytes(_ledger(tmp_path).read_bytes())                                    # a healthy ledger, no pin
     assert not (tmp_path / "spend_ledger.pin").exists()
-    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL], run_id="c1-over")
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "25", *RES0, *SMALL], run_id="c1-over")
     assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's" in capsys.readouterr().err
     assert not (tmp_path / "spend_ledger.pin").exists() and not (runs / "c1-over").exists()       # nothing on disk changed
     case = tmp_path / "good"
@@ -5902,7 +5949,7 @@ def test_an_incomplete_free_folder_with_only_a_checkpoint_is_not_counted_as_spen
     (free / "checkpoint_path.txt").write_text("tinker://x\n")                              # a free run's checkpoint costs nothing
     assert c1.close_evidence(free, "free") == {"metered": 0.0, "unmetered": 0.0, "recorded": 0.0}
     assert _adopt(tmp_path, "c1-freeckpt") == 0 and lines(_ledger(tmp_path))[-1]["recorded_usd"] == 0.0
-    # F7: a folder holding only a checkpoint is booked at the hard cap ($25): one leaves $5 of the owner's $30, two lock the
+    # F7: a folder holding only a checkpoint is booked at the hard cap ($25): one leaves $20 of the owner's $45, two lock the
     # install, and then the message says who decides
     for name in ("c1-only-ckpt", "c1-only-ckpt2"):
         only = runs / name
@@ -6902,7 +6949,7 @@ def test_no_refusal_path_writes_a_pin_a_lock_or_a_temp_file(tmp_path, monkeypatc
     base = ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *RES0, *SMALL]
     refusals = {
         "an existing run folder": (base, "c1-dup"),
-        "over the owner's cap": (["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "20", *RES0, *SMALL], "c1-new"),
+        "over the owner's cap": (["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "25", *RES0, *SMALL], "c1-new"),
         "a bad run id": (base, "../escape"),
         "the default ledger named explicitly": ([*base, "--spend-ledger", str(ledger)], "c1-new"),
     }
@@ -7810,7 +7857,7 @@ def test_a_finished_link_is_not_adoptable(tmp_path):
 
 # ------------------------------------------------------------------ repair 37: Neon's five surviving mutants, the direct caller, `_sits_inside`
 
-def _unpinned_healthy(case, prior=24.5):
+def _unpinned_healthy(case, prior=39.5):
     """A healthy ledger with room-limited prior spend and no pin (a legacy install): the paid gate pins it only when a run goes ahead."""
     _seed(case, {**_reserve("c1-old", 25.0), "token": "d" * 32}, {**_close("c1-old", prior - 0.5, 0.5), "token": "d" * 32})
     _bak(case).write_bytes(_ledger(case).read_bytes())
@@ -7828,7 +7875,7 @@ def test_reserve_spend_accepts_a_whole_number_cap_as_c2_passes_it(tmp_path):
     for cap in (13, 13.0):
         case = tmp_path / f"c2-{cap!r}"
         _seed(case, _close("c2-prior", 15.1603, 0.0))
-        c1.reserve_spend(_ledger(case), "c2-run", PAID, cap)                         # 15.1603 + 13 = 28.1603 <= 30
+        c1.reserve_spend(_ledger(case), "c2-run", PAID, cap)                         # 15.1603 + 13 = 28.1603 <= 45
         assert lines(_ledger(case))[-1]["reserved_usd"] == cap, cap
 
 
@@ -7904,7 +7951,7 @@ def test_a_paid_train_run_over_the_total_or_on_a_damaged_ledger_is_refused_by_th
     """Neon's ver36_paid_train_skips_main_ledger_and_cap_gate: --mode train gets the same read-only gate as bench (no run folder,
     no pin, no prereg), not a refusal from inside the run after the folder, the pin and the prereg exist."""
     argv = ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL]
-    _unpinned_healthy(tmp_path)                                                         # 24.5 + 10 > 30
+    _unpinned_healthy(tmp_path)                                                         # 39.5 + 10 > 45
     before = _dir_state(tmp_path)
     capsys.readouterr()
     code, backend, run_dir = go(tmp_path, argv, run_id="c1-over")
@@ -7999,25 +8046,33 @@ def test_sits_inside_knows_a_path_that_will_be_inside_a_folder_that_is_not_made_
     assert c1._anchor(str(tmp_path / "NoSuchFolder" / "Deeper")) == c1._anchor(str(tmp_path / "nosuchfolder" / "deeper"))   # a name below the deepest part that exists: case does not tell two apart
 
 
-def test_sits_inside_counts_a_path_as_inside_when_either_its_spelling_or_its_real_place_is(tmp_path):
-    """Inside runs/ if EITHER the path as spelled (`..` collapsed by name, no link followed) OR the path as it really is (links on
-    the way followed) is: a link from elsewhere that leads IN is inside, and so is a link inside runs/ that leads OUT (the folder
-    scan follows it in). A `..` that really leaves runs/ and is spelled outside too stays outside; the last name is not followed."""
+def test_sits_inside_counts_a_path_as_inside_when_its_spelling_or_its_real_place_or_a_link_in_runs_reaches_it(tmp_path):
+    """Inside runs/ if the path as spelled (`..` collapsed by name, no link followed), or as it really is (links on the way
+    followed), or the folder it really sits in is one the runs scan reaches through a link INSIDE runs/ (however it was walked to,
+    `into_sub/../out/f` included) is. A `..` that really leaves runs/ and is spelled outside too stays outside, and so does a
+    folder no link in runs/ leads to; the last name of the path itself is not followed."""
     runs = tmp_path / "runs"
     (runs / "sub").mkdir(parents=True)
     other = tmp_path / "other"
+    outside = tmp_path / "outside"
     other.mkdir()
+    outside.mkdir()
     (tmp_path / "into").symlink_to(runs)                                                 # a link outside that leads in
     (tmp_path / "into_sub").symlink_to(runs / "sub")
     (other / "back").symlink_to(runs)
     (runs / "out").symlink_to(other)                                                     # a link in runs/ that leads out
-    (tmp_path / "away").symlink_to(other)                                                # a link outside that leads out
+    (tmp_path / "away").symlink_to(outside)                                              # a link outside that leads to a folder no link in runs/ reaches
     assert c1._sits_inside(tmp_path / "into" / "x.jsonl", runs) and c1._sits_inside(tmp_path / "into" / "d" / "x.jsonl", runs)
     assert c1._sits_inside(other / "back" / "x.jsonl", runs) and c1._sits_inside(other / "back" / "sub" / ".." / "x.jsonl", runs)
     assert c1._sits_inside(runs / "out" / "x.jsonl", runs) and c1._sits_inside(runs / "out" / "deeper" / "x.jsonl", runs)   # spelled inside
     assert c1._sits_inside(tmp_path / "into" / "out" / "x.jsonl", runs)                  # an inbound link, then an outbound one: inside (stat, not lstat)
     assert c1._sits_inside(runs / "out" / ".." / "x.jsonl", runs)                       # spelled runs/x (really tmp/x): inside by spelling
-    assert not c1._sits_inside(tmp_path / "away" / "x.jsonl", runs) and not c1._sits_inside(other / "x.jsonl", runs)
+    # F1 (Neon r39): inbound link, `..`, outbound link: the runs scan reaches `other` through runs/out, so a file there is seen
+    for f1 in (tmp_path / "into_sub" / ".." / "out" / "f", tmp_path / "into_sub" / ".." / "f", tmp_path / "into_sub" / ".." / "out" / "d" / "f",
+               tmp_path / "into_sub" / ".." / "sub" / ".." / "out" / "f"):
+        assert c1._sits_inside(f1, runs), f1
+    assert c1._sits_inside(other / "x.jsonl", runs)                                      # the folder a link in runs/ leads to is seen by the scan
+    assert not c1._sits_inside(tmp_path / "away" / "x.jsonl", runs) and not c1._sits_inside(outside / "x.jsonl", runs)
     assert not c1._sits_inside(tmp_path / "into" / ".." / "x.jsonl", runs)              # `into/..` is spelled tmp and really is tmp: the parent of runs/
     assert not c1._sits_inside(tmp_path / "away" / ".." / "x.jsonl", runs)
     # a path that names a folder (ends in `..`, `.` or a slash) is judged as that folder, spelled and real
@@ -8026,10 +8081,13 @@ def test_sits_inside_counts_a_path_as_inside_when_either_its_spelling_or_its_rea
     assert c1._sits_inside(str(tmp_path / "into") + "/", runs) and c1._sits_inside(str(runs / "sub") + "/.", runs)
     assert not c1._sits_inside(runs / "..", runs) and not c1._sits_inside(runs / "sub" / ".." / "..", runs)
     assert not c1._sits_inside(str(runs) + "/..", runs) and not c1._sits_inside(str(tmp_path / "away") + "/", runs)
+    # the plain two-reading answer (what `_link_kind` asks about a path already resolved) does not count the scan's folders
+    assert not c1._sits_inside(other / "x.jsonl", runs, scan_links=False) and c1._sits_inside(runs / "out" / "x.jsonl", runs, scan_links=False)
     # the last name of the path itself is not followed: a file is judged by the folder it sits in
     (other / "leaf.jsonl").symlink_to(runs / "free.jsonl")
-    (runs / "outleaf.jsonl").symlink_to(other / "free.jsonl")
-    assert not c1._sits_inside(other / "leaf.jsonl", runs) and c1._sits_inside(runs / "outleaf.jsonl", runs)
+    (outside / "leaf.jsonl").symlink_to(runs / "free.jsonl")
+    (runs / "outleaf.jsonl").symlink_to(outside / "free.jsonl")
+    assert not c1._sits_inside(outside / "leaf.jsonl", runs) and c1._sits_inside(runs / "outleaf.jsonl", runs)
 
 
 def test_a_free_spend_ledger_is_judged_where_it_really_is_by_the_command_line(tmp_path, capsys):
@@ -8064,8 +8122,10 @@ def test_a_free_spend_ledger_that_is_the_runs_folder_or_behind_a_link_in_it_is_r
         code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", spelled, *SMALL], run_id=f"c1-r{n}")
         assert code == c1.EXIT_REFUSED and backend.opened == 0 and "may not be the runs folder or sit inside the runs folder" in capsys.readouterr().err, spelled
         assert not run_dir.exists() and _dir_state(tmp_path) == before, spelled              # exit 2: nothing written
-    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(outside / "free.jsonl"), *SMALL], run_id="c1-ok")
-    assert code == 0 and backend.opened == 1 and lines(outside / "free.jsonl")         # the control: a path really outside is allowed
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(tmp_path / "free.jsonl"), *SMALL], run_id="c1-ok")
+    assert code == 0 and backend.opened == 1 and lines(tmp_path / "free.jsonl")        # the control: a path really outside is allowed
+    code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", FREE, "--spend-ledger", str(outside / "free.jsonl"), *SMALL], run_id="c1-ok2")
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                              # the folder a link in runs/ leads to is seen by the runs scan
 
 
 def _firmlink_spelling(path):
@@ -8131,69 +8191,93 @@ def test_a_free_spend_ledger_that_names_the_runs_folder_by_a_link_or_before_it_e
 
 # ------------------------------------------------------------------ the path guards, one table each (every spelling x every existence state)
 #
-# same_path(a, b)  -- is it one place?
-#   State: two path spellings, and a file system where any part may be missing, linked, a case variant or a firmlink spelling.
+# same_path(a, b, unsure)  -- is it one place?
+#   State: two path spellings, and a file system where any part may be missing, linked (also in a loop), a case variant, a firmlink
+#     spelling, or on a volume that does or does not fold case.
 #   Transitions: none; it only reads (it never makes a folder, a file or a lock).
-#   Preconditions: any two str or PathLike; no refusal: it answers True or False. (It raises OSError only for a RELATIVE path
-#     when the current folder was removed; main turns that into a refusal: exit 2, one line, nothing written.)
+#   Preconditions: any two str or PathLike; no refusal: it answers True or False (an embedded NUL answers `unsure`). It raises OSError
+#     only for a RELATIVE path when the working folder is gone or cannot be searched (main turns that into a refusal: exit 2, one
+#     line, nothing written).
 #   Postconditions: True exactly when both name one place: equal real paths, one inode, or (a part missing) the same deepest
-#     existing part and the same case-folded names below it, in the same order.
+#     existing part and the same names below it in the same order, ignoring case and canonical form ONLY where the volume folds
+#     case (`_folds_case`; when it cannot be asked the answer is `unsure`: True for a gate that refuses on a match, False for a
+#     check that refuses on a mismatch).
 #   Invariants: symmetric; transitive over the table; the same answer before and after the place is made; the file system is
 #     unchanged by asking.
-#   Liveness: it returns (an unreadable parent, a missing root or a dangling link does not crash it).
+#   Liveness: it returns on every row (a link loop, an unreadable parent, a missing root, a dangling link, an embedded NUL).
 #
 # _sits_inside(path, folder)  -- is it in the folder or below it?
-#   State: a path, a folder, a file system as above (the folder, its parent or both may be missing).
+#   State: a path, a folder, a file system as above (the folder, its parent or both may be missing or unreadable), with links
+#     inside the folder that lead out and links outside that lead in.
 #   Transitions: none; it only reads.
-#   Preconditions: any str or PathLike; no refusal: True or False (relative paths: as above).
-#   Postconditions: True exactly when the spelled reading (`..` collapsed by name) OR the real reading (links followed) of the
-#     folder the path sits in is the folder or below it; a path that names a folder (ends in `.`, `..` or `/`) is judged as that
-#     folder; the folder itself without a slash is not inside itself.
-#   Invariants: the answer does not depend on how the FOLDER is spelled (real, link, firmlink, case variant, trailing slash), on
-#     whether the folder or its parent exists yet, or on /tmp versus /private/tmp; what is below an inside path is inside; the
-#     file system is unchanged by asking.
-#   Liveness: it returns on every row.
+#   Preconditions: any str or PathLike; no refusal: True or False. It raises OSError (ELOOP) when a link loop is on the way (the
+#     path cannot be judged: the gate refuses, closed) and for a relative path from a gone working folder; ValueError for an
+#     embedded NUL (the gate refuses the same way).
+#   Postconditions: True exactly when the spelled reading (`..` collapsed by name), or the real reading (links followed), of the
+#     folder the path sits in is the folder or below it, or that real folder is one the runs scan reaches through a link inside
+#     the folder; a path that names a folder (ends in `.`, `..` or `/`) is judged as that folder; the folder itself without a
+#     slash is not inside itself; the last name is not followed (hard links and leaf links are judged by the folder they sit in).
+#   Invariants: the answer does not depend on how the FOLDER is spelled (real, link, firmlink, case, trailing slash, `..`), on
+#     whether the folder or its parent exists yet (a link INSIDE the folder that leads out counts only while it exists), or on
+#     /tmp versus /private/tmp; MONOTONE: if P is inside, so are P/f, P/out/f and P/../runs/f; the file system is unchanged.
+#   Liveness: it returns or raises OSError/ValueError on every row, and never hangs.
 
 def _world(tmp_path, name, build=None):
-    """W/home/runs is the root R and W/home/d/t the target T. W/l2r and W/o/back lead to R, W/l2b to W/home, W/l2d to W/home/d,
-    W/leaf to T (all may dangle), W/o is a real folder outside and W/other/d another. `build(home)` makes what exists of home/."""
+    """W/home/runs is the root R and W/home/d/t the target T. W/l2r and W/o/back lead to R, W/into_sub to R/sub, W/l2b to W/home,
+    W/l2d to W/home/d, W/leaf to T (all may dangle), W/loopa and W/loopb lead to each other, W/o is a real folder outside (which
+    R/out leads to when R is built), W/other/d another, W/outside a third. `build(home)` makes what exists of home/."""
     W = tmp_path / name
     B = W / "home"
     (W / "o").mkdir(parents=True)
     (W / "other" / "d").mkdir(parents=True)
+    (W / "outside").mkdir()
     if build:
         build(B)
     (W / "l2r").symlink_to(B / "runs")
+    (W / "into_sub").symlink_to(B / "runs" / "sub")
     (W / "l2b").symlink_to(B)
     (W / "l2d").symlink_to(B / "d")
     (W / "leaf").symlink_to(B / "d" / "t")
     (W / "o" / "back").symlink_to(B / "runs")
+    (W / "loopa").symlink_to(W / "loopb")
+    (W / "loopb").symlink_to(W / "loopa")
     return W, B
 
 
 def _case_insensitive(tmp_path):
-    (tmp_path / "CaseProbe").write_text("x")
+    probe = tmp_path / "CaseProbe"
+    if not probe.exists():
+        probe.write_text("x")
     return (tmp_path / "CASEPROBE").exists()
 
 
 def _firmlink(path, tmp_path):
     """The /System/Volumes/Data spelling of a path (a firmlink: realpath keeps it), or None where this host has none."""
     data = Path("/System/Volumes/Data")
-    return Path(str(data) + str(path)) if os.path.isdir(str(data) + str(tmp_path)) else None
+    return Path(str(data) + str(path)) if os.path.isdir(str(data) + str(Path(tmp_path).resolve())) else None
 
 
 def _tmp_spelling(path):
-    return Path("/tmp/" + str(path)[len("/private/tmp/"):]) if str(path).startswith("/private/tmp/") else None
+    """/tmp/x for /private/tmp/x and /var/x for /private/var/x (macOS links), or None where this host has none."""
+    s = str(path)
+    if s.startswith("/private/") and os.path.islink("/" + s.split("/")[2]):
+        return Path("/" + s[len("/private/"):])
+    return None
 
 
 def _other_spellings(path, tmp_path):
-    """Every other way to write the place `path` (None entries dropped where this host has no such spelling)."""
+    """Every other way to write the place `path`. A spelling this host cannot make is dropped LOUDLY (a warning that names it): the
+    table never shrinks without saying so, and test_this_host_makes_every_special_spelling... fails on macOS if one is missing."""
+    import warnings
     p = Path(path)
     ci = _case_insensitive(tmp_path)
     rel = str(p)[len(str(tmp_path)):]
     out = {"canon": p, "dot": str(p.parent) + "/./" + p.name, "dslash": str(p.parent) + "//" + p.name,     # (strings: a Path drops `.`, `//` and a final slash)
            "dotdot": p.parent / ".." / p.parent.name / p.name, "firmlink": _firmlink(p, tmp_path), "private_tmp": _tmp_spelling(p),
            "case": Path(str(tmp_path) + rel.upper()) if ci else None}
+    for k, v in out.items():
+        if v is None:
+            warnings.warn(f"table spelling '{k}' dropped: this host has no such spelling of {tmp_path}")
     return {k: v for k, v in out.items() if v is not None}
 
 
@@ -8201,8 +8285,17 @@ def _fs_snapshot(root):
     return sorted((str(q), os.readlink(q) if q.is_symlink() else None) for q in Path(root).rglob("*"))
 
 
+def test_this_host_makes_every_special_spelling_the_tables_use(tmp_path):
+    if sys.platform != "darwin":
+        pytest.skip("the firmlink, /private/tmp and case-insensitive spellings exist on macOS (the owner's host); "
+                    "the tables run without them elsewhere, and say so with a warning per dropped spelling")
+    got = _other_spellings(tmp_path / "x", tmp_path)
+    assert {"firmlink", "private_tmp", "case", "dot", "dslash", "dotdot"} <= set(got), set(got)
+
+
 def _same_path_table(W, B, label, monkeypatch, tmp_path):
     T = B / "d" / "t"
+    _case_insensitive(tmp_path)
     spell = _other_spellings(T, tmp_path)
     spell.update({"link_dir": W / "l2d" / "t", "link_home": W / "l2b" / "d" / "t", "leaf_link": W / "leaf",
                   "trailing_slash": str(T) + "/", "slash_dot": str(T) + "/."})
@@ -8211,10 +8304,14 @@ def _same_path_table(W, B, label, monkeypatch, tmp_path):
     before = _fs_snapshot(tmp_path)
     for a, sa in spell.items():
         for b, sb in spell.items():                                                      # every spelling of T is T, both orders
-            assert c1.same_path(sa, sb), (label, "same", a, b)
+            assert c1.same_path(sa, sb) and c1.same_path(sa, sb, unsure=False), (label, "same", a, b)
         for n, neg in other.items():                                                     # nothing else is T, whatever the spelling of either
             for v, sn in _other_spellings(neg, tmp_path).items():
                 assert not c1.same_path(sa, sn) and not c1.same_path(sn, sa), (label, "different", a, n, v)
+        loopy = W / "loopa" / "t"                                                        # a link loop: it returns, and it is no other place
+        assert not c1.same_path(sa, loopy) and not c1.same_path(loopy, sa), (label, "loop", a)
+    assert c1.same_path(W / "loopa" / "t", W / "loopa" / "t"), label
+    assert c1.same_path("a\x00b", "c") is True and c1.same_path("a\x00b", "c", unsure=False) is False, label    # an embedded NUL: `unsure`
     monkeypatch.chdir(W)
     assert c1.same_path("home/d/t", T) and c1.same_path(T, "./home/../home/d/t") and not c1.same_path("home/d/u", T), label
     monkeypatch.chdir(W / "o")
@@ -8249,41 +8346,130 @@ def test_same_path_is_symmetric_stable_and_pure_over_every_spelling_and_every_ex
             (B / "d").chmod(0o755)
 
 
-def test_same_path_relative_with_a_removed_current_folder_raises_oserror_and_main_refuses_without_writing(tmp_path, monkeypatch, capsys):
+def test_same_path_folds_case_only_where_the_volume_does_and_says_what_it_does_for_unicode_names(tmp_path, monkeypatch):
+    base = tmp_path / "vol"
+    base.mkdir()
+    a, b = base / "Missing" / "x", base / "missing" / "x"
+    for answer in (True, False):                                                         # the volume's answer, injected: both volumes
+        monkeypatch.setattr(c1, "_folds_case", lambda folder, answer=answer: answer)
+        assert c1.same_path(a, b) is answer and c1.same_path(a, b, unsure=False) is answer, answer
+        assert c1.same_path(a, a) and not c1.same_path(a, base / "other" / "x")
+    monkeypatch.setattr(c1, "_folds_case", lambda folder: None)                          # it cannot be asked: `unsure` decides, per caller
+    assert c1.same_path(a, b) is True and c1.same_path(a, b, unsure=False) is False
+    monkeypatch.undo()
+    assert c1._folds_case("/") is None                                                   # no name with letters up to the top
+    assert c1._folds_case(base) is _case_insensitive(tmp_path)                          # the real answer, from the real volume
+    (tmp_path / "Zz").mkdir()
+    assert c1._folds_case(tmp_path / "Zz") is _case_insensitive(tmp_path)
+    # what it does for names that are not plain ASCII, where the volume folds case (APFS): two missing names compare by canonical form
+    # and full case folding, so NFC and NFD are one name, and `ss` and `ß` are one name, which is what the owner's APFS does too
+    # (probed below: the answer is the same before and after one of them exists)
+    if c1._folds_case(base):
+        assert c1.same_path(base / "caf\u00e9", base / "cafe\u0301") and c1.same_path(base / "CAF\u00c9", base / "caf\u00e9")
+        before_made = c1.same_path(base / "ss", base / "\u00df")
+        (base / "ss").write_text("x")
+        volume_says_one = (base / "\u00df").exists()
+        assert before_made is True and c1.same_path(base / "ss", base / "\u00df") is volume_says_one, "creation changed the answer"
+
+
+def test_same_path_from_a_working_folder_under_an_unsearchable_ancestor_is_true_or_an_oserror_never_a_wrong_false(tmp_path, monkeypatch):
+    """Where getcwd works under an unsearchable ancestor (Linux), samefile answers a relative pair that the anchor reading alone would
+    call two places; where it does not (macOS), realpath raises OSError, which main turns into a refusal. Either way no wrong False."""
+    if os.geteuid() == 0:
+        pytest.skip("root searches every folder")
+    outer = tmp_path / "outer"
+    inner = outer / "b"
+    inner.mkdir(parents=True)
+    (inner / "file").write_text("x")
+    (inner / "sym").symlink_to("file")
+    monkeypatch.chdir(inner)
+    outer.chmod(0)
+    try:
+        try:
+            assert c1.same_path("file", "sym")
+        except OSError:
+            pass
+    finally:
+        outer.chmod(0o755)
+
+
+def test_a_removed_working_folder_is_one_true_line_and_nothing_is_written_from_the_real_command_line(tmp_path, monkeypatch, capsys):
+    """F5 (Neon r39): the real path, cwd=None (not an injected folder). The working folder is gone: one line that says so, exit 2,
+    nothing written, whatever --spend-ledger says (an absolute path cannot cure a gone working folder, so none is advised)."""
+    for spend_ledger in ("free.jsonl", str(tmp_path / "elsewhere.jsonl"), None):
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        argv = ["--run-id", "c1-rm", "--mode", "bench", *(["--spend-ledger", spend_ledger] if spend_ledger else []), *SMALL]
+        try:
+            capsys.readouterr()
+            code = c1.main(argv, backend=FakeBackend(), environ=ENV, runs_dir=tmp_path / "runs", git=GIT)
+            err = capsys.readouterr().err
+        finally:
+            monkeypatch.chdir(tmp_path)
+        assert code == c1.EXIT_REFUSED and err.count("\n") == 1 and "working folder cannot be found" in err, (spend_ledger, err)
+        assert "parent folder cannot be searched" not in err and "absolute path" not in err, (spend_ledger, err)
+        assert not (tmp_path / "runs").exists() and not (tmp_path / "elsewhere.jsonl").exists(), spend_ledger
+
+
+def test_a_spend_ledger_that_cannot_be_judged_is_one_line_and_nothing_is_written(tmp_path, monkeypatch, capsys):
+    """An injected, existing working folder with the process's own folder gone (a relative path cannot be made absolute), a link loop and
+    an embedded NUL: the gate says it cannot judge the path, with the reason and the cure that works, exit 2, nothing written."""
+    (tmp_path / "loopa").symlink_to(tmp_path / "loopb")
+    (tmp_path / "loopb").symlink_to(tmp_path / "loopa")
     gone = tmp_path / "gone"
     gone.mkdir()
     monkeypatch.chdir(gone)
     gone.rmdir()
-    with pytest.raises(OSError):
-        c1.same_path("x", "y")
-    with pytest.raises(OSError):
-        c1._sits_inside("x/z", tmp_path / "runs")
-    assert c1.same_path(tmp_path / "x", tmp_path / "x") and not c1._sits_inside(tmp_path / "x" / "z", tmp_path / "runs")   # absolute paths do not need it
-    code = c1.main(["--run-id", "c1-rm", "--mode", "bench", "--spend-ledger", "free.jsonl", *SMALL], backend=FakeBackend(), environ=ENV,
-                   cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
-    err = capsys.readouterr().err
-    assert code == c1.EXIT_REFUSED and "cannot be judged" in err and err.count("\n") == 1 and not (tmp_path / "runs").exists()
+    try:
+        for spelled in ("free.jsonl", str(tmp_path / "loopa" / "free.jsonl"), "a\x00b"):
+            capsys.readouterr()
+            code = c1.main(["--run-id", "c1-rm", "--mode", "bench", "--spend-ledger", spelled, *SMALL], backend=FakeBackend(), environ=ENV,
+                           cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+            err = capsys.readouterr().err
+            assert code == c1.EXIT_REFUSED and err.count("\n") == 1 and "cannot be judged" in err and "absolute path" in err, (spelled, err)
+            assert not (tmp_path / "runs").exists(), spelled
+        capsys.readouterr()
+        ok_backend = FakeBackend()
+        ok_backend.run_dir = tmp_path / "runs" / "c1-ok"
+        code = c1.main(["--run-id", "c1-ok", "--mode", "bench", "--spend-ledger", str(tmp_path / "abs.jsonl"), *SMALL], backend=ok_backend,
+                       environ=ENV, cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+        assert code == 0 and lines(tmp_path / "abs.jsonl")                                  # the cure it names works from here
+    finally:
+        monkeypatch.chdir(tmp_path)
 
 
-# _sits_inside: rows are (label, how to write the path from W/B/R, expected, needs R to exist)
+# _sits_inside rows: (label, the path, expected, needs R to exist). expected: True, False, "OSError" (a link loop on the way) or
+# "scan" (True exactly while R exists and can be read, because R/out leads to W/o and the runs scan reaches it)
 def _sits_rows(W, B, R, tmp_path):
-    ci = _case_insensitive(tmp_path)
     rows = [
         ("R/f", R / "f", True, False), ("R/sub/f", R / "sub" / "f", True, False), ("R/sub/sub2/f", R / "sub" / "sub2" / "f", True, False),
-        ("R/./f", R / "." / "f", True, False), ("R//f", str(R) + "//f", True, False), ("R/sub/../f", R / "sub" / ".." / "f", True, False),
+        ("R/./f", str(R) + "/./f", True, False), ("R//f", str(R) + "//f", True, False), ("R/sub/../f", R / "sub" / ".." / "f", True, False),
         ("R/../runs/f", R / ".." / "runs" / "f", True, False), ("R/x/", str(R / "x") + "/", True, False),
         ("R/.", str(R) + "/.", True, False), ("R/", str(R) + "/", True, False), ("R/sub/..", R / "sub" / "..", True, False),
         ("link->R/f", W / "l2r" / "f", True, False), ("link->R/sub/f", W / "l2r" / "sub" / "f", True, False),
         ("o/back->R/f", W / "o" / "back" / "f", True, False), ("o/back/sub/../f", W / "o" / "back" / "sub" / ".." / "f", True, False),
         ("R/out->o/f (a link inside R that leads out)", R / "out" / "f", True, True), ("R/out/deeper/f", R / "out" / "deeper" / "f", True, True),
         ("R/out/../f (spelled R/f)", R / "out" / ".." / "f", True, True), ("R/out/..", R / "out" / "..", True, True),
+        ("l2r/out/../f (spelled through a link to R: inside by spelling, really W/f)", W / "l2r" / "out" / ".." / "f", True, True),
+        ("R/out/../.", str(R) + "/out/../.", True, True), ("R/out/../", str(R) + "/out/../", True, True),
+        # F1 (Neon r39): inbound link, `..`, outbound link, in every combination: inside, whether or not R/out exists yet
+        ("into_sub/../out/f", W / "into_sub" / ".." / "out" / "f", True, False), ("into_sub/..", W / "into_sub" / "..", True, False),
+        ("into_sub/../f", W / "into_sub" / ".." / "f", True, False), ("into_sub/../out/d/f", W / "into_sub" / ".." / "out" / "d" / "f", True, False),
+        ("into_sub/../sub/../out/f", W / "into_sub" / ".." / "sub" / ".." / "out" / "f", True, False),
+        ("l2r/out/f (inbound link then outbound)", W / "l2r" / "out" / "f", True, False),
+        ("o/f (the folder R/out leads to)", W / "o" / "f", "scan", False),
+        ("R/hl (a hard link to an outside file)", R / "hl", True, False), ("other/d/hl (a hard link to a file in R)", W / "other" / "d" / "hl", False, False),
         ("R", R, False, False), ("R/..", R / "..", False, False), ("R/sub/../..", R / "sub" / ".." / "..", False, False),
         ("R/../f", R / ".." / "f", False, False), ("B/f", B / "f", False, False), ("B/", str(B) + "/", False, False),
         ("B/runsx/f", B / "runsx" / "f", False, False), ("B/run/f", B / "run" / "f", False, False), ("B/other/f", B / "other" / "f", False, False),
-        ("o/f", W / "o" / "f", False, False), ("other/d/f", W / "other" / "d" / "f", False, False),
+        ("outside/f", W / "outside" / "f", False, False), ("other/d/f", W / "other" / "d" / "f", False, False),
         ("link->B/f (is B/f)", W / "l2b" / "f", False, False), ("link->B/runs/f", W / "l2b" / "runs" / "f", True, False),
         ("link->B/..", W / "l2b" / "..", False, False), ("link->R/../f", W / "l2r" / ".." / "f", False, False),
-        ("link->R/..", W / "l2r" / "..", False, False)]
+        ("link->R/..", W / "l2r" / "..", False, False), ("into_sub/../..", W / "into_sub" / ".." / "..", False, False),
+        ("loop/f (a link loop on the way)", W / "loopa" / "f", "OSError", False), ("loop/..", W / "loopa" / "..", "OSError", False),
+        ("loop/../f", W / "loopa" / ".." / "f", "OSError", False)]
     for k, spelled in _other_spellings(R / "f", tmp_path).items():
         if k != "canon":
             rows.append((f"R/f as {k}", spelled, True, False))
@@ -8294,7 +8480,8 @@ def _sits_rows(W, B, R, tmp_path):
 
 
 def _sits_inside_table(W, B, R, label, monkeypatch, tmp_path):
-    exists = R.exists()
+    _case_insensitive(tmp_path)
+    exists = os.path.exists(R)                                                           # (False too when home/ cannot be searched)
     roots = {"canon": R, "trailing_slash": str(R) + "/", "link": W / "l2r", "dotdot_spelled": B / "x" / ".." / "runs"}
     roots.update({f"R as {k}": v for k, v in _other_spellings(R, tmp_path).items() if k != "canon"})
     before = _fs_snapshot(tmp_path)
@@ -8302,10 +8489,16 @@ def _sits_inside_table(W, B, R, label, monkeypatch, tmp_path):
         for row, path, expected, needs_R in _sits_rows(W, B, R, tmp_path):
             if needs_R and not exists:
                 continue                                                                 # (a link inside R needs R)
+            expected = exists if expected == "scan" else expected
+            if expected == "OSError":
+                with pytest.raises(OSError):
+                    c1._sits_inside(path, root)
+                continue
             got = c1._sits_inside(path, root)
             assert got is expected, (label, rname, row, "expected", expected, "got", got)
-            if expected and not row.endswith((".", "..", "/")):                          # what is below an inside file's folder is inside
-                assert c1._sits_inside(Path(str(path)).parent / "deeper" / Path(str(path)).name, root), (label, rname, row, "below an inside path")
+            if expected:                                                                 # MONOTONE: what is below an inside path is inside
+                for x in ("f", "out/f", "../runs/f"):
+                    assert c1._sits_inside(str(path).rstrip("/") + "/" + x, root), (label, rname, row, "below it:", x)
     monkeypatch.chdir(W)
     assert c1._sits_inside("home/runs/f", R) and not c1._sits_inside("home/f", R) and not c1._sits_inside("home/runs/../f", R), label
     if exists:
@@ -8314,6 +8507,8 @@ def _sits_inside_table(W, B, R, label, monkeypatch, tmp_path):
         assert not c1._sits_inside("../f", R) and not c1._sits_inside("..", R) and not c1._sits_inside("../other/f", R), label
         assert c1._sits_inside(".", R) and c1._sits_inside("sub", R) is True and not c1._sits_inside("../x/..", R), label
     monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError):
+        c1._sits_inside("a\x00b/f", R)                                                  # an embedded NUL cannot be judged: main refuses
     assert _fs_snapshot(tmp_path) == before, (label, "asking changed the file system")
 
 
@@ -8321,9 +8516,19 @@ def test_sits_inside_is_right_for_every_path_spelling_folder_spelling_and_existe
     def with_runs(B):
         (B / "runs" / "sub" / "sub2").mkdir(parents=True)
         (B / "runs" / "out").symlink_to(B.parent / "o")
+        (B / "runs" / "hfile").write_text("x")
+        os.link(B / "runs" / "hfile", B.parent / "other" / "d" / "hl")
+        os.link(B / "runs" / "hfile", B / "runs" / "hl")
     for name, build in {"runs_exists": with_runs, "runs_missing": lambda B: B.mkdir(parents=True), "home_missing": None}.items():
         W, B = _world(tmp_path, name, build)
         _sits_inside_table(W, B, B / "runs", name, monkeypatch, tmp_path)
+    if os.geteuid() != 0:                                                                # N7: home/ cannot be searched, so runs/ cannot be examined
+        W, B = _world(tmp_path, "home_unreadable", with_runs)
+        B.chmod(0)
+        try:
+            _sits_inside_table(W, B, B / "runs", "home_unreadable", monkeypatch, tmp_path)
+        finally:
+            B.chmod(0o755)
     W, B = _world(tmp_path, "runs_made_meanwhile", lambda B: B.mkdir(parents=True))        # the folder comes into being: no verdict changes
     _sits_inside_table(W, B, B / "runs", "runs_missing(before)", monkeypatch, tmp_path)
     (B / "runs" / "sub" / "sub2").mkdir(parents=True)
@@ -8333,3 +8538,301 @@ def test_sits_inside_is_right_for_every_path_spelling_folder_spelling_and_existe
     _sits_inside_table(W, B, B / "runs", "home_missing(before)", monkeypatch, tmp_path)
     B.mkdir()
     _sits_inside_table(W, B, B / "runs", "home_made(after)", monkeypatch, tmp_path)
+
+
+# ------------------------------------------------------------------ what a refusal says: the README, the named command, the folder left behind
+#
+# _remedy(d, ledger)  -- the sentence a refusal gives for a blocking run folder
+#   State: a blocking entry in runs/: a plain folder, a folder whose name is no run id, a live link inside or outside runs/, a link
+#     whose target is gone, a link loop.
+#   Transitions: none (it only reads).   Preconditions: any entry the scan flags; no refusal.
+#   Postconditions: the order of the checks is loop, target gone, name that is not a plain run id, live link (inside, outside), and each
+#     case names the phrase the README quotes for it; a command is named only for a plain run id that is not a link.
+#   Invariants: no case advises removing or moving a link; the README sentence and the code say the same.   Liveness: it returns.
+
+def test_the_readme_quotes_what_remedy_says_for_every_kind_of_blocking_folder_in_the_order_it_checks(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    ledger = runs / "spend_ledger.jsonl"
+    paid = json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 10.0, "unmetered_reserve_usd": 0.5}})
+    outside = tmp_path / "outside_paid"
+    outside.mkdir()
+    (outside / "prereg.json").write_text(paid)
+    (runs / "c1-real").mkdir()
+    (runs / "c1-real" / "prereg.json").write_text(paid)
+    (runs / "-dash").mkdir()
+    (runs / "-dash" / "prereg.json").write_text(paid)
+    for name, target in {"c1-dangling": tmp_path / "nowhere", ".baddangling": tmp_path / "nowhere", "c1-in": runs / "c1-real",
+                         "c1-out": outside, ".badlink": outside, "c1-loop1": runs / "c1-loop2", "c1-loop2": runs / "c1-loop1"}.items():
+        (runs / name).symlink_to(target)
+    gone, loop = "restore its target", "the owner decides what it led to"
+    inside, out = "address the real folder by its own name and leave the link", "move the real folder into runs/ under its own name"
+    plain = "its name cannot be given to a command"
+    adopt = "--mode adopt-folder --run-id"
+    table = {"c1-dangling": (gone, (loop, plain, inside, out, adopt)), ".baddangling": (gone, (plain, adopt)),      # a gone target is said first
+             "c1-loop1": (loop, (gone, plain, inside, out, adopt)), "c1-in": (inside, (gone, loop, plain, out, adopt)),
+             "c1-out": (out, (gone, loop, plain, inside, adopt)), ".badlink": (plain, (gone, loop, inside, out, adopt)),   # the name is checked BEFORE a live link
+             "-dash": (plain, (gone, loop, inside, out, adopt))}
+    readme = " ".join((GYM / "README.md").read_text().split())
+    for name, (says, never) in table.items():
+        text = c1._remedy(runs / name, ledger)
+        assert says in text and not any(x in text for x in never), (name, text)
+        assert says in readme, (name, says, "the README does not quote it")
+        assert "remove" not in text.replace("never advises removing", "").replace("removing the link would hide", "").replace("not removing", ""), (name, text)
+    assert adopt in c1._remedy(runs / "c1-real", ledger) and readme.count(adopt) >= 1                          # a plain folder IS given the command
+    order = [readme.index(q) for q in (loop, gone, plain, inside, out)]
+    assert order == sorted(order), "the README names the cases in the order _remedy checks them"
+
+
+def test_a_command_a_refusal_names_is_accepted_and_a_pin_that_cannot_be_used_says_so_instead(tmp_path, capsys):
+    """Over every state of a ledger that is gone, emptied, cut or edited x every state of the pin (none, valid, legacy v1, corrupt, for
+    another place, a /System/Volumes/Data spelling of the right place): the refusal names exactly the command in the table, running it
+    in a fresh copy of the same state is accepted (exit 0), and where no command is named the pin's own error is said and
+    restore-from-pin does refuse (so the gate was right to keep quiet). A command named and then refused for the pin's own reason is the
+    defect this table exists to catch."""
+    import re
+
+    def world(root, pin_kind, ledger_state):
+        runs = root / "runs"
+        runs.mkdir(parents=True)
+        led = runs / "spend_ledger.jsonl"
+        for rid in ("c1-r1", "c1-r2"):
+            (runs / rid).mkdir()
+            (runs / rid / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}}))
+            c1.reserve_spend(led, rid, PAID, 5.0)
+        pin, bak, rows = root / "spend_ledger.pin", Path(str(led) + ".bak"), led.read_text().splitlines()
+        rec = json.loads(pin.read_text())
+        {"gone": lambda: (led.unlink(), bak.unlink()), "empty": lambda: (led.write_text(""), bak.unlink()),
+         "cut": lambda: (led.write_text(rows[0] + "\n"), bak.unlink()),
+         "edited": lambda: (led.write_text(rows[0].replace("c1-r1", "c1-rX") + "\n" + rows[1] + "\n"), bak.unlink())}[ledger_state]()
+        real = os.path.realpath(led)
+        if pin_kind == "none":
+            pin.unlink()
+        elif pin_kind == "v1":
+            pin.write_text(json.dumps({"ledger": real, "created_at": "2026-01-01T00:00:00+00:00"}))
+        elif pin_kind == "v1_with_spend":
+            pin.write_text(json.dumps({"ledger": real, "recorded_usd": 12.0, "version": 1}))
+        elif pin_kind == "corrupt":
+            pin.write_text("not json")
+        elif pin_kind == "wrong_place":
+            pin.write_text(json.dumps({**rec, "ledger": "/tmp/elsewhere/spend_ledger.jsonl"}))
+        elif pin_kind == "firmlink":
+            if _firmlink(real, root) is None:
+                pytest.skip("no /System/Volumes/Data spelling here")
+            pin.write_text(json.dumps({**rec, "ledger": str(_firmlink(real, root))}))
+        return runs, led
+
+    restore, adopt1, adopt2 = ("restore-from-pin", None), ("adopt-folder", "c1-r1"), ("adopt-folder", "c1-r2")
+    named = {("gone", "none"): adopt1, ("empty", "none"): adopt1, ("cut", "none"): adopt2, ("edited", "none"): adopt1}
+    for ledger_state in ("gone", "empty", "cut", "edited"):
+        for pin_kind in ("valid", "firmlink"):
+            named[(ledger_state, pin_kind)] = restore
+        for pin_kind in ("v1", "v1_with_spend", "corrupt", "wrong_place"):
+            named[(ledger_state, pin_kind)] = None
+    n = 0
+    for (ledger_state, pin_kind), want in named.items():
+        n += 1
+        case = tmp_path / f"case{n}"
+        runs, led = world(case, pin_kind, ledger_state)
+        msg = c1.ledger_missing_reason(runs, led)
+        cmds = {(m.group(1), m.group(2)) for m in re.finditer(r"--mode ([a-z-]+)(?: --run-id ([\w.-]+))?", msg or "")}
+        assert cmds == ({want} if want else set()), (ledger_state, pin_kind, msg)
+        if want:
+            fresh, _ = world(tmp_path / f"fresh{n}", pin_kind, ledger_state)
+            argv = ["--mode", want[0]] + (["--run-id", want[1]] if want[1] else [])
+            capsys.readouterr()
+            code = c1.main(argv, backend=FakeBackend(), environ=ENV, cwd=tmp_path, runs_dir=fresh, git=GIT)
+            assert code == 0, (ledger_state, pin_kind, argv, capsys.readouterr().err)
+        else:
+            fresh, _ = world(tmp_path / f"fresh{n}", pin_kind, ledger_state)
+            capsys.readouterr()
+            code = c1.main(["--mode", "restore-from-pin"], backend=FakeBackend(), environ=ENV, cwd=tmp_path, runs_dir=fresh, git=GIT)
+            assert code == c1.EXIT_REFUSED, (ledger_state, pin_kind, "restore-from-pin was accepted, so the gate should have named it")
+            assert "ask the owner" in msg or "put it back" in msg, (ledger_state, pin_kind, msg)
+
+
+def test_every_refusal_of_a_reservation_leaves_a_folder_with_no_lock_byte_identical(tmp_path):
+    """Neon-lead item 9: reserve_spend takes the lock only after a read-only look has found nothing to refuse, so a refusal on a ledger
+    folder that has no spend_ledger.lock leaves no lock, no pin, no folder. Every refusal of it is a row."""
+    def seed(name, *recs, bak=True, pin=False):
+        case = tmp_path / name
+        _seed(case, *recs)
+        if bak:
+            _bak(case).write_bytes(_ledger(case).read_bytes())
+        if pin:
+            c1.write_pin(_ledger(case))
+        return case
+
+    def folder(case, rid, prereg=True):
+        (case / "runs" / rid).mkdir(parents=True)
+        if prereg:
+            (case / "runs" / rid / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}}))
+    rows = []
+    rows.append(("cap too big, folder not made", tmp_path / "c0", None, ("c1-a", PAID, 30.0), c1.LedgerRefused, "a run's cap"))
+    rows.append(("bad run id, folder not made", tmp_path / "c1x", None, ("", PAID, 1.0), c1.LedgerRefused, "run id"))
+    rows.append(("free model, folder not made", tmp_path / "c2x", None, ("c1-a", FREE, 1.0), c1.LedgerRefused, "is free"))
+    over_unpinned = seed("over_unpinned", _close("old", 44.5, 0.5))
+    rows.append(("over the total, unpinned healthy", over_unpinned, None, ("c1-n", PAID, 1.0), c1.LedgerRefused, "over the owner's"))
+    over_pinned = seed("over_pinned", _close("old", 44.5, 0.5), pin=True)
+    rows.append(("over the total, pinned", over_pinned, None, ("c1-n", PAID, 1.0), c1.LedgerRefused, "over the owner's"))
+    prior = seed("prior_33", _close("old", 32.51, 0.5))
+    rows.append(("$33.01 prior + $13.00", prior, None, ("c1-n", PAID, 13.0), c1.LedgerRefused, "over the owner's"))
+    reused = seed("reused", _close("c1-used", 1.0, 0.5))
+    rows.append(("run id already in the ledger", reused, None, ("c1-used", PAID, 1.0), c1.LedgerRefused, "already in the ledger"))
+    cut = seed("cut", _close("c1-a", 1.0, 0.5), _close("c1-b", 1.0, 0.5))
+    _ledger(cut).write_text(_ledger(cut).read_text().splitlines()[0] + "\n")
+    rows.append(("ledger cut, backup knows more", cut, None, ("c1-n", PAID, 1.0), c1.LedgerRefused, "lacks lines"))
+    gone = tmp_path / "gone"
+    folder(gone, "c1-old")
+    rows.append(("ledger gone, a paid folder shows spend", gone, None, ("c1-n", PAID, 1.0), c1.LedgerRefused, "missing or empty"))
+    stray = seed("stray", _close("old", 1.0, 0.5))
+    (stray / "runs" / "stray.zip").write_bytes(b"PK\x03\\x04" + b"\x00" * 20)
+    rows.append(("a stray archive in runs/", stray, None, ("c1-n", PAID, 1.0), c1.LedgerRefused, "stray"))
+    wrong = seed("wrong", _close("old", 1.0, 0.5), pin=True)
+    pin_rec = json.loads((wrong / "spend_ledger.pin").read_text())
+    (wrong / "spend_ledger.pin").write_text(json.dumps({**pin_rec, "ledger": "/tmp/elsewhere/spend_ledger.jsonl"}))
+    rows.append(("pin names another place", wrong, None, ("c1-n", PAID, 1.0), c1.LedgerRefused, "pinned to"))
+    bad = seed("unreadable", _close("old", 1.0, 0.5), bak=False)
+    _ledger(bad).write_text("not json\n")
+    rows.append(("ledger unreadable", bad, None, ("c1-n", PAID, 1.0), ValueError, ""))
+    linked = tmp_path / "linked"
+    (linked / "real").mkdir(parents=True)
+    (linked / "runs").symlink_to(linked / "real")
+    rows.append(("the runs folder is a link", linked, None, ("c1-n", PAID, 1.0), c1.LedgerRefused, "symbolic link"))
+    for label, case, _x, (rid, model, cap), exc, words in rows:
+        for stale in (case / "runs" / "spend_ledger.lock", case / "spend_ledger.lock"):
+            if stale.exists() and not stale.is_symlink():
+                stale.unlink()                                                           # (a folder with no lock is the state under test)
+        ledger = _ledger(case)
+        before = _dir_state(case) if case.exists() else None
+        with pytest.raises(exc, match=words or None):
+            c1.reserve_spend(ledger, rid, model, cap)
+        assert (_dir_state(case) if case.exists() else None) == before, (label, "a refusal changed the folder")
+        assert not (case / "runs" / "spend_ledger.lock").exists(), label
+    # the one refusal that CAN leave the lock: decided inside the lock because the state changed between the two looks
+    case = seed("race", _close("old", 20.0, 0.5))
+    ledger = _ledger(case)
+    c1.RESERVE_TEST_HOOK = lambda: c1.append_ledger(ledger, _close("other", 24.0, 0.5))
+    try:
+        with pytest.raises(c1.LedgerRefused, match="over the owner's"):
+            c1.reserve_spend(ledger, "c1-n", PAID, 1.0)
+    finally:
+        c1.RESERVE_TEST_HOOK = None
+    assert (case / "runs" / "spend_ledger.lock").exists() and (case / "spend_ledger.pin").exists()    # the lock stays, and the healthy ledger was pinned first
+    case = seed("race_unhealthy", _close("old", 1.0, 0.5))                                # the ledger turns unhealthy between the looks: not pinned
+    ledger = _ledger(case)
+    c1.RESERVE_TEST_HOOK = lambda: _bak(case).write_text(ledger.read_text() * 2)
+    try:
+        with pytest.raises(c1.LedgerRefused, match="lacks lines"):
+            c1.reserve_spend(ledger, "c1-n", PAID, 1.0)
+    finally:
+        c1.RESERVE_TEST_HOOK = None
+    assert (case / "runs" / "spend_ledger.lock").exists() and not (case / "spend_ledger.pin").exists()
+    case = seed("race_folder", _close("old", 1.0, 0.5))                                   # a paid folder with no ledger line appears between the looks: not pinned
+    ledger = _ledger(case)
+    ghost = case / "runs" / "c1-ghost"
+
+    def ghost_appears():
+        ghost.mkdir()
+        (ghost / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}}))
+    c1.RESERVE_TEST_HOOK = ghost_appears
+    try:
+        with pytest.raises(c1.LedgerRefused, match="c1-ghost"):
+            c1.reserve_spend(ledger, "c1-n", PAID, 1.0)
+    finally:
+        c1.RESERVE_TEST_HOOK = None
+    assert (case / "runs" / "spend_ledger.lock").exists() and not (case / "spend_ledger.pin").exists()
+
+
+def test_a_free_run_may_not_name_the_pin_or_its_temp_or_a_dangling_runs_folder_through_a_case_variant_a_link_or_a_hard_link(tmp_path, capsys):
+    """Neon r39: every way to name a protected file or the runs folder is refused at the gate (exit 2, nothing written), not just the
+    spelling of its own name; and a link to a runs folder that is not made yet is that folder."""
+    _two_reservations(tmp_path)
+    pin = tmp_path / "spend_ledger.pin"
+    pin_bytes = pin.read_bytes()
+    (tmp_path / "lnk.jsonl").symlink_to(pin)
+    os.link(pin, tmp_path / "hard.jsonl")
+    (tmp_path / "lnk_tmp.jsonl").symlink_to(tmp_path / "spend_ledger.pin.tmp")            # (the temp does not exist: a dangling link to a protected name)
+    targets = [tmp_path / "lnk.jsonl", tmp_path / "hard.jsonl", tmp_path / "lnk_tmp.jsonl", tmp_path / "spend_ledger.pin.tmp"]
+    if _case_insensitive(tmp_path):
+        targets += [tmp_path / "SPEND_LEDGER.PIN", tmp_path / "Spend_Ledger.Pin.Tmp"]
+    for n, target in enumerate(targets):
+        before = _fs_snapshot(tmp_path)
+        code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--spend-ledger", str(target), *SMALL], run_id=f"c1-p{n}")
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and not run_dir.exists(), target.name
+        assert pin.read_bytes() == pin_bytes and not (tmp_path / "spend_ledger.pin.tmp").exists() and _fs_snapshot(tmp_path) == before, target.name
+    other = tmp_path / "gone-runs"
+    (other / "elsewhere").mkdir(parents=True)
+    (other / "dang").symlink_to(other / "runs")                                            # a link to a runs folder that is not made yet
+    code, backend, run_dir = c1.main(["--run-id", "c1-d", "--mode", "bench", "--spend-ledger", str(other / "dang"), *SMALL],
+                                     backend=FakeBackend(), environ=ENV, cwd=other, runs_dir=other / "runs", git=GIT), None, None
+    assert code == c1.EXIT_REFUSED and not (other / "runs").exists()
+
+
+def test_an_unjudgeable_spend_ledger_says_why_in_its_own_words(tmp_path, capsys):
+    (tmp_path / "loopa").symlink_to(tmp_path / "loopb")
+    (tmp_path / "loopb").symlink_to(tmp_path / "loopa")
+    for spelled, reason in ((str(tmp_path / "loopa" / "f.jsonl"), "symbolic links"), ("a\x00b", "null")):
+        capsys.readouterr()
+        code = c1.main(["--run-id", "c1-u", "--mode", "bench", "--spend-ledger", spelled, *SMALL], backend=FakeBackend(), environ=ENV,
+                       cwd=tmp_path, runs_dir=tmp_path / "runs", git=GIT)
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and err.count("\n") == 1 and reason in err and "cannot be judged" in err, (spelled, err)
+
+
+def test_folds_case_asks_the_volume_and_a_refused_pin_is_the_cautious_way_when_it_cannot_be_asked(tmp_path, monkeypatch):
+    folder = tmp_path / "Zz"
+    folder.mkdir()
+    variant = str(tmp_path / "zZ")
+    real_stat = os.stat
+    other = tmp_path / "Other"
+    other.mkdir()
+    def stat_with(variant_answer):
+        def fake(p, *a, **k):
+            if str(p) == variant:
+                if variant_answer == "missing":
+                    raise FileNotFoundError(2, "no such file", str(p))
+                if variant_answer == "other":
+                    return real_stat(other)
+                if variant_answer == "denied":
+                    raise PermissionError(13, "denied", str(p))
+            return real_stat(p, *a, **k)
+        return fake
+    for answer, expect in (("missing", False), ("other", False), ("denied", None)):    # a case-sensitive volume, another entry, cannot be told
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(c1.os, "stat", stat_with(answer))
+            assert c1._folds_case(folder) is expect, answer
+    with pytest.MonkeyPatch.context() as mp:                                           # the variant is the same entry: the volume folds case
+        mp.setattr(c1.os, "stat", lambda p, *a, **k: real_stat(folder) if str(p) == variant else real_stat(p, *a, **k))
+        assert c1._folds_case(folder) is True
+    # the pin check refuses on a mismatch, so when the volume cannot be asked a case-different place is another place
+    runs, ledger, _ = _pinned_live(tmp_path / "live")
+    rec = json.loads(c1.pin_path(ledger).read_text())
+    upper = str(ledger).replace("/live/", "/LIVE/")
+    ledger.unlink()
+    _bak(tmp_path / "live").unlink()
+    c1.pin_path(ledger).write_text(json.dumps({**rec, "ledger": upper.replace("spend_ledger.jsonl", "Spend_Ledger_Moved.jsonl")}))
+    monkeypatch.setattr(c1, "_folds_case", lambda folder: None)
+    assert "is pinned to" in c1.pin_problem(ledger)
+    with pytest.raises(c1.LedgerRefused, match="is pinned to"):
+        c1._pin_for_restore(ledger)
+    c1.pin_path(ledger).write_text(json.dumps({**rec, "ledger": str(ledger).replace("spend_ledger.jsonl", "SPEND_LEDGER.jsonl")}))
+    assert "is pinned to" in c1.pin_problem(ledger)                                    # the same place spelled with other case, volume unknown: refused
+    with pytest.raises(c1.LedgerRefused, match="is pinned to"):
+        c1._pin_for_restore(ledger)                                                    # restore-from-pin refuses the same way (its own call, same `unsure`)
+    monkeypatch.undo()
+    assert "is pinned to" not in (c1.pin_problem(ledger) or "")                        # asked of the real volume (APFS folds case): the same place
+
+
+def test_link_kind_judges_the_target_itself_not_the_folders_the_scan_reaches(tmp_path):
+    """`_link_kind` says "inside" only for a target in or below runs/; a target below a folder that ANOTHER link in runs/ leads to is still
+    "outside" (the free-ledger gate counts such a folder as inside because the scan reaches it; the words about a link must not)."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (tmp_path / "away" / "x" / "leaf").mkdir(parents=True)
+    (runs / "c1-a").symlink_to(tmp_path / "away" / "x")
+    (runs / "c1-b").symlink_to(tmp_path / "away" / "x" / "leaf")
+    (runs / "c1-in").symlink_to(runs)
+    assert c1._link_kind(runs / "c1-a", runs) == "outside" and c1._link_kind(runs / "c1-b", runs) == "outside"
+    assert c1._link_kind(runs / "c1-in", runs) == "inside"
+    assert c1._sits_inside(tmp_path / "away" / "x" / "f", runs) and not c1._sits_inside(tmp_path / "away" / "x" / "f", runs, scan_links=False)

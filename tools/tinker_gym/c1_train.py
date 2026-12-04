@@ -16,7 +16,7 @@ Run it from ~/valedia-data/tinker_gym (see README.md), always with TINKER_TELEME
 Rails: it refuses to start unless TINKER_TELEMETRY is "0", the working folder is outside any git repository, and
 TINKER_CREDENTIAL_CMD / TINKER_BASE_URL / TINKER_API_KEY are unset (train.preflight). It never reads or prints a
 credential or an environment value (the SDK finds its own stored one under HOME). Every paid number is capped:
-`--cost-cap-usd` (default 10, a run's cap above 25 refused at parse time; the owner's total over all runs is 30) is checked BEFORE each call against that call's projected
+`--cost-cap-usd` (default 10, a run's cap above 25 refused at parse time; the owner's total over all runs, C1 and C2 together, is 45) is checked BEFORE each call against that call's projected
 cost. Held-out classes never reach a train item, and no twin pair straddles train and eval (refused before any run
 folder is made). tinker and tinker_cookbook are imported only inside the functions that need them.
 
@@ -52,6 +52,7 @@ import subprocess
 import sys
 import time
 import traceback
+import unicodedata
 import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field
@@ -83,7 +84,7 @@ EXPORT_TTL_S = 3600
 RESULT_TIMEOUT_S = 900.0
 NLL_FLOOR = 1e-12                        # a probability below this counts as this in the mean NLL (finite JSON)
 EVAL_CUSHION_USD = 1e-5                  # added to the reserve for the final eval: float drift must not trip the cap
-OWNER_C1_CAP_USD = 30.0                 # the owner's total for C1 and C2 together: prior metered spend + this run's cap may not pass it (not HARD_CAP_USD above, which is the ceiling of ONE run's cap)
+OWNER_C1_CAP_USD = 45.0                 # the owner's total for C1 and C2 together: prior metered spend + this run's cap may not pass it (not HARD_CAP_USD above, which is the ceiling of ONE run's cap)
 DEFAULT_CHECKPOINT_USD = 0.02           # PLACEHOLDER per checkpoint: see the README (no published price)
 DEFAULT_MAX_CHECKPOINTS, HARD_MAX_CHECKPOINTS = 30, 60
 SAVES_PER_EVAL_POINT = 2                # save_state + save_weights_for_sampler
@@ -1667,21 +1668,33 @@ def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None)
     return None
 
 
-def same_path(a, b) -> bool:
-    """Whether two spellings name one file: equal real paths, equal ignoring case (APFS folds case), the same inode, or, when
-    one of them does not exist yet (samefile cannot tell), the same place read by `_anchor`: the same (device, inode) of the
-    deepest part that exists and the same case-folded names below it (so a /System/Volumes/Data spelling of a file that is not
-    made yet, such as spend_ledger.pin or its .tmp, is that file)."""
-    ra, rb = os.path.realpath(a), os.path.realpath(b)
-    if ra == rb or ra.casefold() == rb.casefold():
-        return True
+def same_path(a, b, unsure: bool = True) -> bool:
+    """Whether two spellings name one place: equal real paths, one inode, or (a part does not exist yet, so samefile cannot tell)
+    the same deepest existing folder and the same names below it. Those names are compared ignoring case (and canonical
+    equivalence) only when the volume holding that folder folds case, asked of the file system without writing anything
+    (`_folds_case`); a case-sensitive volume keeps `Runs` and `runs` two places. `unsure` is the answer when the volume cannot
+    be asked, and when a path cannot be a name at all (an embedded NUL): True for a gate that refuses on a match (a free ledger
+    named like a protected file), False for a check that refuses on a mismatch (the pin's place). It raises OSError only when a
+    RELATIVE path cannot be made absolute (the working folder is gone or cannot be searched)."""
     try:
-        if os.path.samefile(a, b):
+        ra, rb = os.path.realpath(a), os.path.realpath(b)
+        if ra == rb:
             return True
-    except OSError:
-        pass
-    aa = _anchor(ra)
-    return aa[0] is not None and aa == _anchor(rb)
+        try:
+            if os.path.samefile(a, b):
+                return True
+        except OSError:
+            pass
+        ia, ta, ea = _anchor_parts(ra)
+        ib, tb, _eb = _anchor_parts(rb)
+        if ia is None or ia != ib:
+            return False
+        if ta == tb:
+            return True
+        fold = _folds_case(ea)
+        return (unsure if fold is None else fold) and tuple(map(_fold, ta)) == tuple(map(_fold, tb))
+    except ValueError:
+        return unsure
 
 
 PIN_NAME = "spend_ledger.pin"
@@ -1729,7 +1742,7 @@ def pin_problem(ledger: Path) -> str | None:
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return f"{_n(pin.name)} cannot be read: {_OWNER_CURE}"
-    if not same_path(pinned, ledger):
+    if not same_path(pinned, ledger, unsure=False):
         return (f"the spend ledger is pinned to {_n(pinned)}, not {_n(ledger)}: a moved or renamed runs folder does not start a "
                 f"fresh ledger; put it back")
     if rec.get("version") != PIN_VERSION:
@@ -1808,7 +1821,7 @@ def ledger_healthy(ledger: Path) -> bool:
 
 def ensure_pin(ledger: Path) -> bool:
     """A live install with a healthy, non-blank ledger and no pin is pinned by the paid gate once every refusal of the gate has
-    passed (a gate refusal pins nothing; reserve_spend pins before its own owner-total cap check, though after its single-run cap check), so renaming runs/ cannot reset the cap
+    passed (a gate refusal pins nothing; a refusal from reserve_spend's first, read-only look pins nothing either; it pins when it goes on to take the lock), so renaming runs/ cannot reset the cap
     just because no reservation has been made since the pin existed. Under the lock."""
     if pin_path(ledger).exists() or not Path(ledger).exists():      # nothing to pin: never create a folder or a lock here
         return False
@@ -1835,39 +1848,110 @@ def _final_is_exempt(folder: Path) -> bool:
     return st == "INVALID_LEDGER" or (st is not None and st.startswith(PRE_OPEN_STATUSES))
 
 
-def _anchor(path: str):
-    """Where a fully resolved path stands: the identity (device, inode) of the deepest part of it that exists, and the names
-    (case-folded) of the parts below that do not exist yet. A folder that is not made yet is thereby found by its name, and one
-    that exists by its identity (so a case variant or a /System/Volumes/Data spelling is the same place)."""
+def _fold(name: str) -> str:
+    """A name as a case-folding, normalization-insensitive volume (APFS) reads it: canonical form, then full case folding (the
+    owner's APFS makes `ss` and `ß` one name, and so does `str.casefold`; a volume that keeps them apart is the one case where a
+    name that does not exist yet is judged the same as another, which is the stricter way for a gate)."""
+    return unicodedata.normalize("NFD", name).casefold()
+
+
+def _anchor_parts(path: str):
+    """(identity (device, inode) of the deepest part of `path` that exists, the names below it that do not, as spelled, and the
+    path of that existing part). Identity is None when not even the top can be examined."""
     tail = []
     cur = path
     while True:
         try:
             st = os.stat(cur)
-            return (st.st_dev, st.st_ino), tuple(tail)
+            return (st.st_dev, st.st_ino), tuple(tail), cur
         except OSError:
             pass
         parent = os.path.dirname(cur)
         if parent == cur:
-            return None, tuple(tail)                      # not even the top can be examined
-        tail.insert(0, os.path.basename(cur).casefold())
+            return None, tuple(tail), cur                 # not even the top can be examined
+        tail.insert(0, os.path.basename(cur))
         cur = parent
 
 
-def _sits_inside(path, folder) -> bool:
-    """Whether `path` is in `folder` or below it. It is, when EITHER of two readings of it is: as it is SPELLED (every `..`
-    collapsed by name, no link followed: what a person sees under runs/, and what the folder scan follows into) or as it REALLY
-    is (os.path.realpath: every `..` collapsed and every link on the way followed). So a link inside runs/ that leads out still
-    counts as inside, and a link from elsewhere that leads in does too. The last name of `path` itself is not followed (a file is
-    judged by the folder it sits in; a leaf link is caught later by O_NOFOLLOW on the free log write); a path that ends in `.`,
-    `..` or a slash is judged as the folder it names. Each ancestor is compared with `folder` by identity (device and inode),
-    so a /System/Volumes/Data spelling or a case variant is the same place. Neither side has to exist: a folder (or a path) that
-    is not made yet is judged by its name below the deepest part that does, so a path that WILL be inside `folder` once it is
-    made is inside now. A path that only LOOKS inside (`runs/../x`, or `../x` from inside runs/) is outside."""
+def _anchor(path: str):
+    """Where a fully resolved path stands: the identity of the deepest part of it that exists, and the (folded) names of the
+    parts below that do not exist yet. A folder that is not made yet is thereby found by its name, and one that exists by its
+    identity (so a case variant or a /System/Volumes/Data spelling is the same place). The names are folded always: this is the
+    reading of a gate that refuses on a match (`_sits_inside`); `same_path` folds only where the volume does."""
+    ident, tail, _existing = _anchor_parts(path)
+    return ident, tuple(_fold(n) for n in tail)
+
+
+def _folds_case(folder) -> bool | None:
+    """Whether the volume holding the existing `folder` treats names that differ in case as one: asked by looking up a case
+    variant of the folder's own name (or of the nearest ancestor's name that has letters) and comparing what it finds. Writes
+    nothing. None when it cannot be told (no name with letters up to the top, or the variant cannot be examined)."""
+    cur = os.fspath(folder)
+    while True:
+        parent, name = os.path.split(cur)
+        if not name:
+            return None
+        variant = name.swapcase()
+        if variant != name:
+            try:
+                return os.path.samestat(os.stat(cur), os.stat(os.path.join(parent, variant)))
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return None
+        cur = parent
+
+
+def _folders_reached_from(root) -> set:
+    """Identities of `root` and of every folder under it that the runs scan can reach, following links to folders (as
+    `_scan_folders` does, at any depth up to its limit): a file made in any of them shows up under runs/."""
+    seen: set = set()
+    stack = [(os.fspath(root), 0)]
+    while stack:
+        d, depth = stack.pop()
+        key = _dir_key(Path(d))
+        if key is None or key in seen:
+            continue
+        seen.add(key)
+        if depth > MAX_WALK_DEPTH + 1:
+            continue
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            q = os.path.join(d, n)
+            if os.path.isdir(q):
+                stack.append((q, depth + 1))
+    return seen
+
+
+def _sits_inside(path, folder, scan_links: bool = True) -> bool:
+    """Whether `path` is in `folder` or below it. It is, when ANY reading of it is: as it is SPELLED (every `..` collapsed by
+    name, no link followed: what a person sees under runs/), as it REALLY is (os.path.realpath: every `..` collapsed and every
+    link on the way followed), or (`scan_links`) when the folder it really sits in is one that the runs scan reaches by a link
+    inside the folder (a link in runs/ that leads out, however it was walked to: `into_sub/../out/f`). The last name of `path`
+    itself is not followed (a file is judged by the folder it sits in; a leaf link is caught later by O_NOFOLLOW on the free log
+    write); a path that ends in `.`, `..` or a slash is judged as the folder it names. Each ancestor is compared with `folder` by
+    identity (device and inode), so a /System/Volumes/Data spelling or a case variant is the same place. Neither side has to
+    exist: a folder (or a path) that is not made yet is judged by its name below the deepest part that does. A path that only
+    LOOKS inside (`runs/../x`, or `../x` from inside runs/) is outside. A link loop on the way raises OSError (ELOOP): the path
+    cannot be judged, and the caller refuses. `scan_links=False` is the plain two-reading answer (for a path already resolved)."""
     p = os.fspath(path)
-    root = _anchor(os.path.realpath(folder))
+    names_folder = os.path.basename(p) in ("", ".", "..")
+    dir_part = p if names_folder else (os.path.dirname(p) or ".")
+    if scan_links:
+        try:
+            os.stat(dir_part)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise
+    real_root = os.path.realpath(folder)
+    root = _anchor(real_root)
+    real_dir = ""
     for fix in (os.path.abspath, os.path.realpath):
-        cur = fix(p) if os.path.basename(p) in ("", ".", "..") else fix(os.path.dirname(p) or ".")
+        cur = fix(dir_part)
+        real_dir = cur
         while True:
             if _anchor(cur) == root:
                 return True
@@ -1875,6 +1959,8 @@ def _sits_inside(path, folder) -> bool:
             if parent == cur:
                 break
             cur = parent
+    if scan_links and os.path.isdir(real_root):
+        return _anchor_parts(real_dir)[0] in _folders_reached_from(real_root)
     return False
 
 
@@ -2269,6 +2355,10 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
     if gone:
         what = _why_counted(Path(runs_root) / gone)
         if pinned:
+            try:
+                _pin_for_restore(ledger)                  # name restore-from-pin only when the pin can be restored from
+            except LedgerRefused as exc:
+                return f"the spend ledger is missing or empty although {what} and a ledger was pinned, but {_exc_text(exc)}"
             return (f"the spend ledger is missing or empty although {what} and a ledger was pinned. "
                     + _CURE_PINNED)
         return (f"the spend ledger is missing or empty but {what}: restore the ledger from its backup "
@@ -2448,7 +2538,7 @@ def _link_kind(link: Path, runs_root: Path) -> str:
     try:
         if not os.path.exists(link):
             return "gone"
-        if os.path.samefile(link, runs_root) or _sits_inside(os.path.realpath(link), runs_root):
+        if os.path.samefile(link, runs_root) or _sits_inside(os.path.realpath(link), runs_root, scan_links=False):
             return "inside"
     except OSError:
         return "gone"
@@ -2745,8 +2835,10 @@ def _restore_again_words(half_line: bool) -> str:
     return "the pin was NOT moved, so --mode restore-from-pin can be run again, and it books only what is still missing"
 
 
-def _restore_checks(runs_root: Path, ledger: Path) -> tuple:
-    """Every check of restore-from-pin and its plan (no write): (pinned_usd, before, plans)."""
+def _pin_for_restore(ledger: Path) -> tuple:
+    """(the pin's record, its recorded spend) when the pin can be restored from, else a LedgerRefused that says why: no pin, a
+    pin that cannot be read or is of the old format, or a pin for another place. The one place that decides it: restore-from-pin
+    uses it, and the gate (`ledger_missing_reason`) asks it before it names that command."""
     pin = pin_path(ledger)
     if not pin.exists():
         raise LedgerRefused("there is no pin to restore from: use --mode adopt-folder for each folder the gate names, "
@@ -2760,8 +2852,14 @@ def _restore_checks(runs_root: Path, ledger: Path) -> tuple:
         pinned_usd = float(pinned_usd)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         raise LedgerRefused(f"{_n(pin.name)} cannot be used to restore: {_OWNER_CURE}")
-    if not same_path(rec["ledger"], ledger):
+    if not same_path(rec["ledger"], ledger, unsure=False):
         raise LedgerRefused(f"the spend ledger is pinned to {_n(rec['ledger'])}, not {_n(ledger)}: put it back")
+    return rec, pinned_usd
+
+
+def _restore_checks(runs_root: Path, ledger: Path) -> tuple:
+    """Every check of restore-from-pin and its plan (no write): (pinned_usd, before, plans)."""
+    rec, pinned_usd = _pin_for_restore(ledger)
     if pin_problem(ledger) is None:
         raise LedgerRefused("the ledger matches its pin: there is nothing to restore")
     bak = Path(ledger).with_name(Path(ledger).name + ".bak")
@@ -3065,15 +3163,33 @@ def append_free_log(path: Path, rec: dict) -> None:
         os.fsync(fh.fileno())
 
 
+def _reserve_refusal(ledger: Path, run_id: str, cap_usd: float) -> None:
+    """Every refusal of a reservation that depends on the ledger and the run folders, and nothing else: it only READS (it takes
+    no lock, writes no pin and makes no folder), and raises LedgerRefused with the one true reason, or returns."""
+    check_ledger_path(ledger)
+    why = ledger_missing_reason(Path(ledger).parent, ledger, skip=run_id)
+    if why:
+        raise LedgerRefused(why)
+    if Path(ledger).exists() and run_id in ledger_run_ids(ledger):
+        raise LedgerRefused(f"run id {_n(run_id)} is already in the ledger: an id is never reused")
+    prior = prior_paid_spend(ledger)
+    if prior + cap_usd > OWNER_C1_CAP_USD:
+        raise LedgerRefused(f"prior ${prior:.4f} + cap ${cap_usd:.2f} is over the owner's ${OWNER_C1_CAP_USD:g} for C1 and C2 together. "
+                            + _OWNER_DECIDES)
+
+
 def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
-    """Under the lock: refuse a ledger that looks missing, emptied or restorable from .bak, refuse a run id that is
-    already in the ledger, read the ledger and re-check that prior spend + this run's full cap stays within the owner's
-    total, then append a RESERVATION of the whole cap (unmetered reserve included) with a fresh unique token, and back
-    the ledger up. Returns the token (the close line must carry it). Raises LedgerRefused or OSError; nothing is spent.
-    The reads are INSIDE the lock, so two runs cannot both pass on the same old total. A direct caller is held to the same
-    single-run ceiling as the command line: cap_usd must be a finite number above 0 and not above HARD_CAP_USD (an int is a
-    number), run_id a non-empty string and model the name of a PAID model (a free model books $0, so a reservation for it
-    would count nothing), all checked before the lock is taken, so a refusal of any of them writes nothing."""
+    """Refuse a ledger that looks missing, emptied or restorable from .bak, refuse a run id that is already in the ledger, read the
+    ledger and check that prior spend + this run's full cap stays within the owner's total, then, under the lock, append a RESERVATION
+    of the whole cap (unmetered reserve included) with a fresh unique token, and back the ledger up. Returns the token (the close line
+    must carry it). Raises LedgerRefused or OSError; nothing is spent.
+    A direct caller is held to the same single-run ceiling as the command line: cap_usd must be a finite number above 0 and not above
+    HARD_CAP_USD (an int is a number), run_id a non-empty string and model the name of a PAID model (a free model books $0, so a
+    reservation for it would count nothing). Those, and every refusal that depends on the ledger and the run folders, are decided
+    first by a look that only READS (`_reserve_refusal`), before the lock is taken, so such a refusal writes nothing: no lock, no pin,
+    no folder. Then the lock is taken and the same checks are made again under it (the reads are INSIDE the lock, so two runs cannot
+    both pass on the same old total); only a refusal decided there, because the state changed between the two looks, can leave an
+    empty lock (and the pin that a healthy unpinned ledger gets first)."""
     if (isinstance(cap_usd, bool) or not isinstance(cap_usd, (int, float))
             or cap_usd <= 0 or cap_usd > HARD_CAP_USD or not math.isfinite(cap_usd)):       # (the range first: an int of 10**400 has no float)
         shown = (_n(cap_usd) if isinstance(cap_usd, (int, float)) and not isinstance(cap_usd, bool)
@@ -3090,21 +3206,14 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
     if not is_paid(model):
         raise LedgerRefused(f"model {_n(model)} is free: only a paid model's cap is reserved (a free run books nothing): "
                             f"nothing was reserved")
+    _reserve_refusal(ledger, run_id, cap_usd)               # read-only: a refusal here writes nothing (no lock, no pin, no folder)
     if RESERVE_TEST_HOOK is not None:
         RESERVE_TEST_HOOK()
     with ledger_lock(ledger):
         if (not pin_path(ledger).exists() and ledger_healthy(ledger)
                 and folders_vs_ledger(Path(ledger).parent, ledger, run_id) is None):
             write_pin(ledger)
-        why = ledger_missing_reason(Path(ledger).parent, ledger, skip=run_id)
-        if why:
-            raise LedgerRefused(why)
-        if Path(ledger).exists() and run_id in ledger_run_ids(ledger):
-            raise LedgerRefused(f"run id {_n(run_id)} is already in the ledger: an id is never reused")
-        prior = prior_paid_spend(ledger)
-        if prior + cap_usd > OWNER_C1_CAP_USD:
-            raise LedgerRefused(f"prior ${prior:.4f} + cap ${cap_usd:.2f} is over the owner's ${OWNER_C1_CAP_USD:g} for C1 and C2 together. "
-                                + _OWNER_DECIDES)
+        _reserve_refusal(ledger, run_id, cap_usd)           # the same checks again under the lock: the state may have changed
         token = uuid.uuid4().hex
         _append_checked(ledger, {"event": "reserve", "run_id": run_id, "model": model, "reserved_usd": cap_usd,
                                "status": "open", "token": token,
@@ -3449,8 +3558,15 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     """Everything injectable (backend, environment, working folder, folders, git info) so the tests need no network."""
     args = parse_args(argv)
     environ = os.environ if environ is None else environ
+    if cwd is None:
+        try:
+            cwd = Path.cwd()
+        except OSError as exc:             # the working folder was removed, or a folder above it cannot be searched
+            print(f"refused: the working folder cannot be found ({_n(type(exc).__name__)}): run from an existing folder whose "
+                  f"parents can be read", file=sys.stderr)
+            return EXIT_REFUSED
     try:
-        problems = c0().preflight(environ, Path.cwd() if cwd is None else cwd)
+        problems = c0().preflight(environ, cwd)
     except OSError as exc:                 # e.g. a parent folder of the working folder cannot be searched (train.inside_git_repo)
         problems = [f"the working folder cannot be checked for a git repository ({type(exc).__name__}: a parent folder cannot be "
                     f"searched): run from a folder whose parents can be read"]
@@ -3484,11 +3600,13 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         protected = [dl, dl.with_name(dl.name + ".bak"), dl.with_name(dl.name + ".bak.tmp"), dl.parent / LOCK_NAME,
                      pin_path(dl), pin_path(dl).with_name(PIN_NAME + ".tmp")]
         try:
+            if "\x00" in args.spend_ledger:
+                raise ValueError("embedded null byte in the path")     # (a name nothing can open: say so, once, whatever else it matches)
             in_runs = _sits_inside(args.spend_ledger, root) or same_path(args.spend_ledger, root)
             on_protected = any(same_path(args.spend_ledger, q) for q in protected)
-        except OSError as exc:                                  # e.g. a relative path from a current folder that was removed
+        except (OSError, ValueError) as exc:                    # a link loop, a relative path from a removed folder, an embedded NUL
             in_runs = on_protected = False
-            problems.append(f"the --spend-ledger path cannot be judged ({_exc_text(exc)}): give an absolute path")
+            problems.append(f"the --spend-ledger path cannot be judged ({_exc_text(exc)}): use an absolute path with no link loop in it")
         if in_runs:
             problems.append("a free --spend-ledger may not be the runs folder or sit inside the runs folder (a stray .jsonl there is "
                             "indistinguishable from a copied ledger and blocks every paid gate): use the default (the run's "
