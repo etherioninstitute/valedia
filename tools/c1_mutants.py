@@ -201,7 +201,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ('final_status_fails_open', C, [('    except (OSError, ValueError, AttributeError, RecursionError):\n        return None\n\n\ndef _final_is_exempt', '    except (OSError, ValueError, AttributeError, RecursionError):\n        return "INVALID_LEDGER"\n\n\ndef _final_is_exempt')], ''),
     ("skip_hides_any_folder", C, [("                if d.name == skip and top and _fresh_own(d):", "                if d.name == skip and top:")], ""),
     ("lld_skip_hides_any_folder", C, [("        if d.name == skip and _fresh_own(d):", "        if d.name == skip:")], ""),
-    ("fresh_own_ignores_final", C, [("        return _never_spent(f) and not os.path.lexists(f / \"final.json\")\n    except OSError:", "        return _never_spent(f)\n    except OSError:")], ""),
+    ("fresh_own_ignores_final", C, [("        return _never_spent(f) and not os.path.lexists(f / \"final.json\")\n    except OSError:", "        return _never_spent(f)\n    except OSError:")], "equiv: final.json is not in _FRESH_RUN_FILES (c1_train.py:1678), so the name check at c1_train.py:1692 has already returned False for an own folder that holds one; the final.json test at c1_train.py:1701 answers only a final.json written between that listing and the test (a race, still answered False)"),
     ("blank_gate_skips_folders", C, [("    return problem or folders_vs_ledger(runs_root, ledger, skip)", "    return problem")], ""),
     # ---- repair 12: adopt records what a real close would, messages, ordinary files
     ("ad_free_folder_booked_free", C, [('"model": model if kind == "paid" else PAID_MODEL', '"model": model if kind in ("paid", "free") else PAID_MODEL')], ""),
