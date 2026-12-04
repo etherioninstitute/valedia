@@ -235,8 +235,8 @@ def answer_text(verdict: str, p_leak: float, evidence: str = "") -> str:
     return json.dumps({"verdict": verdict, "p_leak": round(float(p_leak), 3), "evidence": evidence}, sort_keys=True)
 
 
-# What Stage 1 (the SFT warm-up) writes as p_leak: a grid of values per verdict, none of which is a belief about the item. A verdict-consistent value (above one half for FAIL_LEAK, below it for PASS) taken from the
-# item's own id, so that no single value dominates a verdict (the run-1 target was 0.9 / 0.1 for every item, and the held-out misses all said 0.1) and so that the value says nothing about the item beyond its verdict.
+# What Stage 1 (the SFT warm-up) and the control arm (the same `sft_target`) write as p_leak: a grid of values per verdict, none of which is a belief about the item. A verdict-consistent value (above one half for FAIL_LEAK, below it for PASS) taken from the
+# item's own id, so that no single value dominates a verdict (the run-1 target was 0.9 for every leak, 0.1 for every clean item and 0.5 for every UNCLEAR one, and the held-out misses all said 0.1) and so that the value says nothing about the item beyond its verdict.
 # The grids are moderate (0.15 to 0.85): calibration is left to the RL arm's strictly proper score.
 SFT_P_FAIL_LEAK = (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
 SFT_P_PASS = (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45)

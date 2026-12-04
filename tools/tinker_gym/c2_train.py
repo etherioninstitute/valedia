@@ -1,13 +1,14 @@
 """The C2 trainer: RL for the look-ahead auditor, from the C1 LoRA checkpoint. The cost tables are in c2_plan.md (rendered from this code);
 the rules of the trainer are tests in tests/tools/test_tinker_gym_c2.py; the numbers a run is tuned by are in c2_config.json.
 
-    Stage 1   a short SFT warm-up from the C1 state checkpoint (sft_examples train items, the JSON schema as the target),
+    Stage 1   a short SFT warm-up from the C1 state checkpoint (sft_examples train items, the JSON schema as the target: `sft_target`),
               mixed with C1 replay items. Saves the Stage-1 state and sampler: the KL reference and the control's start.
     Stage 2   GRPO. Per step: sample G answers for each of P prompts, grade them with c2_reward, advantage = reward minus
               the group mean, a per-token KL leash to the Stage-1 reference (the cookbook's `incorporate_kl_penalty`
               formula), `forward_backward(loss_fn="importance_sampling")` + `optim_step`, plus a small replay
               cross-entropy step. Dev-set early stopping; the best dev point is the arm's result.
-    Control   the same start (Stage 1), the same train items, weighted cross-entropy on the oracle answer (no RL).
+    Control   the same start (Stage 1), the same train items, weighted cross-entropy on the same Stage-1 targets (`sft_target`: the right verdict and evidence, a p_leak from the
+              verdict's grid by a hash of the item id; NOT the oracle answer's 0.97 / 0.03 / 0.5) (no RL).
     Final     ONE evaluation per arm on the locked held-out set (and the Stage-1 reference once, for the Brier gate),
               plus C1's own held-out Call-1 slice (no-forgetting gate). Gates come from c2_config.json "gates".
 
@@ -180,7 +181,7 @@ _R_PAY = "a payoff in reward units; the committed ones are within +-3"
 _R_COUNT = "a count of items, steps or tokens; far above anything the caps could pay for"
 _R_FRAC = "a fraction or probability"
 _R_C1_TASKS = "tasks C1's generator makes (clean and leaky twins): an even number from 2 to 200000, or null for C1's own default"
-_R_USD = "a dollar amount; the owner's total cap for C1 and C2 together is $45; one run's cap is at most $25"
+_R_USD = f"a dollar amount; the owner's total cap for C1 and C2 together is ${c1.OWNER_C1_CAP_USD:g}; one run's cap is at most ${c1.HARD_CAP_USD:g}"
 _R_SEED = "a random seed; any 63-bit whole number"
 _R_LEN = "a length of generated data; the committed ones are at most 2,500 points"
 _CONFIG_RANGES = {
@@ -222,7 +223,7 @@ _CONFIG_RANGES = {
     "forgetting_eval.eval_n": (2, 100000, "items per family in each slice, taken by C1 as twin pairs: at least 2"), "heldout_pin.items": (0, 1000000, _R_COUNT),
     "preflight.c1_checkpoint_min_hours_left": (0, 8760, "hours of checkpoint life a run needs left"),
 }
-_CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is a 64-character hash (its model id is 31 characters)
+_CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is the run-2 record of the held-out pin change, 132 characters (a test counts it); its model id is 31 characters
 
 
 def _numeric_leaves(cfg, path=""):
@@ -1328,7 +1329,7 @@ def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj:
 
 
 def run_control(ctx: Ctx, stage1: dict) -> dict:
-    """The control arm: weighted cross-entropy on the oracle answers of the same train items, from the same Stage-1 start."""
+    """The control arm: weighted cross-entropy on `sft_target` (the Stage-1 target, not the oracle's answer) of the same train items, from the same Stage-1 start."""
     t, c = ctx.cfg["train"], ctx.cfg["control"]
     meter = ctx.meters["control"]
     trainer = ctx.backend.trainer_from_state(stage1["state"], int(t["state_ttl_hours"] * 3600))
@@ -1533,13 +1534,31 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
     return out
 
 
+class _Replay:
+    """The float operations an arm's meter makes, replayed with no cap. `charge(cost, reserve)` records the value of the check the meter makes before it adds `cost`, `(spent + cost) + reserve` in
+    that order (`GuardedMeter.require` and `CostMeter._spend` both compute `spent + cost + reserve`), and then adds the cost to `spent` exactly as the meter does: `peak` is the largest check of the
+    whole sequence, the number a cap must not be below for the meter never to stop the run."""
+
+    def __init__(self):
+        self.spent, self.peak = 0.0, 0.0
+
+    def check(self, cost: float, reserve: float) -> None:
+        self.peak = max(self.peak, (self.spent + cost) + reserve)
+
+    def charge(self, cost: float, reserve: float) -> None:
+        self.check(cost, reserve)
+        self.spent += cost
+
+
 def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     """The money the run can spend, from the REAL length of every prompt it will send, step by step in the order the run will send them (`_rl_prompts`,
     `_batch_order` and `replay_batch` are deterministic), assuming every sample runs to `max_tokens`, every dev evaluation improves (a state save each) and
     nothing stops early: the same upper bound the run charges. Each arm's total includes the final-evaluation money the run holds back (`final_eval_cost`).
-    `fits` is whether each arm stays inside its cap, the final evaluation inside `final_heldout_eval_each` and the whole inside the total. For Stage 1 and the control arm the bound is the last check the meter
-    makes (the second save, `((spent + ck) + ck) + (R - 2 ck)`), in the meter's own order of operations: a plain `spent + R` differs from it by one step of the next number, and a cap exactly there would admit a run
-    that the meter then stops. The RL arm's bound is the sum of the same charges. Data that passes this is not taken to a cap by its own size (the `estimate` below uses a mean over 200 train items, which one long
+    `fits` is whether each arm stays inside its cap, the final evaluation inside `final_heldout_eval_each` and the whole inside the total.
+    The bound of each arm is the LARGEST CHECK its meter makes in the whole run, taken by replaying the arm's charges in the run's own order with the meter's own float operations (`_Replay`): every
+    step's `(spent + cost) + reserve`, every dev-evaluation item, and each save. So it is never below a check the meter makes (a plain `spent + reserve` after the last step is one of them, and the second
+    save's `((spent + ck) + ck) + (reserve - 2 ck)` another: each can be one step of the next number above the other), and a cap at the bound is one the meter never stops at. The run-level cap cannot trip first: `check_config` keeps the arm caps and
+    the unmetered reserve inside the total with a margin far above rounding. Data that passes this is not taken to a cap by its own size (the `estimate` below uses a mean over 200 train items, which one long
     item can break); the table of caps around each bound in `size_check_agrees_with_the_meters` is what holds the two together."""
     t, c, caps = cfg["train"], cfg["control"], cfg["caps_usd"]
     run_meter, meters = build_meters(cfg)
@@ -1547,31 +1566,50 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     ck, mt, meter = t["checkpoint_usd"], t["max_tokens"], meters["rl"]
     reserve = final_eval_cost(ctx, meter)
     items = _batch_order(ctx.train, t["seed"], -1)[: t["sft_examples"]]
-    stage1, n = 0.0, 0                                          # (the arm's own two saves are inside the hold-back `reserve`, as the run charges them)
+    s1, n = _Replay(), 0                                        # (the arm's own two saves are inside the hold-back `reserve`, as the run charges them)
     for i in range(0, len(items), t["sft_batch"]):
         toks = sum(len(ctx.prompt(it)) + len(codec.encode_answer(sft_target(it))) for it in items[i:i + t["sft_batch"]])
         toks += sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, 1000 + n, t["replay_per_step"]))
-        stage1 += meter.project(train=toks)
+        s1.charge(meter.project(train=toks), reserve)
         n += 1
+    stage1 = s1.spent
+    s1.charge(ck, reserve - 2 * ck)                             # the save of the state and the save of the sampler
+    s1.charge(ck, reserve - 2 * ck)
     dev_cost = _eval_cost(ctx, meter, ctx.dev[: t["dev_n"]])
-    rl = 0.0
+    dev_costs = [meter.project(prefill=len(ctx.prompt(it)), sample=mt) for it in ctx.dev[: t["dev_n"]]]
+    rp = _Replay()
     for step in range(t["rl_max_steps"] + 1):
         at_eval = is_eval_step(t, step)
-        if step == t["rl_max_steps"]:
-            rl += ck + dev_cost + ck
-            continue
-        plens = [len(ctx.prompt(it)) for it in _rl_prompts(ctx, step, t["prompts_per_step"])]
-        rep_tokens = sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, step, t["replay_per_step"]))
-        proj = step_projection(meter, plens, t["group_size"], mt, rep_tokens, at_eval or step % t["sampler_refresh_every"] == 0)
-        rl += proj["usd"] + ((dev_cost + ck) if at_eval else 0.0)
-    control = 0.0
+        last = step == t["rl_max_steps"]
+        refresh = at_eval or step % t["sampler_refresh_every"] == 0
+        proj = None
+        if not last:
+            plens = [len(ctx.prompt(it)) for it in _rl_prompts(ctx, step, t["prompts_per_step"])]
+            rep_tokens = sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, step, t["replay_per_step"]))
+            proj = step_projection(meter, plens, t["group_size"], mt, rep_tokens, refresh)
+            need = proj["usd"] + ((dev_cost + ck) if at_eval else 0.0)
+        else:
+            need = ck + dev_cost + ck
+        rp.check(need, reserve)                                 # the whole step, required before any call of it
+        if refresh:
+            rp.charge(ck, reserve)
+        if at_eval:
+            for cost in dev_costs:
+                rp.charge(cost, reserve)
+            rp.charge(ck, reserve)                              # (every dev evaluation improves: a state save each, the first one too, which the run never makes at step 0: the RL bound stays one checkpoint above every check the meter makes, so no one-ulp boundary exists for it)
+        if not last:
+            rp.charge(meter.project(prefill=proj["prefill"], sample=proj["sample"], train=proj["train"]), reserve)
+    rl = rp.spent
+    cr = _Replay()
     for step in range(c["steps"]):
         toks = sum(len(ctx.prompt(it)) + len(codec.encode_answer(sft_target(it))) for it in _rl_prompts(ctx, step, c["batch"]))
         toks += sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, step, t["replay_per_step"]))
-        control += meter.project(train=toks)
+        cr.charge(meter.project(train=toks), reserve)
+    control = cr.spent
+    cr.charge(ck, reserve - 2 * ck)
+    cr.charge(ck, reserve - 2 * ck)
     final_spend = reserve - 2 * ck - 0.01                      # the evaluations themselves (the reserve also holds the two saves and 0.01)
-    last_save = lambda spent: max((spent + ck) + (reserve - 2 * ck), ((spent + ck) + ck) + (reserve - 2 * ck))      # the two checks the meter makes at an arm's two saves, in its order of operations: the second is the larger
-    out = {"stage1": last_save(stage1), "rl": rl + reserve, "control": last_save(control), "final_eval": final_spend, "reserve": reserve}
+    out = {"stage1": s1.peak, "rl": rp.peak, "control": cr.peak, "final_eval": final_spend, "reserve": reserve}
     out["total_with_unmetered_reserve"] = stage1 + rl + control + 3 * reserve + caps["unmetered_reserve"]
     out["fits"] = {"stage1": out["stage1"] <= caps["stage1_sft"], "rl": out["rl"] <= caps["rl_arm"], "control": out["control"] <= caps["control_arm"],
                    "final_eval": final_spend <= caps["final_heldout_eval_each"], "total": out["total_with_unmetered_reserve"] <= caps["total"]}
@@ -1679,7 +1717,7 @@ def build_meters(cfg: dict):
     caps, t = cfg["caps_usd"], cfg["train"]
     price = c1.price_for(t["base_model"])
     run_meter = c1.CostMeter(price, caps["total"] - caps["unmetered_reserve"], sink=None, checkpoint_usd=t["checkpoint_usd"],
-                             max_checkpoints=caps.get("max_checkpoints", 150))
+                             max_checkpoints=caps["max_checkpoints"])
     meters = {name: GuardedMeter(run_meter, c1.CostMeter(price, cap, checkpoint_usd=t["checkpoint_usd"]))
               for name, cap in (("stage1", caps["stage1_sft"]), ("rl", caps["rl_arm"]), ("control", caps["control_arm"]))}
     return run_meter, meters
@@ -1726,7 +1764,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         problems = [_n(p) for p in c1.c0().preflight(environ, Path.cwd() if cwd is None else cwd)]       # C0's texts carry the working folder's name, raw: escaped as they come in
     except OSError as exc:                 # the working folder was removed, or a parent of it cannot be searched (C0's inside_git_repo): the reason is the system's own, not a guess
         cwd_unusable = True
-        problems = [f"the working folder cannot be checked for a git repository ({_exc_text(exc)}): run from a folder that exists and whose parents can be read"]
+        problems = [f"the working folder cannot be checked for a git repository ({_exc_text(exc)}): run from a folder that exists and that, with all its parents, can be searched"]
     try:
         cfg = load_config(args.config)
     except (ValueError, KeyError, OSError) as exc:

@@ -4,27 +4,27 @@ This run asks one question: does reinforcement learning on the calibrated, absta
 
 The money is booked once, before anything is paid: the run reserves 19.5 US dollars on the spend ledger, inside the owner's 30 US dollar cap for the supervised auditor and the reinforcement-learning run together, and the arm caps plus the unmetered reserve add up to less than that booking.
 
-The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in tests/tools/test_tinker_gym_c2.py. The three tables below are rendered by that file from the code, the config and the generated data, and it fails when the plan on disk differs from what it renders; the only figures it holds by hand are the mean prompt length and the token count of the held-out slice of the supervised auditor's first call, which only the real tokenizer gives (the first table says so).
+The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in tests/tools/test_tinker_gym_c2.py. The three tables below are rendered by that file from the code, the config and the generated data, and it fails when the plan on disk differs from what it renders; the only figures it holds by hand are two inputs of the first table: the mean prompt length, an estimate (the first run's real-tokenizer figure scaled by how much longer this data's prompts are, which that file recomputes), and the token count of the held-out slice of the supervised auditor's first call, which only the real tokenizer gives. The run itself measures both with the real tokenizer before it books anything.
 
-## What the run costs, with the real tokenizer
+## What the run costs (the mean prompt length in the first table is an estimate)
 
 | What | US dollars (an upper bound) |
 |---|---|
-| Stage 1 | 0.23806975 |
-| Stage 1 with its reference evaluation | 0.34403553249999996 |
-| One final evaluation | 0.1059657825 |
-| One RL step | 0.10404890000000001 |
-| RL arm, all steps | 12.485868000000002 |
-| RL arm, dev evaluations with their sampler saves | 0.44798633749999994 |
-| RL arm, dev evaluations with their sampler saves and state saves | 0.7079863375 |
-| RL arm, total | 13.299820120000001 |
-| Control arm, all steps | 1.2581423999999999 |
+| Stage 1 | 0.23917809999999998 |
+| Stage 1 with its reference evaluation | 0.34544313699999996 |
+| One final evaluation | 0.10626503699999998 |
+| One RL step | 0.10449224 |
+| RL arm, all steps | 12.5390688 |
+| RL arm, dev evaluations with their sampler saves | 0.448706765 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.7087067650000001 |
+| RL arm, total | 13.354040602000001 |
+| Control arm, all steps | 1.26523584 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 1.4041081825 |
-| Everything metered, upper bound | 15.047963835000001 |
-| Everything metered plus the unmetered reserve | 15.547963835000001 |
-| Mean prompt tokens, measured offline with the real tokenizer | 309.355 |
-| Tokens of the Call-1 slice, measured the same way | 117861 |
+| Control arm, total | 1.411500877 |
+| Everything metered, upper bound | 15.110984616000001 |
+| Everything metered plus the unmetered reserve | 15.610984616000001 |
+| Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data | 311.818 |
+| Tokens of the Call-1 slice, measured offline with the real tokenizer | 117861 |
 | Items of the Call-1 slice, counted from C1's own slices | 400 |
 | Fits its cap: stage1 | yes |
 | Fits its cap: rl | yes |

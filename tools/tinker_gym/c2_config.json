@@ -152,7 +152,7 @@
       "caps_usd.max_checkpoints": "150 -> 200"
     },
     "schemes": {
-      "stage1_sft_p_leak": "per item from a verdict-consistent grid by a hash of its id (run 1: 0.9 or 0.1 for every item)",
+      "stage1_sft_p_leak": "Stage 1 and the control arm: p_leak per item from the verdict's grid by a hash of its id (run 1: 0.9, 0.1, 0.5 for every item)",
       "fill_close_open": "clean twins no longer all shift(-1); spellings varied in both classes; decoys in both twins; labels audited by what the fill equals",
       "gates": "unchanged byte for byte"
     }
