@@ -3153,10 +3153,10 @@ def test_folders_vs_ledger_counts_orphans_unreadable_folders_spend_without_prere
         make(d)
         msg = c1.folders_vs_ledger(runs, ledger)
         assert msg and "c1-x" in msg, name
-        if name == "cost without prereg":                                          # a folder that shows spend is judged, whoever asks
-            assert c1.folders_vs_ledger(runs, ledger, skip="c1-x"), name
-        else:                                                                      # a FRESH own folder (a prereg alone) is skipped
+        if name == "paid prereg, no ledger line":                                  # a FRESH own folder (a readable paid prereg alone) is skipped
             assert c1.folders_vs_ledger(runs, ledger, skip="c1-x") is None, name
+        else:                                                                      # anything else is judged like every other folder, whoever asks
+            assert c1.folders_vs_ledger(runs, ledger, skip="c1-x"), name           # (a garbled or unknown-model prereg is NOT a fresh paid run's)
         shutil.rmtree(d)
     d = runs / "c1-x"
     d.mkdir()
@@ -5424,8 +5424,9 @@ def test_a_self_looping_run_id_symlink_is_a_clean_refusal_through_main(tmp_path,
 
 
 def test_a_readable_but_unsearchable_folder_is_judged_by_the_helpers_not_skipped(tmp_path):
-    """Repair 21: _isdir_or_unknown / _holds_run / nested_runs must treat a PermissionError from is_dir() as 'a folder we cannot
-    look into' (spend), never as 'not a folder' and never as a crash."""
+    """Repair 21 and 41: _isdir_or_unknown and _holds_run must treat an error from is_dir() (or a Python that swallows it) as 'a folder
+    we cannot look into' (spend), never as 'not a folder' and never as a crash; nested_runs does the same for a link below a run
+    folder (the last block: a link into a folder that cannot be searched is named as a link, never as 'cannot be listed')."""
     box = tmp_path / "box"
     (box / "child").mkdir(parents=True)
     try:
@@ -5438,6 +5439,8 @@ def test_a_readable_but_unsearchable_folder_is_judged_by_the_helpers_not_skipped
     finally:
         box.chmod(0o755)
     assert c1._isdir_or_unknown(box / "child") is True and c1._isdir_or_unknown(box / "nothing") is False
+    (tmp_path / "afile").write_text("x")
+    assert c1._isdir_or_unknown(tmp_path / "afile" / "below") is False                         # a path below a plain file is no folder (ENOTDIR)
     assert c1._holds_run(box) is False                                                        # the way back: searchable and empty of run files
     runs, ledger = _live_layout(tmp_path / "live")
     assert c1.ensure_pin(ledger) is True
@@ -5450,6 +5453,26 @@ def test_a_readable_but_unsearchable_folder_is_judged_by_the_helpers_not_skipped
         assert not any("nested folder" in m or "adopt-folder" in m for m in found), found               # never the false "nested folder ... adopt" advice
     finally:
         host.chmod(0o755)
+    outside = tmp_path / "outside400"                                                         # F4 (Neon r41): a free run folder holding a link into a folder that cannot be searched
+    (outside / "secret_paid_run").mkdir(parents=True)
+    (outside / "secret_paid_run" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+    runs2, ledger2 = _live_layout(tmp_path / "live2")
+    assert c1.ensure_pin(ledger2) is True
+    free = runs2 / "c1-free"
+    free.mkdir()
+    (free / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (free / "lnk").symlink_to(outside / "secret_paid_run")
+    try:
+        outside.chmod(0o400)
+        for swallow in (False, True):                                                         # this Python's pathlib, and one that swallows the error (3.15)
+            with pytest.MonkeyPatch.context() as mp:
+                if swallow:
+                    mp.setattr(Path, "is_dir", lambda self, *a, **k: os.path.isdir(self))
+                found = [m for _a, rel, _d, m in c1._scan_folders(runs2, ledger2) if rel.startswith("c1-free")]
+            assert found and any("holds lnk" in m and "symbolic link" in m for m in found), (swallow, found)
+            assert not any("cannot be listed" in m for m in found), (swallow, found)          # the link is named as a link
+    finally:
+        outside.chmod(0o755)
 
 
 def test_a_failed_rename_reports_a_cleared_prereg_that_is_present_and_a_prereg_that_is_gone(tmp_path, capsys, monkeypatch):
@@ -8852,18 +8875,20 @@ def test_link_kind_judges_the_target_itself_not_the_folders_the_scan_reaches(tmp
 #   Preconditions: any folder; a refusal is LedgerRefused (reserve_spend) or exit 2 + one line (the gate); no judge raises.
 #   Postconditions: a folder that cannot be listed, or whose listed names cannot all be examined (lstat), is UNREADABLE and counts as
 #     spend wherever a run folder is judged; a readable, searchable folder counts exactly when it shows spend; the asking run's own
-#     fresh folder is skipped only when readable, searchable and fresh.
+#     folder is skipped only when it is a real directory holding nothing but the files of a run that has not opened its client yet,
+#     with a readable paid prereg and a log that names that model (see the own-folder table below).
 #   Invariants: what is refused leaves the ledger, backup, pin and folder names byte-identical and creates no lock; the verdict does
 #     not depend on whether the Python in use raises or swallows the error that os.path.lexists/exists/is_dir meet in such a folder.
 #   Liveness: every judge returns on every row.
 
-def _run_folder_world(root, kind, mode, name):
+def _run_folder_world(root, kind, mode, name, pinned=True):
     runs = root / "runs"
     runs.mkdir(parents=True)
     ledger = runs / "spend_ledger.jsonl"
     c1.append_ledger(ledger, _close("c1-old", 2.0, 0.0))
     shutil.copy(ledger, str(ledger) + ".bak")
-    c1.write_pin(ledger)
+    if pinned:
+        c1.write_pin(ledger)
     folder = runs / name
     folder.mkdir()
     paid_prereg = json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
@@ -8872,9 +8897,10 @@ def _run_folder_world(root, kind, mode, name):
         (where / "prereg.json").write_text(paid_prereg)
         (where / "metrics.jsonl").write_text(json.dumps({"kind": "train", "cost_usd": 4.0}) + "\n")
         (where / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 4.0}))
-    if kind == "container":                                                            # an archive folder (no run marker) holding a spent run
+    if kind == "container":                                                            # an archive folder (no run marker)
         (folder / "c1-y").mkdir()
-        spent_files(folder / "c1-y")
+        if mode != "0o711+unreadable file":                                            # (that row holds an unreadable ignorable log only: nothing else refuses it)
+            spent_files(folder / "c1-y")
     elif kind == "spent":
         spent_files(folder)
     elif kind == "free":
@@ -8882,7 +8908,7 @@ def _run_folder_world(root, kind, mode, name):
     else:                                                                              # the asking run's own fresh folder
         (folder / "prereg.json").write_text(paid_prereg)
     if mode == "0o711+unreadable file":
-        hidden = folder / ("note.txt" if kind == "container" else "metrics.jsonl")
+        hidden = folder / ("a.log" if kind == "container" else "metrics.jsonl")      # (a.log is an ignorable name: only its mode can refuse it)
         hidden.write_text(hidden.read_text() if hidden.exists() else "")
         hidden.chmod(0)
         folder.chmod(0o711)
@@ -8902,8 +8928,10 @@ def _open_up(folder):
 def _ledger_folder_state(runs, folder):
     """What a refusal must leave exactly as it was: the ledger, its backup, its pin and every name in runs/ (not the folder under test)."""
     out = {n: (runs / n).read_bytes() for n in sorted(os.listdir(runs)) if (runs / n).is_file()}
-    out["pin"] = (runs.parent / "spend_ledger.pin").read_bytes()
+    pin = runs.parent / "spend_ledger.pin"
+    out["pin"] = pin.read_bytes() if pin.exists() else None                              # (None: an unpinned ledger must stay unpinned)
     out["names"] = sorted(os.listdir(runs))
+    out["beside runs/"] = sorted(os.listdir(runs.parent))                                # (no .pin.tmp or other leftover)
     out["lock"] = (runs / "spend_ledger.lock").exists()
     return out
 
@@ -8917,7 +8945,7 @@ def _judges(label, runs, ledger, folder, kind, blocked, hidden, spend, own, aski
     assert bool(c1._unreadable_files(folder)) is hidden, label
     assert c1._prereg_or_folder_unreadable(folder) is True, label                       # (every kind here has a prereg.json: it is seen, or its absence cannot be trusted)
     assert c1._never_spent(folder) is (kind != "spent" and not hidden), label
-    assert c1._fresh_own(folder) is (kind != "spent" and not hidden), label
+    assert c1._fresh_own(folder) is (own and not hidden), label                          # only the asking run's own fresh, readable, paid folder
     assert c1._only_a_never_spent_run(folder, PAID) is (own and not hidden), label
     status = c1._folder_status(folder)
     assert status == (("unreadable", None) if blocked else (("free", FREE) if kind == "free" else ("paid", PAID))), (label, status)
@@ -8950,6 +8978,8 @@ def _judge_table(tmp_path, capsys, behaviour):
                     if blocked:                                                         # the true line: it cannot be examined (not "a stray file")
                         words = "cannot be examined" if mode == "0o444" else "cannot be listed"        # (listable but not searchable / not listable)
                         assert words in said and "treated as spend" in said and "not a run folder" not in said, (label, said)
+                        mine = [m for _a, rel, _d, m in c1._scan_folders(runs, ledger) if rel.startswith("c1-x")]
+                        assert len(mine) == 1 and "never advises moving it out or removing it" in mine[0], (label, mine)      # one line, and it never advises moving or removing
                 else:
                     _judges(label, runs, ledger, folder, kind, blocked, hidden, spend, own, asking)
             finally:
@@ -8961,18 +8991,20 @@ def _judge_table(tmp_path, capsys, behaviour):
                     assert c1.ledger_looks_deleted(runs, ledger, skip=asking) == (name if counted else None), label
                 finally:
                     _open_up(folder)
-            runs, ledger, folder = _run_folder_world(tmp_path / f"r-{tag}", kind, mode, name)       # reserve_spend
-            try:
-                before = _ledger_folder_state(runs, folder)
-                if counted:
-                    with pytest.raises((c1.LedgerRefused, ValueError)):
+            for pinned in (True, False):                                                # reserve_spend, on a pinned and on an unpinned ledger
+                runs, ledger, folder = _run_folder_world(tmp_path / f"r-{tag}-{pinned}", kind, mode, name, pinned=pinned)
+                try:
+                    before = _ledger_folder_state(runs, folder)
+                    if counted:
+                        with pytest.raises(c1.LedgerRefused) as ei:
+                            c1.reserve_spend(ledger, asking, PAID, 5.0)
+                        assert not isinstance(ei.value, c1.LedgerPartial), label
+                        assert _ledger_folder_state(runs, folder) == before, (label, pinned, "a refusal changed the folder (no pin, no lock, no leftover)")
+                    else:
                         c1.reserve_spend(ledger, asking, PAID, 5.0)
-                    assert _ledger_folder_state(runs, folder) == before, (label, "a refusal changed the folder")
-                else:
-                    c1.reserve_spend(ledger, asking, PAID, 5.0)
-                    assert lines(ledger)[-1]["event"] == "reserve", label
-            finally:
-                _open_up(folder)
+                        assert lines(ledger)[-1]["event"] == "reserve", label
+                finally:
+                    _open_up(folder)
             if not own:                                                                 # the paid gate (the asking run's own folder is made by the gate itself)
                 runs, ledger, folder = _run_folder_world(tmp_path / f"g-{tag}", kind, mode, name)
                 try:
@@ -9001,3 +9033,297 @@ def test_every_judge_of_a_run_folder_counts_one_that_cannot_be_searched_as_spend
         mp.setattr(Path, "is_dir", lambda self, *a, **k: os.path.isdir(self))
         mp.setattr(Path, "is_file", lambda self, *a, **k: os.path.isfile(self))
         _judge_table(tmp_path / "swallow", capsys, "pathlib-swallows-errors")
+
+
+# ------------------------------------------------------------------ the asking run's own folder is skipped only when it is exactly a fresh run's
+#
+# _fresh_own(folder) and the three places that skip it  (repair 42; the six properties)
+#   State: runs/<asking-id> in one of the own-folder states below, in a ledger folder with a closed ledger (and its pin).
+#   Transitions: none for the judges; reserve_spend may append one reservation.
+#   Preconditions: any state; a refusal is LedgerRefused (reserve_spend) or exit 2 (the gate); nothing raises.
+#   Postconditions: the folder is skipped (as if it were not there) ONLY when it is a real directory that can be examined and holds
+#     nothing but prereg.json, train.log, anti_gaming.json and metrics.jsonl (regular files), a readable prereg for a paid model, a
+#     train.log (if any) that can be read and names only that model, no final.json and no sign of spend. Anything else is judged like
+#     every other folder (hidden spend, a link, a nested folder, an unreadable file, a C0 pair, another model's log).
+#   Invariants: a refusal changes nothing (ledger, backup, pin or no pin, run-folder names); an accepted reservation of a fresh or
+#     missing own folder fits the owner's total ($23.2935 + $19.5 fits); the verdict is the same with or without pathlib raising.
+#   Liveness: every row returns.
+
+def _own_world(root, state, prior):
+    runs = root / "runs"
+    runs.mkdir(parents=True)
+    ledger = runs / "spend_ledger.jsonl"
+    c1.append_ledger(ledger, _close("c1-old", prior, 0.0))
+    shutil.copy(ledger, str(ledger) + ".bak")
+    c1.write_pin(ledger)
+    own = runs / "c1-asking"
+    paid_prereg = json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
+    spent = json.dumps({"kind": "train", "cost_usd": 20.0}) + "\n"
+    outside = root / "outside"
+    cleanup = []
+    if state == "missing":
+        return runs, ledger, own, cleanup
+    if state in ("fresh", "fresh+log+anti_gaming+prereg line"):
+        own.mkdir()
+        (own / "prereg.json").write_text(paid_prereg)
+        if state != "fresh":
+            (own / "train.log").write_text(_c0_line(PAID, "c1-asking"))
+            (own / "anti_gaming.json").write_text("{}\n")
+            (own / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
+    elif state == "link to an outside paid orphan":
+        (outside / "orphan").mkdir(parents=True)
+        (outside / "orphan" / "prereg.json").write_text(paid_prereg)
+        own.symlink_to(outside / "orphan")
+    elif state == "link to runs/":
+        own.symlink_to(runs)
+    else:
+        own.mkdir()
+        (own / "prereg.json").write_text(paid_prereg)
+        if state == "prereg unreadable (0o000)":
+            (own / "prereg.json").chmod(0)
+        elif state == "prereg garbled":
+            (own / "prereg.json").write_text("not json")
+        elif state == "prereg names a free model":
+            (own / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+        elif state == "train.log unreadable (0o000)":
+            (own / "train.log").write_text(_c0_line(PAID, "c1-asking"))
+            (own / "train.log").chmod(0)
+        elif state == "train.log names another model":
+            (own / "train.log").write_text(_c0_line(FREE, "c1-asking"))
+        elif state == "C0 tasks.jsonl beside the prereg":
+            (own / "tasks.jsonl").write_text("{}\n")
+        elif state == "nested spent run":
+            (own / "c1-spent").mkdir()
+            (own / "c1-spent" / "prereg.json").write_text(paid_prereg)
+            (own / "c1-spent" / "metrics.jsonl").write_text(spent)
+        elif state == "nested non-empty 0o444 folder":
+            (own / "inner").mkdir()
+            (own / "inner" / "x").write_text("x")
+            (own / "inner").chmod(0o444)
+        elif state == "nested non-empty 0o000 folder":
+            (own / "inner").mkdir()
+            (own / "inner" / "x").write_text("x")
+            (own / "inner").chmod(0)
+        elif state == "final.json present":
+            (own / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 0.0, "steps": 0, "eval_points": 0}))
+        elif state == "pre-open final.json (a refusal's report)":
+            (own / "final.json").write_text(json.dumps({"status": "refused: no", "spent_usd": 0.0, "steps": 0, "eval_points": 0}))
+        elif state == "cost line in metrics.jsonl":
+            (own / "metrics.jsonl").write_text(spent)
+        elif state == "unreadable metrics.jsonl (0o000)":
+            (own / "metrics.jsonl").write_text(json.dumps({"kind": "prereg"}) + "\n")
+            (own / "metrics.jsonl").chmod(0)
+        elif state == "a stray file":
+            (own / "notes.txt").write_text("x")
+        elif state == "anti_gaming.json is a link":
+            (root / "elsewhere.json").write_text("{}\n")
+            (own / "anti_gaming.json").symlink_to(root / "elsewhere.json")
+        elif state == "metrics.jsonl is a folder":
+            (own / "metrics.jsonl").mkdir()
+        elif state == "train.log only (no prereg.json)":
+            (own / "prereg.json").unlink()
+            (own / "train.log").write_text(_c0_line(PAID, "c1-asking"))
+        elif state == "folder 0o444":
+            own.chmod(0o444)
+        elif state == "folder 0o000":
+            own.chmod(0)
+    return runs, ledger, own, cleanup
+
+
+_OWN_SKIPPED = ("fresh", "fresh+log+anti_gaming+prereg line", "missing")                 # skipped (or absent): the states a fresh run has
+_OWN_NOT_SPEND = _OWN_SKIPPED + ("prereg names a free model",)                           # (a free prereg is not skipped, but it holds no spend either)
+_OWN_LOOKS_EMPTY = ("link to runs/",)      # ledger_looks_deleted shows nothing for this one (runs/ itself holds no run file); the scan and reserve_spend still refuse it
+_OWN_STATES = _OWN_SKIPPED + ("prereg unreadable (0o000)", "prereg garbled", "prereg names a free model", "train.log unreadable (0o000)",
+                              "train.log names another model", "C0 tasks.jsonl beside the prereg", "nested spent run",
+                              "nested non-empty 0o444 folder", "nested non-empty 0o000 folder", "link to an outside paid orphan",
+                              "link to runs/", "final.json present", "pre-open final.json (a refusal's report)", "cost line in metrics.jsonl", "unreadable metrics.jsonl (0o000)",
+                              "a stray file", "anti_gaming.json is a link", "metrics.jsonl is a folder", "train.log only (no prereg.json)",
+                              "folder 0o444", "folder 0o000")
+
+
+def _own_table(tmp_path, capsys, behaviour):
+    for n, state in enumerate(_OWN_STATES):
+        label = f"{behaviour}/{state}"
+        skipped = state in _OWN_NOT_SPEND
+        prior, cap = (23.2935, 19.5) if skipped else (2.0, 5.0)                             # a clean fitting run is accepted: 23.2935 + 19.5 <= 45
+        # --- the judges, read only
+        runs, ledger, own, _c = _own_world(tmp_path / f"j{n}", state, prior)
+        try:
+            said = c1.folders_vs_ledger(runs, ledger, skip="c1-asking")
+            assert (said is None) is skipped, (label, said)
+            assert c1._fresh_own(own) is (state in _OWN_SKIPPED and state != "missing"), label
+            blank = ledger
+            blank.write_text("")
+            found = c1.ledger_looks_deleted(runs, blank, skip="c1-asking")
+            assert (found is None) is (skipped or state in _OWN_LOOKS_EMPTY), (label, found)
+        finally:
+            _unlock_tree(runs)
+        # --- reserve_spend direct: refused with nothing written, or accepted
+        for pinned in (True, False):
+            runs, ledger, own, _c = _own_world(tmp_path / f"r{n}{pinned}", state, prior)
+            if not pinned:
+                (runs.parent / "spend_ledger.pin").unlink()
+            try:
+                before = _ledger_folder_state(runs, own) if own.exists() or own.is_symlink() else _ledger_folder_state(runs, runs)
+                if skipped:
+                    c1.reserve_spend(ledger, "c1-asking", PAID, cap)
+                    assert lines(ledger)[-1]["event"] == "reserve" and lines(ledger)[-1]["reserved_usd"] == cap, label
+                else:
+                    with pytest.raises(c1.LedgerRefused) as ei:
+                        c1.reserve_spend(ledger, "c1-asking", PAID, cap)
+                    assert not isinstance(ei.value, c1.LedgerPartial), label
+                    assert (_ledger_folder_state(runs, own) if own.exists() or own.is_symlink() else _ledger_folder_state(runs, runs)) == before, (label, pinned)
+            finally:
+                _unlock_tree(runs)
+        # --- the paid gate: the folder is made by the gate itself, so any existing own folder refuses it; a missing one is accepted
+        runs, ledger, own, _c = _own_world(tmp_path / f"g{n}", state, prior)
+        try:
+            capsys.readouterr()
+            code, backend, run_dir = go(tmp_path / f"g{n}", ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", str(cap), *RES0, *SMALL],
+                                        run_id="c1-asking")
+            err = capsys.readouterr().err
+            if state == "missing":
+                assert code == 0 and backend.opened == 1, (label, code, err)
+            else:
+                assert code == c1.EXIT_REFUSED and backend.opened == 0 and err.count("\n") == 1, (label, code, err)
+        finally:
+            _unlock_tree(runs)
+
+
+def _unlock_tree(root):
+    for dirpath, dirnames, filenames in os.walk(root):
+        for q in [dirpath] + [os.path.join(dirpath, d) for d in dirnames]:
+            if not os.path.islink(q):
+                os.chmod(q, 0o755)
+        for f in filenames:
+            q = os.path.join(dirpath, f)
+            if not os.path.islink(q):
+                os.chmod(q, 0o644)
+
+
+def test_the_asking_runs_own_folder_is_skipped_only_when_it_is_exactly_a_fresh_runs_over_every_state_and_caller(tmp_path, capsys):
+    """F1 (Neon r41, spend safety): a direct reserve_spend must not be told "nothing here" by a folder that holds hidden spend."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder: the modes under test change nothing for it")
+    _own_table(tmp_path / "as-is", capsys, "this-python")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "exists", lambda self, *a, **k: os.path.exists(self))
+        mp.setattr(Path, "is_dir", lambda self, *a, **k: os.path.isdir(self))
+        mp.setattr(Path, "is_file", lambda self, *a, **k: os.path.isfile(self))
+        _own_table(tmp_path / "swallow", capsys, "pathlib-swallows-errors")
+
+
+def test_clear_orphan_names_a_sibling_that_cannot_be_read_as_unreadable_not_as_c0_log_evidence(tmp_path, capsys):
+    """Neon r41 F2: a C1 sibling folder (no train.log) that is 0o000, 0o311, 0o111, 0o200 or a non-empty 0o444 is refused with the
+    true line (it cannot be read or listed), never with the false "holds C0-style evidence (a train.log ...)"."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder")
+    for n, mode in enumerate((0o000, 0o311, 0o111, 0o200, 0o444)):
+        case = tmp_path / f"m{n}"
+        _healthy(case)
+        _orphan(case, "c1-target")
+        sib = _orphan(case, "c1-locked")
+        try:
+            sib.chmod(mode)
+            capsys.readouterr()
+            code, _ = _clear(case, "c1-target")
+            err = capsys.readouterr().err
+        finally:
+            sib.chmod(0o755)
+        assert code == c1.EXIT_REFUSED and err.count("\n") == 1, (oct(mode), err)
+        assert "cannot be read or listed" in err and "C0-style" not in err and "train.log" not in err, (oct(mode), err)
+        assert (case / "runs" / "c1-target" / "prereg.json").exists() and not (case / "runs" / "c1-target" / "prereg.json.cleared").exists()
+
+
+def test_a_runs_folder_or_its_parent_that_cannot_be_searched_is_never_read_as_empty_or_as_having_no_pin(tmp_path):
+    """Neon r41 F5, F6, F7 (fail-closed): runs/ (or GYM_HOME above it) at 0o444 or 0o000 holding unbooked spend: the judges refuse, say
+    so, and never return None / "no pin" / 0, with this Python's pathlib and with one that swallows the error."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder")
+    for swallow in (False, True):
+        for target, mode in (("runs", 0o444), ("runs", 0o000), ("home", 0o444), ("home", 0o000)):
+            label = f"{'swallow' if swallow else 'as-is'}/{target}/{oct(mode)}"
+            root = tmp_path / f"{'s' if swallow else 'a'}-{target}-{oct(mode)}"
+            runs = root / "home" / "runs"
+            runs.mkdir(parents=True)
+            ledger = runs / "spend_ledger.jsonl"
+            c1.append_ledger(ledger, _close("c1-old", 2.0, 0.0))
+            shutil.copy(ledger, str(ledger) + ".bak")
+            c1.write_pin(ledger)
+            paid = runs / "c1-paid"
+            paid.mkdir()
+            (paid / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+            (paid / "metrics.jsonl").write_text(json.dumps({"kind": "train", "cost_usd": 4.0}) + "\n")
+            locked = runs if target == "runs" else root / "home"
+            try:
+                locked.chmod(mode)
+                with pytest.MonkeyPatch.context() as mp:
+                    if swallow:
+                        mp.setattr(Path, "exists", lambda self, *a, **k: os.path.exists(self))
+                        mp.setattr(Path, "is_dir", lambda self, *a, **k: os.path.isdir(self))
+                    said = c1.folders_vs_ledger(runs, ledger)
+                    assert said and "cannot be examined" in said and "treated as spend" in said, (label, said)
+                    if target == "home":                                                   # the pin sits beside runs/, in the folder that cannot be searched
+                        assert "cannot be examined" in (c1.pin_problem(ledger) or ""), label
+                        with pytest.raises(c1.LedgerRefused, match="cannot be examined"):
+                            c1._pin_for_restore(ledger)
+                        assert "cannot be examined" in (c1.ledger_missing_reason(runs, ledger) or ""), label
+            finally:
+                locked.chmod(0o755)
+
+
+def test_an_empty_run_folder_that_cannot_be_searched_is_unreadable_to_every_judge(tmp_path):
+    """Neon r41 F3: an EMPTY 0o444 (or 0o400) folder lists nothing to examine, yet it cannot be searched: it must read the same as
+    0o000 to every judge (no judge says "clear" while another says "unreadable")."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder")
+    for mode in (0o444, 0o400, 0o000, 0o311):
+        runs, ledger = _live_layout(tmp_path / f"m{mode}")
+        assert c1.ensure_pin(ledger) is True
+        empty = runs / "c1-empty"
+        empty.mkdir()
+        try:
+            empty.chmod(mode)
+            assert c1._examinable(empty) is False, oct(mode)
+            assert c1._folder_status(empty) == ("unreadable", None), oct(mode)
+            assert c1._shows_money(empty) is True and c1._never_spent(empty) is False and c1._fresh_own(empty) is False, oct(mode)
+            assert c1._c0_status(empty)[0] == "unreadable", oct(mode)
+            said = c1.folders_vs_ledger(runs, ledger)
+            assert said and "c1-empty" in said and "treated as spend" in said, (oct(mode), said)
+        finally:
+            empty.chmod(0o755)
+
+
+def test_ledger_looks_deleted_names_a_runs_folder_it_cannot_search_and_a_link_into_one(tmp_path):
+    """Neon r41 F5: with the ledger blank (kept OUTSIDE runs/, so it can be read), runs/ at 0o444 holding spend is named, and so is a link
+    into a folder that cannot be searched, with this Python's pathlib and with one that swallows the error."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder")
+    for swallow in (False, True):
+        root = tmp_path / ("s" if swallow else "a")
+        (root / "ext").mkdir(parents=True)
+        ledger = root / "ext" / "spend_ledger.jsonl"
+        ledger.write_text("")
+        runs = root / "runs"
+        (runs / "c1-paid").mkdir(parents=True)
+        (runs / "c1-paid" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+        secret = root / "secret444"
+        (secret / "c1-paid").mkdir(parents=True)
+        (secret / "c1-paid" / "prereg.json").write_text(json.dumps({"base_model": PAID}))
+        with pytest.MonkeyPatch.context() as mp:
+            if swallow:
+                mp.setattr(Path, "exists", lambda self, *a, **k: os.path.exists(self))
+                mp.setattr(Path, "is_dir", lambda self, *a, **k: os.path.isdir(self))
+            try:
+                runs.chmod(0o444)
+                assert c1.ledger_looks_deleted(runs, ledger) == "runs", swallow            # runs/ itself cannot be searched
+            finally:
+                runs.chmod(0o755)
+            (runs / "c1-paid" / "prereg.json").unlink()                                      # now runs/ is clean but for a link into a folder that cannot be searched
+            (runs / "c1-paid").rmdir()
+            (runs / "c1-link").symlink_to(secret / "c1-paid")
+            try:
+                secret.chmod(0o444)
+                assert c1.ledger_looks_deleted(runs, ledger) == "c1-link", swallow
+            finally:
+                secret.chmod(0o755)

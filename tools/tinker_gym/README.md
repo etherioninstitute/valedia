@@ -321,7 +321,10 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   final.json, 0 if none and its evidence is complete, else the rule below; an unknown folder is booked under the paid model), refreshes the backup and moves an existing pin.
   It can only raise the prior, refuses a folder that already has a close or any other line, and closes a finished run
   whose reservation survived but whose close was cut at no less than that reservation. The asking run's own folder is
-  skipped only while it holds nothing but a fresh prereg (no cost line, `final.json` or checkpoint).
+  skipped only while it is a real folder (not a link) that can be examined and holds nothing but regular files of a run that has
+  not opened its client (`prereg.json`, `train.log`, `anti_gaming.json`, `metrics.jsonl`), with a readable paid prereg, a log (if
+  any) that can be read and names only that model, no `final.json` and no sign of spend; any other state of that folder (a hidden or
+  unreadable file, a nested folder, a link, a C0 `tasks.jsonl`) is judged like every other folder.
   What `adopt-folder` records is exactly what a real close would have: metered spend (the larger of the cost lines and
   `final.json`) plus the unmetered reserve (from its `final.json`, else its prereg, else the paid minimum), through one
   shared formula. A folder the gate counts as spend (a paid prereg, or real spend or a checkpoint shown) whose evidence is

@@ -1459,10 +1459,20 @@ def prior_paid_spend(ledger: Path, model: str | None = None, closed_only: bool =
     return total
 
 
+def _exists_strict(path) -> bool:
+    """Whether `path` exists. Unlike Path.exists and os.path.exists (which some Pythons make swallow every error), an error that
+    is not "no such file" (a folder above it that cannot be searched) is RAISED as OSError, on every Python."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def _blank(path: Path) -> bool:
     p = Path(path)
     try:
-        return not p.exists() or not p.read_text(encoding="utf-8").strip()
+        return not _exists_strict(p) or not p.read_text(encoding="utf-8").strip()
     except OSError:
         return False
 
@@ -1589,6 +1599,7 @@ def _examinable(folder) -> bool:
     except OSError:
         return False
     try:
+        os.lstat(os.path.join(folder, "."))                    # searchable at all (an EMPTY 0o444 folder lists nothing to examine)
         for n in names:
             os.lstat(os.path.join(folder, n))
     except OSError:
@@ -1664,12 +1675,32 @@ def _shows_money(folder: Path, free: bool = False) -> bool:
         return True
 
 
+_FRESH_RUN_FILES = ("prereg.json", "train.log", "anti_gaming.json", "metrics.jsonl")     # what a paid run has written when it reserves
+
+
 def _fresh_own(folder: Path) -> bool:
-    """The asking run's own folder, as a reservation sees it: a fresh prereg and nothing else (no cost, eval or train
-    line, no final.json, no checkpoint). Only such a folder is skipped; any other is judged like every other folder."""
-    if not os.path.isdir(folder):
+    """The asking run's own folder, as a reservation sees it, and the ONLY folder a judge may skip: a real directory (not a link)
+    that can be examined and holds nothing but regular files of a run that has not opened its client yet (prereg.json, train.log,
+    anti_gaming.json, metrics.jsonl), with a readable prereg for a paid model, a train.log (if any) that can be read and names only
+    that model, no final.json and no sign of spend. Anything else (a link, a nested folder, a file that cannot be read, a C0
+    tasks.jsonl, a hidden or unreadable record) is judged like every other folder."""
+    f = Path(folder)
+    try:
+        if not stat.S_ISDIR(os.lstat(f).st_mode) or not _examinable(f):
+            return False
+        names = os.listdir(f)
+        if "prereg.json" not in names or any(n not in _FRESH_RUN_FILES or not stat.S_ISREG(os.lstat(f / n).st_mode) for n in names):
+            return False
+        kind, model = _folder_status(f)
+        if kind != "paid":
+            return False
+        if "train.log" in names:
+            ids = _log_model_ids(f)
+            if _c0_status(f)[0] == "unreadable" or ids is None or not ids <= {model}:
+                return False
+        return _never_spent(f) and not os.path.lexists(f / "final.json")
+    except OSError:
         return False
-    return _never_spent(folder) and not os.path.lexists(Path(folder) / "final.json")      # (a folder that cannot be listed or searched is never "never spent": see _post_open_records)
 
 
 def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
@@ -1679,12 +1710,14 @@ def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None)
     first) does not count."""
     if not _blank(ledger) or not Path(runs_root).is_dir():
         return None
+    if not _examinable(runs_root):
+        return Path(runs_root).name                 # runs/ lists but cannot be searched: nothing in it can be shown not to be spend
     for d in sorted(Path(runs_root).iterdir()):
-        if d.name == skip and d.is_dir() and _fresh_own(d):
+        if d.name == skip and _fresh_own(d):
             continue
-        if os.path.islink(d) and not d.exists():    # a symlink whose target is gone cannot be judged: it counts as spend
+        if _link_state(d) is not None:              # a symlink whose target is gone (or a loop) cannot be judged: it counts as spend
             return d.name
-        if not d.is_dir():                          # a symlinked folder is followed (stat only): its target is judged
+        if not _isdir_or_unknown(d):                # a symlinked folder is followed (stat only): its target is judged
             continue
         kind, _model = _folder_status(d)
         if kind in ("paid", "unreadable") or _c0_evidence(d) is not None or _shows_money(d, free=kind == "free"):
@@ -1757,8 +1790,11 @@ def pin_problem(ledger: Path) -> str | None:
     there. A ledger that is moved, renamed, missing, empty, shorter, edited in its first lines or cheaper than the floor
     is refused, never started fresh. A pin of the old format is refused with a message, not guessed at."""
     pin = pin_path(ledger)
-    if not pin.exists():
-        return None
+    try:
+        if not _exists_strict(pin):
+            return None
+    except OSError as exc:                                  # a folder above the pin cannot be searched: it cannot be shown that there is none
+        return f"{_n(pin.name)} cannot be examined ({_exc_text(exc)}): {_OWNER_CURE}"
     try:
         rec = json.loads(pin.read_text(encoding="utf-8"))
         pinned = rec["ledger"]
@@ -2196,10 +2232,21 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
     """The scan behind `folders_vs_ledger`: yields (adoptable, rel, path, message) for every entry of runs/ that the
     ledger does not cover. `adoptable` is True for a top-level run folder that `--mode adopt-folder` can book."""
     root = Path(runs_root)
-    if not root.is_dir():
+    try:
+        if not stat.S_ISDIR(os.stat(root).st_mode):
+            return
+    except (FileNotFoundError, NotADirectoryError):
+        return                                           # no runs folder: nothing to scan
+    except OSError:                                      # runs/ or a folder above it cannot be searched: what it holds is unknown
+        yield (False, "runs", root, f"folder runs/ cannot be examined (it, or a folder above it, can be read but not searched): it is "
+                                    f"treated as spend; the owner decides what it holds (this gate never advises moving it out or removing it)")
+        return
+    if not _examinable(root):
+        yield (False, "runs", root, f"folder runs/ cannot be examined (it can be read but not searched): it is treated as spend; the owner "
+                                    f"decides what it holds (this gate never advises moving it out or removing it)")
         return
     try:
-        recs = _read_ledger(ledger) if Path(ledger).exists() else []
+        recs = _read_ledger(ledger) if _exists_strict(ledger) else []
     except (OSError, ValueError, TypeError, RecursionError):
         return                                           # (an unreadable ledger is refused by the other checks)
     def paid_line(r):                                     # a free-model line books no paid spend (it could be a forged $0 line)
@@ -2274,10 +2321,11 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
             yield (False, rel_base.rstrip("/") or "runs", base, f"folder {_n(rel_base) or 'runs/'} " + _UNLISTABLE)
             return
         if not _examinable(base):                         # listed but not searched: every entry would read as absent (or as a file)
-            first = entries[0]                            # (some entry could not be examined, so there is one)
-            yield (False, rel_base + first.name, first, f"{_n(rel_base + first.name)} cannot be examined (a folder above it can be read but "
-                                                       f"not searched): it is treated as spend; the owner decides what it holds (this gate "
-                                                       f"never advises moving it out or removing it)")
+            first = entries[0] if entries else base       # (an empty folder that cannot be searched has no entry to name: it names itself)
+            shown = rel_base + first.name if entries else (rel_base.rstrip("/") or "runs")
+            yield (False, shown, first, f"{_n(shown)} cannot be examined (a folder above it can be read but "
+                                        f"not searched): it is treated as spend; the owner decides what it holds (this gate "
+                                        f"never advises moving it out or removing it)")
             return
         for d in entries:
             rel = rel_base + d.name
@@ -2374,7 +2422,10 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
     """Why a paid run may not start although the ledger shows nothing: the pin says it moved or went missing; or the
     ledger is missing or empty and either its `.bak` holds records, or a run folder shows a paid run. None when the
     ledger has content (or no paid run ever was)."""
-    pinned = pin_path(ledger).exists()
+    try:
+        pinned = _exists_strict(pin_path(ledger))
+    except OSError as exc:
+        return f"the pin of the spend ledger cannot be examined ({_exc_text(exc)}): {_OWNER_CURE}"
     problem = pin_problem(ledger)
     if problem and "pinned to" in problem:
         return problem
@@ -2878,7 +2929,11 @@ def _pin_for_restore(ledger: Path) -> tuple:
     pin that cannot be read or is of the old format, or a pin for another place. The one place that decides it: restore-from-pin
     uses it, and the gate (`ledger_missing_reason`) asks it before it names that command."""
     pin = pin_path(ledger)
-    if not pin.exists():
+    try:
+        has_pin = _exists_strict(pin)
+    except OSError as exc:
+        raise LedgerRefused(f"{_n(pin.name)} cannot be examined ({_exc_text(exc)}): {_OWNER_CURE}")
+    if not has_pin:
         raise LedgerRefused("there is no pin to restore from: use --mode adopt-folder for each folder the gate names, "
                             "or " + _OWNER_CURE)
     try:
@@ -2985,6 +3040,8 @@ def _clear_checks(runs_root: Path, ledger: Path, run_id: str, folder: Path) -> s
         if not _isdir_or_unknown(other):                        # (symlinked folders are followed, like the gate)
             continue
         okind, _m = _folder_status(other)
+        if okind == "unreadable" and _prereg_or_folder_unreadable(other):      # (a log or pair problem is worded by _c0_words below)
+            raise LedgerRefused(f"run folder {_n(other.name)} cannot be read or listed (an unreadable prereg or folder): treated as spend; nothing is cleared")
         if _c0_evidence(other) is not None and other.name not in booked_ids and not _adoptable_orphan(other):
             raise LedgerRefused(f"run folder {_n(other.name)} holds {_c0_words(other)}, which is not booked in the ledger: treated "
                                 f"as spend; nothing is cleared")
