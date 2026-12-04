@@ -1823,8 +1823,9 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 problems.append(_exc_text(exc))
     if not args.paid and args.out_dir:
         runs_root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
+        # (scan_links=False, the two-reading answer: C1's default also lists the runs folder to follow the links in it, and a dry run never opens that folder)
         try:
-            if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root):
+            if c1._sits_inside(Path(args.out_dir) / "prereg.json", runs_root, scan_links=False):
                 problems.append("a dry run's --out-dir may not be the runs folder or sit inside it (its prereg.json and final.json would look like a paid run's to C1's gate and block every paid run): use a folder outside runs/")
         except OSError as exc:                 # e.g. a relative --out-dir and a working folder that was removed or cannot be searched: where it points cannot be told, so nothing is written
             if not cwd_unusable:               # (when the working folder is already the refusal above, that one line says it: a second line would say the same)
