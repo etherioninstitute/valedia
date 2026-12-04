@@ -84,7 +84,7 @@ EXPORT_TTL_S = 3600
 RESULT_TIMEOUT_S = 900.0
 NLL_FLOOR = 1e-12                        # a probability below this counts as this in the mean NLL (finite JSON)
 EVAL_CUSHION_USD = 1e-5                  # added to the reserve for the final eval: float drift must not trip the cap
-OWNER_C1_CAP_USD = 45.0                 # the owner's total for C1 and C2 together: prior metered spend + this run's cap may not pass it (not HARD_CAP_USD above, which is the ceiling of ONE run's cap)
+OWNER_C1_CAP_USD = 45.0                 # the owner's total for C1 and C2 together: what the ledger counts as spent (a closed run at what it cost, every open reservation at its whole cap) + this run's cap may not pass it (not HARD_CAP_USD above, which is the ceiling of ONE run's cap)
 DEFAULT_CHECKPOINT_USD = 0.02           # PLACEHOLDER per checkpoint: see the README (no published price)
 DEFAULT_MAX_CHECKPOINTS, HARD_MAX_CHECKPOINTS = 30, 60
 SAVES_PER_EVAL_POINT = 2                # save_state + save_weights_for_sampler
@@ -1012,7 +1012,7 @@ def make_run_id(runs_dir: Path = RUNS_DIR, now: datetime | None = None, taken: s
     """c1-YYYYMMDDx: today's date and the first letter a to z not yet used as a folder in runs_dir."""
     day = (now or datetime.now()).strftime("%Y%m%d")
     for letter in "abcdefghijklmnopqrstuvwxyz":
-        if not (Path(runs_dir) / f"c1-{day}{letter}").exists() and f"c1-{day}{letter}" not in (taken or ()):
+        if not _there_or_unknown(Path(runs_dir) / f"c1-{day}{letter}") and f"c1-{day}{letter}" not in (taken or ()):
             return f"c1-{day}{letter}"
     raise LedgerRefused("26 runs today already: pass --run-id to name another")
 
@@ -1350,9 +1350,10 @@ def check_ledger_path(ledger: Path) -> Path:
     p = Path(ledger)
     if os.path.islink(p) or os.path.islink(p.parent):
         raise LedgerRefused(f"{_n(p.name)}: the ledger or its folder is a symbolic link")
-    if p.exists() and not p.is_file():
+    st = _stat_strict(p)                                  # (an error that is not "no such file" is raised as OSError, never read as "absent")
+    if st is not None and not stat.S_ISREG(st.st_mode):
         raise LedgerRefused(f"{_n(p.name)}: the ledger path is not a regular file (it is a folder or something else): refused")
-    if p.exists() and p.stat().st_nlink > 1:
+    if st is not None and st.st_nlink > 1:
         raise LedgerRefused(f"{_n(p.name)}: the ledger has more than one hard link")
     pin = p.parent.parent / PIN_NAME
     for q, what in ((p, "the ledger"), (p.with_name(p.name + ".bak"), "the backup"),
@@ -1434,7 +1435,7 @@ def prior_paid_spend(ledger: Path, model: str | None = None, closed_only: bool =
     price table does not know is counted, never skipped; only a known free model counts nothing. A line that cannot be
     read refuses the run (fail closed): the owner's total is not guessed."""
     path = Path(ledger)
-    if not path.exists():
+    if not _exists_strict(path):
         return 0.0
     legacy: dict = {}
     tokened: dict = {}
@@ -1459,13 +1460,36 @@ def prior_paid_spend(ledger: Path, model: str | None = None, closed_only: bool =
     return total
 
 
+def _stat_strict(path):
+    """os.stat(path), or None when there is no such file. Unlike Path.exists / is_file / is_dir and os.path.exists / isdir (which some
+    Pythons make swallow every error), an error that is not "no such file" (a folder above it that cannot be searched, a symbolic link
+    loop) is RAISED as OSError, on every Python: an error is never read as "absent"."""
+    try:
+        return os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
 def _exists_strict(path) -> bool:
-    """Whether `path` exists. Unlike Path.exists and os.path.exists (which some Pythons make swallow every error), an error that
-    is not "no such file" (a folder above it that cannot be searched) is RAISED as OSError, on every Python."""
+    """Whether `path` exists (see `_stat_strict`: an error that is not "no such file" is raised)."""
+    return _stat_strict(path) is not None
+
+
+def _is_file_strict(path) -> bool:
+    """Whether `path` is a regular file (see `_stat_strict`)."""
+    st = _stat_strict(path)
+    return st is not None and stat.S_ISREG(st.st_mode)
+
+
+def _there_or_unknown(path) -> bool:
+    """Whether `path` is there, where an error that is not "no such file" means "cannot tell", which is read as there (the cautious
+    answer for a judge: the caller then treats what is there as spend instead of reading it as absent)."""
     try:
         os.stat(path)
     except (FileNotFoundError, NotADirectoryError):
         return False
+    except OSError:
+        return True
     return True
 
 
@@ -1694,13 +1718,39 @@ def _fresh_own(folder: Path) -> bool:
         kind, model = _folder_status(f)
         if kind != "paid":
             return False
+        if "anti_gaming.json" in names and not isinstance(_loads_strict(_read_run_file(f / "anti_gaming.json")), dict):
+            return False                                       # (it is inert, but a file that cannot be read is judged like every other folder)
         if "train.log" in names:
             ids = _log_model_ids(f)
             if _c0_status(f)[0] == "unreadable" or ids is None or not ids <= {model}:
                 return False
         return _never_spent(f) and not os.path.lexists(f / "final.json")
-    except OSError:
+    except (OSError, ValueError, TypeError, RecursionError):
         return False
+
+
+def _runs_root_unexaminable(runs_root) -> str | None:
+    """Why runs/ cannot be examined (words for a refusal), or None when it can, or when there is nothing to examine (no such folder,
+    or not a folder). It is stat-based, never Path.is_dir (which some Pythons make read an error as "no folder"): runs/ or a folder
+    above it that cannot be searched, a symbolic link loop, a runs/ that cannot be listed, and a runs/ that can be listed but not
+    searched are all "cannot be examined", and each is said as what it is."""
+    try:
+        st = os.stat(runs_root)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        return f"it, or a folder above it, cannot be searched ({_exc_text(exc)})"
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    try:
+        os.listdir(runs_root)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"it cannot be listed ({_exc_text(exc)})"
+    if not _examinable(runs_root):
+        return "it can be listed but not searched"
+    return None
 
 
 def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
@@ -1708,10 +1758,12 @@ def ledger_looks_deleted(runs_root: Path, ledger: Path, skip: str | None = None)
     missing OR EMPTY (else None). The same rule as clear-orphan: a paid prereg, an unreadable folder or prereg, or any
     sign of real spend (even with no prereg) counts. `skip` is the run asking, whose own folder (its prereg is written
     first) does not count."""
-    if not _blank(ledger) or not Path(runs_root).is_dir():
+    if not _blank(ledger):
         return None
-    if not _examinable(runs_root):
-        return Path(runs_root).name                 # runs/ lists but cannot be searched: nothing in it can be shown not to be spend
+    if _runs_root_unexaminable(runs_root) is not None:
+        return Path(runs_root).name                 # runs/ cannot be examined (it or a folder above it cannot be searched or listed): nothing in it can be shown not to be spend
+    if not _isdir_or_unknown(Path(runs_root)):
+        return None
     for d in sorted(Path(runs_root).iterdir()):
         if d.name == skip and _fresh_own(d):
             continue
@@ -1774,7 +1826,7 @@ _CURE_PINNED = ("Restore spend_ledger.jsonl from its backup so that it matches t
 
 def _ledger_lines(path: Path) -> list[str]:
     p = Path(path)
-    return [l.strip() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()] if p.exists() else []
+    return [l.strip() for l in p.read_text(encoding="utf-8").splitlines() if l.strip()] if _exists_strict(p) else []
 
 
 def _lines_hash(lines: list[str]) -> str:
@@ -1817,7 +1869,8 @@ def pin_problem(ledger: Path) -> str | None:
         return f"{_n(pin.name)} cannot be read: {_OWNER_CURE}"
     try:
         lines = _ledger_lines(ledger)
-    except (OSError, ValueError, TypeError, RecursionError):
+        prior_closed = prior_paid_spend(ledger, closed_only=True)       # a ledger that cannot be read as a ledger is said so FIRST: a count or a hash
+    except (OSError, ValueError, TypeError, RecursionError):          # that disagrees with the pin must not send the owner to restore-from-pin
         return f"the spend ledger {_n(Path(ledger).name)} cannot be read against the pin: restore it from its backup"
     if len(lines) < n:
         return (f"the spend ledger has {len(lines)} lines but {n} were pinned: it was truncated, emptied or replaced. "
@@ -1825,10 +1878,6 @@ def pin_problem(ledger: Path) -> str | None:
     if _lines_hash(lines[:n]) != sha:
         return (f"the first {n} lines of the spend ledger no longer match the pin: it was edited or replaced. "
                 + _CURE_PINNED)
-    try:
-        prior_closed = prior_paid_spend(ledger, closed_only=True)
-    except (OSError, ValueError, TypeError, RecursionError):
-        return f"the spend ledger cannot be read against the pin: restore it"
     if prior_closed + 1e-9 < floor:
         return (f"the closed spend in the ledger (${prior_closed:.4f}) is lower than the pinned ${floor:.4f}: it was "
                 f"edited. " + _CURE_PINNED)
@@ -1839,11 +1888,12 @@ def write_pin(ledger: Path, update: bool = False) -> None:
     """Write the pin (version 2) atomically: place, line count, sha256 of the lines in order, recorded spend (open
     reservations plus closed) and the closed floor. Only a reservation or a close (under the lock, after its ledger
     write) updates an existing pin; `ensure_pin` creates one for a healthy unpinned ledger."""
+    check_ledger_path(ledger)                  # the same guard as every other writer: never through a link, never over a folder
     pin = pin_path(ledger)
-    if pin.exists() and not update:
+    if _exists_strict(pin) and not update:
         return
     created = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    if pin.exists():
+    if _exists_strict(pin):
         try:
             created = json.loads(pin.read_text(encoding="utf-8")).get("created_at", created)
         except (OSError, ValueError, AttributeError, RecursionError):
@@ -1883,10 +1933,10 @@ def ensure_pin(ledger: Path) -> bool:
     """A live install with a healthy, non-blank ledger and no pin is pinned by the paid gate once every refusal of the gate has
     passed (a gate refusal pins nothing; a refusal from reserve_spend's first, read-only look pins nothing either; it pins when it goes on to take the lock), so renaming runs/ cannot reset the cap
     just because no reservation has been made since the pin existed. Under the lock."""
-    if pin_path(ledger).exists() or not Path(ledger).exists():      # nothing to pin: never create a folder or a lock here
+    if _exists_strict(pin_path(ledger)) or not _exists_strict(ledger):      # nothing to pin: never create a folder or a lock here
         return False
     with ledger_lock(ledger):
-        if (pin_path(ledger).exists() or not ledger_healthy(ledger)
+        if (_exists_strict(pin_path(ledger)) or not ledger_healthy(ledger)
                 or folders_vs_ledger(Path(ledger).parent, ledger) is not None):      # never pin a ledger the folders refute
             return False
         write_pin(ledger)
@@ -1910,8 +1960,10 @@ def _final_is_exempt(folder: Path) -> bool:
 
 def _fold(name: str) -> str:
     """A name as a case-folding, normalization-insensitive volume (APFS) reads it: canonical form, then full case folding (the
-    owner's APFS makes `ss` and `ß` one name, and so does `str.casefold`; a volume that keeps them apart is the one case where a
-    name that does not exist yet is judged the same as another, which is the stricter way for a gate)."""
+    owner's APFS makes `ss` and `ß` one name, and so does `str.casefold`). Used by `_anchor`, where reading two names as one is the
+    cautious way for a gate that refuses on a match, and by `same_path` only where the volume holding the names folds case
+    (`_folds_case`); a volume that folds less (NTFS, exFAT: canonical forms or full folding kept apart) would read two of its
+    names as one here, which a check that refuses on a MISMATCH (the pin's place) must not rely on."""
     return unicodedata.normalize("NFD", name).casefold()
 
 
@@ -1942,16 +1994,61 @@ def _anchor(path: str):
     return ident, tuple(_fold(n) for n in tail)
 
 
+_ASCII_CASE_SWAP = str.maketrans("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+
+
+def _swap_ascii_case(name: str) -> str:
+    """`name` with the case of its ASCII letters swapped, and every other character (a dotless i, an eszett, an accent) kept: a
+    volume that folds case folds those the same way for Latin letters, but `str.swapcase` turns a dotless i into an I, which a
+    volume that folds case does not read as the same name."""
+    return name.translate(_ASCII_CASE_SWAP)
+
+
+def _folds_case_inside(folder, dev) -> bool | None:
+    """The answer of the volume holding `folder` (device `dev`), asked through a name INSIDE it (when `folder` is a mount point the
+    name of the folder itself lives in the volume above it, which may fold case differently): look up a case variant of a listed
+    name that has an ASCII letter and lives on the same volume. None when there is no such name (an empty folder) or it cannot be asked."""
+    try:
+        names = sorted(os.listdir(folder))[:64]
+    except OSError:
+        return None
+    for n in names:
+        variant = _swap_ascii_case(n)
+        if variant == n:
+            continue
+        try:
+            here = os.lstat(os.path.join(folder, n))
+            if here.st_dev != dev:
+                continue                                  # a mount inside it: that name belongs to another volume
+            try:
+                return os.path.samestat(here, os.lstat(os.path.join(folder, variant)))
+            except FileNotFoundError:
+                return False
+        except OSError:
+            return None
+    return None
+
+
 def _folds_case(folder) -> bool | None:
     """Whether the volume holding the existing `folder` treats names that differ in case as one: asked by looking up a case
-    variant of the folder's own name (or of the nearest ancestor's name that has letters) and comparing what it finds. Writes
-    nothing. None when it cannot be told (no name with letters up to the top, or the variant cannot be examined)."""
+    variant (ASCII letters only) of the folder's own name (or of the nearest ancestor's name that has letters, on the same volume),
+    or, when the folder is itself a mount point (its own name lives in the volume above it), of a name inside it, and comparing
+    what it finds. Writes nothing. None when it cannot be told (no name with letters, or the variant cannot be examined)."""
     cur = os.fspath(folder)
+    try:
+        dev = os.stat(cur).st_dev
+    except OSError:
+        return None
     while True:
         parent, name = os.path.split(cur)
         if not name:
             return None
-        variant = name.swapcase()
+        try:
+            if os.stat(parent).st_dev != dev:               # cur is a mount point: its name is read by the volume above, not by its own
+                return _folds_case_inside(cur, dev)
+        except OSError:
+            return None
+        variant = _swap_ascii_case(name)
         if variant != name:
             try:
                 return os.path.samestat(os.stat(cur), os.stat(os.path.join(parent, variant)))
@@ -2125,7 +2222,7 @@ def _pinned_and_healthy(ledger: Path) -> bool:
     """A ledger that holds lines, matches its `.bak` and matches its pin (and HAS a pin): the only state in which a missing
     reservation line can be told from a cut one."""
     try:
-        return pin_path(ledger).exists() and ledger_healthy(ledger) and pin_problem(ledger) is None
+        return _exists_strict(pin_path(ledger)) and ledger_healthy(ledger) and pin_problem(ledger) is None
     except (OSError, ValueError, TypeError, RecursionError):
         return False
 
@@ -2157,25 +2254,26 @@ def _remedy(d: Path, ledger: Path) -> str:
     if link == "loop":
         return ("it is a symbolic link loop: the owner decides what it led to (this gate never advises removing the link "
                 "or moving it out)")
-    if link == "gone" or (os.path.islink(d) and not d.exists()):
+    # (a link whose target cannot be stat-ed is "gone"; one that stats has a target that exists, so no second test is needed)
+    if link == "gone":
         return "restore its target (removing the link would hide whatever it led to), then re-run the gate"
     if not _command_name(d.name):
         return _OWNER_FOLDER
     if os.path.islink(d):
         return "it is " + _link_words(_link_kind(d, Path(ledger).parent)) + ", then re-run the gate"
     kind, _m = _folder_status(d)
-    if kind == "unreadable" or _unreadable_files(d):
+    if kind == "unreadable" or _unreadable_files(d) or close_evidence(d, kind) is None:
         return (f"repair it first (restore its permissions or contents; do not remove it), then record it with "
                 f"--mode adopt-folder --run-id {d.name}")           # d.name matched the run-id pattern (_command_name) above
     if kind == "paid" and os.path.islink(d / "prereg.json"):
         return (f"its prereg.json is a symbolic link, so it cannot be cleared as an orphan: record it with --mode adopt-folder "
                 f"--run-id {d.name}, which books what its own files show, or its run cap when they are incomplete (the owner may prefer to decide)")    # d.name: pattern ok
-    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and (d / "prereg.json").is_file() \
+    if kind in ("paid", "free", "none") and _c0_evidence(d) is not None and _is_file_strict(d / "prereg.json") \
             and not (kind == "paid" and _only_a_never_spent_run(d, _m)):
         return (f"it holds {_c0_words(d)} next to its prereg.json, so it cannot "
                 f"be cleared as an orphan: record it with --mode adopt-folder --run-id {d.name}, which books its evidence or its "
                 f"run cap")                                                                  # d.name matched the run-id pattern above
-    if kind == "paid" and not (d / "prereg.json").is_file():
+    if kind == "paid" and not _is_file_strict(d / "prereg.json"):
         return (f"it is a C0-style folder (a train.log naming a non-free model, no prereg.json), so it cannot be cleared as an "
                 f"orphan: record it with --mode adopt-folder --run-id {d.name}, which books its evidence or, with none, the "
                 f"largest run cap ($25: the owner may prefer to decide what it cost)")   # d.name matched the run-id pattern above
@@ -2225,6 +2323,8 @@ def _holds_run(x: Path, depth: int = 0, seen: set | None = None) -> bool:
         return True
     if _has_run_marker(names) or depth >= 6:
         return True
+    if not _examinable(x):
+        return True                                       # listed but not searched (even when empty): nothing in it can be told from absent
     return any(_holds_run(x / n, depth + 1, seen) for n in names if _isdir_or_unknown(x / n))
 
 
@@ -2237,9 +2337,16 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
             return
     except (FileNotFoundError, NotADirectoryError):
         return                                           # no runs folder: nothing to scan
-    except OSError:                                      # runs/ or a folder above it cannot be searched: what it holds is unknown
-        yield (False, "runs", root, f"folder runs/ cannot be examined (it, or a folder above it, can be read but not searched): it is "
-                                    f"treated as spend; the owner decides what it holds (this gate never advises moving it out or removing it)")
+    except OSError as exc:                               # runs/ or a folder above it cannot be searched (or loops): what it holds is unknown
+        yield (False, "runs", root, f"folder runs/ cannot be examined ({_exc_text(exc)}): it is treated as spend; the owner decides "
+                                    f"what it holds (this gate never advises moving it out or removing it)")
+        return
+    try:
+        os.listdir(root)
+    except FileNotFoundError:
+        return                                           # it vanished while it was read: nothing to scan
+    except OSError:
+        yield (False, "runs", root, "folder runs/ " + _UNLISTABLE)       # (it cannot be READ: not "read but not searched")
         return
     if not _examinable(root):
         yield (False, "runs", root, f"folder runs/ cannot be examined (it can be read but not searched): it is treated as spend; the owner "
@@ -2265,6 +2372,10 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         if not shows:
             return None
         nested = "/" in rel
+        # adoptable: a TOP-LEVEL plain run folder whose kind is readable and whose cost evidence can be read (the two things
+        # `_adopt_plan` refuses on): `restore-from-pin` passes every adoptable folder to it, so a folder it would refuse is not one
+        evidence_ok = kind != "unreadable" and close_evidence(d, kind) is not None
+        can_adopt = not nested and _command_name(d.name) and not os.path.islink(d) and evidence_ok
         cleared_ok = d.name in cleared and d.name not in booked and _only_a_never_spent_run(d, cleared[d.name])
         covered = d.name in booked or cleared_ok               # only a PAID booking (or a clearing of a never-spent run) covers evidence of spend
         if not covered:
@@ -2276,15 +2387,16 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                 what = "shows a paid run or real spend"
             has = (f"the spend ledger's only line for it is a clearing or a free-model line, which books no paid spend"
                    if d.name in ids else "the spend ledger has no line for it")
-            return (not nested and _command_name(d.name) and not os.path.islink(d)), (f"run folder {_n(rel)} {what} but {has}: the ledger "
+            return can_adopt, (f"run folder {_n(rel)} {what} but {has}: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
                                   + (f"Move it back into runs/ first, then " if nested and _command_name(d.name) and not os.path.islink(d) else "")
                                   + _remedy(d, ledger))
-        if (kind == "paid" and not cleared_ok and (d / "final.json").exists() and d.name not in closed
+        if (kind == "paid" and not cleared_ok and _exists_strict(d / "final.json") and d.name not in closed
                 and not _final_is_exempt(d)):
-            return (not nested and _command_name(d.name) and not os.path.islink(d)), (f"run folder {_n(rel)} shows a finished paid run but the spend ledger has no close line for it: the ledger "
+            return can_adopt, (f"run folder {_n(rel)} shows a finished paid run but the spend ledger has no close line for it: the ledger "
                                   f"was cut or replaced. Restore it from its backup or from the run folders' final.json, "
                                   + (("or: " + _remedy(d, ledger)) if (os.path.islink(d) or not _command_name(d.name))
+                                     else ("or: " + ("move it back into runs/ first, then " if nested else "") + _remedy(d, ledger)) if not evidence_ok
                                      else ("or move it back into runs/ first, then record its spend with --mode adopt-folder --run-id "
                                            + _n(d.name)) if nested
                                      else f"or record the folder's spend with --mode adopt-folder --run-id {_n(d.name)}"))
@@ -2323,7 +2435,8 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         if not _examinable(base):                         # listed but not searched: every entry would read as absent (or as a file)
             first = entries[0] if entries else base       # (an empty folder that cannot be searched has no entry to name: it names itself)
             shown = rel_base + first.name if entries else (rel_base.rstrip("/") or "runs")
-            yield (False, shown, first, f"{_n(shown)} cannot be examined (a folder above it can be read but "
+            who = "a folder above it" if entries else "it"       # (an entry is blamed on the folder holding it; an empty folder is itself the one)
+            yield (False, shown, first, f"{_n(shown)} cannot be examined ({who} can be read but "
                                         f"not searched): it is treated as spend; the owner decides what it holds (this gate "
                                         f"never advises moving it out or removing it)")
             return
@@ -2334,7 +2447,7 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                 yield (False, rel, d, f"run folder {_n(rel)} is a symbolic link loop and cannot be judged: treated as spend; the "
                                       f"owner decides what it led to (this gate never advises removing the link or moving it out)")
                 continue
-            if link == "gone" or (os.path.islink(d) and not d.exists()):
+            if link == "gone":
                 yield (False, rel, d, f"run folder {_n(rel)} is a symbolic link whose target is gone and cannot be judged: treated as spend; "
                                       f"restore its target (removing the link would hide whatever it led to)")
                 continue
@@ -2408,6 +2521,8 @@ def _why_counted(folder: Path) -> str:
         pass
     except OSError:
         return f"run folder {name} cannot be listed, so it is treated as spend"
+    if not _examinable(folder):
+        return f"run folder {name} can be listed but not searched, so it is treated as spend"
     kind, _m = _folder_status(folder)
     if kind == "unreadable" and _prereg_or_folder_unreadable(folder):      # (a log or a pair problem is worded by _c0_words below)
         return f"run folder {name} (or its prereg or log) cannot be read or understood, so it is treated as spend"
@@ -2420,8 +2535,10 @@ def _why_counted(folder: Path) -> str:
 
 def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None) -> str | None:
     """Why a paid run may not start although the ledger shows nothing: the pin says it moved or went missing; or the
-    ledger is missing or empty and either its `.bak` holds records, or a run folder shows a paid run. None when the
-    ledger has content (or no paid run ever was)."""
+    ledger is missing or empty and either its `.bak` holds records, or a run folder shows a paid run (or runs/ cannot be
+    examined); or the ledger has content but lacks lines of its `.bak`, fails its pin, or a run folder is not covered by it.
+    None when none of that is so: the ledger has content that its `.bak`, its pin and the run folders all agree with, or it is
+    missing or empty and nothing shows that a paid run ever happened."""
     try:
         pinned = _exists_strict(pin_path(ledger))
     except OSError as exc:
@@ -2438,6 +2555,10 @@ def ledger_missing_reason(runs_root: Path, ledger: Path, skip: str | None = None
         return folders_vs_ledger(runs_root, ledger, skip)         # the folders vouch for the ledger, pin or no pin
     if not _blank(bak):
         return f"the spend ledger is missing or empty but {_n(bak.name)} holds records: restore from .bak"
+    unexaminable = _runs_root_unexaminable(runs_root)
+    if unexaminable:                                    # runs/ itself: no run folder to name, so no folder is blamed and no command is advised
+        return (f"the spend ledger is missing or empty and runs/ cannot be examined ({unexaminable}): it is treated as spend, and the "
+                f"owner decides what it holds: {_OWNER_CURE}")
     gone = ledger_looks_deleted(runs_root, ledger, skip)
     if gone:
         what = _why_counted(Path(runs_root) / gone)
@@ -2824,7 +2945,7 @@ def _cost_evidence(folder: Path) -> float | None:
     try:
         total = 0.0
         mp = Path(folder) / "metrics.jsonl"
-        if mp.exists():
+        if _exists_strict(mp):
             for line in _read_run_file(mp).splitlines():
                 if line.strip():
                     rec = json.loads(line)
@@ -2834,7 +2955,7 @@ def _cost_evidence(folder: Path) -> float | None:
                             return None
                         total += abs(float(usd))
         fp = Path(folder) / "final.json"
-        if fp.exists():
+        if _exists_strict(fp):
             spent = json.loads(_read_run_file(fp)).get("spent_usd", 0)
             if isinstance(spent, bool) or not isinstance(spent, (int, float)) or not math.isfinite(spent):
                 return None
@@ -2846,11 +2967,13 @@ def _cost_evidence(folder: Path) -> float | None:
 
 def adopt_folder(runs_root: Path, ledger: Path, run_id: str) -> float:
     """Record a run folder that the ledger has no line for (a C0-era checkpoint folder, a folder whose lines were lost).
-    Under the lock, with the ledger healthy (the clear-orphan health rule), a close-style line is appended for it: its
+    Under the lock, once the pin check passes and the ledger holds every line of its `.bak` (not the clear-orphan health rule: a
+    ledger may be unpinned), a close-style line is appended for it: its
     spend is what the folder's own cost evidence shows (0 if none and complete; its run cap when the evidence is incomplete), under its own model (an unknown folder is booked as
     the paid model). It can only RAISE the prior (a closed amount is never negative), the backup is refreshed, and an
-    existing pin is moved. Refused for a folder that already has a line, or whose evidence cannot be read. Returns the
-    amount."""
+    existing pin is moved. Refused for a folder that already has a line (the one exception: a finished paid run whose reservation
+    is in the ledger and whose close was cut, closed at no less than its reservation), or whose evidence cannot be read. Returns
+    the amount."""
     folder = _exact_run_folder(runs_root, run_id)
     ident = _identity(folder)
     problem = pin_problem(ledger)                  # read-only first: a refusal writes no lock and makes no runs/ folder
@@ -2873,7 +2996,7 @@ def _adopt_booking(runs_root: Path, ledger: Path, folder: Path, run_id: str, mov
     _append_checked(ledger, rec, f"recording run {run_id}")                # run_id: validated by _exact_run_folder
     try:
         backup_ledger(ledger)
-        if move_pin and pin_path(ledger).exists():
+        if move_pin and _exists_strict(pin_path(ledger)):
             update_pin(ledger)
     except (OSError, ValueError) as exc:
         raise LedgerPartial(f"PARTLY DONE (not a refusal of nothing): the close line for run {run_id} WAS appended to the ledger "
@@ -2891,13 +3014,13 @@ def _adopt_plan(runs_root: Path, ledger: Path, folder: Path, run_id: str) -> dic
             raise LedgerRefused(f"the ledger is missing or empty but {_n(bak.name)} holds records: restore from .bak")
         if not _blank(ledger) and _lines_missing(bak, ledger):
             raise LedgerRefused(f"the ledger lacks lines that {_n(bak.name)} holds: restore from .bak")
-        recs = _read_ledger(ledger) if Path(ledger).exists() else []
+        recs = _read_ledger(ledger) if _exists_strict(ledger) else []
         mine = [r for r in recs if r["run_id"] and r["event"] != "orphan_cleared" and same_run(runs_root, r["run_id"], run_id)]
         kind, model = _folder_status(folder)
         reserves = [r for r in mine if r["event"] == "reserve"]
         # the one folder with lines that may be adopted: a FINISHED paid run whose reservation is in the ledger but whose
         # close is not (the close was cut); it is closed at no less than its reservation, with the reservation's token
-        if mine and not (reserves and len(reserves) == len(mine) and kind == "paid" and (folder / "final.json").exists()):
+        if mine and not (reserves and len(reserves) == len(mine) and kind == "paid" and _exists_strict(folder / "final.json")):
             raise LedgerRefused(f"run {run_id} already has a line in the ledger (as {_n(mine[0]['run_id'])}): never adopted twice")   # run_id: validated by _exact_run_folder
         if kind == "unreadable":
             raise LedgerRefused(f"run folder {run_id} cannot be read or understood: repair it first")        # run_id: validated by _exact_run_folder
@@ -2926,8 +3049,9 @@ def _restore_again_words(half_line: bool) -> str:
 
 def _pin_for_restore(ledger: Path) -> tuple:
     """(the pin's record, its recorded spend) when the pin can be restored from, else a LedgerRefused that says why: no pin, a
-    pin that cannot be read or is of the old format, or a pin for another place. The one place that decides it: restore-from-pin
-    uses it, and the gate (`ledger_missing_reason`) asks it before it names that command."""
+    pin that cannot be read or is of the old format, or a pin for another place. restore-from-pin uses it, and the gate
+    (`ledger_missing_reason`, when the ledger is missing or empty and a run folder blocks) asks it before it names that command;
+    `pin_problem` is the other check of the pin (it compares the ledger's own lines with it) and does not call this."""
     pin = pin_path(ledger)
     try:
         has_pin = _exists_strict(pin)
@@ -3022,7 +3146,7 @@ def _clear_checks(runs_root: Path, ledger: Path, run_id: str, folder: Path) -> s
         raise LedgerRefused("clear-orphan needs a healthy, pinned ledger (lines, matching .bak, matching pin): "
                             "otherwise a reservation that was cut cannot be told from an orphan. Use --mode "
                             "adopt-folder --run-id " + run_id + ", which books what the folder's own files show, or its run cap when they are incomplete (it can only add)")   # run_id: validated
-    recs = _read_ledger(ledger) if Path(ledger).exists() else []       # (the checks above make it a superset of .bak)
+    recs = _read_ledger(ledger) if _exists_strict(ledger) else []       # (the checks above make it a superset of .bak)
     ids = {r["run_id"] for r in recs if r["run_id"]}
     booked_ids = {r["run_id"] for r in recs if r["run_id"] and r["event"] != "orphan_cleared"}     # a clearing books nothing
     for i in ids:
@@ -3045,8 +3169,6 @@ def _clear_checks(runs_root: Path, ledger: Path, run_id: str, folder: Path) -> s
         if _c0_evidence(other) is not None and other.name not in booked_ids and not _adoptable_orphan(other):
             raise LedgerRefused(f"run folder {_n(other.name)} holds {_c0_words(other)}, which is not booked in the ledger: treated "
                                 f"as spend; nothing is cleared")
-        if okind == "unreadable":
-            raise LedgerRefused(f"run folder {_n(other.name)} cannot be read or listed (an unreadable prereg or folder): treated as spend; nothing is cleared")
         if okind in ("none", "free") and _shows_money(other, free=okind == "free"):
             bad_words = _unreadable_words(other)
             raise LedgerRefused(f"run folder {_n(other.name)} " + (f"holds {bad_words}" if bad_words
@@ -3102,7 +3224,7 @@ def clear_orphan_prereg(runs_root: Path, ledger: Path, run_id: str) -> str:
             err = exc
         try:
             backup_ledger(ledger)                                # the backup and the pin follow every append, like every writer
-            if pin_path(ledger).exists():
+            if _exists_strict(pin_path(ledger)):
                 update_pin(ledger)
         except (OSError, ValueError) as exc2:
             also = ""
@@ -3130,7 +3252,7 @@ def _lines_missing(old: Path, new: Path) -> int:
     if _blank(old):
         return 0
     have = Counter(l.strip() for l in Path(new).read_text(encoding="utf-8").splitlines() if l.strip()) \
-        if Path(new).exists() else Counter()
+        if _exists_strict(new) else Counter()
     want = Counter(l.strip() for l in Path(old).read_text(encoding="utf-8").splitlines() if l.strip())
     return sum((want - have).values())
 
@@ -3157,7 +3279,7 @@ def ledger_run_ids(ledger: Path) -> set:
     """Every run id that appears in the ledger (best effort: an unreadable ledger gives the empty set here; the
     start checks refuse it separately)."""
     try:
-        return {r["run_id"] for r in _read_ledger(Path(ledger)) if r["run_id"]} if Path(ledger).exists() else set()
+        return {r["run_id"] for r in _read_ledger(Path(ledger)) if r["run_id"]} if _exists_strict(ledger) else set()
     except (OSError, ValueError):
         return set()
 
@@ -3196,7 +3318,7 @@ def append_ledger(ledger: Path, rec: dict) -> None:
     path = check_ledger_path(ledger)
     path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(rec, sort_keys=True, default=str, allow_nan=False) + "\n"        # (a NaN refuses here, before any write)
-    before = path.stat().st_size if path.exists() else 0
+    before = path.stat().st_size if _exists_strict(path) else 0
 
     def hook(stage):
         if APPEND_TEST_HOOK is not None:
@@ -3211,7 +3333,7 @@ def append_ledger(ledger: Path, rec: dict) -> None:
             hook("fsync")
         hook("close")
     except BaseException as exc:
-        after = path.stat().st_size if path.exists() else 0
+        after = path.stat().st_size if _exists_strict(path) else 0
         if after != before:
             try:
                 os.truncate(path, before)                      # take the half or whole line back
@@ -3265,7 +3387,7 @@ def _reserve_refusal(ledger: Path, run_id: str, cap_usd: float) -> None:
     why = ledger_missing_reason(Path(ledger).parent, ledger, skip=run_id)
     if why:
         raise LedgerRefused(why)
-    if Path(ledger).exists() and run_id in ledger_run_ids(ledger):
+    if _exists_strict(ledger) and run_id in ledger_run_ids(ledger):
         raise LedgerRefused(f"run id {_n(run_id)} is already in the ledger: an id is never reused")
     prior = prior_paid_spend(ledger)
     if prior + cap_usd > OWNER_C1_CAP_USD:
@@ -3305,7 +3427,7 @@ def reserve_spend(ledger: Path, run_id: str, model: str, cap_usd: float) -> str:
     if RESERVE_TEST_HOOK is not None:
         RESERVE_TEST_HOOK()
     with ledger_lock(ledger):
-        if (not pin_path(ledger).exists() and ledger_healthy(ledger)
+        if (not _exists_strict(pin_path(ledger)) and ledger_healthy(ledger)
                 and folders_vs_ledger(Path(ledger).parent, ledger, run_id) is None):
             write_pin(ledger)
         _reserve_refusal(ledger, run_id, cap_usd)           # the same checks again under the lock: the state may have changed
@@ -3690,7 +3812,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:
                     problems.append(f"prior spend ${prior:.4f} + this cap ${args.cost_cap_usd:.2f} is over the owner's "
                                     f"${OWNER_C1_CAP_USD:g} for C1 and C2 together. " + _OWNER_DECIDES)
-    elif args.spend_ledger:
+    elif args.mode in ("bench", "train") and args.spend_ledger:       # (a free run's own ledger: a dry run and the recovery modes never write one)
         dl = default_ledger(root)
         protected = [dl, dl.with_name(dl.name + ".bak"), dl.with_name(dl.name + ".bak.tmp"), dl.parent / LOCK_NAME,
                      pin_path(dl), pin_path(dl).with_name(PIN_NAME + ".tmp")]

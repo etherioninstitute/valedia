@@ -261,7 +261,9 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   any amount that is not a finite non-negative number (a bool, a string or 10**400 is not), a model, run id or token that
   is not a string, a ledger or folder that is a symlink or a ledger with a second hard link, and a reservation that cannot
   be written. If the ledger is missing or empty, the gate (`ledger_missing_reason`) names, in this order: the pin's place when the
-  runs folder was moved or renamed (put it back); `.bak` when it holds records (restore from it); and, when a run folder shows a paid
+  runs folder was moved or renamed (put it back); `.bak` when it holds records (restore from it); `runs/` itself when it, or a
+  folder above it, cannot be searched or listed (said as what it is, with no run folder blamed and no command named: the owner
+  decides); and, when a run folder shows a paid
   run or spend (the ledger "looks deleted"): with a pin that CAN be restored from (a readable pin of the current format for this
   place, checked by `_pin_for_restore`, the same check `--mode restore-from-pin` makes): restore the ledger from `.bak` so that it
   matches the pin, or `--mode restore-from-pin` (raise-only), or ask the owner (`adopt-folder` is refused then, and `clear-orphan` is
@@ -298,9 +300,11 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   top-level run folder the gate counts (exactly as adopt-folder does: its evidence, or its run cap when incomplete), then
   tops the total up with ONE line to the pin's recorded spend, refreshes the backup and moves the pin. The pin is moved
   last, so a failure in between leaves it alone and the command can be run again. The final total is at least the pin's spend
-  and at least the lines kept plus each folder's evidence, and no more than the larger of the two. The ledger's folder comes from the passwd database, not `$HOME`. Names that differ only in case
-  (APFS folds case) or share an inode count as the same file, so a free run cannot name the default ledger, its `.bak`,
-  `.bak.tmp`, lock or pin (in any case) as `--spend-ledger`.
+  and at least the lines kept plus each folder's evidence, and no more than the larger of the two. The ledger's folder comes from the passwd database, not `$HOME`. Names that share an inode count as
+  the same file, and names that differ only in case (or in canonical form) count as the same only where the volume holding them
+  folds case (asked of the file system; when it cannot be asked, a free run's `--spend-ledger` is refused as if they matched), so on
+  a volume that folds case (APFS) a free run cannot name the default ledger, its `.bak`, `.bak.tmp`, lock or pin (in any case) as
+  `--spend-ledger`.
 - **The run folders vouch for the ledger on every paid gate and reservation** (`folders_vs_ledger`), whether or not the
   pin exists and whatever it says. For each run folder that shows a paid prereg or real spend (symlinked folders are
   followed), the ledger must hold a line for that run id, and a finished paid run (one with a `final.json`) must also
@@ -324,7 +328,8 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   skipped only while it is a real folder (not a link) that can be examined and holds nothing but regular files of a run that has
   not opened its client (`prereg.json`, `train.log`, `anti_gaming.json`, `metrics.jsonl`), with a readable paid prereg, a log (if
   any) that can be read and names only that model, no `final.json` and no sign of spend; any other state of that folder (a hidden or
-  unreadable file, a nested folder, a link, a C0 `tasks.jsonl`) is judged like every other folder.
+  unreadable file, `anti_gaming.json` included, which must be readable as a JSON object, a nested folder, a link, a C0 `tasks.jsonl`)
+  is judged like every other folder.
   What `adopt-folder` records is exactly what a real close would have: metered spend (the larger of the cost lines and
   `final.json`) plus the unmetered reserve (from its `final.json`, else its prereg, else the paid minimum), through one
   shared formula. A folder the gate counts as spend (a paid prereg, or real spend or a checkpoint shown) whose evidence is
@@ -372,7 +377,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   leftover temp that is a regular file is unlinked first.
 - **"The ledger looks deleted"** (the ledger is missing or empty; symlinked run folders are followed): a run folder with a paid prereg, an unreadable folder
   or prereg (garbage, unknown model, mode 000), or any real spend (a cost line above zero, a checkpoint, a final.json
-  above zero, even with no prereg) blocks a paid run. A free run's all-zero cost lines do not. A run folder that can be listed but not searched (mode 0o444: its names show, nothing in it can be examined) is unreadable like one that cannot be listed (0o000, 0o311), and counts as spend wherever a run folder is judged (`_examinable`); the answer does not depend on how the running Python treats the permission error.
+  above zero, even with no prereg) blocks a paid run. A free run's all-zero cost lines do not. A run folder that can be listed but not searched (mode 0o444: its names show, nothing in it can be examined) is unreadable like one that cannot be listed (0o000, 0o311), and counts as spend wherever a run folder is judged (`_examinable`), at any depth and whether or not it holds anything (an empty one too, nested or not: `_holds_run` asks it as well); the answer does not depend on how the running Python treats the permission error.
 - **Recovery of a paid run that stopped before it reserved:** `c1_train.py --mode clear-orphan --run-id <id>`. Under the
   ledger lock it refuses unless the ledger is healthy and pinned (has lines, matches its `.bak` and its pin; otherwise a cut
   reservation looks like an orphan, and the gate names `adopt-folder`, which books what the folder's files show, or its run cap when they are incomplete, instead, never
