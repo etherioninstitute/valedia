@@ -6139,11 +6139,17 @@ def _open_folder_up(folder):
             _open_folder_up(q)
 
 
+def _bytes_tree(root):
+    """{path relative to root: the bytes of a file, or None for a folder} of everything under `root` (read with every folder opened up by the caller)."""
+    root = Path(root)
+    return {str(p.relative_to(root)): (p.read_bytes() if p.is_file() else None) for p in sorted(root.rglob("*")) if p.name != C1.LOCK_NAME}      # (the guard's own lock file is not a run)
+
+
 def chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path(M, tmp, data_dir):
-    """C1 repair 41: a run folder of the runs folder that can be listed but not searched (mode 0o444), cannot be listed (0o000) or cannot be listed again once searched (0o311) is unreadable and counts as spend in every judge. Table: a C2 run
-    folder that holds spend and is booked in the ledger, and one that never spent (its prereg names the free model), each at modes 0o755, 0o555 (examinable: the paid run goes on and books) and 0o444, 0o000, 0o311 (not: ONE refusal at the start, exit 2,
-    the client never opened, nothing in the folder or the ledger changed). The dry run's `--out-dir` guard (the two-reading answer, `scan_links=False`) behaves as before at each mode: an `--out-dir` in the runs folder or in that run folder is one refusal, one beside the
-    runs folder runs."""
+    """C1 repair 41: a run folder of the runs folder that can be listed but not searched (mode 0o444), can be neither (0o000) or can be searched but not listed (0o311) cannot be examined, and counts as spend in every judge. Table: a C2 run
+    folder that holds spend and is booked in the ledger, and one that never spent (its prereg names the free model), each at the modes 0o755 and 0o555 (examinable: the paid run goes on, and books exactly one close line for its own id) and
+    0o444, 0o000 and 0o311 (not: one refusal line that says the run folder cannot be read or understood (0o444) or cannot be listed (0o000, 0o311) and is treated as spend, exit 2, the client never opened, and every byte of the runs folder's tree and of the ledger as it was before). The dry run's `--out-dir` guard
+    (the two-reading answer, `scan_links=False`) behaves as before at each mode: an `--out-dir` in the runs folder or in that run folder is one refusal, one beside the runs folder runs."""
     import contextlib
     import io
     paid = json.dumps({"base_model": M.c1.PAID_MODEL, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
@@ -6161,18 +6167,20 @@ def chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path(M,
                 (folder / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 0.5}))
             else:
                 (folder / "prereg.json").write_text(json.dumps({"base_model": M.c1.FREE_MODEL}))
+            examinable = mode in ("0o755", "0o555")
+            snapshot = _bytes_tree(runs.parent)                                  # before the mode is set: what a refusal must leave as it is
             folder.chmod(int(mode, 8))
             try:
-                examinable = mode in ("0o755", "0o555")
-                before = raw_tree(runs.parent) if examinable else None
                 code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id="c2-test-new")
                 if examinable:
-                    assert code == M.EXIT_OK and backend.opened, (tag, code, lines[:3])
+                    assert code == M.EXIT_OK and backend.opened and len(closes(runs, "c2-test-new")) == 1, (tag, code, lines[:3])
                 else:
-                    assert code == M.EXIT_REFUSED and lines and not backend.opened and backend.call_log == [], (tag, code, lines[:3])
-                    led = [json.loads(l) for l in C1.default_ledger(runs).read_text().splitlines()]
-                    assert not any(r.get("run_id") == "c2-test-new" for r in led), (tag, "a refusal booked something")
-                    assert any("cannot be" in l.replace("\\x20", " ") for l in lines), (tag, lines[:3])
+                    assert code == M.EXIT_REFUSED and not backend.opened and backend.call_log == [], (tag, code, lines[:3])
+                    said = lines[0].replace("\\x20", " ") if len(lines) == 1 else ""
+                    assert ("cannot be read or understood" if mode == "0o444" else "cannot be listed") in said and "treated as" in said, (tag, lines[:3])      # (a folder that lists but cannot be searched is "read or understood" in its prereg and log; one that cannot be listed says so)
+                    _open_folder_up(folder)
+                    assert _bytes_tree(runs.parent) == snapshot, (tag, "a refusal changed the runs folder or the ledger")
+                    folder.chmod(int(mode, 8))
                 for n, out_dir in enumerate((runs, folder / "x", sub(tmp, tag) / "beside" / "out")):
                     err = io.StringIO()
                     with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
@@ -6186,7 +6194,51 @@ def chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path(M,
                 _open_folder_up(folder)
 
 
-SPEND_CHECKS = {"unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
+def chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens(M, tmp, data_dir):
+    """C2's paid path writes nothing into the runs folder before it books: the run folder is made only after `reserve_spend` (so C1's `_fresh_own`, which skips an asking run's own fresh folder, never sees one). With the ledger run 2 meets (a prior of
+    23.2935 on it, this run booking 19.5, the owner's total read from C1) the run is ACCEPTED end to end when that leaves room (one reserve and one close for its id, a client opened), and REFUSED when it does not; a `runs/<run id>` that is already there
+    (an empty folder, one holding only a fresh paid prereg and train.log as `_fresh_own` would skip, a link to a folder, a plain file) is one refusal at the start checks with the client never opened and the tree and ledger as they were."""
+    import io
+    total = Rig(sub(tmp, "probe"), data_dir, M=M).cfg["caps_usd"]["total"]
+    prior = 23.2935
+    for n, owner in enumerate((M.c1.OWNER_C1_CAP_USD, prior + total - 0.01)):          # the owner's total as C1 has it, and one that leaves a cent too little
+        rig = Rig(sub(tmp, f"fit{n}"), data_dir, M=M)
+        runs = sub(tmp, f"fit{n}") / "runs"
+        write_ledger(runs, prior - 0.5)
+        saved = M.c1.OWNER_C1_CAP_USD
+        M.c1.OWNER_C1_CAP_USD = owner
+        try:
+            code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id="c2-test-new")
+        finally:
+            M.c1.OWNER_C1_CAP_USD = saved
+        if prior + total <= owner:
+            assert code == M.EXIT_OK and backend.opened and len(closes(runs, "c2-test-new")) == 1 and (runs / "c2-test-new" / "prereg.json").exists(), (n, code, lines[:3])
+        else:
+            assert code == M.EXIT_REFUSED and not backend.opened and not (runs / "c2-test-new").exists(), (n, code, lines[:3])
+    paid = json.dumps({"base_model": M.c1.PAID_MODEL, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
+    for kind in ("empty folder", "fresh files", "link to a folder", "plain file"):
+        rig = Rig(sub(tmp, f"pre-{kind[:4]}"), data_dir, M=M)
+        runs = sub(tmp, f"pre-{kind[:4]}") / "runs"
+        write_ledger(runs, 1.0)
+        mine = runs / "c2-test-new"
+        if kind == "empty folder":
+            mine.mkdir()
+        elif kind == "fresh files":
+            mine.mkdir()
+            (mine / "prereg.json").write_text(paid)
+            (mine / "train.log").write_text(M.c1.PAID_MODEL + "\n")
+        elif kind == "link to a folder":
+            (sub(tmp, f"pre-{kind[:4]}") / "elsewhere").mkdir()
+            mine.symlink_to(sub(tmp, f"pre-{kind[:4]}") / "elsewhere")
+        else:
+            mine.write_text("x")
+        before = _bytes_tree(runs.parent) if kind != "link to a folder" else raw_tree(runs.parent)
+        code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id="c2-test-new")
+        assert code == M.EXIT_REFUSED and not backend.opened and backend.call_log == [] and lines, (kind, code, lines[:3])
+        assert (_bytes_tree(runs.parent) if kind != "link to a folder" else raw_tree(runs.parent)) == before, (kind, "a refusal changed the tree or the ledger")
+
+
+SPEND_CHECKS = {"unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "run_2_shape_accepted_own_folder_refused": chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
                 "two_paid_runs_then_c1_preflight": chk_two_paid_runs_then_a_c1_preflight,
@@ -8608,8 +8660,8 @@ def test_a_config_path_and_a_data_error_with_newlines_are_escaped_through_main(r
 # ======================================================================================= run 2: the guards this build touched
 # The owner's rule, for each guard: six properties (State, Transitions, Preconditions with the refusal's shape, Postconditions, Invariants, Liveness), each falsifiable and carrying a tag `guard.property`
 # (`_need` raises AssertionError(tag) for the FIRST property that fails); one table-driven check over the whole input table; mutants that the table kills, each naming the tag the table raises FIRST, so a mutant
-# killed by the wrong property fails; the whole class fixed, not the one instance. A property for which no mutant can be first is listed as "Implied" in its guard's header (an earlier property of the same table
-# already refuses every change that would break it, so a mutant for it would only restate that one); a property checked by a test of its own is listed with it.
+# killed by the wrong property fails; the whole class fixed, not the one instance. A property that an earlier row of its table would refuse for every change would be listed as "Implied" in its guard's header (none is,
+# now: each property of each table has a mutant that reaches it first, or a test of its own that the header names).
 
 import hashlib as _hl
 import random as _random
@@ -8784,8 +8836,8 @@ def test_run_1s_one_value_scheme_fails_the_sft_table(run2_splits):
 #   p_leak 0.3 away by at least 0.05; the calibration spread of a correct verdict over p_leak is at least 1.2 (run 1's weight 0.25 gave 0.96 on CLEAN at this floor).
 # Invariants: no calibration on UNCLEAR or ABSTAIN (constant over p_leak); the reward does not fall as p_leak rises on a LEAK nor rise on a CLEAN item; p_leak below the floor or above 1 - floor pays as the floor.
 # Liveness: the best cell of each truth is the right verdict at the extreme p_leak, so a reward-maximising policy is the oracle.
-# Implied: Liveness (the oracle is the best cell) follows from three rows that the table raises before it: dominance (the right verdict beats every wrong one at any p_leak, ABSTAIN on UNCLEAR beats any commit), the per-class direction (the reward does not fall as p_leak moves toward the truth)
-# and the clipping (the same reward beyond the floor). A change that made another cell the best would break one of those first, so no mutant has liveness as the first tag raised; the row stays as the one-line statement of what they add up to.
+# Liveness has its own binding mutant, `upper_clip_tightened` (the upper clip one hundredth lower, 0.94): the eleven rows before it pass (the reward is flat beyond the clip, the direction and propriety hold to within a grid step), and only the best cell, which is no longer at
+# the extreme p_leak 0.95, shows it.
 CAL_PS = [i / 100 for i in range(0, 101)]
 
 
@@ -8856,6 +8908,7 @@ CAL_MUTANTS = [
     ("weight_zero", _R, [], {"cal_scale": 0.0}, "cal.post.proper"),
     ("no_range_check_on_p", _R, [("or not 0.0 <= p <= 1.0:", "or False:")], None, "cal.pre.out_of_range_p"),
     ("a_nan_cell_at_p_one_half", _R, [("return cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)", "return float('nan') if p_leak == 0.5 else cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)")], None, "cal.state"),
+    ("upper_clip_tightened", _R, [("p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor)", "p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor - 0.01)")], None, "cal.liveness.oracle_is_the_best"),
     ("upper_clip_loosened", _R, [("p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor)", "p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor + 0.01)")], None, "cal.invariant.clipped"),
 ]
 
