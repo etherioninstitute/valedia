@@ -6131,7 +6131,62 @@ def chk_the_metrics_count_certainty_and_the_confident_miss_edge(M, tmp, data_dir
     assert M.eval_metrics(rows, 0.3)["confident_miss_rate"] == pytest.approx(1.0)
 
 
-SPEND_CHECKS = {"metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
+def _open_folder_up(folder):
+    folder.chmod(0o755)
+    for q in folder.iterdir():
+        q.chmod(0o755 if q.is_dir() else 0o644)
+        if q.is_dir():
+            _open_folder_up(q)
+
+
+def chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path(M, tmp, data_dir):
+    """C1 repair 41: a run folder of the runs folder that can be listed but not searched (mode 0o444), cannot be listed (0o000) or cannot be listed again once searched (0o311) is unreadable and counts as spend in every judge. Table: a C2 run
+    folder that holds spend and is booked in the ledger, and one that never spent (its prereg names the free model), each at modes 0o755, 0o555 (examinable: the paid run goes on and books) and 0o444, 0o000, 0o311 (not: ONE refusal at the start, exit 2,
+    the client never opened, nothing in the folder or the ledger changed). The dry run's `--out-dir` guard (the two-reading answer, `scan_links=False`) behaves as before at each mode: an `--out-dir` in the runs folder or in that run folder is one refusal, one beside the
+    runs folder runs."""
+    import contextlib
+    import io
+    paid = json.dumps({"base_model": M.c1.PAID_MODEL, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
+    for kind in ("booked_spend", "free"):
+        for mode in ("0o755", "0o555", "0o444", "0o000", "0o311"):
+            tag = f"{kind}-{mode}"
+            rig = Rig(sub(tmp, tag), data_dir, M=M)
+            runs = sub(tmp, tag) / "runs"
+            write_ledger(runs, 1.0, run_id="c2-old") if kind == "booked_spend" else write_ledger(runs, 1.0)
+            folder = runs / "c2-old"
+            folder.mkdir(exist_ok=True)
+            if kind == "booked_spend":
+                (folder / "prereg.json").write_text(paid)
+                (folder / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.5}) + "\n")
+                (folder / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 0.5}))
+            else:
+                (folder / "prereg.json").write_text(json.dumps({"base_model": M.c1.FREE_MODEL}))
+            folder.chmod(int(mode, 8))
+            try:
+                examinable = mode in ("0o755", "0o555")
+                before = raw_tree(runs.parent) if examinable else None
+                code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id="c2-test-new")
+                if examinable:
+                    assert code == M.EXIT_OK and backend.opened, (tag, code, lines[:3])
+                else:
+                    assert code == M.EXIT_REFUSED and lines and not backend.opened and backend.call_log == [], (tag, code, lines[:3])
+                    led = [json.loads(l) for l in C1.default_ledger(runs).read_text().splitlines()]
+                    assert not any(r.get("run_id") == "c2-test-new" for r in led), (tag, "a refusal booked something")
+                    assert any("cannot be" in l.replace("\\x20", " ") for l in lines), (tag, lines[:3])
+                for n, out_dir in enumerate((runs, folder / "x", sub(tmp, tag) / "beside" / "out")):
+                    err = io.StringIO()
+                    with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                        dcode = M.main(["--data-dir", str(data_dir), "--config", str(rig.cfg_path), "--out-dir", str(out_dir)], backend=M.FakeBackend(), environ=rig.env, cwd=rig.tmp, runs_dir=runs)
+                    dlines = [l for l in err.getvalue().splitlines() if l.strip()]
+                    if n < 2:
+                        assert dcode == M.EXIT_REFUSED and len(dlines) == 1 and "runs folder" in dlines[0].replace("\\x20", " "), (tag, n, dcode, dlines[:2])
+                    else:
+                        assert dcode == M.EXIT_OK, (tag, n, dcode, dlines[:2])
+            finally:
+                _open_folder_up(folder)
+
+
+SPEND_CHECKS = {"unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
                 "two_paid_runs_then_c1_preflight": chk_two_paid_runs_then_a_c1_preflight,
@@ -7458,7 +7513,7 @@ def _exact(value):
 
 
 def plan_estimate(cfg):
-    """The estimate with the real tokenizer's measured inputs (the plan's first table)."""
+    """The estimate of the config's generated data with the two hand-held inputs of `PLAN_INPUTS` (the mean prompt, an estimate scaled from run 1's measurement; the Call-1 token count, measured with the real tokenizer on C1's data): no tokenizer runs here (the plan's first table)."""
     return TR.estimate(cfg, _stub_data(cfg), None, {"tokens": PLAN_INPUTS["call1_tokens"], "n": _call1_items(cfg)}, mean_prompt_tokens=PLAN_INPUTS["mean_prompt"])
 
 
@@ -7511,7 +7566,8 @@ def _dry_run_plan_line(cfg_json):
 
 
 def render_table(name, cfg):
-    """A whole table of the plan, from the code, the config and the real data: every cell is computed, except the two measured inputs of `PLAN_INPUTS` (fixed by hand, and labelled as measured)."""
+    """A whole table of the plan, each cell computed by running the code on the config: the estimate table from `estimate` (with the two hand-held inputs of `PLAN_INPUTS`: the mean prompt, labelled an estimate, and the Call-1 token count, labelled measured), the dry-run table from a real dry run of
+    `main` on the fake client and the generated data, the caps table from the config and C1's owner total."""
     if name == "estimate":
         return _estimate_table(plan_estimate(cfg), [["Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data", _exact(PLAN_INPUTS["mean_prompt"])],
                                                     ["Tokens of the Call-1 slice, measured offline with the real tokenizer", _exact(PLAN_INPUTS["call1_tokens"])],
@@ -8728,7 +8784,8 @@ def test_run_1s_one_value_scheme_fails_the_sft_table(run2_splits):
 #   p_leak 0.3 away by at least 0.05; the calibration spread of a correct verdict over p_leak is at least 1.2 (run 1's weight 0.25 gave 0.96 on CLEAN at this floor).
 # Invariants: no calibration on UNCLEAR or ABSTAIN (constant over p_leak); the reward does not fall as p_leak rises on a LEAK nor rise on a CLEAN item; p_leak below the floor or above 1 - floor pays as the floor.
 # Liveness: the best cell of each truth is the right verdict at the extreme p_leak, so a reward-maximising policy is the oracle.
-# Implied: Liveness (the oracle is the best cell): any change that makes another cell the best breaks dominance or propriety first, so no mutant reaches it first; it is kept as the statement of what the other rows add up to.
+# Implied: Liveness (the oracle is the best cell) follows from three rows that the table raises before it: dominance (the right verdict beats every wrong one at any p_leak, ABSTAIN on UNCLEAR beats any commit), the per-class direction (the reward does not fall as p_leak moves toward the truth)
+# and the clipping (the same reward beyond the floor). A change that made another cell the best would break one of those first, so no mutant has liveness as the first tag raised; the row stays as the one-line statement of what they add up to.
 CAL_PS = [i / 100 for i in range(0, 101)]
 
 
@@ -9329,9 +9386,12 @@ def test_the_dollar_range_reason_names_the_owner_total_c1_enforces_at_any_value(
         assert killed == [o for o in (30.0, 45.0) if f"{o:g}" != literal], (literal, killed)
 
 
-def test_the_longest_text_of_the_committed_config_is_the_one_the_limit_comment_names():
-    longest = max(len(x) for x in TR._text_leaves(full_cfg()))
-    assert longest == 132 and longest < TR._CONFIG_TEXT_MAX
+def test_the_longest_text_of_the_committed_config_is_the_run_2_pin_change_record_the_limit_comment_names():
+    cfg = full_cfg()
+    texts = sorted(TR._text_leaves(cfg), key=len)
+    assert texts[-1] == cfg["run2"]["changes"]["heldout_pin.sha256"] and len(texts[-1]) == 132 and len(texts[-2]) < 132 and len(texts[-1]) < TR._CONFIG_TEXT_MAX      # the longest text, and it is that record
+    line = next(l for l in (GYM / "c2_train.py").read_text(encoding="utf-8").splitlines() if l.startswith("_CONFIG_TEXT_MAX = "))
+    assert "run-2 record of the held-out pin change, 132 characters" in line                           # and the comment on the limit says so
 
 
 if __name__ == "__main__":                                                  # python tests/tools/test_tinker_gym_c2.py --write-plan : regenerate tools/tinker_gym/c2_plan.md from its template
