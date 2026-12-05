@@ -20,7 +20,7 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 
 ## What changed since run two
 
-Run two's held-out set was seen in the analysis, so this run has a new locked held-out set of leak families and UNCLEAR kinds that no split shares, hash-pinned before any model sees it; run two's set is kept byte for byte as a comparison that is never trained on, never a dev set and never a gate. The dev set withholds families from the train set (it is leave-family-out) and chooses the best checkpoint. The six gates are unchanged byte for byte. The first stage has a gate of its own: after it the first {{GATE.n}} dev items are answered once, and a valid rate under {{GATE.floor}} stops the run before the reference evaluation and before any RL step is paid for. Each change of the config is a row of the table (the config path, the old value and the new one).
+Run two's held-out set was seen in the analysis, so this run has a new locked held-out set of leak families and UNCLEAR kinds that no split shares, hash-pinned before any model sees it; run two's set is kept byte for byte as a comparison that is never trained on, never a dev set and never a gate. The dev set withholds families from the train set (it is leave-family-out) and chooses the best checkpoint. The six gates are unchanged byte for byte. The first stage has a gate of its own: after it the first {{GATE.n}} dev items are answered once, and a valid rate under {{GATE.floor}} stops the run before the reference evaluation and before any RL step is paid for. A run that this gate stops ends with exit code {{EXIT.gate_stop}}: the first stage is paid and booked, every ledger line is written and nothing more is spent; exit code {{EXIT.refused}} is kept for a refusal before anything is booked. The new held-out set's ids carry a prefix of their own, so none is an id of run two's set, no code (comments aside) and no pair expression is in two splits, and the UNCLEAR items of the dev and held-out sets are built by templates that no train kind uses, with decidable items that define, in plain view, the kinds of name an UNCLEAR item leaves undefined. Every answer the run teaches is checked against the answer budget of {{TRAIN.max_tokens}} tokens in the run's own tokens, end token included, before anything is booked. Each change of the config is a row of the table (the config path, the old value and the new one).
 
 {{TABLE.changes}}
 
@@ -32,6 +32,6 @@ An item that is clearly a leak or clearly clean should not be answered with ABST
 
 ## The dry run at more steps
 
-The same dry run with {{STEPS.more}} RL steps, a control arm long enough to see as many prompts and the RL cap and the total raised to what that needs (the owner sets the real cap).
+The same dry run with {{STEPS.more}} RL steps and a control arm of {{MORE.control_steps}} steps, long enough to see as many prompts. It assumes caps the committed config does not have: the RL arm {{MORE.rl}}, the control arm {{MORE.control}} and the total {{MORE.total}} US dollars. The owner sets the real caps; under the committed ones a run of this length is refused.
 
 {{TABLE.dry_run_more}}
