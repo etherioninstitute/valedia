@@ -296,16 +296,13 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   never guessed at. **No refusal ever advises deleting or removing a record** (the pin, an archive, a run folder, a
   reservation line): the only advice is a command that can raise the booked total, restoring from the backup, or asking the
   owner. `--mode restore-from-pin` is the raise-only cure for a ledger the pin proves was cut, emptied or edited: under the
-  lock, only when the pin reads and disagrees with the ledger and `.bak` holds nothing the ledger lacks, it books every
-  top-level run folder the gate counts AND marks adoptable (one `adopt-folder` would accept, with its evidence, or its run cap when
-  incomplete; a finished run missing only its close line is one), then tops the total up with ONE line to the pin's recorded spend,
-  refreshes the backup and moves the pin. A folder `adopt-folder` would refuse (a ledger line already exists for it, in any case or
-  model; its kind or cost evidence cannot be read) is skipped, not booked and not a refusal. Every plan is checked before the first
-  line is written. The pin is moved last, so a failure in between leaves it alone and the command can be run again. When the folder
-  gate is still closed afterwards (a skipped folder, an archive, a nested or unreadable folder), the ledger and pin are already
-  restored and the command ends in exit 4, PARTLY DONE, naming what is left; running it again then refuses (the ledger matches the pin),
-  so what is left is repaired or decided by the owner, then booked with `adopt-folder` where that applies. The final total is at least the pin's spend
-  and at least the lines kept plus the evidence of each folder it books, and no more than the larger of the two. The ledger's folder comes from the passwd database, not `$HOME`. Names that share an inode count as
+  lock, only when the pin reads and disagrees with the ledger and `.bak` holds nothing the ledger lacks, it books each top-level run
+  folder the gate marks adoptable (one `adopt-folder` would accept) as `adopt-folder` would, skips a folder `adopt-folder` would
+  refuse (it is not a refusal), then tops the total up with ONE line to the pin's recorded spend if it is still below it, refreshes the
+  backup and moves the pin. Every plan is checked before the first line is written. The pin is moved last, so a failure before that
+  leaves it alone and the command can be run again. If the folder gate is still closed afterwards, the ledger and pin are already
+  restored and the command ends in exit 4, PARTLY DONE, naming what is left; running it again then refuses (the ledger matches the
+  pin). The ledger's folder comes from the passwd database, not `$HOME`. Names that share an inode count as
   the same file, and names that differ only in case (or in canonical form) count as the same only where the volume holding them
   folds case (asked of the file system; when it cannot be asked, a free run's `--spend-ledger` is refused as if they matched), so on
   a volume that folds case (APFS) a free run cannot name the default ledger, its `.bak`, `.bak.tmp`, lock or pin (in any case) as
@@ -411,10 +408,9 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   a clearing never covers evidence that appeared after it. A property test generates hundreds of folder layouts from these
   signals and checks that no unbooked paid or unreadable one opens the backend.
 - **Exit codes.** 0 done; 1 error; 2 refused (NOTHING changed on disk: the ledger, `.bak` and pin are byte-identical, no pin was
-  created); the run folder is made, and the pin written, only after every refusal; 3 cost cap reached; 4 partly done (a recovery command or a reservation changed the ledger and then failed, or `restore-from-pin` restored the
-  ledger and moved the pin but the folder gate is still closed: its message
-  says what changed, names a half line if there is one, and says what is left; a paid run whose close line landed but whose
-  backup or pin step failed is exit 4 too, with its final.json `ledger_partial`). A failed append is cut back to its old size; only if
+  created); the run folder is made, and the pin written, only after every refusal; 3 cost cap reached; 4 partly done (something was written but not everything: the message says what changed, names a half line if there is one,
+  and says what is left; a paid run whose reservation or close line landed but whose backup or pin step failed is exit 4 too, with
+  its final.json `ledger_partial` for the close). A failed append is cut back to its old size; only if
   that cannot be done does it count as a change.
 - **C0 (`train.py`) is free-only** by an exact allowlist of model ids (`FREE_MODEL_IDS`), not a `:free` suffix test.
 - **Eval slices** (`--eval-n` per slice per family): (a) in-distribution Call 1: neither a held-out class nor an

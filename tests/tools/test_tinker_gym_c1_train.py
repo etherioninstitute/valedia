@@ -5388,7 +5388,7 @@ def test_the_partial_exit_code_is_its_own_and_documented(tmp_path, capsys):
     helped = " ".join(capsys.readouterr().out.split())
     assert "4 partly done" in helped                                                             # --help
     for where, text in (("the module docstring", " ".join((GYM / "c1_train.py").read_text().split('"""')[1].split())), ("--help", helped)):
-        assert "backup or pin step" in text and "folder gate is still closed" in text, where      # a paid run's exit 4 and restore-from-pin's (Neon r44 C7)
+        assert "something was written but not everything" in text, where                          # one plain sentence, no case list (Neon r45 F2)
 
 
 def test_a_failed_backup_refresh_after_a_clear_says_nothing_needs_restoring_and_the_note_survives_scrub(tmp_path, capsys, monkeypatch):
@@ -9952,6 +9952,8 @@ def test_the_gate_marks_a_folder_adoptable_only_when_adopt_folder_would_book_it_
             continue
         ok, msg = scan[0]
         assert ok is adoptable, (label, ok, msg)
+        if label.startswith("paid close in another case"):
+            assert "under that exact name" in msg, (label, msg)                        # not "no line" followed by "already has a line" (Neon r45 M1)
         if label.startswith("open reservation + a free-model line"):
             assert "shows a finished paid run" in msg, (label, msg)                    # the FINISHED branch says the owner decides too (Neon r44 M1)
         try:
@@ -9968,9 +9970,9 @@ def test_the_gate_marks_a_folder_adoptable_only_when_adopt_folder_would_book_it_
 
 def test_restore_from_pin_skips_a_folder_a_ledger_line_blocks_and_ends_in_exit_4_not_a_refusal(tmp_path, capsys):
     """Neon r43 F2: a case-variant folder of a booked run (and a free-model line) sits beside a cut ledger; the gate called it adoptable
-    and restore-from-pin aborted with exit 2, restoring nothing. It is skipped: the readable folder (c1-cut) is booked at its evidence,
-    the pin moves to the restored ledger, the gate stays closed on the blocked ones, exit 4 (PARTLY DONE). (Nothing is topped up here:
-    the booked folder already brings the total to the pin's; a top-up is asserted by the archive/ test.)"""
+    and restore-from-pin aborted with exit 2, restoring nothing. The blocked folders are skipped: the readable folder (c1-cut, which has
+    no final.json) is booked at its $10 run cap, the pin moves to the restored ledger, the gate stays closed on the blocked ones, exit 4
+    (PARTLY DONE). Nothing is topped up here (the cap already passes the pin's spend); a top-up is asserted by the archive/ test."""
     runs, ledger = _pinned_world(tmp_path, _close("c1-cut", 3.0, 0.0), _close("c1-fr", 0.0, 0.0, model=FREE))
     first = ledger.read_text().splitlines()[0] + "\n"
     ledger.write_text(first)
@@ -9985,7 +9987,8 @@ def test_restore_from_pin_skips_a_folder_a_ledger_line_blocks_and_ends_in_exit_4
     err = capsys.readouterr().err
     assert code == c1.EXIT_PARTIAL and "PARTLY DONE" in err, (code, err)
     recs = lines(ledger)
-    assert any(r["run_id"] == "c1-cut" and r["event"] == "close" for r in recs)                             # the readable one was booked
+    assert [r["recorded_usd"] for r in recs if r["run_id"] == "c1-cut" and r["event"] == "close" and r.get("adopted")] == [10.0]   # booked at its run cap
+    assert not any(str(r["run_id"]).startswith("pin-restore") for r in recs)                                # and nothing was topped up
     assert not any(r["run_id"] in ("C1-OLD",) for r in recs) and sum(1 for r in recs if r["run_id"] == "c1-fr") == 1   # the blocked ones were not
     assert "C1-OLD" in err and "the owner decides what it cost" in err and "--mode adopt-folder --run-id C1-OLD" not in err, err
     assert c1.pin_problem(ledger) is None                                                                   # the pin moved to the restored ledger
@@ -10164,13 +10167,13 @@ def test_the_pin_cure_says_what_restore_from_pin_really_does(tmp_path):
     top-level folder adopt-folder would accept, skips the others and ends in exit 4 when the gate stays closed. The text says that, and a NaN
     folder (unbookable) really is skipped with exit 4 beside a booked one."""
     cure = " ".join(c1._CURE_PINNED.split())
-    assert "books every run folder" not in cure and "adopt-folder would accept" in cure and "SKIPS the others" in cure and "exit 4" in cure
+    assert "books every run folder" not in cure and "adopt-folder would accept" in cure and "skips the others" in cure
     runs, ledger = _pinned_world(tmp_path, _close("c1-cut", 3.0, 0.0))
     first = ledger.read_text().splitlines()[0] + "\n"
     ledger.write_text(first)
     Path(str(ledger) + ".bak").write_text(first)
     problem = c1.pin_problem(ledger)
-    assert problem and "SKIPS the others" in " ".join(problem.split())                      # shown on the refusal itself
+    assert problem and "skips the others" in " ".join(problem.split())                      # shown on the refusal itself
     _paid_folder(runs, "c1-cut", cost=3.0)
     nan = _paid_folder(runs, "c1-nan", cost=1.0)
     (nan / "metrics.jsonl").write_text('{"kind": "cost", "usd": NaN}\n')
@@ -10180,8 +10183,8 @@ def test_the_pin_cure_says_what_restore_from_pin_really_does(tmp_path):
 
 
 def test_adopt_folder_refuses_a_run_that_already_has_its_close_and_one_that_is_not_a_paid_run(tmp_path):
-    """Neon r44 M4 and M5: the only folder with lines that adopt-folder books is a FINISHED PAID run whose lines are open reservations only.
-    A finished run with its reservation AND its close is never booked twice, and a finished run that is not a paid run (a free prereg)
+    """Neon r44 M4 and M5: a folder with lines is booked only if it is a paid run with a final.json and reservation lines only (a
+    clearing is not a line). A finished run with its reservation AND its close is never booked twice, and a finished run that is not a paid run (a free prereg)
     with reservation-only lines is refused, with nothing written."""
     rid = "c1-20261201a"
     finished = {"status": "done", "spent_usd": 1.5, "unmetered_reserve_usd": 0.5}
@@ -10222,3 +10225,107 @@ def test_a_free_run_on_a_runs_that_is_a_file_or_cannot_be_written_is_refused_onc
             finally:
                 if runs.is_dir():
                     runs.chmod(0o755)
+
+
+def _cut_world(case, *extra, cost=3.0, final=None, folder="c1-cut"):
+    """A pinned ledger of c1-old ($2) and `extra` lines, cut back to its first line (ledger and .bak), with a paid folder `folder`."""
+    runs, ledger = _pinned_world(case, *extra)
+    first = ledger.read_text().splitlines()[0] + "\n"
+    ledger.write_text(first)
+    Path(str(ledger) + ".bak").write_text(first)
+    d = _paid_folder(runs, folder, cost=cost, final=final)
+    return runs, ledger, d
+
+
+def test_restore_from_pin_ends_in_exit_4_not_a_refusal_when_the_gate_cannot_be_examined_after_the_booking(tmp_path, capsys):
+    """Neon r45 N1: a nested copy of a folder restore books has a final.json that is a symlink loop; it is not looked at before the
+    booking, and after it the gate's finished branch raises. The ledger and the pin already changed, so it is exit 4 (PARTLY DONE) with a
+    true message, never "refused:" and exit 2. Both pathlib behaviours."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads and searches every folder")
+    finished = {"status": "done", "spent_usd": 3.0, "unmetered_reserve_usd": 0.5}
+    for swallow in (False, True):
+        case = tmp_path / ("s" if swallow else "a")
+        runs, ledger, _d = _cut_world(case, _close("c1-cut", 3.0, 0.0), final=finished)
+        copy = _paid_folder(_mkdir(runs / "old"), "c1-cut", final=finished)
+        (copy / "final.json").unlink()
+        (copy / "final.json").symlink_to("final.json")                                          # a link loop
+        pin_before = c1.pin_path(ledger).read_bytes()
+        capsys.readouterr()
+        with pytest.MonkeyPatch.context() as mp:
+            if swallow:
+                mp.setattr(Path, "exists", lambda self, *a, **k: os.path.exists(self))
+                mp.setattr(Path, "is_file", lambda self, *a, **k: os.path.isfile(self))
+            code = _restore(case)
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_PARTIAL and "PARTLY DONE" in err and "refused" not in err.split("PARTLY DONE")[0], (swallow, code, err)
+        assert "could not be examined afterwards" in err and "the folder gate has not been shown open" in err, (swallow, err)
+        assert any(r["run_id"] == "c1-cut" and r.get("adopted") for r in lines(ledger)) and c1.pin_path(ledger).read_bytes() != pin_before
+
+
+def _mkdir(p):
+    p.mkdir()
+    return p
+
+
+def test_a_nested_c0_style_folder_with_an_unreadable_log_is_told_to_be_repaired_first(tmp_path):
+    """Neon r45 M2: inside a run folder, a C0-style folder (a paid train.log, no prereg) whose log cannot be read has kind "unreadable":
+    the advice says repair it first, not just "move it out, then adopt-folder" (adopt-folder would refuse it)."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    runs, ledger = _pinned_world(tmp_path)
+    host = _mkdir(runs / "c1-host")
+    _plant_free_prereg(host)
+    x = _mkdir(host / "c1-20261201a")
+    (x / "train.log").write_text(_c0_line(PAID, "c1-20261201a"))
+    (x / "train.log").chmod(0)
+    try:
+        msgs = [m for _ok, rel, _d, m in c1._scan_folders(runs, ledger) if rel == "c1-host/c1-20261201a"]
+        assert len(msgs) == 1 and "repair it first" in msgs[0], msgs
+        with pytest.raises(c1.LedgerRefused):
+            shutil.move(str(x), str(runs / "c1-20261201a"))
+            c1.adopt_folder(runs, ledger, "c1-20261201a")
+    finally:
+        for q in tmp_path.rglob("train.log"):
+            q.chmod(0o644)
+
+
+def test_restore_from_pin_that_books_a_folder_and_tops_up_nothing_still_says_the_ledger_changed(tmp_path, capsys):
+    """Neon r45 M3: the folder is booked at its evidence, the total then passes the pin's, nothing is topped up, and the gate stays closed
+    on a folder it cannot book: exit 4 and "the ledger was changed", never "nothing was booked"."""
+    finished = {"status": "done", "spent_usd": 3.0, "unmetered_reserve_usd": 0.5}
+    runs, ledger, _d = _cut_world(tmp_path, _close("c1-cut", 3.0, 0.0), final=finished)
+    nan = _paid_folder(runs, "c1-nan", cost=1.0)
+    (nan / "metrics.jsonl").write_text('{"kind": "cost", "usd": NaN}\n')
+    capsys.readouterr()
+    assert _restore(tmp_path) == c1.EXIT_PARTIAL
+    err = capsys.readouterr().err
+    assert "the ledger was changed (as printed above)" in err and "nothing was booked" not in err, err
+    assert [r["recorded_usd"] for r in lines(ledger) if r["run_id"] == "c1-cut" and r.get("adopted")] == [3.5]
+
+
+def test_restore_from_pin_tops_up_a_gap_under_one_cent(tmp_path):
+    """Neon r45 M5: the booked folder brings the total to $5.00 and the pin says $5.005: the half cent is topped up (the restored total
+    is never below the pin's)."""
+    runs, ledger, _d = _cut_world(tmp_path, _close("c1-cut", 3.005, 0.0),
+                                  final={"status": "done", "spent_usd": 3.0, "unmetered_reserve_usd": 0.0})
+    out = c1.restore_from_pin(runs, ledger)
+    assert out["topped_up"] == pytest.approx(0.005, abs=1e-9) and out["total"] >= out["pin_usd"] - 1e-12, out
+
+
+def test_a_free_run_with_no_runs_folder_under_an_unwritable_parent_is_refused_once(tmp_path, capsys):
+    """Neon r45 M4: runs/ is absent and its parent is at 0o555, so the parent mkdir fails with PermissionError (not FileExistsError):
+    exit 2, one true line, nothing written."""
+    if os.geteuid() == 0:
+        pytest.skip("root writes everywhere")
+    parent = _mkdir(tmp_path / "home")
+    parent.chmod(0o555)
+    try:
+        backend = FakeBackend()
+        code = c1.main(["--run-id", "c1-chosen", "--mode", "bench", *SMALL], backend=backend, environ=ENV, cwd=tmp_path,
+                       runs_dir=parent / "runs", git=GIT)
+        err = capsys.readouterr().err
+        assert code == c1.EXIT_REFUSED and backend.opened == 0 and err.count("\n") == 1 and "cannot be made" in err, (code, err)
+        assert os.listdir(parent) == []
+    finally:
+        parent.chmod(0o755)
