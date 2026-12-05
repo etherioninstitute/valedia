@@ -859,6 +859,10 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ('ver47_cure_pinned_drops_the_gate_counts', C, [('it books each top-level run folder the gate counts that adopt-folder would accept', 'it books each top-level run folder that adopt-folder would accept')], ""),
     ('r46_restore_partial_after_scan_names_nothing', C, [('f"{\', \'.join(_n(w) for w in written) or \'nothing\'}) and the pin moved, but the run folders could not be "', 'f"{\'nothing\'}) and the pin moved, but the run folders could not be "')], ""),
     ('r46_restore_tops_up_when_already_equal', C, [('            if total < pinned_usd:\n', '            if total <= pinned_usd:\n')], ""),
+    ('vr48_gate_total_by_fsum', C, [('                if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:', '                if math.fsum((prior, args.cost_cap_usd, -OWNER_C1_CAP_USD)) > 0:')], ""),
+    ('vr48_reserve_total_by_fsum', C, [('    if prior + cap_usd > OWNER_C1_CAP_USD:', '    if math.fsum((prior, cap_usd, -OWNER_C1_CAP_USD)) > 0:')], ""),
+    ('vr48_scan_second_path_only_at_top', C, [('                    if key in seen:\n', '                    if key in seen and top:\n')], ""),
+    ('vr48_gate_total_rounded_to_nine_places', C, [('                if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:', '                if round(prior + args.cost_cap_usd, 9) > OWNER_C1_CAP_USD:')], ""),
 ]
 
 

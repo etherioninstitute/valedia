@@ -1345,7 +1345,8 @@ def test_the_owners_total_is_sixty_two_for_c1_and_c2_together_and_a_single_runs_
 def test_the_owners_total_boundary_is_exactly_sixty_two_for_the_direct_caller_and_the_gate(tmp_path, capsys):
     """Both sides of the $62 total with the real prior of the ledger ($38.4961): a 19.5 cap fits (57.9961), a 23.0 cap (the 150-step run)
     fits (61.4961), a 23.5 cap fits (61.9961), a 23.51 cap does not (62.0061) and nor does 23.6 (62.0961); and the exact sums, a cent
-    either side, the ulps around 62, a full ledger. The direct caller and the paid gate say the same; a refusal writes nothing."""
+    either side, the binary64 steps around 62 (their distances are computed in the labels), a sum that is half a step above 62 and rounds
+    to exactly 62.0 (it fits, for the direct caller and for the gate alike), a full ledger. The direct caller and the paid gate say the same; a refusal writes nothing."""
     ulp = 62.0 - math.nextafter(62.0, 0.0)                                              # the spacing of binary64 at the total
     def prior_steps(base, k):                                                           # `base` moved k representable numbers (k < 0: down)
         x = base
@@ -1365,10 +1366,18 @@ def test_the_owners_total_boundary_is_exactly_sixty_two_for_the_direct_caller_an
         ("full ledger, the smallest cap", 62.0, 0.01, False), ("full ledger, a sliver", 62.0, 0.001, False),
         ("a hair under full, a cap that fits", 61.99, 0.01, True), ("a hair under full, a cap that does not", 61.99, 0.011, False),
         ("61 + 1", 61.0, 1.0, True), ("61 + 1.01", 61.0, 1.01, False)]
-    for k in (2, 3, 4):                                                                  # a few ulps above and below, 37 + 25 at the total
-        rows.append((f"{k} ulps above (prior 37 moved up {2 * k} steps)", prior_steps(37.0, 2 * k), 25.0, False))
-        rows.append((f"{k} ulps below", prior_steps(37.0, -2 * k), 25.0, True))
-    rows.append(("one step above (37 + 1 step + 25)", prior_steps(37.0, 1), 25.0, prior_steps(37.0, 1) + 25.0 <= 62.0))
+    one = math.ulp(62.0)                                                                 # the spacing at the total (the same for 37, 25 + 37 and 62: one binade)
+    def far(prior, cap):                                                                 # how many spacings the binary64 sum is from 62, computed, not assumed
+        return round((prior + cap - 62.0) / one)
+    for k in (2, 3, 4):                                                                  # a few steps above and below, 37 + 25 at the total
+        up, down = prior_steps(37.0, 2 * k), prior_steps(37.0, -2 * k)
+        rows.append((f"{far(up, 25.0)} ulps above 62 (prior 37 moved up {2 * k} steps, cap 25)", up, 25.0, False))
+        rows.append((f"{-far(down, 25.0)} ulps below 62 (prior 37 moved down {2 * k} steps, cap 25)", down, 25.0, True))
+    up1 = prior_steps(37.0, 1)
+    rows.append((f"{far(up1, 25.0)} ulp above 62 (37 + 1 step + 25)", up1, 25.0, False))
+    half = math.nextafter(25.0, 0.0)                                                     # 25 minus half a spacing of 62
+    assert up1 + half == 62.0 and math.fsum((up1, half, -62.0)) > 0                      # the sum is half a spacing above 62 and rounds (to even) to exactly 62.0
+    rows.append(("absorbed: 37 + 1 step + (25 - half a step) is half a spacing above 62 and rounds to exactly 62.0", up1, half, True))
     for n, (label, prior, cap, fits) in enumerate(rows):
         for how in ("direct", "gate"):
             if how == "gate" and cap < 1.0:
@@ -6599,7 +6608,7 @@ def test_a_nested_run_folder_inside_the_clear_target_closes_clear_orphan_at_any_
 
 def test_clear_orphan_scan_does_not_skip_the_targets_own_folder_so_a_link_to_it_inside_another_folder_is_a_second_path(tmp_path, capsys):
     """Survivor clear_scan_skips_the_targets_own_insides (full mutant run on e229f9a): the clear-orphan scan looks at the target's own fresh
-    folder like any other one (only the filter `rel != run_id` ignores its own line). Layout: runs/d-archive/lnk -> ../c1-target. The scan
+    folder like any other one (only the filter `rel != run_id` ignores the target's own scan entry). Layout: runs/d-archive/lnk -> ../c1-target. The scan
     reaches c1-target first and records it, so lnk is "a folder already reached by another path"; if the scan skipped the target
     (skip=run_id) nothing would be recorded and lnk would be judged as a paid run with no line instead. Either way nothing is cleared
     (a nested entry always blocks); the words differ, and the real one is the second-path sentence. With the link gone the clearing goes
@@ -10382,3 +10391,46 @@ def test_restore_from_pin_writes_no_top_up_line_when_the_bookings_bring_the_tota
     out = c1.restore_from_pin(runs, ledger)
     assert out["total"] == out["pin_usd"] == 5.0 and out["topped_up"] == 0.0, out
     assert not any(str(r["run_id"]).startswith("pin-restore") for r in lines(ledger))
+
+
+def test_the_asking_runs_name_skips_only_a_top_level_folder_never_a_nested_copy(tmp_path):
+    """Neon r48 mutant 4: the scan skips the asking run's own FRESH folder only at the top of runs/. A nested copy of that name with a paid
+    prereg and no booking (runs/archive/c1-asking) is spend nobody booked: the scan names it and reserve_spend refuses; moved to the
+    top it is the asking run's own fresh folder and the reservation goes ahead."""
+    runs, ledger = _pinned_world(tmp_path)
+    nested = _mkdir(_mkdir(runs / "archive") / "c1-asking")
+    (nested / "prereg.json").write_text(json.dumps({"base_model": PAID, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}}))
+    said = c1.folders_vs_ledger(runs, ledger, skip="c1-asking")
+    assert said and "archive/c1-asking" in said, said
+    before = ledger.read_bytes()
+    with pytest.raises(c1.LedgerRefused, match="archive/c1-asking"):
+        c1.reserve_spend(ledger, "c1-asking", PAID, 5.0)
+    assert ledger.read_bytes() == before
+    shutil.move(str(nested), str(runs / "c1-asking"))                                            # the way back: the asking run's own fresh folder
+    assert c1.folders_vs_ledger(runs, ledger, skip="c1-asking") is None
+    assert c1.reserve_spend(ledger, "c1-asking", PAID, 5.0)
+
+
+def test_a_final_json_is_a_pre_open_report_only_if_it_says_zero_spend_zero_eval_points_and_zero_steps(tmp_path):
+    """Survivor final_before_open_ignores_eval_points (full mutant run on e229f9a): `_final_before_the_open` clears a final.json of being a
+    spend record only when its status is a pre-open one AND spent_usd, eval_points and steps are all present and zero. Table over the
+    three counters (zero, positive, missing, a bool, a string): a final.json with a pre-open status and zero spend and steps but with
+    eval points above zero, or none, or a non-number, is a post-open record of a free run folder with no vouching log (the gate counts the folder); with
+    all three zero it is not."""
+    zero = {"status": "refused: no", "spent_usd": 0.0, "steps": 0, "eval_points": 0}
+    rows = (("all three zero", zero, False),
+            ("eval_points 2", {**zero, "eval_points": 2}, True), ("eval_points missing", {k: v for k, v in zero.items() if k != "eval_points"}, True),
+            ("eval_points a string", {**zero, "eval_points": "0"}, True), ("eval_points true", {**zero, "eval_points": True}, True),
+            ("steps 3", {**zero, "steps": 3}, True), ("steps missing", {k: v for k, v in zero.items() if k != "steps"}, True),
+            ("spent_usd 0.5", {**zero, "spent_usd": 0.5}, True), ("spent_usd missing", {k: v for k, v in zero.items() if k != "spent_usd"}, True),
+            ("a status of a finished run", {**zero, "status": "done"}, True))
+    for n, (label, final, post_open) in enumerate(rows):
+        runs, ledger = _pinned_world(tmp_path / f"f{n}")
+        d = _mkdir(runs / "c1-free")
+        _plant_free_prereg(d)                                                                 # (no free train.log: a log that names the free model would vouch for a post-open file)
+        (d / "final.json").write_text(json.dumps(final))
+        assert (c1._post_open_records(d) == ["final.json"]) is post_open, (label, c1._post_open_records(d))
+        said = c1.folders_vs_ledger(runs, ledger)
+        assert (said is not None) is post_open, (label, said)
+        if post_open:
+            assert "c1-free" in said and "after the paid backend opened" in said, (label, said)
