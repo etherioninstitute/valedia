@@ -6212,17 +6212,22 @@ def chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refus
         orig = M.c1.reserve_spend
 
         def spy(ledger, run_id, model, cap, *a, **k):
-            seen.append(((Path(ledger).parent / run_id).exists(), cap, run_id))
+            seen.append((os.path.lexists(Path(ledger).parent / run_id), cap, run_id))
             return (reserve or orig)(ledger, run_id, model, cap, *a, **k)
         M.c1.reserve_spend = spy
+        codec_calls = []
+        backend = M.FakeBackend()
+        real_codec = backend.codec
+        backend.codec = lambda model: (codec_calls.append(model), real_codec(model))[1]          # (the tokenizer is the first thing a refusal at the start checks must not load)
         try:
-            code, lines, out, backend = _refusal_through_main(M, rig, paid=True, runs=runs, run_id="c2-test-new")
+            code, lines, out, backend = _refusal_through_main(M, rig, backend=backend, paid=True, runs=runs, run_id="c2-test-new")
         finally:
             M.c1.reserve_spend = orig
+        backend.codec_calls = codec_calls
         return code, lines, out, backend, seen
 
     def one_refusal(tag, code, lines, out, backend):
-        assert code == M.EXIT_REFUSED and len(lines) == 1 and lines[0].startswith("refused: ") and out == "" and not backend.opened and backend.call_log == [] and backend.checkpoint_calls == [], (tag, code, lines[:3])
+        assert code == M.EXIT_REFUSED and len(lines) == 1 and lines[0].startswith("refused: ") and out == "" and not backend.opened and backend.call_log == [] and backend.checkpoint_calls == [] and backend.codec_calls == [], (tag, code, lines[:3])
     for n, owner in enumerate((M.c1.OWNER_C1_CAP_USD, prior + total - 0.01)):          # the owner's total as C1 has it, and one that leaves a cent too little
         rig = Rig(sub(tmp, f"fit{n}"), data_dir, M=M)
         runs = sub(tmp, f"fit{n}") / "runs"
@@ -6278,14 +6283,15 @@ def chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refus
     snap = _bytes_tree(runs.parent)
     code, lines, out, backend, seen = run(rig, runs)
     one_refusal("blank ledger", code, lines, out, backend)
-    assert "already exists" not in lines[0].replace("\\x20", " ") and seen == [] and _bytes_tree(runs.parent) == snap, (lines[:2], seen)
+    said = lines[0].replace("\\x20", " ")
+    assert "spend ledger" in said and "already exists" not in said and seen == [] and _bytes_tree(runs.parent) == snap, (lines[:2], seen)
     rig = Rig(sub(tmp, "fresh"), data_dir, M=M)
     runs = sub(tmp, "fresh") / "runs"                                                     # no runs folder yet
     def refuse(ledger, run_id, model, cap, *a, **k):
         raise M.c1.LedgerRefused("forced refusal")
     code, lines, out, backend, seen = run(rig, runs, reserve=refuse)
     assert code == M.EXIT_REFUSED and len(lines) == 1 and lines[0].startswith("refused: ") and out.startswith('{"plan"') and not backend.opened and not backend.steps and not backend.sample_calls, (code, lines[:3])      # (the plan is printed and the checkpoint listed before the booking)
-    assert seen and not runs.exists(), (seen, "the runs folder was made before the booking")
+    assert seen == [(False, total, "c2-test-new")] and not runs.exists(), (seen, "the runs folder was made before the booking")
 
 
 def chk_the_tinker_trainer_saves_carry_the_state_lifetime(M, tmp, data_dir):
@@ -6305,6 +6311,14 @@ def chk_the_tinker_trainer_saves_carry_the_state_lifetime(M, tmp, data_dir):
     trainer = M._TinkerTrainer(None, tc, 7200)
     assert trainer.save_state("a") == "tinker://x/a" and trainer.save_sampler("b") == "tinker://x/b"
     assert tc.calls == [("save_state", "a", {"ttl_seconds": 7200}), ("save_weights_for_sampler", "b", {"ttl_seconds": 7200})], tc.calls
+    tc2 = TC()                                                                       # and the backend hands the config's lifetime to the trainer it makes from a state
+    backend = M.TinkerC2Backend("m")
+    backend._service = _types.SimpleNamespace(create_training_client_from_state=lambda path: M._Done(tc2))
+    made = backend.trainer_from_state("tinker://x/state", 5400)
+    assert made.ttl == 5400
+    made.save_state("c")
+    made.save_sampler("d")
+    assert tc2.calls == [("save_state", "c", {"ttl_seconds": 5400}), ("save_weights_for_sampler", "d", {"ttl_seconds": 5400})], tc2.calls
 
 
 def chk_the_checkpoint_status_is_that_of_the_path_asked(M, tmp, data_dir):
@@ -6319,6 +6333,8 @@ def chk_the_checkpoint_status_is_that_of_the_path_asked(M, tmp, data_dir):
         backend = M.TinkerC2Backend("m")
         assert backend.checkpoint_status("tinker://run-1/weights/asked") == {"found": True, "expires_at": "E-asked"}
         assert backend.checkpoint_status("tinker://run-1/weights/gone") == {"found": False, "expires_at": None, "more_pages": False}
+        stub.RestClient = lambda: _types.SimpleNamespace(list_checkpoints=lambda run_id: M._Done(_types.SimpleNamespace(checkpoints=listing[:1], cursor="next")))      # a listing with a next page: a path not on this page may be on the next
+        assert backend.checkpoint_status("tinker://run-1/weights/asked") == {"found": False, "expires_at": None, "more_pages": True}
     finally:
         if held is None:
             sys.modules.pop("tinker", None)
@@ -6336,7 +6352,53 @@ def chk_the_kl_reference_scores_the_prompt_and_the_answer(M, tmp, data_dir):
     assert backend.logprob_calls and all(name == "fake://sampler/s1" and last > 0 and (n - last) in prompt_lens for name, n, last in backend.logprob_calls), backend.logprob_calls[:3]
 
 
-SPEND_CHECKS = {"tinker_saves_carry_the_ttl": chk_the_tinker_trainer_saves_carry_the_state_lifetime, "checkpoint_status_is_the_asked_path": chk_the_checkpoint_status_is_that_of_the_path_asked, "kl_reference_scores_prompt_and_answer": chk_the_kl_reference_scores_the_prompt_and_the_answer, "unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "run_2_shape_accepted_own_folder_refused": chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
+def chk_the_kl_leash_pulls_the_policy_toward_the_reference(M, tmp, data_dir):
+    """The KL leash has its sign: in one RL step of the fake client (sampled log-probs vary from token to token, the reference's are constant), the token advantages of each sequence differ as `-kl_coef * (the difference of the sampled log-probs)`: a token the policy
+    likes more than the reference does gets the LOWER advantage. The sampled and reference log-probabilities swapped in the call would flip every one of those differences."""
+    rig = Rig(sub(tmp, "klsign"), data_dir, M=M)
+    backend = M.FakeBackend(skill=0.5)
+    ctx = rig.ctx(backend)
+    t = ctx.cfg["train"]
+    assert t["kl_coef"] > 0
+    sampler = backend.sampler("fake://sampler/s1")
+    trainer = backend.trainer_from_state("fake://state/s1", 10)
+    batch = M._rl_prompts(ctx, 0, t["prompts_per_step"])
+    proj = M.step_projection(ctx.meters["rl"], [len(ctx.prompt(i)) for i in batch], t["group_size"], t["max_tokens"], 0, True)
+    M.rl_step(ctx, trainer, sampler, sampler, batch, [], proj, ctx.meters["rl"], 0)
+    checked = 0
+    for d in backend.steps[-1]["datums"]:
+        k = sum(1 for x in d["target_tokens"] if x != 0)
+        adv, lps = d["advantages"][-k:], d["logprobs"][-k:]
+        for j in range(1, k):
+            assert adv[j] - adv[0] == pytest.approx(-t["kl_coef"] * (lps[j] - lps[0]), abs=1e-6), (j, adv[:4], lps[:4])
+            checked += int(lps[j] != lps[0])
+    assert checked > 0                                                                  # (some pair of tokens does differ in its log-probability)
+
+
+def chk_the_best_rl_sampler_is_the_one_the_arm_returns(M, tmp, data_dir):
+    """`run_rl` returns the sampler and state SAVED at its best dev step, not the Stage-1 ones: with a policy that improves at every step (so the best dev point is a step after 0), the arm's best is that step's own sampler and state."""
+    rig = Rig(sub(tmp, "rlbest"), data_dir, M=M, train__rl_max_steps=6, train__eval_every=2, train__early_stop_patience=99)
+    backend = M.FakeBackend(skill=0.1, skill_gain=0.3)
+    ctx = rig.ctx(backend)
+    res = M.run_rl(ctx, stage1_stub())
+    best = res["best"]
+    assert best["step"] > 0 and best["sampler"] == f"fake://sampler/c2-rl-step{best['step']:04d}" and best["state"] == f"fake://state/c2-rl-step{best['step']:04d}", best
+    assert best["sampler"] != "fake://sampler/s1" and best["state"] != "fake://state/s1"
+
+
+def chk_an_incomplete_sample_is_a_schema_violation(M, tmp, data_dir):
+    """A sample the renderer did not parse as a complete response is graded as a schema violation even when its text happens to parse: `grade_text` with clean False, or with no text, scores `schema_violation` and is not valid, and the same text clean is graded as an answer."""
+    rig = Rig(sub(tmp, "gt"), data_dir, M=M)
+    ctx = rig.ctx(M.FakeBackend())
+    item = next(i for i in ctx.train if i["truth"] == "LEAK")
+    text = M.rw.answer_text("FAIL_LEAK", 0.9, item["leaky_line"].strip())
+    good = M.grade_text(ctx, text, item, True)
+    assert good["valid"] is True and good["reward"] > 0
+    for label, got in (("not clean", M.grade_text(ctx, text, item, False)), ("no text", M.grade_text(ctx, None, item, True))):
+        assert got["valid"] is False and got["reward"] == ctx.rcfg.schema_violation, (label, got)
+
+
+SPEND_CHECKS = {"kl_leash_sign": chk_the_kl_leash_pulls_the_policy_toward_the_reference, "best_rl_sampler_returned": chk_the_best_rl_sampler_is_the_one_the_arm_returns, "incomplete_sample_is_a_violation": chk_an_incomplete_sample_is_a_schema_violation, "tinker_saves_carry_the_ttl": chk_the_tinker_trainer_saves_carry_the_state_lifetime, "checkpoint_status_is_the_asked_path": chk_the_checkpoint_status_is_that_of_the_path_asked, "kl_reference_scores_prompt_and_answer": chk_the_kl_reference_scores_the_prompt_and_the_answer, "unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "run_2_shape_accepted_own_folder_refused": chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
                 "two_paid_runs_then_c1_preflight": chk_two_paid_runs_then_a_c1_preflight,
@@ -7080,6 +7142,16 @@ MUTANTS = [
     ('IN1_a_folder_whose_name_only_starts_with_the_repositorys_is_inside_it',
      [('    return path == str(root) or path.startswith(str(root) + os.sep)', '    return path.startswith(str(root))')],
      ['provenance_lists_an_outside_link']),
+    ('TL3_the_tinker_trainer_made_from_a_state_ignores_the_lifetime',
+     [('        return _TinkerTrainer(self._service, tc, ttl_seconds)', '        return _TinkerTrainer(self._service, tc, 365 * 86400)')], ['tinker_saves_carry_the_ttl']),
+    ('KL2_the_sampled_and_reference_logprobs_are_swapped',
+     [('            tok_adv, avg = kl_adjusted_advantages(seq_adv, seq_lps, ref_lps, t["kl_coef"])', '            tok_adv, avg = kl_adjusted_advantages(seq_adv, ref_lps, seq_lps, t["kl_coef"])')], ['kl_leash_sign']),
+    ('RL1_run_rl_keeps_the_stage1_sampler_as_its_best',
+     [('best = {"step": step, "sampler": sampler_path, "state": trainer.save_state(f"c2-rl-step{step:04d}"),', 'best = {"step": step, "sampler": stage1["sampler"], "state": trainer.save_state(f"c2-rl-step{step:04d}"),')], ['best_rl_sampler_returned']),
+    ('GT1_an_incomplete_sample_is_graded_as_an_answer',
+     [('    g = rw.grade_answer(text if (text is not None and clean) else "", item, ctx.rcfg)', '    g = rw.grade_answer(text if text is not None else "", item, ctx.rcfg)')], ['incomplete_sample_is_a_violation']),
+    ('CK3_the_checkpoint_status_drops_the_page_cursor',
+     [('        return {"found": False, "expires_at": None, "more_pages": getattr(resp, "cursor", None) is not None}', '        return {"found": False, "expires_at": None, "more_pages": False}')], ['checkpoint_status_is_the_asked_path']),
     ('SK1_the_start_checks_skip_the_asking_runs_own_folder',
      [('            why = c1.ledger_missing_reason(root, ledger)', '            why = c1.ledger_missing_reason(root, ledger, skip=args.run_id)')], ['run_2_shape_accepted_own_folder_refused']),
     ('PW1_the_runs_folder_is_made_before_the_reservation',
