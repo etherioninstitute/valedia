@@ -938,7 +938,7 @@ _SP_COMP = [("np.array([x[i:i + {W}].mean() for i in range(len(x))])", "np.array
 _LR_ROLL = [("y.rolling({W}).var()", "y.shift(1).rolling({W}).var()"), ("y.rolling({W}).skew()", "y.shift(1).rolling({W}).skew()"), ("y.rolling({W}).kurt()", "y.shift(1).rolling({W}).kurt()"),
             ("y.ewm(span={W}).var()", "y.shift(1).ewm(span={W}).var()"), ("y.expanding().skew()", "y.shift(1).expanding().skew()")]
 _LR_EXPR = [("label.expanding().skew()", "label.shift(1).expanding().skew()"), ("label.rolling({W}).max()", "label.shift(1).rolling({W}).max()"),
-            ("label.rolling({W}, min_periods=1).mean()", "label.shift(1).rolling({W}, min_periods=1).mean()")]
+            ("label.rolling({W}, min_periods=1).median()", "label.shift(1).rolling({W}, min_periods=1).median()")]
 
 
 def _sp_loop(rng, _unused=None) -> Draw:
@@ -1045,7 +1045,7 @@ def _reader_helper(rng, k, methods=("smooth", "scale")) -> Reader:
     other = [m for m in _HELPER_METHODS if m != method][0]
     position = rng.randrange(siblings + 1)
 
-    sib_methods = {n: [(other, rng.choice(("causal", "forward")))] for n in sibs}      # (a sibling namespace defines the other method, never the one read: a line of the read method's text is then in one place only, so the twins differ in exactly one line)
+    sib_methods = {n: [(other, rng.choice(("causal", "forward")))] for n in sibs}      # (a sibling namespace defines the other method, never the one read: the read method's `return` line is then in one place only, so the twins differ in exactly one line; the `@staticmethod` and `def` lines repeat across the classes of an item, in decidable and UNCLEAR items alike)
 
     def method_text(m, variant):
         extra_, backward, forward = _HELPER_METHODS[m]
@@ -1134,11 +1134,11 @@ def _reader_callable(rng, k) -> Reader:
     sib_variant = {n: rng.choice(("causal", "forward")) for n in sibs}
     position = rng.randrange(siblings + 1)
 
-    sib_win = {n: rng.choice([w_ for w_ in ("2", "3", "4", "6", "8", "10", "12") if w_ != win]) for n in sibs}        # (a sibling function has another span: no line of the read function's text is anywhere else)
+    sib_win = {n: rng.choice([w_ for w_ in ("2", "3", "4", "6", "8", "10", "12") if w_ != win]) for n in sibs}        # (a sibling function has another window: no line of the read function's text is anywhere else)
 
     def body(variant, w_=None):
         w_ = w_ or win
-        return f"return v.ewm(span={w_}).mean()" if variant == "causal" else f"return v[::-1].ewm(span={w_}).mean()[::-1]"
+        return f"return v.rolling({w_}, min_periods=1).min()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).min()[::-1]"
 
     def define(defined: bool, variant: str = "causal"):
         defs = [(n, f"def {n}(v):\n    {body(sib_variant[n], sib_win[n])}") for n in sibs]
@@ -1402,6 +1402,11 @@ def _mask_pivot(line: str) -> str:
     return "".join(out)
 
 
+def pivot_expression(line: str) -> str:
+    """The expression a pivot line draws: the line masked by `_mask_pivot` with the `return ` or `<name> = ` in front of it taken off, so that `return v.rolling(3).min()` and `out = x.rolling(5).min()` are one expression (and a held-out set may not draw one a train set has). Whitespace at either end is dropped first."""
+    return re.sub(r"^(?:return\s+|V\s*=\s*)", "", _mask_pivot(line.strip()))
+
+
 def pivot_lines(items: list[dict]) -> set:
     """The lines a pair's two twins do not share (the leaky pivot line and the clean one, whitespace-normalised): the expressions a split draws. Items without a twin in the list (the UNCLEAR ones) have none."""
     pairs: dict = {}
@@ -1559,11 +1564,11 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
 
 
 def split_overlap(a: list[dict], b: list[dict]) -> dict:
-    """What two item lists share: template ids, leak families, code (comments dropped, whitespace-normalised) and the lines that tell a pair's twins apart (`pivot_lines`: the expressions a split draws, masked by `_mask_pivot`). All four must be empty between any two splits."""
+    """What two item lists share: template ids, leak families, code (comments dropped, whitespace-normalised) and the lines that tell a pair's twins apart (`pivot_lines`: the expressions a split draws, as `pivot_expression` writes them: masked, without the `return ` or `<name> = ` in front). All four must be empty between any two splits."""
     return {"templates": {i["template"] for i in a} & {i["template"] for i in b},
             "families": {i["family"] for i in a} & {i["family"] for i in b},
             "code": {_cnorm(i["code"]) for i in a} & {_cnorm(i["code"]) for i in b},
-            "pivots": {_mask_pivot(p) for p in pivot_lines(a)} & {_mask_pivot(p) for p in pivot_lines(b)}}
+            "pivots": {pivot_expression(p) for p in pivot_lines(a)} & {pivot_expression(p) for p in pivot_lines(b)}}
 
 
 def _unclear_truth(truth_fn, kind, ud: UDraw, cfg) -> str:
