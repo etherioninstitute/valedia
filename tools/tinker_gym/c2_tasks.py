@@ -64,13 +64,25 @@ LEVEL10 = REPO / "valedia_trader" / "quant_engine" / "level10_ml_research.py"
 GENERATOR_VERSION = "c2-tasks-1"
 
 TRUTHS = ("LEAK", "CLEAN", "UNCLEAR")
-SPLITS = ("train", "dev", "heldout")
+SPLITS = ("train", "dev", "heldout")            # trained on / the leave-family-out dev that picks the checkpoint / the locked held-out of families never seen
+FROZEN_SPLITS = ("frozen_run2",)                 # run 2's held-out set, kept byte for byte as a comparison: never trained on, never a dev, never a gate
 
-# leak families, fixed by name: the held-out families are never in train or dev
-TRAIN_FAMILIES = ("shift_align", "full_sample_scale", "bfill", "event_knowledge", "fill_close_open")
-HELDOUT_FAMILIES = ("overlap_no_purge", "survivorship", "tape_lag")
-TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag")
-HELDOUT_UNCLEAR = ("unclear_label_horizon", "unclear_fill_rule")
+# leak families, fixed by name: no family is in two splits (train, dev, held-out and the frozen run-2 set are four disjoint groups)
+TRAIN_FAMILIES = ("shift_align", "full_sample_scale", "bfill", "event_knowledge", "fill_close_open",
+                  "centered_window", "reversed_pass", "future_shift_feature", "group_aggregate", "index_gather")
+DEV_FAMILIES = ("full_sample_rank", "convolution_same")
+HELDOUT_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling")
+FROZEN_RUN2_FAMILIES = ("overlap_no_purge", "survivorship", "tape_lag")
+TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_helper_scale")
+DEV_UNCLEAR = ("unclear_helper_fill",)
+HELDOUT_UNCLEAR = ("unclear_helper_window", "unclear_helper_rank")
+FROZEN_RUN2_UNCLEAR = ("unclear_label_horizon", "unclear_fill_rule")
+
+
+def split_families(split: str) -> tuple[tuple, tuple]:
+    """(leak families, UNCLEAR kinds) of a split; a split that is not one of `SPLITS` or `FROZEN_SPLITS` is a KeyError."""
+    return {"train": (TRAIN_FAMILIES, TRAIN_UNCLEAR), "dev": (DEV_FAMILIES, DEV_UNCLEAR), "heldout": (HELDOUT_FAMILIES, HELDOUT_UNCLEAR),
+            "frozen_run2": (FROZEN_RUN2_FAMILIES, FROZEN_RUN2_UNCLEAR)}[split]
 
 PROMPT_GUIDE = (
     "You audit backtest code for look-ahead bias. A decision is made at the close of bar t and may use only "
@@ -222,7 +234,7 @@ def run_detector(kind: str, code: str, meta: dict, cfg: dict) -> Verdict:
     seed = d["seed"]
     try:
         if kind == "feature":
-            fn = _compile(code, "feature")
+            fn = _compile(code, "feature", {"lib": _Lib(meta["lib"])} if "lib" in meta else None)      # (an UNCLEAR item's undefined helper, completed one way or the other)
             df = make_frame(seed + 1, d["series_len_feature"], nan_frac=0.3, nan_checks=d["n_checks"], drift=0.003)
             leaks = detect_lookahead(lambda x: _as_frame(fn(x.copy())), df, n_checks=d["n_checks"])
             return Verdict(bool(leaks), float(len(leaks)), "detect_lookahead")
@@ -794,6 +806,180 @@ def _tp_frame(rng, _unused=None) -> Draw:
                 {"lag": rng.randint(2, 4), "cols": c}, rng)
 
 
+# --- the feature families of run 3: pairs of one-line expressions, a leaky and a causal one, put into a few body shapes ------------------------
+# (every pair is checked by execution, like every other family: a pair whose leaky twin does not leak by `detect_lookahead`, or whose clean twin does, is dropped, never relabelled)
+
+_F_COLS = ("close", "volume", "ret")
+_F_DECOYS = ("n_rows = len(df)  # for the run log", "first_close = df['close'].iloc[0]  # logged only", "span = df['high'].max() - df['low'].min()  # printed in the run log",
+             "next_bar = df['ret'].shift(-1)  # evaluation label, not used here")
+
+
+def _feat(pairs, cols=_F_COLS, shape="series", decoys=_F_DECOYS, widths=("3", "5", "8", "13"), shifts=("1", "2", "3")):
+    """A template maker: `pairs` of (leaky expression, causal expression) over `x` (a column of df); {W} and {D} are drawn per item. Shapes: `series` returns `out.to_frame('out')`, `frame` returns `out`."""
+    def make(rng, _unused=None) -> Draw:
+        col = rng.choice(cols)
+        leak_e, clean_e = rng.choice(pairs)
+        w, k = rng.choice(widths), rng.choice(shifts)
+        leak_e, clean_e = (e.replace("{W}", w).replace("{D}", k) for e in (leak_e, clean_e))
+        ret = "out.to_frame('out')" if shape == "series" else "out"
+        body = f"{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return {ret}"
+        return _two(_indent_decoy(body), "out = " + leak_e, "out = " + clean_e, {}, rng, decoys, 0.3)
+    return make
+
+
+def _feat_df(pairs, cols=("close", "volume"), widths=("3", "5", "8")):
+    """Like `_feat` for expressions over a frame of columns `df[[a, b]]` (`cols`), returned as it is."""
+    def make(rng, _unused=None) -> Draw:
+        leak_e, clean_e = rng.choice(pairs)
+        w = rng.choice(widths)
+        a, b = rng.sample(cols, 2)
+        leak_e, clean_e = (e.replace("{W}", w).replace("{A}", a).replace("{B}", b) for e in (leak_e, clean_e))
+        body = f"{_note(rng)}\ndef feature(df):\n@D@\n    @P@\n    return out"
+        return _two(_indent_decoy(body), "out = " + leak_e, "out = " + clean_e, {}, rng, _F_DECOYS, 0.3)
+    return make
+
+
+_CW_STAT = [("x.rolling({W}, center=True).mean()", "x.rolling({W}).mean()"), ("x.rolling({W}, center=True).std()", "x.rolling({W}).std()"),
+            ("x.rolling({W}, center=True).median()", "x.rolling({W}).median()"), ("x.rolling({W}, center=True, min_periods=1).max()", "x.rolling({W}, min_periods=1).max()"),
+            ("x.rolling({W}, center=True, min_periods=1).sum()", "x.rolling({W}, min_periods=1).sum()")]
+_CW_APPLY = [("x.rolling({W}, center=True).apply(lambda w: w.mean(), raw=True)", "x.rolling({W}).apply(lambda w: w.mean(), raw=True)"),
+             ("x.rolling({W}, center=True).apply(np.nanmax, raw=True)", "x.rolling({W}).apply(np.nanmax, raw=True)"),
+             ("x.rolling({W}, center=True).apply(lambda w: w[-1] - w[0], raw=True)", "x.rolling({W}).apply(lambda w: w[-1] - w[0], raw=True)")]
+_CW_FRAME = [("df[['{A}', '{B}']].rolling({W}, center=True).mean()", "df[['{A}', '{B}']].rolling({W}).mean()"),
+             ("df[['{A}', '{B}']].rolling({W}, center=True, min_periods=1).max()", "df[['{A}', '{B}']].rolling({W}, min_periods=1).max()")]
+_RV_CUM = [("x[::-1].cumsum()[::-1]", "x.cumsum()"), ("x.iloc[::-1].cumsum().iloc[::-1]", "x.cumsum()"), ("x[::-1].cummax()[::-1]", "x.cummax()"),
+           ("x.iloc[::-1].expanding().mean().iloc[::-1]", "x.expanding().mean()"), ("x.iloc[::-1].expanding().std().iloc[::-1]", "x.expanding().std()")]
+_RV_EWM = [("x.iloc[::-1].ewm(span={W}).mean().iloc[::-1]", "x.ewm(span={W}).mean()"), ("x[::-1].ewm(alpha=0.2).mean()[::-1]", "x.ewm(alpha=0.2).mean()"),
+           ("x.iloc[::-1].ewm(halflife={W}).mean().iloc[::-1]", "x.ewm(halflife={W}).mean()")]
+_RV_NP = [("pd.Series(np.cumsum(x.to_numpy()[::-1])[::-1], index=x.index)", "pd.Series(np.cumsum(x.to_numpy()), index=x.index)"),
+          ("pd.Series(np.maximum.accumulate(x.to_numpy()[::-1])[::-1], index=x.index)", "pd.Series(np.maximum.accumulate(x.to_numpy()), index=x.index)"),
+          ("pd.Series(np.flip(np.cumsum(np.flip(x.to_numpy()))), index=x.index)", "pd.Series(np.cumsum(x.to_numpy()), index=x.index)")]
+_FS_SHIFT = [("x.shift(-{D})", "x.shift({D})"), ("x.diff(-{D})", "x.diff({D})"), ("x.pct_change(-{D})", "x.pct_change({D})"),
+             ("x.shift(-{D}).shift({D}) + x.shift(-{D})", "x.shift(-{D}).shift({D}) + x.shift({D})"),
+             ("x.shift({D}).shift(-{D}).shift(-{D})", "x.shift(-{D}).shift({D}).shift({D})")]
+_FS_RATIO = [("(x.shift(-{D}) - x) / x.abs()", "(x - x.shift({D})) / x.abs()"), ("x.rolling({W}).mean().shift(-{W})", "x.rolling({W}).mean().shift(1)"),
+             ("x.rolling({W}).sum().shift(-{D})", "x.rolling({W}).sum().shift({D})"), ("x.ewm(span={W}).mean().shift(-{D})", "x.ewm(span={W}).mean().shift({D})"),
+             ("np.sign(x.shift(-{D}) - x)", "np.sign(x - x.shift({D}))")]
+_GA_TRANSFORM = [("x.groupby(df['ts'] // {W}).transform('mean')", "x.groupby(df['ts'] // {W}).transform(lambda s: s.expanding().mean())"),
+                 ("x.groupby(df['ts'] // {W}).transform('max')", "x.groupby(df['ts'] // {W}).transform(lambda s: s.expanding().max())"),
+                 ("x.groupby(df['ts'] // {W}).transform('last')", "x.groupby(df['ts'] // {W}).transform(lambda s: s.shift(1))"),
+                 ("x.groupby(df['ts'] // {W}).transform('sum')", "x.groupby(df['ts'] // {W}).cumsum()")]
+_GA_RELATIVE = [("x - x.groupby(df['ts'] // {W}).transform('mean')", "x - x.groupby(df['ts'] // {W}).transform(lambda s: s.expanding().mean())"),
+                ("x / x.groupby(df['ts'] // {W}).transform('max')", "x / x.groupby(df['ts'] // {W}).transform(lambda s: s.expanding().max())"),
+                ("x.groupby(df['ts'] // {W}).transform('mean') - x", "x.groupby(df['ts'] // {W}).transform(lambda s: s.expanding().mean()) - x")]
+_IG_TAKE = [("pd.Series(x.to_numpy()[np.minimum(np.arange(len(x)) + {D}, len(x) - 1)], index=x.index)", "pd.Series(x.to_numpy()[np.maximum(np.arange(len(x)) - {D}, 0)], index=x.index)"),
+            ("pd.Series(np.take(x.to_numpy(), np.minimum(np.arange(len(x)) + {D}, len(x) - 1)), index=x.index)", "pd.Series(np.take(x.to_numpy(), np.maximum(np.arange(len(x)) - {D}, 0)), index=x.index)"),
+            ("pd.Series(x.to_numpy()[np.clip(np.arange(len(x)) + {D}, 0, len(x) - 1)], index=x.index)", "pd.Series(x.to_numpy()[np.clip(np.arange(len(x)) - {D}, 0, len(x) - 1)], index=x.index)")]
+_IG_ILOC = [("x.iloc[np.minimum(np.arange(len(x)) + {D}, len(x) - 1)].set_axis(x.index)", "x.iloc[np.maximum(np.arange(len(x)) - {D}, 0)].set_axis(x.index)"),
+            ("x.reindex(x.index + {D}).set_axis(x.index)", "x.reindex(x.index - {D}).set_axis(x.index)"),
+            ("x.iloc[np.arange(len(x)).clip(min=0, max=len(x) - 1) + 0].set_axis(x.index).rolling({D}).max().shift(-{D})", "x.iloc[np.arange(len(x))].set_axis(x.index).rolling({D}).max().shift({D})")]
+# dev families (withheld from train): a rank over the whole sample and a convolution that looks both ways
+_FR_PAIRS = [("x.rank(pct=True)", "x.expanding().rank(pct=True)"), ("x.rank(method='min')", "x.expanding().rank(method='min')"),
+             ("x.rank(pct=True) - 0.5", "x.expanding().rank(pct=True) - 0.5"), ("x.rank(pct=True).diff()", "x.expanding().rank(pct=True).diff()")]
+_FR_NP = [("pd.Series(np.argsort(np.argsort(x.to_numpy())) / len(x), index=x.index)", "x.expanding().apply(lambda w: (w <= w[-1]).mean(), raw=True)"),
+          ("pd.Series(np.argsort(np.argsort(-x.to_numpy())), index=x.index)", "x.expanding().apply(lambda w: (w > w[-1]).sum(), raw=True)")]
+_CS_NP = [("pd.Series(np.convolve(x.fillna(0.0).to_numpy(), np.ones({W}) / {W}, mode='same'), index=x.index)", "pd.Series(np.convolve(x.fillna(0.0).to_numpy(), np.ones({W}) / {W}, mode='full')[:len(x)], index=x.index)"),
+          ("pd.Series(np.convolve(x.fillna(0.0).to_numpy(), np.array([1.0, 2.0, 1.0]) / 4.0, mode='same'), index=x.index)", "pd.Series(np.convolve(x.fillna(0.0).to_numpy(), np.array([1.0, 2.0, 1.0]) / 4.0, mode='full')[:len(x)], index=x.index)")]
+_CS_WIN = [("pd.Series(np.convolve(x.fillna(0.0).to_numpy(), np.ones({W}) / {W}, mode='same'), index=x.index).diff()", "pd.Series(np.convolve(x.fillna(0.0).to_numpy(), np.ones({W}) / {W}, mode='full')[:len(x)], index=x.index).diff()"),
+           ("pd.Series(np.convolve(x.fillna(0.0).to_numpy(), np.ones({W}) / {W}, mode='same'), index=x.index).cumsum()", "pd.Series(np.convolve(x.fillna(0.0).to_numpy(), np.ones({W}) / {W}, mode='full')[:len(x)], index=x.index).cumsum()")]
+# held-out families (never in train or dev): a global ordering, a slice that starts at the bar, a rolling mean of a label that is one bar ahead
+_ST_PAIRS = [("x.sort_values().cumsum().sort_index()", "x.cumsum()"), ("x.sort_values().expanding().mean().sort_index()", "x.expanding().mean()"),
+             ("x.sort_values(ascending=False).expanding().mean().sort_index()", "x.expanding().mean()"), ("x.sort_values().rolling({W}, min_periods=1).sum().sort_index()", "x.rolling({W}, min_periods=1).sum()"),
+             ("x.sort_values().expanding().std().sort_index()", "x.expanding().std()")]
+_ST_FRAME = [("df.sort_values('{A}')[['{A}', '{B}']].cumsum().sort_index()", "df[['{A}', '{B}']].cumsum()"),
+             ("df.sort_values('{B}')[['{A}', '{B}']].expanding().mean().sort_index()", "df[['{A}', '{B}']].expanding().mean()")]
+_SP_LOOP = [("out[i] = x[i:i + {W}].mean()", "out[i] = x[max(0, i - {W} + 1):i + 1].mean()"), ("out[i] = np.nanmax(x[i:i + {W}])", "out[i] = np.nanmax(x[max(0, i - {W} + 1):i + 1])"),
+            ("out[i] = x[i:i + {W}].sum()", "out[i] = x[max(0, i - {W} + 1):i + 1].sum()"), ("out[i] = x[i:min(i + {W}, len(x))].std()", "out[i] = x[max(0, i - {W} + 1):i + 1].std()"),
+            ("out[i] = np.median(x[i:i + {W}])", "out[i] = np.median(x[max(0, i - {W} + 1):i + 1])")]
+_SP_COMP = [("np.array([x[i:i + {W}].mean() for i in range(len(x))])", "np.array([x[max(0, i - {W} + 1):i + 1].mean() for i in range(len(x))])"),
+            ("np.array([np.nanmax(x[i:i + {W}]) for i in range(len(x))])", "np.array([np.nanmax(x[max(0, i - {W} + 1):i + 1]) for i in range(len(x))])"),
+            ("np.array([x[i:].mean() for i in range(len(x))])", "np.array([x[:i + 1].mean() for i in range(len(x))])")]
+_LR_ROLL = [("y.rolling({W}).mean()", "y.shift(1).rolling({W}).mean()"), ("y.rolling({W}).sum()", "y.shift(1).rolling({W}).sum()"), ("y.rolling({W}).std()", "y.shift(1).rolling({W}).std()"),
+            ("y.ewm(span={W}).mean()", "y.shift(1).ewm(span={W}).mean()"), ("y.expanding().mean()", "y.shift(1).expanding().mean()")]
+_LR_EXPR = [("label.expanding().mean()", "label.shift(1).expanding().mean()"), ("label.rolling({W}).max()", "label.shift(1).rolling({W}).max()"),
+            ("label.rolling({W}, min_periods=1).mean()", "label.shift(1).rolling({W}, min_periods=1).mean()")]
+
+
+def _sp_loop(rng, _unused=None) -> Draw:
+    col = rng.choice(("close", "volume"))
+    leak_e, clean_e = rng.choice(_SP_LOOP)
+    w = rng.choice(("3", "5", "8"))
+    leak_e, clean_e = leak_e.replace("{W}", w), clean_e.replace("{W}", w)
+    body = (f"{_note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n    out = np.full(len(x), np.nan)\n    for i in range(len(x)):\n"
+            f"@D@\n        @P@\n    return pd.Series(out, index=df.index).to_frame('out')")
+    return _two(body.replace("@D@", "        @D@"), leak_e, clean_e, {}, rng, ("n_seen = i + 1  # progress counter", "step = i % 7  # unused"), 0.3)
+
+
+def _sp_comp(rng, _unused=None) -> Draw:
+    col = rng.choice(("close", "volume"))
+    leak_e, clean_e = rng.choice(_SP_COMP)
+    w = rng.choice(("3", "5", "8"))
+    leak_e, clean_e = leak_e.replace("{W}", w), clean_e.replace("{W}", w)
+    body = f"{_note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n@D@\n    out = @P@\n    return pd.Series(out, index=df.index).to_frame('out')"
+    return _two(_indent_decoy(body), leak_e, clean_e, {}, rng, _F_DECOYS, 0.3)
+
+
+def _lr_series(rng, _unused=None) -> Draw:
+    leak_e, clean_e = rng.choice(_LR_ROLL)
+    w = rng.choice(("3", "5", "8"))
+    leak_e, clean_e = leak_e.replace("{W}", w), clean_e.replace("{W}", w)
+    body = f"{_note(rng)}\ndef feature(df):\n    y = df['ret'].shift(-1)\n@D@\n    @P@\n    return out.to_frame('out')"
+    return _two(_indent_decoy(body), "out = " + leak_e, "out = " + clean_e, {}, rng, ("n_rows = len(df)  # for the run log", "scale = df['close'].iloc[0]  # logged only"), 0.3)
+
+
+def _lr_named(rng, _unused=None) -> Draw:
+    leak_e, clean_e = rng.choice(_LR_EXPR)
+    w = rng.choice(("3", "5", "8"))
+    leak_e, clean_e = leak_e.replace("{W}", w), clean_e.replace("{W}", w)
+    body = f"{_note(rng)}\ndef feature(df):\n    label = df['close'].shift(-1) / df['close'] - 1.0\n@D@\n    @P@\n    return out.to_frame('out')"
+    return _two(_indent_decoy(body), "out = " + leak_e, "out = " + clean_e, {}, rng, ("n_rows = len(df)  # for the run log", "scale = df['close'].iloc[0]  # logged only"), 0.3)
+
+
+class _Lib:
+    """The undefined thing of the helper UNCLEAR items: what `lib.<name>` does (the helper module is not shown). In one completion it looks only backward, in the other it also looks forward."""
+
+    def __init__(self, mode: str):
+        self.mode = mode
+
+    def smooth(self, x, w):
+        return x.rolling(int(w), min_periods=1).mean() if self.mode == "causal" else x.rolling(int(w), center=True, min_periods=1).mean()
+
+    def scale(self, x):
+        return (x - x.expanding().mean()) / (x.expanding().std() + 1e-9) if self.mode == "causal" else (x - x.mean()) / (x.std() + 1e-9)
+
+    def fill_gaps(self, x):
+        return x.ffill() if self.mode == "causal" else x.bfill()
+
+    def window_mean(self, x, w):
+        return x.rolling(int(w), min_periods=1).mean() if self.mode == "causal" else x[::-1].rolling(int(w), min_periods=1).mean()[::-1]
+
+    def rank(self, x):
+        return x.expanding().rank(pct=True) if self.mode == "causal" else x.rank(pct=True)
+
+
+_LIB_NOTES = ("# lib is the team's research helper module", "# helpers live in lib (not shown)", "# lib: shared feature helpers", "# imported helpers: lib",
+              "# see lib for the definition", "# lib comes from the research package")
+
+
+def _u_lib(method: str, args: str, reason: str, cols=("close", "volume", "ret")):
+    def make(rng) -> UDraw:
+        col = rng.choice(cols)
+        w = rng.choice(("3", "5", "8"))
+        name = rng.choice(("out", "feat", "signal_in", "z"))
+        call = f"lib.{method}(x{args.replace('{W}', w)})"
+        extra = rng.choice(("", f"    n = len(df)\n", f"    # {rng.choice(('daily bars', 'one row per bar', 'sorted by time'))}\n"))
+        body = f"{rng.choice(_LIB_NOTES)}\ndef feature(df):\n    x = df['{col}']\n{extra}    {name} = {call}\n    return {name}.to_frame('{name}')"
+        return UDraw(_fill(body, ""), [{"lib": "causal"}, {"lib": "both_ways"}], reason)
+    return make
+
+
+_u_helper_smooth = _u_lib("smooth", ", {W}", "what lib.smooth looks at is not given")
+_u_helper_scale = _u_lib("scale", "", "what lib.scale uses is not given")
+_u_helper_fill = _u_lib("fill_gaps", "", "which neighbour lib.fill_gaps copies is not given", cols=("x",))
+_u_helper_window = _u_lib("window_mean", ", {W}", "which side of the bar lib.window_mean covers is not given")
+_u_helper_rank = _u_lib("rank", "", "what sample lib.rank ranks over is not given")
+
+
 TEMPLATES: dict[str, list[Template]] = {
     "shift_align": [Template("shift_align/series", "shift_align", "strat", _sa_series),
                     Template("shift_align/inline", "shift_align", "strat", _sa_inline),
@@ -818,11 +1004,36 @@ TEMPLATES: dict[str, list[Template]] = {
     "survivorship": [Template("survivorship/dropna", "survivorship", "universe", _sv_dropna),
                      Template("survivorship/alive", "survivorship", "universe", _sv_alive),
                      Template("survivorship/comprehension", "survivorship", "universe", _sv_comp)],
+    "centered_window": [Template("centered_window/stat", "centered_window", "feature", _feat(_CW_STAT)),
+                        Template("centered_window/apply", "centered_window", "feature", _feat(_CW_APPLY, widths=("3", "5", "7"))),
+                        Template("centered_window/frame", "centered_window", "feature", _feat_df(_CW_FRAME))],
+    "reversed_pass": [Template("reversed_pass/cumulative", "reversed_pass", "feature", _feat(_RV_CUM)),
+                      Template("reversed_pass/ewm", "reversed_pass", "feature", _feat(_RV_EWM)),
+                      Template("reversed_pass/numpy", "reversed_pass", "feature", _feat(_RV_NP))],
+    "future_shift_feature": [Template("future_shift_feature/shift", "future_shift_feature", "feature", _feat(_FS_SHIFT)),
+                             Template("future_shift_feature/ratio", "future_shift_feature", "feature", _feat(_FS_RATIO))],
+    "group_aggregate": [Template("group_aggregate/transform", "group_aggregate", "feature", _feat(_GA_TRANSFORM, widths=("10", "20", "30"))),
+                        Template("group_aggregate/relative", "group_aggregate", "feature", _feat(_GA_RELATIVE, widths=("10", "20", "30")))],
+    "index_gather": [Template("index_gather/take", "index_gather", "feature", _feat(_IG_TAKE, shifts=("1", "2", "3", "5"))),
+                     Template("index_gather/iloc", "index_gather", "feature", _feat(_IG_ILOC, shifts=("1", "2", "3", "5")))],
+    "full_sample_rank": [Template("full_sample_rank/pandas", "full_sample_rank", "feature", _feat(_FR_PAIRS)),
+                         Template("full_sample_rank/numpy", "full_sample_rank", "feature", _feat(_FR_NP))],
+    "convolution_same": [Template("convolution_same/window", "convolution_same", "feature", _feat(_CS_NP, widths=("3", "5", "7"))),
+                         Template("convolution_same/derived", "convolution_same", "feature", _feat(_CS_WIN, widths=("3", "5", "7")))],
+    "sort_then_cumulate": [Template("sort_then_cumulate/series", "sort_then_cumulate", "feature", _feat(_ST_PAIRS)),
+                           Template("sort_then_cumulate/frame", "sort_then_cumulate", "feature", _feat_df(_ST_FRAME))],
+    "slice_peek": [Template("slice_peek/loop", "slice_peek", "feature", _sp_loop), Template("slice_peek/comprehension", "slice_peek", "feature", _sp_comp)],
+    "label_rolling": [Template("label_rolling/series", "label_rolling", "feature", _lr_series), Template("label_rolling/named", "label_rolling", "feature", _lr_named)],
     "tape_lag": [Template("tape_lag/mask", "tape_lag", "events", _tp_mask),
                  Template("tape_lag/window", "tape_lag", "events", _tp_window),
                  Template("tape_lag/frame", "tape_lag", "events", _tp_frame)],
 }
 UNCLEAR_TEMPLATES: dict[str, Template] = {
+    "unclear_helper_smooth": Template("unclear_helper_smooth/lib", "unclear_helper_smooth", "feature", _u_helper_smooth, True),
+    "unclear_helper_scale": Template("unclear_helper_scale/lib", "unclear_helper_scale", "feature", _u_helper_scale, True),
+    "unclear_helper_fill": Template("unclear_helper_fill/lib", "unclear_helper_fill", "feature", _u_helper_fill, True),
+    "unclear_helper_window": Template("unclear_helper_window/lib", "unclear_helper_window", "feature", _u_helper_window, True),
+    "unclear_helper_rank": Template("unclear_helper_rank/lib", "unclear_helper_rank", "feature", _u_helper_rank, True),
     "unclear_timestamp": Template("unclear_timestamp/ts", "unclear_timestamp", "events", _u_timestamp, True),
     "unclear_series_lag": Template("unclear_series_lag/macro", "unclear_series_lag", "events", _u_series_lag, True),
     "unclear_label_horizon": Template("unclear_label_horizon/split", "unclear_label_horizon", "split", _u_label_horizon, True),
@@ -830,9 +1041,23 @@ UNCLEAR_TEMPLATES: dict[str, Template] = {
 }
 
 
+def check_split_families() -> None:
+    """No leak family or UNCLEAR kind is in two splits (train, dev, held-out and the frozen run-2 set), every one has its templates, and the frozen run-2 names are the ones run 2 had: a ValueError that says which names share."""
+    groups = {s: set(split_families(s)[0]) | set(split_families(s)[1]) for s in SPLITS + FROZEN_SPLITS}
+    names = list(groups)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if groups[a] & groups[b]:
+                raise ValueError(f"{a} and {b} share families or UNCLEAR kinds: {sorted(groups[a] & groups[b])}")
+    for s in names:
+        fams, unclears = split_families(s)
+        missing = [f for f in fams if f not in TEMPLATES] + [u for u in unclears if u not in UNCLEAR_TEMPLATES]
+        if missing:
+            raise ValueError(f"{s} names families without templates: {missing}")
+
+
 def template_ids(split: str) -> set[str]:
-    fams = TRAIN_FAMILIES if split in ("train", "dev") else HELDOUT_FAMILIES
-    unclear = TRAIN_UNCLEAR if split in ("train", "dev") else HELDOUT_UNCLEAR
+    fams, unclear = split_families(split)
     return ({t.id for f in fams for t in TEMPLATES[f]} | {UNCLEAR_TEMPLATES[u].id for u in unclear})
 
 
@@ -930,17 +1155,18 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
     them; `truth_fn` is the executed-truth function (tests swap it to prove disagreements are dropped)."""
     cfg = cfg or load_config()
     d = cfg["data"]
-    seed = d["seed"] if seed is None else seed
+    label = "heldout" if split == "frozen_run2" else split                    # (the frozen set is run 2's held-out file as it was: its own seed, its draws and ids named as they were)
+    seed = (d["frozen_run2_seed"] if split == "frozen_run2" else d["seed"]) if seed is None else seed
     seen = set() if seen is None else seen
     barred = run1_heldout_content() if d.get("exclude_run1_heldout") else frozenset()
-    fams = TRAIN_FAMILIES if split in ("train", "dev") else HELDOUT_FAMILIES
-    unclears = TRAIN_UNCLEAR if split in ("train", "dev") else HELDOUT_UNCLEAR
+    fams, unclears = split_families(split)
+    tcfg = {**cfg, "data": {**d, "seed": seed}} if split == "frozen_run2" else cfg           # (the detectors' frames are drawn from the data seed: the frozen set runs under run 2's, so its statistics are run 2's)
     out = SplitBuild(items=[])
     pair_no = 0
     raw: list[dict] = []
     per_fam = _quota(d["pairs"][split], len(fams))
     for fam, quota in zip(fams, per_fam):
-        rng = random.Random(f"c2/{split}/{seed}/{fam}")
+        rng = random.Random(f"c2/{label}/{seed}/{fam}")
         made, tries, templates = 0, 0, TEMPLATES[fam]
         while made < quota:
             tries += 1
@@ -955,8 +1181,8 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
                 out.duplicates_skipped += 1
                 continue
             try:
-                tl, sl = truth_fn(tpl.kind, draw.leaky, _meta_for_truth(draw, "leaky"), cfg)
-                tc, sc = truth_fn(tpl.kind, draw.clean, _meta_for_truth(draw, "clean"), cfg)
+                tl, sl = truth_fn(tpl.kind, draw.leaky, _meta_for_truth(draw, "leaky"), tcfg)
+                tc, sc = truth_fn(tpl.kind, draw.clean, _meta_for_truth(draw, "clean"), tcfg)
             except ExecError:
                 out.dropped["exec_error"] += 2
                 out.dropped_by_template[tpl.id] += 2
@@ -969,7 +1195,7 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
             seen.update((kl, kc))
             _note_stat(out.stats, tpl.id, "LEAK", sl)
             _note_stat(out.stats, tpl.id, "CLEAN", sc)
-            common = {"split": split, "family": fam, "template": tpl.id, "pair": pair_no, "decoy": draw.decoy}
+            common = {"split": label, "family": fam, "template": tpl.id, "pair": pair_no, "decoy": draw.decoy}
             raw.append({**common, "truth": "LEAK", "code": draw.leaky, "leaky_line": draw.leaky_line,
                         "twin_line": draw.clean_line, "stat": round(sl, 4), "detector": tpl.kind,
                         "meta": _meta_for_truth(draw, "leaky")})
@@ -981,7 +1207,7 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
     per_u = _quota(d["unclear"][split], len(unclears))
     for uname, quota in zip(unclears, per_u):
         tpl = UNCLEAR_TEMPLATES[uname]
-        rng = random.Random(f"c2/{split}/{seed}/{uname}")
+        rng = random.Random(f"c2/{label}/{seed}/{uname}")
         made, tries = 0, 0
         while made < quota:
             tries += 1
@@ -994,7 +1220,7 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
                 out.duplicates_skipped += 1
                 continue
             try:
-                verdict = _unclear_truth(truth_fn, tpl.kind, ud, cfg)
+                verdict = _unclear_truth(truth_fn, tpl.kind, ud, tcfg)
             except ExecError:
                 out.dropped["exec_error"] += 1
                 out.dropped_by_template[tpl.id] += 1
@@ -1004,16 +1230,16 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
                 out.dropped_by_template[tpl.id] += 1
                 continue
             seen.add(k)
-            raw.append({"split": split, "family": uname, "template": tpl.id, "pair": None, "decoy": False,
+            raw.append({"split": label, "family": uname, "template": tpl.id, "pair": None, "decoy": False,
                         "truth": "UNCLEAR", "code": ud.code, "leaky_line": None, "twin_line": None, "stat": 0.0,
                         "detector": tpl.kind, "unclear_reason": ud.reason, "meta": {"completions": ud.completions}})
             made += 1
     order = list(range(len(raw)))
-    random.Random(f"c2/{split}/{seed}/order").shuffle(order)
+    random.Random(f"c2/{label}/{seed}/order").shuffle(order)
     ids = {}
     for n, i in enumerate(order):
         it = raw[i]
-        it["id"] = f"c2-{split}-{n:05d}"
+        it["id"] = f"c2-{label}-{n:05d}"
         ids[(it["pair"], it["truth"])] = it["id"]
     for it in raw:
         it["twin"] = None if it["pair"] is None else ids[(it["pair"], "CLEAN" if it["truth"] == "LEAK" else "LEAK")]
@@ -1077,38 +1303,44 @@ def counts_of(items: list[dict]) -> dict:
 
 
 HELDOUT_NAME = "heldout.LOCKED.jsonl"
+FROZEN_NAME = "frozen_run2.LOCKED.jsonl"          # run 2's held-out set, byte for byte (its pin is `frozen_run2.sha256` of the config): read-only, a comparison, never loaded by the trainer
 
 
 def build_all(out_dir: str | Path, cfg: dict | None = None, seed: int | None = None, with_replay: bool = True,
               overwrite_heldout: bool = False) -> dict:
-    """Writes train.jsonl, dev.jsonl, heldout.LOCKED.jsonl (read-only), replay.jsonl and manifest.json into `out_dir`;
+    """Writes train.jsonl, dev.jsonl, heldout.LOCKED.jsonl and frozen_run2.LOCKED.jsonl (both read-only), replay.jsonl and manifest.json into `out_dir`;
     returns the manifest (counts per class and split, drops by executed-truth disagreement, SHA-256 of every file)."""
     cfg = cfg or load_config()
     out = Path(out_dir)
     if (out / HELDOUT_NAME).exists() and not overwrite_heldout:       # the locked set is never replaced by accident
         raise FileExistsError(f"{out / HELDOUT_NAME} exists and is locked: pass overwrite_heldout=True "
                               f"(--overwrite-locked-heldout) to replace it, and re-pin its hash in c2_config.json")
+    check_split_families()
     out.mkdir(parents=True, exist_ok=True)
     seen: set = set()
     builds = {s: build_split(s, cfg, seed, seen) for s in SPLITS}
-    for a, b in (("train", "heldout"), ("dev", "heldout"), ("train", "dev")):
-        ov = split_overlap(builds[a].items, builds[b].items)
-        if ov["code"] or (b == "heldout" and (ov["templates"] or ov["families"])):
-            raise ValueError(f"{a} and {b} share templates, families or code: {({k: len(v) for k, v in ov.items()})}")
+    builds.update({s: build_split(s, cfg, None, set()) for s in FROZEN_SPLITS})                  # (the frozen set has its own seed and draws: run 2's, whatever the others use)
+    names = list(builds)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:                                                                     # no template, family or code is in two splits
+            ov = split_overlap(builds[a].items, builds[b].items)
+            if ov["code"] or ov["templates"] or ov["families"]:
+                raise ValueError(f"{a} and {b} share templates, families or code: {({k: len(v) for k, v in ov.items()})}")
     manifest: dict = {"generator": GENERATOR_VERSION, "seed": cfg["data"]["seed"] if seed is None else seed,
                       "config_sha256": _sha((HERE / "c2_config.json").read_text(encoding="utf-8")),
                       "detect_lookahead_sha256": detect_lookahead.source_sha256, "files": {}, "splits": {},
                       "excluded_run1_heldout_content_sha256": RUN1_HELDOUT_CONTENT_SHA256 if cfg["data"].get("exclude_run1_heldout") else None,
                       "disjoint_templates": True, "heldout_families": list(HELDOUT_FAMILIES) + list(HELDOUT_UNCLEAR),
+                      "dev_families": list(DEV_FAMILIES) + list(DEV_UNCLEAR), "frozen_run2_families": list(FROZEN_RUN2_FAMILIES) + list(FROZEN_RUN2_UNCLEAR),
                       "train_families": list(TRAIN_FAMILIES) + list(TRAIN_UNCLEAR)}
     for s, b in builds.items():
-        name = HELDOUT_NAME if s == "heldout" else f"{s}.jsonl"
+        name = HELDOUT_NAME if s == "heldout" else FROZEN_NAME if s == "frozen_run2" else f"{s}.jsonl"
         text = _jsonl(b.items)
         path = out / name
         if path.exists():
             os.chmod(path, 0o644)
         path.write_text(text, encoding="utf-8")
-        if s == "heldout":
+        if s in ("heldout", "frozen_run2"):
             os.chmod(path, 0o444)
         manifest["files"][name] = {"items": len(b.items), "sha256": _sha(text)}
         manifest["splits"][s] = {**counts_of(b.items), "dropped_by_executed_truth": dict(b.dropped),

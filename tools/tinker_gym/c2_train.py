@@ -22,8 +22,9 @@ Default is a dry run with a fake client and the network blocked. TINKER_TELEMETR
     env -i HOME="$HOME" PATH="$HOME/.local/bin:/usr/bin:/bin" TINKER_TELEMETRY=0 \\
         <gym venv python> <worktree>/tools/tinker_gym/c2_train.py --data-dir <dir> [--paid --run-id c2-... --c1-checkpoint tinker://...]
 
-Exit codes as C1: 0 done; 1 error; 2 refused; 3 cost cap reached (final state written); 4 partly done (a spend-ledger line
-landed or half-landed, or could not be rolled back: the ledger must be checked by hand before anything else runs).
+Exit codes as C1: 0 done; 1 error; 2 refused (before any booking, or a run that stopped after Stage 1 because the answer format was not learned: nothing
+more is spent and the close line books what Stage 1 spent); 3 cost cap reached (final state written); 4 partly done (a spend-ledger write landed or
+half-landed: the run says whether the ledger is complete, only its backup or pin to refresh, or different, to be restored from its backup first).
 """
 from __future__ import annotations
 
@@ -191,7 +192,8 @@ _CONFIG_RANGES = {
     "reward.confident_miss_p_below": (0, 1, _R_FRAC), "reward.evidence_bonus": (0, 10, _R_PAY),
     "reward.evidence_max_chars": (1, 10000, "a length of evidence text in characters"), "reward.evidence_max_slack_chars": (0, 10000, "a length of evidence text in characters"),
     "reward.schema_violation": (-100, 100, _R_PAY), "reward.max_answer_bytes": (16, 1000000, "a size of one answer in bytes; one megabyte is already absurd for a verdict"),
-    "data.seed": (0, 2 ** 63, _R_SEED), "data.series_len_feature": (10, 100000, _R_LEN), "data.series_len_exploit": (10, 100000, _R_LEN),
+    "data.seed": (0, 2 ** 63, _R_SEED), "data.frozen_run2_seed": (0, 2 ** 63, _R_SEED), "data.pairs.frozen_run2": (0, 100000, _R_COUNT), "data.unclear.frozen_run2": (0, 100000, _R_COUNT),
+    "frozen_run2.items": (0, 1000000, _R_COUNT), "data.series_len_feature": (10, 100000, _R_LEN), "data.series_len_exploit": (10, 100000, _R_LEN),
     "data.series_len_events": (10, 100000, _R_LEN), "data.series_len_fill": (10, 100000, _R_LEN), "data.n_checks": (1, 1000, "a number of canary checks per item"),
     "data.exploit_t_threshold": (0, 100, "a t-statistic threshold"), "data.exploit_corr_threshold": (0, 1, "a correlation threshold"),
     "data.survivor_gap_threshold": (0, 1, "a gap threshold"), "data.pairs.train": (0, 100000, _R_COUNT), "data.pairs.dev": (0, 100000, _R_COUNT),
@@ -202,7 +204,7 @@ _CONFIG_RANGES = {
     "train.sft_examples": (1, 1000000, _R_COUNT), "train.sft_batch": (1, 10000, "a batch of items"), "train.group_size": (2, 1000, "samples per prompt"),
     "train.prompts_per_step": (1, 10000, "prompts per RL step"), "train.rl_max_steps": (1, 100000, _R_COUNT), "train.replay_per_step": (0, 10000, "replay items per step"),
     "train.kl_coef": (0, 10, "the KL coefficient; check_config refuses 10 and above"), "train.max_tokens": (1, 100000, "completion tokens per sample"),
-    "train.temperature": (0.01, 5, "a sampling temperature"), "train.eval_every": (1, 100000, _R_COUNT), "train.dev_n": (1, 100000, _R_COUNT),
+    "train.temperature": (0.01, 5, "a sampling temperature"), "train.eval_every": (1, 100000, _R_COUNT), "train.dev_n": (1, 100000, _R_COUNT), "train.stage1_gate_n": (1, 100000, _R_COUNT), "train.stage1_min_valid_rate": (0, 1, _R_FRAC),
     "train.early_stop_patience": (1, 1000, "evaluations without improvement"), "train.early_stop_min_delta": (0, 100, _R_PAY),
     "train.heldout_temperature": (0, 2, "the evaluation temperature (0 is greedy)"), "train.checkpoint_usd": (0, 100, _R_USD),
     "train.state_ttl_hours": (1, 8760, "hours a saved state lives; a year at most"), "train.sampler_refresh_every": (1, 100000, _R_COUNT),
@@ -223,7 +225,7 @@ _CONFIG_RANGES = {
     "forgetting_eval.eval_n": (2, 100000, "items per family in each slice, taken by C1 as twin pairs: at least 2"), "heldout_pin.items": (0, 1000000, _R_COUNT),
     "preflight.c1_checkpoint_min_hours_left": (0, 8760, "hours of checkpoint life a run needs left"),
 }
-_CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is the run-2 record of the held-out pin change, 132 characters (a test counts it); its model id is 31 characters
+_CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is the run-3 held-out scheme, 173 characters (a test counts it); its model id is 31 characters
 
 
 def _numeric_leaves(cfg, path=""):
@@ -727,9 +729,11 @@ class FakeCodec:
     def encode_answer(self, text: str) -> list:
         return list(text.encode("utf-8"))
 
+    unfinished = False                                          # test knob: every sample decodes as one the renderer did not parse as a complete response
+
     def decode(self, tokens: list) -> tuple[str | None, bool]:
         try:
-            return bytes(t for t in tokens if t < 256).decode("utf-8"), True
+            return bytes(t for t in tokens if t < 256).decode("utf-8"), not self.unfinished
         except (UnicodeDecodeError, ValueError):
             return None, False
 
@@ -774,6 +778,8 @@ class FakeSampler:
             ans = rw.oracle_answer(item) if good and item is not None else rw.answer_text("PASS", 0.1, "")
             if item is not None and item["truth"] == "LEAK" and not good:
                 ans = rw.answer_text("PASS", 0.05, "")
+            if len(ans.encode("utf-8")) > max_tokens and item is not None and item["truth"] == "LEAK":      # (one fake token is one byte: an answer that would not fit drops its evidence, as a model that knows the format keeps its answer short)
+                ans = rw.answer_text("FAIL_LEAK", 0.9, "")
             toks = [t for t in ans.encode("utf-8")][:max_tokens]
             out.append(Seq(toks, [-0.5 - 0.01 * (i % 5) for i in range(len(toks))], True))
         return _Done(out)
@@ -781,7 +787,7 @@ class FakeSampler:
     def logprobs(self, tokens: list, last_n: int):
         self.backend.call_log.append(("logprobs", self.name))
         self.backend.logprob_calls.append((self.name, len(tokens), last_n))
-        return _Done([-0.5 - 0.02 * (self.backend.ref_shift) for _ in range(last_n)])
+        return _Done([-0.5 - 0.02 * self.backend.ref_shift - 0.004 * (j % 5) for j in range(last_n)])      # (the reference's log-probability varies from token to token, so a leash that ignored it would show)
 
 
 class FakeTrainer:
@@ -1067,12 +1073,12 @@ class Ctx:
         return self.codec.encode_prompt(item)
 
 
-FAMILY_PAIR = ("tape_lag", "event_knowledge")      # the near-neighbour pair the gate report compares
+FAMILY_PAIR = ("slice_peek", "convolution_same")      # the pair the gate report compares: a held-out family and the dev family whose mechanism (a window that looks forward) is nearest
 
 
 def family_items(ctx: Ctx) -> list[dict]:
-    """The dev items of the train family that `tape_lag` (held out) resembles: scored once at the final point so the report can
-    set held-out tape_lag BA beside in-distribution event_knowledge BA. Dev is never used for the gates."""
+    """The dev items of the dev family that `slice_peek` (held out) resembles: scored once at the final point so the report can
+    set held-out slice_peek BA beside the BA on a leave-family-out dev family. Dev is never used for the gates."""
     return [i for i in ctx.dev if i["family"] == FAMILY_PAIR[1]]
 
 
@@ -1150,7 +1156,7 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
     meter = ctx.meters["stage1"]
     trainer = ctx.backend.trainer_from_state(c1_state, int(t["state_ttl_hours"] * 3600))
     items = _batch_order(ctx.train, t["seed"], -1)[: t["sft_examples"]]
-    final_reserve = final_eval_cost(ctx, meter)
+    final_reserve = final_eval_cost(ctx, meter) + stage1_gate_cost(ctx, meter)           # what is still to be paid after the steps: the two saves, the format check and the reference evaluation
     steps = 0
     for i in range(0, len(items), t["sft_batch"]):
         batch = items[i:i + t["sft_batch"]]
@@ -1373,6 +1379,29 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
     return {"steps": steps, "stop": stop, "best": {"step": steps, "sampler": sampler, "state": state}, "cap_in": None}
 
 
+class Stage1FormatStop(Exception):
+    """Stage 1 did not teach the answer format: the valid rate on the dev sample is under the run's floor. `run_all` raises it after Stage 1 and before the reference evaluation or any RL step; `_run` ends the run with the numbers in
+    the message (exit 2, and the close line books what Stage 1 spent)."""
+
+
+def stage1_gate_cost(ctx: Ctx, meter) -> float:
+    """The money of the pre-RL format check: the first `stage1_gate_n` dev items, sampled once from the Stage-1 sampler."""
+    return _eval_cost(ctx, meter, ctx.dev[: ctx.cfg["train"]["stage1_gate_n"]])
+
+
+def stage1_format_gate(ctx: Ctx, stage1: dict) -> dict:
+    """The pre-RL gate: the Stage-1 sampler answers the first `stage1_gate_n` dev items (charged item by item on the Stage-1 meter, the reference evaluation still held back); a valid rate under `stage1_min_valid_rate` (a missing rate counts as zero) is
+    a `Stage1FormatStop` before any RL money is spent. Returns the record that is written to the metrics and into final.json."""
+    t = ctx.cfg["train"]
+    meter = ctx.meters["stage1"]
+    items = ctx.dev[: t["stage1_gate_n"]]
+    res = evaluate(ctx, ctx.backend.sampler(stage1["sampler"]), items, meter, final_eval_cost(ctx, meter) - 2 * ctx.run_meter.checkpoint_usd, "stage1_gate")
+    rate = res["metrics"]["valid_rate"]
+    rec = {"n": len(items), "valid_rate": rate, "min_valid_rate": t["stage1_min_valid_rate"], "passed": bool(rate is not None and rate >= t["stage1_min_valid_rate"])}
+    ctx.writer.write({"kind": "stage1_gate", **rec})
+    return rec
+
+
 def final_eval(ctx: Ctx, name: str, sampler_path: str, meter, reference: dict | None) -> dict:
     """ONE evaluation of `sampler_path` on the locked held-out set, plus C1's held-out Call-1 slice; gates for an arm."""
     sampler = ctx.backend.sampler(sampler_path)
@@ -1386,8 +1415,8 @@ def final_eval(ctx: Ctx, name: str, sampler_path: str, meter, reference: dict | 
     g6 = g6_report(res["rows"], ctx.heldout, ctx.rcfg, ctx.cfg["gates"])
     out = {"name": name, "sampler": sampler_path, "heldout": res["metrics"], "call1_heldout_ba": call1, "beats_best_constant": g6,
            "family_report": {FAMILY_PAIR[0] + "_heldout": tl, FAMILY_PAIR[1] + "_dev": ek, "dev_minus_heldout_ba": gap,
-                             "note": "reported for the reader; no gate. tape_lag is held out, event_knowledge is a train family "
-                                     "(dev items, in-distribution)"}}
+                             "note": "reported for the reader; no gate. slice_peek is a held-out family, convolution_same a dev family "
+                                     "(withheld from train too: the gap shows how far the checkpoint choice leaned on dev)"}}
     if reference is not None:
         out.update(compute_gates(res["metrics"], reference["heldout"], call1, ctx.cfg["gates"], g6))
     ctx.writer.write({"kind": "final_eval", **out})
@@ -1406,6 +1435,12 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
     try:
         s1 = run_stage1(ctx, c1_state)
         result["stage1"] = s1
+        stage = "stage1_gate"
+        gate = stage1_format_gate(ctx, s1)
+        result["stage1_gate"] = gate
+        if not gate["passed"]:
+            raise Stage1FormatStop(f"Stage 1 did not teach the answer format: the valid rate on {_n(gate['n'])} dev items is {_n(gate['valid_rate'])}, under the {_n(gate['min_valid_rate'])} the run requires; "
+                                   "no reference evaluation and no RL step was run, and nothing more is spent")
         stage = "reference_eval"
         ref = final_eval(ctx, "reference_stage1", s1["sampler"], ctx.meters["stage1"], None)
         result["reference"] = ref
@@ -1423,7 +1458,7 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
                 raise c1.CostCapReached(f"the {_n(arm)} arm hit its cap after {r['steps']} steps: the run ends, no later stage runs")
             stage = f"{arm}_final_eval"
             result["arms"][arm]["final"] = final_eval(ctx, arm, r["best"]["sampler"], ctx.meters[arm], ref)
-    except c1.CostCapReached:
+    except (c1.CostCapReached, Stage1FormatStop):
         result["stopped_at"] = stage
         raise
     return result
@@ -1565,16 +1600,20 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     ctx = make_ctx(cfg, data, None, codec, run_meter, meters, None, None, {}, c1s)
     ck, mt, meter = t["checkpoint_usd"], t["max_tokens"], meters["rl"]
     reserve = final_eval_cost(ctx, meter)
+    gate_costs = [meter.project(prefill=len(ctx.prompt(it)), sample=mt) for it in ctx.dev[: t["stage1_gate_n"]]]
+    reserve1 = reserve + stage1_gate_cost(ctx, meter)                                    # Stage 1 also holds back its format check
     items = _batch_order(ctx.train, t["seed"], -1)[: t["sft_examples"]]
     s1, n = _Replay(), 0                                        # (the arm's own two saves are inside the hold-back `reserve`, as the run charges them)
     for i in range(0, len(items), t["sft_batch"]):
         toks = sum(len(ctx.prompt(it)) + len(codec.encode_answer(sft_target(it))) for it in items[i:i + t["sft_batch"]])
         toks += sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, 1000 + n, t["replay_per_step"]))
-        s1.charge(meter.project(train=toks), reserve)
+        s1.charge(meter.project(train=toks), reserve1)
         n += 1
     stage1 = s1.spent
-    s1.charge(ck, reserve - 2 * ck)                             # the save of the state and the save of the sampler
-    s1.charge(ck, reserve - 2 * ck)
+    s1.charge(ck, reserve1 - 2 * ck)                            # the save of the state and the save of the sampler
+    s1.charge(ck, reserve1 - 2 * ck)
+    for cost in gate_costs:                                     # the format check, the reference evaluation still held back
+        s1.charge(cost, reserve - 2 * ck)
     dev_cost = _eval_cost(ctx, meter, ctx.dev[: t["dev_n"]])
     dev_costs = [meter.project(prefill=len(ctx.prompt(it)), sample=mt) for it in ctx.dev[: t["dev_n"]]]
     rp = _Replay()
@@ -1610,7 +1649,7 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     cr.charge(ck, reserve - 2 * ck)
     final_spend = reserve - 2 * ck - 0.01                      # the evaluations themselves (the reserve also holds the two saves and 0.01)
     out = {"stage1": s1.peak, "rl": rp.peak, "control": cr.peak, "final_eval": final_spend, "reserve": reserve}
-    out["total_with_unmetered_reserve"] = stage1 + rl + control + 3 * reserve + caps["unmetered_reserve"]
+    out["total_with_unmetered_reserve"] = stage1 + rl + control + 3 * reserve + sum(gate_costs) + caps["unmetered_reserve"]
     out["fits"] = {"stage1": out["stage1"] <= caps["stage1_sft"], "rl": out["rl"] <= caps["rl_arm"], "control": out["control"] <= caps["control_arm"],
                    "final_eval": final_spend <= caps["final_heldout_eval_each"], "total": out["total_with_unmetered_reserve"] <= caps["total"]}
     return out
@@ -1658,7 +1697,9 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
     out["control_steps_total"] = c["steps"] * price(train=c["batch"] * (mean_prompt + ans) + t["replay_per_step"] * rep_len)
     out["control_saves"] = 2 * ck
     out["control_arm"] = out["control_steps_total"] + out["control_saves"] + out["final_eval_each"]
-    out["stage1_with_reference_eval"] = out["stage1"] + out["final_eval_each"]
+    gate_n = min(t["stage1_gate_n"], len(data["dev"]))                  # (the gate answers the first gate_n dev items, or all of a smaller dev set)
+    out["stage1_gate"] = price(prefill=gate_n * mean_prompt, sample=gate_n * mt)
+    out["stage1_with_reference_eval"] = out["stage1"] + out["stage1_gate"] + out["final_eval_each"]
     out["total_upper_bound"] = out["stage1_with_reference_eval"] + out["rl_arm"] + out["control_arm"]
     out["total_with_unmetered_reserve"] = out["total_upper_bound"] + caps["unmetered_reserve"]
     out["caps"] = caps
@@ -1707,7 +1748,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "code": {"git_head": (prov or {}).get("git_head"), "files": (prov or {}).get("files"), "sha256": (prov or {}).get("sha256")},
             "arms": args.arms,
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
-            "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "caps_usd": cfg["caps_usd"],
+            "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "caps_usd": cfg["caps_usd"],
             "caps": {"cost_cap_usd": cfg["caps_usd"]["total"], "unmetered_reserve_usd": cfg["caps_usd"]["unmetered_reserve"]},      # C1's shape (close_evidence reads it), beside C2's own caps_usd
             "estimate": est, "reward": cfg["reward"], "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
@@ -1968,6 +2009,9 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         state["status"] = "done"
     except _Stop:
         pass
+    except Stage1FormatStop as exc:
+        state["status"], code = _safe_line("stopped before any RL spend: " + _exc_text(exc, 400)), EXIT_REFUSED         # (set first: the message cannot change the ending; the close line below books what Stage 1 spent)
+        _say(state["status"])
     except c1.CostCapReached as exc:
         state["status"], code = "cost cap reached", EXIT_COST_CAP         # (set first: nothing the messages below do changes the ending)
         _out("cost cap reached")

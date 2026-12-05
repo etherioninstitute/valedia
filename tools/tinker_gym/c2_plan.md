@@ -4,26 +4,26 @@ This run asks one question: does reinforcement learning on the calibrated, absta
 
 The money is booked once, before anything is paid: the run reserves 19.5 US dollars on the spend ledger, inside the owner's 45 US dollar cap for the supervised auditor and the reinforcement-learning run together, and the arm caps plus the unmetered reserve add up to less than that booking.
 
-The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in tests/tools/test_tinker_gym_c2.py. The three tables below are rendered by that file from the code, the config and the generated data, and it fails when the plan on disk differs from what it renders; the only figures it holds by hand are two inputs of the first table: the mean prompt length, an estimate (the first run's real-tokenizer figure scaled by how much longer this data's prompts are, which that file recomputes), and the token count of the held-out slice of the supervised auditor's first call, which only the real tokenizer gives. The run itself measures both with the real tokenizer before it books anything.
+The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in tests/tools/test_tinker_gym_c2.py. The tables below are rendered by that file from the code, the config and the generated data, and it fails when the plan on disk differs from what it renders; the only figures it holds by hand are two inputs of the first table: the mean prompt length, an estimate (the first run's real-tokenizer figure scaled by how much longer this data's prompts are, which that file recomputes), and the token count of the held-out slice of the supervised auditor's first call, which only the real tokenizer gives. The run itself measures both with the real tokenizer before it books anything.
 
 ## What the run costs (the mean prompt length in the first table is an estimate)
 
 | What | US dollars (an upper bound) |
 |---|---|
-| Stage 1 | 0.23917809999999998 |
-| Stage 1 with its reference evaluation | 0.34544313699999996 |
-| One final evaluation | 0.10626503699999998 |
-| One RL step | 0.10449224 |
-| RL arm, all steps | 12.5390688 |
-| RL arm, dev evaluations with their sampler saves | 0.448706765 |
-| RL arm, dev evaluations with their sampler saves and state saves | 0.7087067650000001 |
-| RL arm, total | 13.354040602000001 |
-| Control arm, all steps | 1.26523584 |
+| Stage 1 | 0.8181202 |
+| Stage 1 with its reference evaluation | 0.934902328 |
+| One final evaluation | 0.11104645199999999 |
+| One RL step | 0.10307852 |
+| RL arm, all steps | 12.369422400000001 |
+| RL arm, dev evaluations with their sampler saves | 0.44640947 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.70640947 |
+| RL arm, total | 13.186878322000002 |
+| Control arm, all steps | 1.2426163200000002 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 1.411500877 |
-| Everything metered, upper bound | 15.110984616000001 |
-| Everything metered plus the unmetered reserve | 15.610984616000001 |
-| Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data | 311.818 |
+| Control arm, total | 1.3936627720000003 |
+| Everything metered, upper bound | 15.515443422000002 |
+| Everything metered plus the unmetered reserve | 16.015443422000004 |
+| Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data | 303.964 |
 | Tokens of the Call-1 slice, measured offline with the real tokenizer | 117861 |
 | Items of the Call-1 slice, counted from C1's own slices | 400 |
 | Fits its cap: stage1 | yes |
@@ -36,32 +36,90 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 | Cap (US dollars, or a count) | Value |
 |---|---|
 | total | 19.5 |
-| stage1_sft | 0.8 |
+| stage1_sft | 1.29 |
 | rl_arm | 15.5 |
 | control_arm | 2.2 |
 | final_heldout_eval_each | 0.15 |
 | unmetered_reserve | 0.5 |
 | max_checkpoints | 200 |
-| the arm caps and the unmetered reserve, added | 19 |
+| the arm caps and the unmetered reserve, added | 19.490000000000002 |
 | the owner's cap for the supervised auditor and the reinforcement-learning run together | 45 |
 
 ## What the dry run prints, with the fake client
 
 | What the dry run prints | US dollars, to four decimals as it prints them |
 |---|---|
-| Stage 1 | 0.2519 |
-| Stage 1 with its reference evaluation | 0.3472 |
-| One final evaluation | 0.0953 |
+| Stage 1 | 0.883 |
+| Stage 1 with its reference evaluation | 0.9904 |
+| One final evaluation | 0.1014 |
 | One RL step | 0.1096 |
 | RL arm, all steps | 13.1478 |
 | RL arm, dev evaluations with their sampler saves | 0.457 |
 | RL arm, dev evaluations with their sampler saves and state saves | 0.7169 |
-| RL arm, total | 13.9601 |
+| RL arm, total | 13.9662 |
 | Control arm, all steps | 1.3464 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 1.4817 |
-| Everything metered, upper bound | 15.789 |
-| Everything metered plus the unmetered reserve | 16.289 |
+| Control arm, total | 1.4878 |
+| Everything metered, upper bound | 16.4444 |
+| Everything metered plus the unmetered reserve | 16.9444 |
+| stage1_gate | 0.0061 |
+| Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt) | 340 |
+| Fits its cap: control | yes |
+| Fits its cap: rl | yes |
+| Fits its cap: stage1 | yes |
+| Fits its cap: total | yes |
+
+## What changed since run two
+
+Run two's held-out set was seen in the analysis, so this run has a new locked held-out set of leak families and UNCLEAR kinds that no split shares, hash-pinned before any model sees it; run two's set is kept byte for byte as a comparison that is never trained on, never a dev set and never a gate. The dev set withholds families from the train set (it is leave-family-out) and chooses the best checkpoint. The six gates are unchanged byte for byte. The first stage has a gate of its own: after it the first 60 dev items are answered once, and a valid rate under 0.95 stops the run before the reference evaluation and before any RL step is paid for. Each change of the config is a row of the table (the config path, the old value and the new one).
+
+| Config path | From -> to |
+|---|---|
+| reward.abstain_clear | -0.3 -> -0.8 |
+| data.seed | 20261204 -> 20261205 |
+| data.frozen_run2_seed | absent -> 20261204 |
+| data.pairs.train | 600 -> 1000 |
+| data.pairs.dev | 150 -> 120 |
+| data.unclear.train | 300 -> 400 |
+| data.unclear.dev | 75 -> 60 |
+| train.lr_sft | 1e-05 -> 3e-05 |
+| train.sft_examples | 600 -> 2400 |
+| train.stage1_gate_n | absent -> 60 |
+| train.stage1_min_valid_rate | absent -> 0.95 |
+| caps_usd.stage1_sft | 0.8 -> 1.29 |
+| heldout_pin.sha256 | fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7 -> 7c4b238c53828984ca69ae3c1d9950f9909fa76505b2c56b93cf0748bfbe736b |
+
+## What abstaining on a clear item costs
+
+An item that is clearly a leak or clearly clean should not be answered with ABSTAIN. The table gives the expected reward, through the grader and calibration included, of each answer when the belief that the item leaks is fifty-fifty: abstaining is worse than either verdict and worse than a random one.
+
+| Answer to a clear item at a fifty-fifty belief | Expected reward |
+|---|---|
+| FAIL_LEAK | 0.38609773020602867 |
+| PASS | -0.6139022697939712 |
+| ABSTAIN | -0.8 |
+| a random verdict | -0.11390226979397128 |
+
+## The dry run at more steps
+
+The same dry run with 150 RL steps, a control arm long enough to see as many prompts and the RL cap and the total raised to what that needs (the owner sets the real cap).
+
+| What the dry run prints | US dollars, to four decimals as it prints them |
+|---|---|
+| Stage 1 | 0.883 |
+| Stage 1 with its reference evaluation | 0.9904 |
+| One final evaluation | 0.1014 |
+| One RL step | 0.1096 |
+| RL arm, all steps | 16.4348 |
+| RL arm, dev evaluations with their sampler saves | 0.5624 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.8824 |
+| RL arm, total | 17.4186 |
+| Control arm, all steps | 1.683 |
+| Control arm, saves | 0.04 |
+| Control arm, total | 1.8244 |
+| Everything metered, upper bound | 20.2334 |
+| Everything metered plus the unmetered reserve | 20.7334 |
+| stage1_gate | 0.0061 |
 | Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt) | 340 |
 | Fits its cap: control | yes |
 | Fits its cap: rl | yes |

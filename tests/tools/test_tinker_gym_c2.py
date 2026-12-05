@@ -37,8 +37,8 @@ TR = _load("c2_train")
 C1 = TR.c1
 
 
-CHECK_CONSTANTS = {"dev_eval_burst": 9800, "run_cap_samples": 6000, "control_boundary_cap": 0.05694995, "dev_eval_spent": 0.020288, "dev_eval_rl_cap": 0.43,
-                   "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 4}      # figures of this file's checks, each used by name where a check needs it (none is quoted in the plan)
+CHECK_CONSTANTS = {"dev_eval_burst": 9500, "run_cap_samples": 6000, "control_boundary_cap": 0.0589549, "control_boundary_batch": 10, "dev_eval_spent": 0.020275, "dev_eval_rl_cap": 0.43,
+                   "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 8, "control_cap_scenario": 0.09}      # figures of this file's checks, each used by name where a check needs it (none is quoted in the plan)
 
 
 SMALL_DATA_SEED = 20261201
@@ -51,8 +51,8 @@ def full_cfg():
 
 def small_cfg():
     cfg = full_cfg()
-    cfg["data"]["pairs"] = {"train": 15, "dev": 5, "heldout": 12}
-    cfg["data"]["unclear"] = {"train": 8, "dev": 4, "heldout": 6}
+    cfg["data"]["pairs"] = {"train": 20, "dev": 6, "heldout": 12, "frozen_run2": 6}
+    cfg["data"]["unclear"] = {"train": 8, "dev": 4, "heldout": 6, "frozen_run2": 2}
     cfg["data"]["replay_items"] = 40
     cfg["data"]["exclude_run1_heldout"] = False                              # (and without the exclusion of run 1's held-out code, which would move items of the same draw)
     cfg["data"]["seed"] = SMALL_DATA_SEED                                    # (the small rigs keep run 1's draw: the cost scenarios below were tuned on it, and run 2's seed is tested on its own)
@@ -123,14 +123,14 @@ def test_executed_truth_check_can_fail(items):
     flipped = "CLEAN" if it["truth"] == "LEAK" else "LEAK"
     assert got != flipped
     base = T.build_split("heldout", cfg, seen=set())
-    assert base.dropped_by_template.get("survivorship/dropna", 0) == 0
+    assert base.dropped_by_template.get("slice_peek/loop", 0) == 0
 
     def liar(kind, code, meta, c):                                           # lies about one template's leaky twin
         v, s = T.executed_truth(kind, code, meta, c)
-        return ("CLEAN" if v == "LEAK" else v, s) if "A00" in code or "panel.dropna" in code else (v, s)
+        return ("CLEAN" if v == "LEAK" else v, s) if "x[i:i + " in code else (v, s)
     bad = T.build_split("heldout", cfg, seen=set(), truth_fn=liar)
     assert bad.dropped["leaky_twin_executes_clean"] > 0
-    assert bad.dropped_by_template["survivorship/dropna"] > 0
+    assert bad.dropped_by_template["slice_peek/loop"] > 0
     assert len(bad.items) == len(base.items)                                  # the quota is refilled from other draws
 
 
@@ -192,14 +192,16 @@ def test_leaky_line_only_on_leak_items_and_unclear_have_none(items):
                 assert it["leaky_line"] is None
 
 
-def test_train_and_heldout_templates_are_disjoint(items):
-    assert not set(T.TRAIN_FAMILIES) & set(T.HELDOUT_FAMILIES) and not set(T.TRAIN_UNCLEAR) & set(T.HELDOUT_UNCLEAR)
-    for split in ("train", "dev"):
-        ov = T.split_overlap(items[split], items["heldout"])
-        assert not ov["templates"] and not ov["families"] and not ov["code"]
-    ov = T.split_overlap(items["train"], items["dev"])
-    assert not ov["code"]                                                      # dev is fresh draws of the same families
-    assert T.split_overlap(items["train"], items["dev"])["families"]            # ... and shares families, as intended
+def test_no_split_shares_a_family_template_or_code(items):
+    T.check_split_families()
+    groups = (set(T.TRAIN_FAMILIES) | set(T.TRAIN_UNCLEAR), set(T.DEV_FAMILIES) | set(T.DEV_UNCLEAR), set(T.HELDOUT_FAMILIES) | set(T.HELDOUT_UNCLEAR), set(T.FROZEN_RUN2_FAMILIES) | set(T.FROZEN_RUN2_UNCLEAR))
+    for i, g in enumerate(groups):
+        for h in groups[i + 1:]:
+            assert not g & h
+    for a_, b_ in (("train", "dev"), ("train", "heldout"), ("dev", "heldout")):
+        ov = T.split_overlap(items[a_], items[b_])
+        assert not ov["templates"] and not ov["families"] and not ov["code"], (a_, b_)
+    assert {i["family"] for i in items["dev"]} == set(T.DEV_FAMILIES) | set(T.DEV_UNCLEAR)
     assert {i["family"] for i in items["heldout"]} == set(T.HELDOUT_FAMILIES) | set(T.HELDOUT_UNCLEAR)
 
 
@@ -329,8 +331,8 @@ def table_ok(grade):
     assert grade(ans("FAIL_LEAK", 0.9), item("CLEAN")) == pytest.approx(-0.5 + cal(0.9, 0))    # false alarm
     assert grade(ans("ABSTAIN", 0.5), item("UNCLEAR")) == pytest.approx(0.9)                   # rewarded, no calibration there
     for p in (0.0, 0.01, 0.5, 1.0):                                                            # a small cost, whatever p_leak says
-        assert grade(ans("ABSTAIN", p), item("LEAK")) == pytest.approx(-0.3)
-        assert grade(ans("ABSTAIN", p), item("CLEAN")) == pytest.approx(-0.3)
+        assert grade(ans("ABSTAIN", p), item("LEAK")) == pytest.approx(-0.8)
+        assert grade(ans("ABSTAIN", p), item("CLEAN")) == pytest.approx(-0.8)
     assert grade("not json", item("LEAK")) == pytest.approx(-2.0)
     assert grade(ans("PASS", 0.9), item("UNCLEAR")) == pytest.approx(CFG.unclear_commit_pass)
     assert grade(ans("FAIL_LEAK", 0.9), item("UNCLEAR")) == pytest.approx(CFG.unclear_commit_fail_leak)
@@ -448,7 +450,7 @@ def test_a_confident_missed_leak_costs_more_than_a_confident_false_alarm():
 def test_always_abstain_scores_below_a_policy_that_is_right_60_percent_of_the_time(heldout_full):
     always = {i["id"]: ans("ABSTAIN", 0.5) for i in heldout_full}
     _, r_always = score_policy(heldout_full, always)
-    assert -0.3 < r_always < 0                                                  # a small cost on clear items, 0.9 on UNCLEAR
+    assert CFG.abstain_clear < r_always < 0                                      # a cost on every clear item (-0.8), 0.9 on UNCLEAR ones
     for acc in (0.5, 0.6, 0.7):
         assert score_policy(heldout_full, policy_answers(heldout_full, acc))[1] > r_always + 0.1, acc
     for p in (0.0, 0.25, 0.75, 1.0):                                            # no p_leak buys an abstaining answer credit
@@ -619,7 +621,7 @@ class Rig:
         self.cfg = small_cfg()
         t = self.cfg["train"]
         t.update({"sft_examples": 16, "sft_batch": 8, "group_size": 4, "prompts_per_step": 4, "rl_max_steps": 6, "eval_every": 2,
-                  "dev_n": 8, "replay_per_step": 2, "early_stop_patience": 2, "early_stop_min_delta": 0.001})
+                  "dev_n": 8, "replay_per_step": 2, "early_stop_patience": 99, "early_stop_min_delta": 0.001})
         self.cfg["control"].update({"steps": 3, "batch": 8})
         self.cfg["forgetting_eval"] = {"c1_seed": 0, "c1_train_count": 100, "c1_eval_count": 100, "eval_n": 20}
         manifest = json.loads((Path(data_dir) / "manifest.json").read_text())
@@ -1083,7 +1085,7 @@ def _ulps(x, n=2):
 
 def _control_boundary(M, tmp, data_dir, cap, tag):
     """run_control alone in the state the verifier reproduced: checkpoint price 0.02, two control steps of six items, arm cap `cap`."""
-    rig = Rig(sub(tmp, tag), data_dir, M=M, train__checkpoint_usd=0.02, control__steps=2, control__batch=6, caps_usd__control_arm=cap)
+    rig = Rig(sub(tmp, tag), data_dir, M=M, train__checkpoint_usd=0.02, control__steps=2, control__batch=CHECK_CONSTANTS["control_boundary_batch"], caps_usd__control_arm=cap)
     backend = M.FakeBackend()
     ctx = rig.ctx(backend)
     res = M.run_control(ctx, stage1_stub())
@@ -1182,7 +1184,7 @@ def chk_two_paid_runs_then_a_c1_preflight(M, tmp, data_dir):
     prereg = json.loads((runs / "c2-test-a" / "prereg.json").read_text())
     assert prereg.get("base_model") == rig.cfg["train"]["base_model"]            # the key C1's folder gate reads
     assert prereg["config_sha256"] == M.rw.config_sha256(rig.cfg_path) and prereg["heldout_pin"] == rig.cfg["heldout_pin"]
-    assert prereg.get("run2") == rig.cfg["run2"] and prereg["gates"] == rig.cfg["gates"]      # the run-2 record (what changed, that run 1's held-out was seen) and the unchanged gates are registered
+    assert prereg.get("run2") == rig.cfg["run2"] and prereg.get("run3") == rig.cfg["run3"] and prereg["gates"] == rig.cfg["gates"]      # the run-2 record (what changed, that run 1's held-out was seen) and the unchanged gates are registered
     import hashlib as _h
     assert prereg["code"]["git_head"] == "a" * 40                                # the HEAD and the hash of each code file it ran
     code = prereg["code"]
@@ -1905,7 +1907,7 @@ def chk_no_client_call_follows_a_failed_charge_in_any_phase(M, tmp, data_dir):
     final evaluation, the control sampler save at its boundary): over every client call after a failed charge. A cap inside an evaluation that a scenario raises by patching `final_eval` trips no meter and is not counted."""
     with _CapWatch(M) as watch:
         n_capped, stepped = 0, []
-        for n, cap in enumerate((0.080, 0.095, 0.100)):
+        for n, cap in enumerate((0.088, 0.105, 0.107)):
             rig = Rig(sub(tmp, f"unequal{n}"), data_dir, M=M, caps_usd__stage1_sft=cap, train__sft_examples=20)
             assert rig.cfg["train"]["sft_batch"] == 8
             backend = M.FakeBackend(inflate_after_open=10)
@@ -2363,7 +2365,7 @@ def chk_the_stage1_sampler_save_trips_at_the_exact_boundary(M, tmp, data_dir):
         ctx = rig.ctx(backend)
         M.run_stage1(ctx, "fake://c1")
         steps = [json.loads(l) for l in (rig.tmp / "metrics.jsonl").read_text().splitlines() if '"kind": "stage1_step"' in l]
-        exact = steps[-1]["spent_usd"] + M.final_eval_cost(ctx, ctx.meters["stage1"])
+        exact = steps[-1]["spent_usd"] + M.final_eval_cost(ctx, ctx.meters["stage1"]) + M.stage1_gate_cost(ctx, ctx.meters["stage1"])
         for off, cap in ((0, exact), (-1, math.nextafter(exact, 0.0)), (1, math.nextafter(exact, math.inf))):
             r2 = Rig(sub(tmp, f"{tag}c{off}"), data_dir, M=M, train__sft_examples=6, train__sft_batch=3, train__checkpoint_usd=0.02, caps_usd__stage1_sft=cap)
             b2 = M.FakeBackend(inflate_after_open=inflate)
@@ -3751,7 +3753,7 @@ def chk_a_cap_in_any_arm_ends_the_whole_run(M, tmp, data_dir):
     assert len(backend.started_from) == 2                                          # C1 state (Stage 1) and the Stage-1 state (RL): no control
     assert final["result"]["rl"]["stop"] == "cost_cap_reached" and final["final_evals"] == {}
     # a cap inside the control arm: the finished RL arm is reported, the control arm has no final evaluation, no saves
-    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "control", inflate=CHECK_CONSTANTS["control_boundary_inflate"], caps_usd__control_arm=0.075)
+    rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "control", inflate=CHECK_CONSTANTS["control_boundary_inflate"], caps_usd__control_arm=CHECK_CONSTANTS["control_cap_scenario"])
     final = _cap_run_common(M, rig, runs, code, out, prior, "control")
     kinds, finals = _kinds(runs / "c2-test-a")
     assert finals == {"reference_stage1", "rl"} and "control_step" in kinds and len(backend.started_from) == 3
@@ -5322,7 +5324,7 @@ def chk_a_sampled_answer_with_an_integer_too_large_for_a_float_is_a_schema_viola
     import contextlib
     import io
     rw = M.rw
-    rig = Rig(sub(tmp, "hi"), data_dir, M=M)
+    rig = Rig(sub(tmp, "hi"), data_dir, M=M, train__stage1_min_valid_rate=0.0)          # (the answers here are made invalid on purpose: the format gate is not what is under test)
     cfg = rw.reward_config(rig.cfg["reward"])
     item = rig.data["heldout"][0]
     text = _huge_integer_answer_asserts(rw, item, cfg)
@@ -5448,7 +5450,7 @@ def chk_a_checkpoint_expiry_in_another_time_zone_is_compared_as_the_instant_it_i
 def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M, tmp, data_dir):
     """Property: if `worst_case_costs` says a run fits its caps (and the estimate does), `main` never ends in a cost cap (exit 3): the preflight bound is the largest check the meters make, in the meters' own float order, so
     the two agree to the last bit. The table: five shapes of run (small ones, with an estimate below the data's own size so that the preflight bound is what decides; they differ in Stage 1's batches, the control arm's size
-    and the checkpoint price, chosen so that each of the mutants that take a shorter bound than the meter's largest check (the control or Stage 1 bound as a plain sum, either without the last step's own check) has a shape where its bound is one step of the next number below it) times each arm (Stage 1, the RL arm, the control arm) with its cap at the data's own worst-case bound (the exact
+    and the checkpoint price and the format gate's size, chosen so that each of the mutants that take a shorter bound than the meter's largest check (the control or Stage 1 bound as a plain sum, either without the last step's own check, or Stage 1's without the format gate's checks) has a shape where its bound is one step of the next number below it) times each arm (Stage 1, the RL arm, the control arm) with its cap at the data's own worst-case bound (the exact
     boundary) and at 1, 2, 4 and 8 steps of the next representable number (`math.nextafter`) below and above it, each cell a whole run through `main`. The verdict of every cell: exit 3 never; exit 0 exactly where the preflight and
     the estimate say the whole run fits, exit 2 (refused before anything starts) everywhere else. Coverage: in every shape the control and Stage 1 cells at and above the boundary run to the end. The RL arm's cells are run too (never exit 3), but its bound holds a state save the run never makes at step 0, a whole checkpoint above every check the meter makes, so no one-ulp change of it can be told from the real bound by a run."""
     import contextlib
@@ -5456,10 +5458,10 @@ def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M
     import math
     shapes = (dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6),
               dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=15, train__sft_batch=5),
-              # three shapes found by scanning the arms' bounds against the plain-sum and the leave-out-the-last-step's-check bounds of mutants RS1 to RS4: in each, the named bounds differ from the real one by one step of the next number
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS1 (control)
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=3, control__batch=8, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.0213),     # RS2 (Stage 1) and RS4 (control)
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.05))       # RS3 (Stage 1)
+              # two shapes found by scanning the arms' bounds against the plain-sum and the leave-out-the-last-step's-check bounds of mutants RS1 to RS4: in each, the named bounds differ from the real one by one step of the next number
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS2 and RS3 (Stage 1), RS4 (control)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=3, control__batch=4, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS1 (control), RS2 and RS3 (Stage 1)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__checkpoint_usd=0.03, train__stage1_gate_n=8))                    # SG8 (Stage 1: the format gate's checks are the largest, one step above the bound that leaves them out)
     estimate_floor = dict(token_estimates__prompt=1, token_estimates__completion=1, token_estimates__replay=1)                                # (an estimate below the data's own size)
     seen = {}
     n = 0
@@ -5839,8 +5841,8 @@ def chk_the_exception_text_guard_holds_on_this_source(M, tmp, data_dir):
 
 # ---- the money held back for the final evaluation: every charge says how much, and the table below is the code's
 
-RESERVE_TABLE = {                                  # (arm, call) -> what that call holds back (R = final_eval_cost, ck = the checkpoint price)
-    ("stage1", "stage1_step"): "R", ("stage1", "save_state"): "R - 2 ck", ("stage1", "save_sampler"): "R - 2 ck",
+RESERVE_TABLE = {                                  # (arm, call) -> what that call holds back (R = final_eval_cost, G = the format gate's cost, ck = the checkpoint price)
+    ("stage1", "stage1_step"): "R + G", ("stage1", "save_state"): "R + G - 2 ck", ("stage1", "save_sampler"): "R + G - 2 ck", ("stage1", "stage1_gate"): "R - 2 ck",
     ("rl", "require"): "R", ("rl", "save_sampler"): "R", ("rl", "dev_eval"): "R", ("rl", "save_state"): "R", ("rl", "rl_step"): "R",
     ("control", "control_step"): "R", ("control", "save_state"): "R - 2 ck", ("control", "save_sampler"): "R - 2 ck",
 }                                                  # every other charge (the three final evaluations of an arm) holds back nothing
@@ -5872,12 +5874,12 @@ def reserve_observations(M, tmp, data_dir):
         M.run_all(ctx, "fake://c1", ("rl", "control"))
     finally:
         M.GuardedMeter.charge, M.GuardedMeter.charge_checkpoint, M.GuardedMeter.require = o_charge, o_ck, o_req
-    return M.final_eval_cost(ctx, ctx.meters["rl"]), ctx.run_meter.checkpoint_usd, rec
+    return M.final_eval_cost(ctx, ctx.meters["rl"]), ctx.run_meter.checkpoint_usd, rec, M.stage1_gate_cost(ctx, ctx.meters["stage1"])
 
 
 def chk_every_reserve_argument_is_the_final_eval_money(M, tmp, data_dir):
-    R, ck, rec = reserve_observations(M, tmp, data_dir)
-    value = {"R": R, "R - 2 ck": R - 2 * ck}
+    R, ck, rec, G = reserve_observations(M, tmp, data_dir)
+    value = {"R": R, "R - 2 ck": R - 2 * ck, "R + G": R + G, "R + G - 2 ck": R + G - 2 * ck}
     seen = set()
     for arm, call, res in rec:
         if (arm, call) in RESERVE_TABLE:
@@ -5886,11 +5888,11 @@ def chk_every_reserve_argument_is_the_final_eval_money(M, tmp, data_dir):
         else:
             assert res == 0.0, (arm, call, res)                                    # the final evaluations hold nothing back
     assert seen == set(RESERVE_TABLE), sorted(set(RESERVE_TABLE) - seen)          # and no site of the table went unexercised
-    assert any(res == 0.0 for _, _, res in rec) and R > 2 * ck > 0
+    assert any(res == 0.0 for _, _, res in rec) and R > 2 * ck > 0 and G > 0
 
 
 def chk_the_dev_eval_holds_back_the_final_eval_money(M, tmp, data_dir):
-    """A cost model that goes wrong in the first dev evaluation (prompts 9800 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
+    """A cost model that goes wrong in the first dev evaluation (prompts 9500 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
     evaluation, charged with the final-eval money held back, stops there; with that reserve dropped it runs on into the RL steps."""
     rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "dv", inflate=1, backend_kw=dict(burst_when=("c2-rl-step0000", 3, CHECK_CONSTANTS["dev_eval_burst"])),
                                                             caps_usd__rl_arm=CHECK_CONSTANTS["dev_eval_rl_cap"])
@@ -5905,9 +5907,9 @@ PHASE_CASES = {
     # phase: (run kwargs, backend kwargs, stopped_at, the last client call before the cap, how many times that call is made)
     "step_requirement": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 12, 30000)), "rl", ("step", "cross_entropy"), None),
     "dev_eval": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 3, 30000)), "rl", ("submit", "c2-rl-step0000"), 3),
-    "state_save": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0004", 7, 4500), skill_gain=0.1), "rl", ("submit", "c2-rl-step0004"), 8),
-    "rl_step": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0002", 7, 5800)), "rl", ("submit", "c2-rl-step0002"), 8),
-    "control_step": ({}, dict(burst_on_step=(12, 30000)), "control", ("step", "cross_entropy"), None),
+    "state_save": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0004", 7, 6000), skill_gain=0.1), "rl", ("submit", "c2-rl-step0004"), 8),
+    "rl_step": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0002", 7, 7625)), "rl", ("submit", "c2-rl-step0002"), 8),
+    "control_step": ({}, dict(burst_on_step=(17, 30000)), "control", ("step", "cross_entropy"), None),
 }
 # Phases that cannot trip a cost cap, each with its proof (the two property tests below): the save is charged inside a requirement that
 # already covers it. "start" is the initial value, overwritten by the first statement of the loop.
@@ -6326,13 +6328,15 @@ def chk_the_checkpoint_status_is_that_of_the_path_asked(M, tmp, data_dir):
     listing = [_types.SimpleNamespace(tinker_path="tinker://run-1/weights/other", expires_at="E-other"), _types.SimpleNamespace(tinker_path="tinker://run-1/weights/asked", expires_at="E-asked")]
     stub = _types.ModuleType("tinker")
     stub.types = _types.SimpleNamespace(ParsedCheckpointTinkerPath=_types.SimpleNamespace(from_tinker_path=lambda p: _types.SimpleNamespace(training_run_id="run-1")))
-    stub.RestClient = lambda: _types.SimpleNamespace(list_checkpoints=lambda run_id: M._Done(_types.SimpleNamespace(checkpoints=listing, cursor=None)))
+    asked = []
+    stub.RestClient = lambda: _types.SimpleNamespace(list_checkpoints=lambda run_id: (asked.append(run_id), M._Done(_types.SimpleNamespace(checkpoints=listing, cursor=None)))[1])
     held = sys.modules.get("tinker")
     sys.modules["tinker"] = stub
     try:
         backend = M.TinkerC2Backend("m")
         assert backend.checkpoint_status("tinker://run-1/weights/asked") == {"found": True, "expires_at": "E-asked"}
         assert backend.checkpoint_status("tinker://run-1/weights/gone") == {"found": False, "expires_at": None, "more_pages": False}
+        assert asked == ["run-1", "run-1"]                                              # the listing is asked for the training run of the path, not for the path
         stub.RestClient = lambda: _types.SimpleNamespace(list_checkpoints=lambda run_id: M._Done(_types.SimpleNamespace(checkpoints=listing[:1], cursor="next")))      # a listing with a next page: a path not on this page may be on the next
         assert backend.checkpoint_status("tinker://run-1/weights/asked") == {"found": False, "expires_at": None, "more_pages": True}
     finally:
@@ -6353,10 +6357,12 @@ def chk_the_kl_reference_scores_the_prompt_and_the_answer(M, tmp, data_dir):
 
 
 def chk_the_kl_leash_pulls_the_policy_toward_the_reference(M, tmp, data_dir):
-    """The KL leash has its sign: in one RL step of the fake client (sampled log-probs vary from token to token, the reference's are constant), the token advantages of each sequence differ as `-kl_coef * (the difference of the sampled log-probs)`: a token the policy
-    likes more than the reference does gets the LOWER advantage. The sampled and reference log-probabilities swapped in the call would flip every one of those differences."""
+    """The KL leash uses the reference and has its sign: in one RL step of the fake client (sampled log-probs vary from token to token, and so do the reference's, which the fake makes `-0.5 - 0.02 * ref_shift - 0.004 * (position % 5)`), the token advantages of
+    each sequence differ as `-kl_coef * ((sampled - reference) of one token minus those of the first)`: a token the policy likes more than the reference does gets the LOWER advantage. The sampled and reference log-probabilities swapped in the call would flip every
+    difference, and a leash that ignored the reference (zeros) would drop the reference's own variation."""
     rig = Rig(sub(tmp, "klsign"), data_dir, M=M)
     backend = M.FakeBackend(skill=0.5)
+    backend.ref_shift = 5.0
     ctx = rig.ctx(backend)
     t = ctx.cfg["train"]
     assert t["kl_coef"] > 0
@@ -6365,18 +6371,21 @@ def chk_the_kl_leash_pulls_the_policy_toward_the_reference(M, tmp, data_dir):
     batch = M._rl_prompts(ctx, 0, t["prompts_per_step"])
     proj = M.step_projection(ctx.meters["rl"], [len(ctx.prompt(i)) for i in batch], t["group_size"], t["max_tokens"], 0, True)
     M.rl_step(ctx, trainer, sampler, sampler, batch, [], proj, ctx.meters["rl"], 0)
+    ref = lambda j: -0.5 - 0.02 * backend.ref_shift - 0.004 * (j % 5)
     checked = 0
     for d in backend.steps[-1]["datums"]:
         k = sum(1 for x in d["target_tokens"] if x != 0)
         adv, lps = d["advantages"][-k:], d["logprobs"][-k:]
         for j in range(1, k):
-            assert adv[j] - adv[0] == pytest.approx(-t["kl_coef"] * (lps[j] - lps[0]), abs=1e-6), (j, adv[:4], lps[:4])
-            checked += int(lps[j] != lps[0])
-    assert checked > 0                                                                  # (some pair of tokens does differ in its log-probability)
+            want = -t["kl_coef"] * ((lps[j] - ref(j)) - (lps[0] - ref(0)))
+            assert adv[j] - adv[0] == pytest.approx(want, abs=1e-6), (j, adv[:4], lps[:4])
+            checked += int(abs(want) > 1e-9)
+    assert checked > 0                                                                  # (some pair of tokens does differ in its log-probability difference)
 
 
 def chk_the_best_rl_sampler_is_the_one_the_arm_returns(M, tmp, data_dir):
-    """`run_rl` returns the sampler and state SAVED at its best dev step, not the Stage-1 ones: with a policy that improves at every step (so the best dev point is a step after 0), the arm's best is that step's own sampler and state."""
+    """`run_rl` returns the sampler and state SAVED at its best dev step, not the Stage-1 ones: with a policy whose skill rises by 0.3 a step from 0.1 (the fake trainer clamps skill at 1.0, so from the third step on the dev score ties and is no new best), the best dev point is a
+    step after 0, and the arm's best is that step's own sampler and state."""
     rig = Rig(sub(tmp, "rlbest"), data_dir, M=M, train__rl_max_steps=6, train__eval_every=2, train__early_stop_patience=99)
     backend = M.FakeBackend(skill=0.1, skill_gain=0.3)
     ctx = rig.ctx(backend)
@@ -6398,7 +6407,120 @@ def chk_an_incomplete_sample_is_a_schema_violation(M, tmp, data_dir):
         assert got["valid"] is False and got["reward"] == ctx.rcfg.schema_violation, (label, got)
 
 
-SPEND_CHECKS = {"kl_leash_sign": chk_the_kl_leash_pulls_the_policy_toward_the_reference, "best_rl_sampler_returned": chk_the_best_rl_sampler_is_the_one_the_arm_returns, "incomplete_sample_is_a_violation": chk_an_incomplete_sample_is_a_schema_violation, "tinker_saves_carry_the_ttl": chk_the_tinker_trainer_saves_carry_the_state_lifetime, "checkpoint_status_is_the_asked_path": chk_the_checkpoint_status_is_that_of_the_path_asked, "kl_reference_scores_prompt_and_answer": chk_the_kl_reference_scores_the_prompt_and_the_answer, "unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "run_2_shape_accepted_own_folder_refused": chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
+def chk_the_stage1_format_gate_has_its_floor_and_stops_the_run_before_any_rl_spend(M, tmp, data_dir):
+    """Stage 1 must teach the answer format, and a run whose Stage 1 did not stops before it pays for anything else. The gate (`stage1_format_gate`): the first `stage1_gate_n` dev items, answered once by the Stage-1 sampler, a valid rate of at least
+    `stage1_min_valid_rate` passes, below it (or no rate at all) does not: a table of rates round the floor. Whole runs, through `main`: a Stage-1 sampler whose answers the renderer calls unfinished (valid rate 0) ends the run with exit 2, a message that says
+    Stage 1 did not teach the answer format and gives the rate and the floor, no RL step and no RL save, no reference evaluation (the only samples are the gate's), and a ledger with ONE reserve and ONE close (exit_code 2, what Stage 1 and the gate spent) for the id;
+    a normal run passes the gate and goes on."""
+    rig = Rig(sub(tmp, "gate"), data_dir, M=M)
+    t = rig.cfg["train"]
+    floor, n = t["stage1_min_valid_rate"], t["stage1_gate_n"]
+    assert 0.9 <= floor <= 1.0 and n >= 30
+    ctx = rig.ctx(M.FakeBackend())
+    real, seen = M.evaluate, []
+    try:
+        for rate, ok in ((None, False), (0.0, False), (floor - 0.001, False), (floor, True), (floor + 0.001, True), (1.0, True)):
+            def fake(c, sampler, items, meter, reserve, call, window=32, _r=rate):
+                seen.append((call, [i["id"] for i in items]))
+                return {"metrics": {"valid_rate": _r}, "rows": []}
+            M.evaluate = fake
+            rec = M.stage1_format_gate(ctx, stage1_stub())
+            assert rec["passed"] is ok and rec["valid_rate"] == rate and rec["min_valid_rate"] == floor and rec["n"] == min(n, len(ctx.dev)), (rate, rec)
+    finally:
+        M.evaluate = real
+    assert seen and all(call == "stage1_gate" and ids == [i["id"] for i in ctx.dev[:n]] for call, ids in seen)          # the first gate_n DEV items, nothing else
+    good = M.FakeBackend()
+    assert rig.main(good) == M.EXIT_OK
+    bad = M.FakeBackend()
+    bad._codec.unfinished = True
+    rig2 = Rig(sub(tmp, "gate_run"), data_dir, M=M)
+    runs = sub(tmp, "gate_run") / "runs"
+    write_ledger(runs, 1.0)
+    code, lines, out, backend = _refusal_through_main(M, rig2, backend=bad, paid=True, runs=runs, run_id="c2-test-new")
+    said = " ".join(lines).replace("\\x20", " ")
+    assert code == M.EXIT_REFUSED and "did not teach the answer format" in said and "valid rate" in said and "0.95" in said and "no RL step" in said, (code, lines[:3])
+    assert all(c["loss_fn"] == "cross_entropy" for c in bad.steps) and bad.steps and bad.trainer.sampler_saves == ["c2-stage1-sampler"], (bad.trainer.sampler_saves, [c["loss_fn"] for c in bad.steps])
+    assert len(bad.sample_calls) == min(n, len(rig2.data["dev"])), len(bad.sample_calls)                                  # the gate's samples and no other: no reference evaluation
+    led = [json.loads(l) for l in C1.default_ledger(runs).read_text().splitlines()]
+    reserves = [r for r in led if r.get("event") == "reserve" and r.get("run_id") == "c2-test-new"]
+    closed = [r for r in led if r.get("event") == "close" and r.get("run_id") == "c2-test-new"]
+    assert len(reserves) == 1 and len(closed) == 1 and closed[0]["token"] == reserves[0]["token"] and closed[0]["exit_code"] == 2 and 0 < closed[0]["metered_spent_usd"] < rig2.cfg["caps_usd"]["stage1_sft"], (reserves, closed)
+    final = json.loads((runs / "c2-test-new" / "final.json").read_text())
+    assert final["status"].startswith("stopped before any RL spend") and final["exit_code"] == 2, final.get("status")
+
+
+def chk_the_stage1_format_gate_is_in_the_estimate_and_the_size_bound(M, tmp, data_dir):
+    """The money of the format gate is planned and held back: with more gate items the estimate's `stage1_gate` and `stage1_with_reference_eval` grow by exactly the gate's extra cost, and the worst-case bound of Stage 1 and the whole run grow too."""
+    rig = Rig(sub(tmp, "gcost"), data_dir, M=M)
+    codec = M.FakeBackend().codec("m")
+    c1s = M.build_c1_call1(rig.cfg, codec)
+
+    def figures(n):
+        cfg = copy.deepcopy(rig.cfg)
+        cfg["train"]["stage1_gate_n"] = n
+        return M.estimate(cfg, rig.data, codec, c1s), M.worst_case_costs(cfg, rig.data, codec, c1s)
+    e1, w1 = figures(1)
+    e8, w8 = figures(8)
+    assert len(rig.data["dev"]) >= 8 and e1["stage1_gate"] > 0 and e8["stage1_gate"] > e1["stage1_gate"]
+    assert e8["stage1_with_reference_eval"] - e1["stage1_with_reference_eval"] == pytest.approx(e8["stage1_gate"] - e1["stage1_gate"])
+    assert w8["stage1"] > w1["stage1"] and w8["total_with_unmetered_reserve"] > w1["total_with_unmetered_reserve"]
+
+
+def chk_the_checkpoint_is_chosen_on_leave_family_out_dev(M, tmp, data_dir):
+    """The dev set that stops the RL arm early and picks its best step is leave-family-out: every item of every dev evaluation of `run_rl` is of a dev family or kind, none of a train family or kind (and `ctx.dev` is the whole of what is evaluated)."""
+    rig = Rig(sub(tmp, "lfo"), data_dir, M=M, train__rl_max_steps=4, train__eval_every=2)
+    ctx = rig.ctx(M.FakeBackend(skill=0.4, skill_gain=0.2))
+    real, calls = M.evaluate, []
+    M.evaluate = lambda c, sampler, items, meter, reserve, call, window=32: (calls.append((call, list(items))), real(c, sampler, items, meter, reserve, call, window))[1]
+    try:
+        M.run_rl(ctx, stage1_stub())
+    finally:
+        M.evaluate = real
+    dev_calls = [items for call, items in calls if call == "dev_eval"]
+    assert len(dev_calls) >= 2
+    allowed, train = set(T.DEV_FAMILIES) | set(T.DEV_UNCLEAR), set(T.TRAIN_FAMILIES) | set(T.TRAIN_UNCLEAR)
+    for items in dev_calls:
+        got = {i["family"] for i in items}
+        assert got and got <= allowed and not got & train and items == ctx.dev[: rig.cfg["train"]["dev_n"]], got
+    assert {i["family"] for i in ctx.dev} <= allowed and not {i["family"] for i in ctx.train} & allowed
+
+
+def chk_an_unfinished_sample_scores_as_a_violation_in_every_caller(M, tmp, data_dir):
+    """A sample the renderer did not parse as complete is a schema violation wherever it is graded, not only inside `grade_text`: with a codec that calls every sample unfinished, `evaluate` (dev, held-out and final evaluations) gives every row the schema-violation reward and no
+    verdict, and one `rl_step` rewards every sample with it; with the normal codec the same calls grade the answers."""
+    rig = Rig(sub(tmp, "unf"), data_dir, M=M)
+    for unfinished in (True, False):
+        backend = M.FakeBackend(skill=1.0)
+        backend._codec.unfinished = unfinished
+        ctx = rig.ctx(backend)
+        sampler = backend.sampler("fake://sampler/s1")
+        res = M.evaluate(ctx, sampler, ctx.dev[:6], ctx.meters["rl"], 0.0, "t")
+        rows = res["rows"]
+        t = ctx.cfg["train"]
+        trainer = backend.trainer_from_state("fake://state/s1", 10)
+        batch = M._rl_prompts(ctx, 0, t["prompts_per_step"])
+        proj = M.step_projection(ctx.meters["rl"], [len(ctx.prompt(i)) for i in batch], t["group_size"], t["max_tokens"], 0, True)
+        metrics = M.rl_step(ctx, trainer, sampler, sampler, batch, [], proj, ctx.meters["rl"], 0)
+        if unfinished:
+            assert all(r["reward"] == ctx.rcfg.schema_violation and r["verdict"] is None for r in rows) and res["metrics"]["valid_rate"] == 0.0
+            assert metrics["mean_reward"] == ctx.rcfg.schema_violation
+        else:
+            assert any(r["verdict"] is not None for r in rows) and res["metrics"]["valid_rate"] > 0.0 and metrics["mean_reward"] > ctx.rcfg.schema_violation
+
+
+def chk_each_arms_final_evaluation_scores_that_arms_best_sampler(M, tmp, data_dir):
+    """The held-out evaluation of an arm scores the sampler that arm chose, not Stage 1's: after `run_all` with both arms, the reference evaluation is of the Stage-1 sampler, and each arm's final evaluation is of that arm's own best sampler (a different one, and for the RL arm one from a step after 0)."""
+    rig = Rig(sub(tmp, "fin"), data_dir, M=M, train__rl_max_steps=6, train__eval_every=2, train__early_stop_patience=99)
+    ctx = rig.ctx(M.FakeBackend(skill=0.1, skill_gain=0.3))
+    res = M.run_all(ctx, "fake://c1-state", ("rl", "control"), {})
+    s1 = res["stage1"]["sampler"]
+    assert res["reference"]["sampler"] == s1 and res["arms"]["rl"]["best"]["step"] > 0
+    for arm in ("rl", "control"):
+        a = res["arms"][arm]
+        assert a["final"]["sampler"] == a["best"]["sampler"] and a["final"]["sampler"] != s1, arm
+
+
+SPEND_CHECKS = {"stage1_gate_stops_the_run": chk_the_stage1_format_gate_has_its_floor_and_stops_the_run_before_any_rl_spend, "stage1_gate_is_paid_for": chk_the_stage1_format_gate_is_in_the_estimate_and_the_size_bound, "dev_is_leave_family_out": chk_the_checkpoint_is_chosen_on_leave_family_out_dev, "unfinished_sample_is_a_violation": chk_an_unfinished_sample_scores_as_a_violation_in_every_caller, "final_eval_scores_the_best_sampler": chk_each_arms_final_evaluation_scores_that_arms_best_sampler, "kl_leash_sign": chk_the_kl_leash_pulls_the_policy_toward_the_reference, "best_rl_sampler_returned": chk_the_best_rl_sampler_is_the_one_the_arm_returns, "incomplete_sample_is_a_violation": chk_an_incomplete_sample_is_a_schema_violation, "tinker_saves_carry_the_ttl": chk_the_tinker_trainer_saves_carry_the_state_lifetime, "checkpoint_status_is_the_asked_path": chk_the_checkpoint_status_is_that_of_the_path_asked, "kl_reference_scores_prompt_and_answer": chk_the_kl_reference_scores_the_prompt_and_the_answer, "unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "run_2_shape_accepted_own_folder_refused": chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
                 "two_paid_runs_then_c1_preflight": chk_two_paid_runs_then_a_c1_preflight,
@@ -7152,6 +7274,34 @@ MUTANTS = [
      [('    g = rw.grade_answer(text if (text is not None and clean) else "", item, ctx.rcfg)', '    g = rw.grade_answer(text if text is not None else "", item, ctx.rcfg)')], ['incomplete_sample_is_a_violation']),
     ('CK3_the_checkpoint_status_drops_the_page_cursor',
      [('        return {"found": False, "expires_at": None, "more_pages": getattr(resp, "cursor", None) is not None}', '        return {"found": False, "expires_at": None, "more_pages": False}')], ['checkpoint_status_is_the_asked_path']),
+    ('GT2_rl_step_rewards_an_unfinished_sample_as_complete',
+     [('            rewards.append(grade_text(ctx, text, it, clean)["reward"])', '            rewards.append(grade_text(ctx, text, it)["reward"])')], ['unfinished_sample_is_a_violation']),
+    ('GT3_evaluate_grades_an_unfinished_sample_as_complete',
+     [('            g = grade_text(ctx, text, it, clean)', '            g = grade_text(ctx, text, it)')], ['unfinished_sample_is_a_violation']),
+    ('KL3_the_kl_leash_ignores_the_reference',
+     [('            ref_lps = [f.result() for f in ref_futs]', '            ref_lps = [[0.0] * len(s) for s in seq_tokens]')], ['kl_leash_sign']),
+    ('BR2_the_rl_final_eval_scores_the_stage1_sampler',
+     [('final_eval(ctx, arm, r["best"]["sampler"], ctx.meters[arm], ref)', 'final_eval(ctx, arm, s1["sampler"], ctx.meters[arm], ref)')], ['final_eval_scores_the_best_sampler']),
+    ('CK4_the_checkpoint_listing_asks_by_path_not_by_training_run',
+     [('        resp = tinker.RestClient().list_checkpoints(run_id).result(timeout=c1.RESULT_TIMEOUT_S)', '        resp = tinker.RestClient().list_checkpoints(path).result(timeout=c1.RESULT_TIMEOUT_S)')], ['checkpoint_status_is_the_asked_path']),
+    ('SG1_the_format_gate_floor_is_exclusive',
+     [('"passed": bool(rate is not None and rate >= t["stage1_min_valid_rate"])', '"passed": bool(rate is not None and rate > t["stage1_min_valid_rate"])')], ['stage1_gate_stops_the_run']),
+    ('SG2_a_missing_valid_rate_passes_the_gate',
+     [('"passed": bool(rate is not None and rate >= t["stage1_min_valid_rate"])', '"passed": bool(rate is None or rate >= t["stage1_min_valid_rate"])')], ['stage1_gate_stops_the_run']),
+    ('SG3_a_failed_gate_does_not_stop_the_run',
+     [('        if not gate["passed"]:\n            raise Stage1FormatStop', '        if False:\n            raise Stage1FormatStop')], ['stage1_gate_stops_the_run']),
+    ('SG4_the_gate_asks_the_train_items_not_the_dev_items',
+     [('    items = ctx.dev[: t["stage1_gate_n"]]', '    items = ctx.train[: t["stage1_gate_n"]]')], ['stage1_gate_stops_the_run']),
+    ('SG5_the_gate_stop_exits_ok',
+     [('state["status"], code = _safe_line("stopped before any RL spend: " + _exc_text(exc, 400)), EXIT_REFUSED', 'state["status"], code = _safe_line("stopped before any RL spend: " + _exc_text(exc, 400)), EXIT_OK')], ['stage1_gate_stops_the_run']),
+    ('SG6_the_reference_evaluation_runs_before_the_gate',
+     [('        stage = "stage1_gate"\n        gate = stage1_format_gate(ctx, s1)', '        final_eval(ctx, "reference_stage1", s1["sampler"], ctx.meters["stage1"], None)\n        stage = "stage1_gate"\n        gate = stage1_format_gate(ctx, s1)')], ['stage1_gate_stops_the_run']),
+    ('SG7_the_estimate_leaves_out_the_format_gate',
+     [('    out["stage1_gate"] = price(prefill=gate_n * mean_prompt, sample=gate_n * mt)', '    out["stage1_gate"] = 0.0')], ['stage1_gate_is_paid_for']),
+    ('SG8_the_size_bound_leaves_out_the_format_gate',
+     [('    for cost in gate_costs:                                     # the format check, the reference evaluation still held back\n        s1.charge(cost, reserve - 2 * ck)', '    for cost in gate_costs[:0]:                                     # the format check, the reference evaluation still held back\n        s1.charge(cost, reserve - 2 * ck)')], ['size_check_agrees_with_the_meters']),
+    ('LD1_the_rl_dev_evaluation_reads_train_items',
+     [('    dev = ctx.dev[: t["dev_n"]]\n    stopper', '    dev = ctx.train[: t["dev_n"]]\n    stopper')], ['dev_is_leave_family_out']),
     ('SK1_the_start_checks_skip_the_asking_runs_own_folder',
      [('            why = c1.ledger_missing_reason(root, ledger)', '            why = c1.ledger_missing_reason(root, ledger, skip=args.run_id)')], ['run_2_shape_accepted_own_folder_refused']),
     ('PW1_the_runs_folder_is_made_before_the_reservation',
@@ -7375,7 +7525,9 @@ MUTANTS = [
     ("S1_stage1_cap_hit_not_counted",
      [('    if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap\n', "    if False:\n")],
      ["stage1_cap_hit_ends_the_run"]),
-    ("QQ1_prereg_leaves_out_the_run2_record", [('"gates": cfg["gates"], "run2": cfg["run2"], "caps_usd"', '"gates": cfg["gates"], "caps_usd"')],
+    ("QQ1_prereg_leaves_out_the_run2_record", [('"run2": cfg["run2"], "run3": cfg["run3"]', '"run3": cfg["run3"]')],
+     ["two_paid_runs_then_c1_preflight"]),
+    ("QQ2_prereg_leaves_out_the_run3_record", [('"run2": cfg["run2"], "run3": cfg["run3"]', '"run2": cfg["run2"]')],
      ["two_paid_runs_then_c1_preflight"]),
     ("K1_tokenizer_loaded_before_the_paid_checks",
      [("        if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache\n",
@@ -7520,25 +7672,26 @@ def test_a_calibrated_policy_at_c1_accuracy_passes_the_abstain_gates_and_beats_a
 
 # ======================================================================== per-family report: tape_lag vs event_knowledge
 
-def test_the_gate_report_records_tape_lag_and_event_knowledge_ba(rig):
+def test_the_gate_report_records_the_family_pair_ba(rig):
+    held, dev = TR.FAMILY_PAIR
     backend = TR.FakeBackend()
     ctx = rig.ctx(backend)
     res = TR.run_all(ctx, "fake://c1", ("rl", "control"))
-    ek_items = [i for i in ctx.dev if i["family"] == "event_knowledge"]
-    assert ek_items
+    dev_items = [i for i in ctx.dev if i["family"] == dev]
+    assert dev_items
     for name, rec in [("reference", res["reference"])] + [(a, v["final"]) for a, v in res["arms"].items()]:
         fr = rec["family_report"]
-        assert set(fr) >= {"tape_lag_heldout", "event_knowledge_dev", "dev_minus_heldout_ba", "note"}, name
-        tl, ek = fr["tape_lag_heldout"], fr["event_knowledge_dev"]
-        assert tl["n"] == sum(1 for i in ctx.heldout if i["family"] == "tape_lag" and i["truth"] != "UNCLEAR")
-        assert ek["n"] == sum(1 for i in ek_items if i["truth"] != "UNCLEAR")
+        assert set(fr) >= {held + "_heldout", dev + "_dev", "dev_minus_heldout_ba", "note"}, name
+        tl, ek = fr[held + "_heldout"], fr[dev + "_dev"]
+        assert tl["n"] == sum(1 for i in ctx.heldout if i["family"] == held and i["truth"] != "UNCLEAR")
+        assert ek["n"] == sum(1 for i in dev_items if i["truth"] != "UNCLEAR")
         assert fr["dev_minus_heldout_ba"] == pytest.approx(ek["balanced_accuracy"] - tl["balanced_accuracy"])
-        assert tl["balanced_accuracy"] == pytest.approx(rec["heldout"]["by_family"]["tape_lag"]["balanced_accuracy"])
+        assert tl["balanced_accuracy"] == pytest.approx(rec["heldout"]["by_family"][held]["balanced_accuracy"])
     rows = json.loads((rig.tmp / "run" / "heldout_rows_rl.json").read_text())
-    tape = [r for r in rows if r["family"] == "tape_lag"]
-    rl = sum(1 for r in tape if r["truth"] == "LEAK" and r["verdict"] == "FAIL_LEAK") / sum(1 for r in tape if r["truth"] == "LEAK")
-    rc = sum(1 for r in tape if r["truth"] == "CLEAN" and r["verdict"] == "PASS") / sum(1 for r in tape if r["truth"] == "CLEAN")
-    assert res["arms"]["rl"]["final"]["family_report"]["tape_lag_heldout"]["balanced_accuracy"] == pytest.approx((rl + rc) / 2)
+    pair = [r for r in rows if r["family"] == held]
+    rl = sum(1 for r in pair if r["truth"] == "LEAK" and r["verdict"] == "FAIL_LEAK") / sum(1 for r in pair if r["truth"] == "LEAK")
+    rc = sum(1 for r in pair if r["truth"] == "CLEAN" and r["verdict"] == "PASS") / sum(1 for r in pair if r["truth"] == "CLEAN")
+    assert res["arms"]["rl"]["final"]["family_report"][held + "_heldout"]["balanced_accuracy"] == pytest.approx((rl + rc) / 2)
     assert "all_pass" in res["arms"]["rl"]["final"]                              # a report only: no family gate was added
     assert set(res["arms"]["rl"]["final"]["gates"]) == {"heldout_ba", "confident_miss", "calibration", "call1_no_forgetting", "abstention",
                                                                 "beats_best_constant"}
@@ -7651,10 +7804,10 @@ def test_g6_fails_always_fail_leak_and_the_other_constants_and_passes_an_oracle(
     assert g6_of(items, policy_answers(items, 0.775))["pass"] is True
     assert g6_of(items, policy_answers(items, 0.50))["pass"] is False
     # two-way: the margin is what decides a close one, not only the sign
-    close = g6_of(items, policy_answers(items, 0.6))
+    close = g6_of(items, policy_answers(items, 0.65))
     assert close["diff_mean"] > 0 and (close["pass"] == (close["diff_ci_low"] > GATES["beats_best_constant_margin"]))
-    loose = TR.g6_report(policy_rows(items, policy_answers(items, 0.6)), items, CFG, dict(GATES, beats_best_constant_margin=0.0))
-    tight = TR.g6_report(policy_rows(items, policy_answers(items, 0.6)), items, CFG, dict(GATES, beats_best_constant_margin=0.5))
+    loose = TR.g6_report(policy_rows(items, policy_answers(items, 0.65)), items, CFG, dict(GATES, beats_best_constant_margin=0.0))
+    tight = TR.g6_report(policy_rows(items, policy_answers(items, 0.65)), items, CFG, dict(GATES, beats_best_constant_margin=0.5))
     assert loose["pass"] is True and tight["pass"] is False
 
 
@@ -7696,7 +7849,7 @@ def test_a_mutant_that_always_passes_g6_is_caught(heldout_full):
 
 
 RUN1_MEAN_PROMPT_TOKENS = 309.355        # what run 1's plan measured with the real tokenizer on its train[:200]: the one real-tokenizer figure for the mean prompt there is (no tokenizer offline for run 2's data)
-PLAN_INPUTS = {"mean_prompt": 311.818, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of run 2's train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
+PLAN_INPUTS = {"mean_prompt": 303.964, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of run 2's train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
 # "call1_tokens": measured with the real tokenizer on C1's own held-out slice, which this build did not change. Both are fixed here BY HAND: the data, the prompt text or the forgetting data changing makes them stale (the ratio test fails for the first; measure the second again)
 
 
@@ -7804,14 +7957,19 @@ def render_table(name, cfg):
         return _estimate_table(plan_estimate(cfg), [["Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data", _exact(PLAN_INPUTS["mean_prompt"])],
                                                     ["Tokens of the Call-1 slice, measured offline with the real tokenizer", _exact(PLAN_INPUTS["call1_tokens"])],
                                                     ["Items of the Call-1 slice, counted from C1's own slices", _exact(_call1_items(cfg))]])
-    if name == "dry_run":
-        plan = _dry_run_plan_line(json.dumps(cfg, sort_keys=True))
+    if name in ("dry_run", "dry_run_more"):
+        plan = _dry_run_plan_line(json.dumps(cfg if name == "dry_run" else plan_more_cfg(cfg), sort_keys=True))
         known = {key for _label, key in _ESTIMATE_ROWS}
         shown = dict(plan["estimate_usd"])
         rows = [[label, _exact(shown[key])] for label, key in _ESTIMATE_ROWS if key in shown] + [[key, _exact(v)] for key, v in sorted(shown.items()) if key not in known]
         rows.append(["Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt)", _exact(plan["mean_prompt_tokens"])])
         rows += [[f"Fits its cap: {n}", _exact(ok)] for n, ok in plan["fits"].items()]
         return _table(["What the dry run prints", "US dollars, to four decimals as it prints them"], rows)
+    if name == "changes":
+        return _table(["Config path", "From -> to"], [[k, v] for k, v in cfg["run3"]["changes"].items()])
+    if name == "abstain":
+        ev = abstain_expectations(cfg)
+        return _table(["Answer to a clear item at a fifty-fifty belief", "Expected reward"], [[k, _exact(v)] for k, v in ev.items()])
     if name == "caps":
         caps = cfg["caps_usd"]
         parts = (caps["stage1_sft"], caps["rl_arm"], caps["control_arm"], caps["unmetered_reserve"])
@@ -7821,8 +7979,30 @@ def render_table(name, cfg):
     raise KeyError(name)
 
 
+PLAN_MORE_STEPS = 150                                         # the second dry run of the plan: this many RL steps, with the caps that many steps need
+PLAN_MORE_OVER = {"train": {"rl_max_steps": PLAN_MORE_STEPS}, "control": {"steps": 200}, "caps_usd": {"rl_arm": 18.5, "control_arm": 2.7, "total": 23.0}}
+
+
+def plan_more_cfg(cfg):
+    out = copy.deepcopy(cfg)
+    for sec, kv in PLAN_MORE_OVER.items():
+        out[sec].update(kv)
+    return out
+
+
 def plan_values(cfg):
-    return {"USD.total": cfg["caps_usd"]["total"], "USD.owner_cap": C1.OWNER_C1_CAP_USD, "TEXT.test_file": str(Path(__file__).resolve().relative_to(GYM.parents[1]))}
+    return {"USD.total": cfg["caps_usd"]["total"], "USD.owner_cap": C1.OWNER_C1_CAP_USD, "TEXT.test_file": str(Path(__file__).resolve().relative_to(GYM.parents[1])),
+            "GATE.n": cfg["train"]["stage1_gate_n"], "GATE.floor": cfg["train"]["stage1_min_valid_rate"], "STEPS.more": PLAN_MORE_STEPS}
+
+
+def abstain_expectations(cfg):
+    """[(answer, expected reward)] of each answer to a clear item believed to leak with probability 0.5 (p_leak 0.5), through the grader: the leak and the clean item are equally likely."""
+    rc = R.reward_config(cfg["reward"])
+    out = {}
+    for verdict in ("FAIL_LEAK", "PASS", "ABSTAIN"):
+        out[verdict] = 0.5 * R.grade_answer(R.answer_text(verdict, 0.5, ""), {"truth": "LEAK", "leaky_line": None}, rc)["reward"] + 0.5 * R.grade_answer(R.answer_text(verdict, 0.5, ""), {"truth": "CLEAN", "leaky_line": None}, rc)["reward"]
+    out["a random verdict"] = (out["FAIL_LEAK"] + out["PASS"]) / 2
+    return out
 
 
 def render_plan(template, cfg):
@@ -7877,7 +8057,7 @@ def test_the_plan_follows_the_code_and_the_config():
     cfg = full_cfg()
     template = PLAN_TEMPLATE.read_text(encoding="utf-8")
     committed = PLAN_FILE.read_text(encoding="utf-8")
-    for edit in (lambda c: c["caps_usd"].update(control_arm=c["caps_usd"]["control_arm"] + 0.1), lambda c: c["train"].update(rl_max_steps=c["train"]["rl_max_steps"] - 1),
+    for edit in (lambda c: c["caps_usd"].update(control_arm=c["caps_usd"]["control_arm"] - 0.1), lambda c: c["train"].update(rl_max_steps=c["train"]["rl_max_steps"] - 1),
                  lambda c: c["caps_usd"].update(total=c["caps_usd"]["total"] + 0.5), lambda c: c["token_estimates"].update(prompt=c["token_estimates"]["prompt"] + 7)):
         other = json.loads(json.dumps(cfg))
         edit(other)
@@ -7902,7 +8082,7 @@ def test_the_dry_run_table_is_what_the_dry_run_prints():
     assert set(printed["estimate_usd"]) >= {"rl_dev_evals", "total_upper_bound", "total_with_unmetered_reserve", "stage1", "rl_arm", "control_arm"}
     for key, value in printed["estimate_usd"].items():
         assert _exact(value) in shown, (key, value)                                      # every row the dry run prints, rl_dev_evals included, at the printed rounding
-    assert str(printed["estimate_usd"]["total_upper_bound"]) == "15.789" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "16.289"
+    assert str(printed["estimate_usd"]["total_upper_bound"]) == "16.4444" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "16.9444"
     assert printed["mean_prompt_tokens"] >= cfg["token_estimates"]["prompt"] and _exact(printed["mean_prompt_tokens"]) in shown
     assert all(printed["fits"].values()) and all((f"Fits its cap: {name}", _exact(ok)) in rows for name, ok in printed["fits"].items())      # each fit with its printed value
     for key, value in printed["caps_usd"].items():                                                   # the line's other numbers: the caps, which are the rows of the caps table, and the booking
@@ -7940,7 +8120,7 @@ def test_the_plan_states_the_booking_inside_the_owner_cap_and_points_to_the_test
         assert _booking_problems(bad, render_plan(bad, cfg), cfg)
     assert text.count("tests/tools/test_tinker_gym_c2.py") == 1
     assert not re.search(r"\.py:\d|\.json:\d|tinker://|https?://", text)                 # no citation of any file line, SDK or cookbook, no path of a run
-    assert len(text.splitlines()) <= 90
+    assert len(text.splitlines()) <= 200
 
 
 def test_the_plan_says_which_figures_are_held_by_hand_and_the_item_count_follows_the_config():
@@ -8168,6 +8348,11 @@ MESSAGE_SITES = {
     "checkpoint_problem:_n(exp)": ("kill", ["four_more_message_sites_escape"], ""),
     "checkpoint_problem:_n(exp.isoformat(timespec='minutes'))": ("kill", ["checkpoint_min_hours_left"], ""),
     "_run:_exc_text(exc, 300)": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 400)": ("equiv", ["stage1_gate_stops_the_run"], "the message of `Stage1FormatStop`, which `run_all` builds from fixed words and two numbers (no text from outside): the escape changes nothing it can carry"),
+    "_run:_safe_line('stopped before any RL spend: ' + _exc_text(exc, 400))": ("equiv", ["stage1_gate_stops_the_run"], "the line is one fixed sentence and the gate's own message, already escaped by `_exc_text`; `_say` applies `_safe_line` to the whole line again"),
+    "run_all:_n(gate['valid_rate'])": ("equiv", ["stage1_gate_stops_the_run"], "a number or None, the valid rate the gate computed itself (`_n` of it is the same text)"),
+    "run_all:_n(gate['n'])": ("equiv", ["stage1_gate_stops_the_run"], "a count of items the gate itself made (`_n` of a whole number is the same text)"),
+    "run_all:_n(gate['min_valid_rate'])": ("equiv", ["stage1_gate_stops_the_run"], "the config's floor, a number the type and range checks of `load_config` refuse anything else for"),
     "_run:_safe_line(f'refused: {why}')": ("equiv", ["four_more_message_sites_escape", "checkpoint_min_hours_left"], "`_say` applies `_safe_line` to the whole line again, and the status of a run refused before its folder exists is written nowhere else"),
     "_run:_exc_text(exc)": ("kill", ["exc_text_everywhere"], ""),
     "_run:_exc_text(exc, 160)": ("kill", ["exc_text_everywhere"], ""),
@@ -8960,7 +9145,9 @@ def sft_table(rw, items):
 @pytest.fixture(scope="module")
 def run2_splits():
     cfg, seen = full_cfg(), set()
-    return {s: T.build_split(s, cfg, None, seen) for s in T.SPLITS}                                    # as `build_all` does: one shared set of codes
+    out = {s: T.build_split(s, cfg, None, seen) for s in T.SPLITS}                                    # as `build_all` does: one shared set of codes
+    out["frozen_run2"] = T.build_split("frozen_run2", cfg, None, set())                                # and run 2's held-out set, drawn on its own as `build_all` does
+    return out
 
 
 _R = "c2_reward.py"
@@ -8984,7 +9171,7 @@ SFT_MUTANTS = [
 
 def test_the_sft_target_table_holds_on_every_train_item_and_every_mutant_is_killed_by_its_property(run2_splits):
     items = run2_splits["train"].items
-    assert len(items) == 1500 and {i["truth"] for i in items} == set(SFT_WANT)
+    assert len(items) == 2 * full_cfg()["data"]["pairs"]["train"] + full_cfg()["data"]["unclear"]["train"] and {i["truth"] for i in items} == set(SFT_WANT)
     sft_table(R, items)                                                                                # the real module passes every row
     got = _killed_by(sft_table, SFT_MUTANTS, _module_with_edits, items)
     assert got == {name: tag for name, _f, _e, tag in SFT_MUTANTS}, got
@@ -9039,6 +9226,10 @@ def cal_checks(rw, rcfg=None):
     _need(lo("LEAK", "FAIL_LEAK") > max(hi("LEAK", "PASS"), hi("LEAK", "ABSTAIN")), "cal.transition.dominance_leak")
     _need(lo("CLEAN", "PASS") > max(hi("CLEAN", "FAIL_LEAK"), hi("CLEAN", "ABSTAIN")), "cal.transition.dominance_clean")
     _need(lo("UNCLEAR", "ABSTAIN") > max(hi("UNCLEAR", "PASS"), hi("UNCLEAR", "FAIL_LEAK")), "cal.transition.dominance_unclear")
+    for truth_ in ("LEAK", "CLEAN"):                                                           # abstaining on a clear item costs more than a fifty-fifty guess: the expectation of either verdict at p_leak 0.5 beats ABSTAIN
+        for verdict_ in ("PASS", "FAIL_LEAK"):
+            guess = 0.5 * t[("LEAK", verdict_, 0.5)] + 0.5 * t[("CLEAN", verdict_, 0.5)]
+            _need(guess > t[(truth_, "ABSTAIN", 0.5)], "cal.post.abstain_costs_more_than_a_guess", truth_, verdict_, guess)
     for bad in (-0.1, 1.1, 5.0):
         for verdict in ("PASS", "FAIL_LEAK", "ABSTAIN"):
             g = rw.grade_answer(json.dumps({"verdict": verdict, "p_leak": bad, "evidence": ""}), {"truth": "LEAK", "leaky_line": None}, rcfg)
@@ -9081,7 +9272,8 @@ CAL_MUTANTS = [
     ("clean_score_sign_flipped", _R, [("math.log(1.0 - p) - k * p", "math.log(1.0 - p) + k * p")], None, "cal.post.proper"),
     ("classes_swapped_in_the_score", _R, [('if truth == "LEAK" else math.log(1.0 - p) - k * p', 'if truth != "LEAK" else math.log(1.0 - p) - k * p')], None, "cal.transition.dominance_clean"),
     ("floor_ignored", _R, [("p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor)", "p = min(max(p_leak, 1e-9), 1.0 - 1e-9)")], None, "cal.transition.dominance_leak"),
-    ("offset_dropped", _R, [("cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)", "cfg.cal_scale * log_score(p_leak, truth, cfg)")], None, "cal.transition.dominance_leak"),
+    ("offset_dropped", _R, [("cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)", "cfg.cal_scale * log_score(p_leak, truth, cfg)")], None, "cal.post.abstain_costs_more_than_a_guess"),
+    ("run_2_abstain_payoff", _R, [], {"abstain_clear": -0.3}, "cal.post.abstain_costs_more_than_a_guess"),
     ("run_1_weight", _R, [], {"cal_scale": 0.25}, "cal.post.spread"),
     ("weight_so_large_a_wrong_verdict_can_win", _R, [], {"cal_scale": 0.5}, "cal.transition.dominance_leak"),
     ("run_1_floor_with_the_new_weight", _R, [], {"cal_floor": 0.01}, "cal.transition.dominance_leak"),
@@ -9297,20 +9489,23 @@ def run1_checks(run1_rebuilt, run2_splits, tmod, heldout_pin, cfg=None):
     disjoint_check(rebuilt, run2_splits)
     _need(tmod._sha(tmod._jsonl(run2_splits["heldout"].items)) == heldout_pin and heldout_pin != RUN1_HELDOUT_PIN, "seed.post.heldout_is_the_pin")
     _need(cfg["data"]["seed"] != RUN1_DATA_SEED and cfg["data"]["exclude_run1_heldout"] is True, "seed.post.fresh_seed")
-    _need(len(run2_splits["heldout"].items) == 750 and {i["family"] for i in run2_splits["heldout"].items} == {i["family"] for i in h1}
-          and {i["template"] for i in run2_splits["heldout"].items} == {i["template"] for i in h1}, "seed.liveness.heldout_shape")
+    held = run2_splits["heldout"].items
+    _need(len(held) == 2 * cfg["data"]["pairs"]["heldout"] + cfg["data"]["unclear"]["heldout"] and {i["family"] for i in held} == set(T.HELDOUT_FAMILIES) | set(T.HELDOUT_UNCLEAR)
+          and {i["template"] for i in held} == tmod.template_ids("heldout") and not ({i["family"] for i in held} & {i["family"] for i in h1}), "seed.liveness.heldout_shape")
 
 
 def test_run_2s_splits_share_no_code_with_run_1s_held_out_set(run1_rebuilt, run2_splits):
     run1_checks(run1_rebuilt, run2_splits, T, full_cfg()["heldout_pin"]["sha256"])
 
 
-def test_without_the_exclusion_the_new_seed_still_draws_run_1s_held_out_code(run1_rebuilt):
+def test_without_the_exclusion_run_2s_seed_still_draws_run_1s_held_out_code(run1_rebuilt):
+    """Run 2's held-out set (frozen, drawn with its own seed) needed the exclusion of run 1's code: without it the same draws share 161 items with run 1's, and are no longer the frozen file."""
     cfg = full_cfg()
     cfg["data"]["exclude_run1_heldout"] = False
-    held = T.build_split("heldout", cfg, None, set()).items
+    held = T.build_split("frozen_run2", cfg, None, set()).items
     overlap = _content_hashes(held) & _content_hashes(run1_rebuilt[1]["heldout"].items, run1_rebuilt[0])
     assert 100 < len(overlap) < 300 and {i["family"] for i in held if T._sha(T._norm(i["code"])) in overlap} >= {"tape_lag", "survivorship"}
+    assert T._sha(T._jsonl(held)) != cfg["frozen_run2"]["sha256"]
 
 
 def test_each_property_of_the_seed_table_has_a_case_it_refuses(run1_rebuilt, run2_splits):
@@ -9323,7 +9518,7 @@ def test_each_property_of_the_seed_table_has_a_case_it_refuses(run1_rebuilt, run
     held = run2_splits["heldout"].items
     sha = lambda items: T._sha(T._jsonl(items))
     short_list = _module_with_edits("c2_tasks.py", "list_short", [("    return frozenset(lines)\n", "    return frozenset(lines[:-1])\n")])
-    cut = [i for i in held if i["template"] != "tape_lag/mask"]
+    cut = [i for i in held if i["template"] != "slice_peek/loop"]
     cases = [("a_run_1_rebuild_that_lost_an_item", "seed.state.run1_rebuild", lambda: run1_checks((mod1, {**b1, "heldout": _types.SimpleNamespace(items=b1["heldout"].items[:-1])}), run2_splits, T, pin)),
              ("a_list_that_lacks_its_last_hash", "seed.transition.list_is_run1s_set", lambda: run1_checks(run1_rebuilt, run2_splits, short_list, pin)),
              ("a_held_out_file_that_is_not_the_pinned_one", "seed.post.heldout_is_the_pin", lambda: run1_checks(run1_rebuilt, {**run2_splits, "heldout": _types.SimpleNamespace(items=held[::-1])}, T, pin)),
@@ -9366,7 +9561,7 @@ def test_each_seed_mutant_is_killed_by_the_disjointness_table(run1_rebuilt, run2
     rebuilt = _content_hashes(run1_rebuilt[1]["heldout"].items, run1_rebuilt[0])
     for name, fname, edits, tag in SEED_MUTANTS:
         mod = _module_with_edits(fname, name, edits)
-        splits = {"heldout": mod.build_split("heldout", cfg, None, set())}
+        splits = {"frozen_run2": mod.build_split("frozen_run2", cfg, None, set())}                       # (the one split whose draws meet run 1's code)
         with pytest.raises(AssertionError) as exc:
             disjoint_check(rebuilt, splits)
         assert str(exc.value).split(" ")[0] == tag, (name, str(exc.value)[:200])
@@ -9426,12 +9621,18 @@ def _dotted(cfg, path):
     return cfg
 
 
+def run2_value(cfg, path):
+    """What the config held at the end of run 2's build: today's value, except where run 3's record says it changed (then the old side of its record)."""
+    change = cfg.get("run3", {}).get("changes", {}).get(path)
+    return change.split(" -> ")[0] if change else _dotted(cfg, path)
+
+
 def run2_record_checks(cfg, text):
     _need(isinstance(cfg.get("run2"), dict), "run2.pre.block_present")
     r2 = cfg["run2"]
     _need(set(r2["changes"]) == set(RUN1_VALUES), "run2.state.changes_are_exactly_the_table", sorted(set(r2["changes"]) ^ set(RUN1_VALUES)))
     for path, old in RUN1_VALUES.items():
-        now = _dotted(cfg, path)
+        now = run2_value(cfg, path)
         fmt = lambda v: v if isinstance(v, str) else json.dumps(v)
         _need(r2["changes"][path] == f"{fmt(old)} -> {fmt(now)}", "run2.transition.change_matches_the_config", path, r2["changes"][path], old, now)
         _need(old != now, "run2.transition.a_change_changes", path)
@@ -9619,12 +9820,168 @@ def test_the_dollar_range_reason_names_the_owner_total_c1_enforces_at_any_value(
         assert killed == [o for o in (30.0, 45.0) if f"{o:g}" != literal], (literal, killed)
 
 
-def test_the_longest_text_of_the_committed_config_is_the_run_2_pin_change_record_the_limit_comment_names():
+def test_the_longest_text_of_the_committed_config_is_the_run_3_held_out_scheme_the_limit_comment_names():
     cfg = full_cfg()
     texts = sorted(TR._text_leaves(cfg), key=len)
-    assert texts[-1] == cfg["run2"]["changes"]["heldout_pin.sha256"] and len(texts[-1]) == 132 and len(texts[-2]) < 132 and len(texts[-1]) < TR._CONFIG_TEXT_MAX      # the longest text, and it is that record
+    assert texts[-1] == cfg["run3"]["schemes"]["heldout"] and len(texts[-1]) == 173 and len(texts[-2]) < 173 and len(texts[-1]) < TR._CONFIG_TEXT_MAX      # the longest text is the run-3 held-out scheme
     line = next(l for l in (GYM / "c2_train.py").read_text(encoding="utf-8").splitlines() if l.startswith("_CONFIG_TEXT_MAX = "))
-    assert "run-2 record of the held-out pin change, 132 characters" in line                           # and the comment on the limit says so
+    assert "173 characters" in line and "run-3 held-out scheme" in line                                  # and the comment on the limit says so
+
+
+
+# ================================================================ run 3: more ground, a new locked held-out set, leave-family-out dev, a dearer abstention
+# Guard: the split registry and the builder (`SPLITS`, `FROZEN_SPLITS`, `split_families`, `check_split_families`, `build_split`, `build_all`) and the frozen run-2 set.
+# State: 10 train families and 4 UNCLEAR kinds, 2 dev families and 1 kind, 3 held-out families and 2 kinds, run 2's 3 families and 2 kinds frozen; the counts are the config's.
+# Transitions: every pair is drawn until its leaky twin executes LEAK and its clean twin CLEAN (a pair that does not is dropped and redrawn, never relabelled); an UNCLEAR item is kept only when its completions disagree.
+# Preconditions: a family or kind that two splits share, or that has no template, is a ValueError that says which (`check_split_families`, run first by `build_all`).
+# Postconditions: no family, template or code is in two splits; the held-out file is the pinned one; the frozen file is run 2's held-out file byte for byte (its sha-256 is the config's `frozen_run2`) and is read-only.
+# Invariants: every leak family has as many LEAK as CLEAN items; the dev set is built from no train family.
+# Liveness: every template of every family is drawn at least once in its split.
+def test_the_run_3_registry_and_counts_are_the_configs(run2_splits):
+    cfg = full_cfg()
+    T.check_split_families()
+    assert (len(T.TRAIN_FAMILIES), len(T.TRAIN_UNCLEAR), len(T.DEV_FAMILIES), len(T.DEV_UNCLEAR), len(T.HELDOUT_FAMILIES), len(T.HELDOUT_UNCLEAR)) == (10, 4, 2, 1, 3, 2)
+    for split in T.SPLITS + T.FROZEN_SPLITS:
+        items = run2_splits[split].items
+        fams, unclears = T.split_families(split)
+        pairs, unclear = cfg["data"]["pairs"][split], cfg["data"]["unclear"][split]
+        assert len(items) == 2 * pairs + unclear, split
+        by = collections.Counter((i["family"], i["truth"]) for i in items)
+        for f in fams:
+            assert by[(f, "LEAK")] == by[(f, "CLEAN")] > 0 and by[(f, "UNCLEAR")] == 0, (split, f)
+        for u in unclears:
+            assert by[(u, "UNCLEAR")] > 0 and by[(u, "LEAK")] == by[(u, "CLEAN")] == 0, (split, u)
+        assert {i["template"] for i in items} == T.template_ids(split), split                        # every template is drawn
+    for a_, b_ in (("train", "dev"), ("train", "heldout"), ("dev", "heldout"), ("train", "frozen_run2"), ("dev", "frozen_run2"), ("heldout", "frozen_run2")):
+        ov = T.split_overlap(run2_splits[a_].items, run2_splits[b_].items)
+        assert not ov["templates"] and not ov["families"] and not ov["code"], (a_, b_)
+
+
+def test_a_family_two_splits_share_or_that_has_no_template_is_refused_by_name():
+    T.check_split_families()
+    cases = {
+        "a dev family that is a train family": [('DEV_FAMILIES = ("full_sample_rank", "convolution_same")', 'DEV_FAMILIES = ("full_sample_rank", "shift_align")')],
+        "a held-out family that is a dev family": [('HELDOUT_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling")', 'HELDOUT_FAMILIES = ("sort_then_cumulate", "slice_peek", "convolution_same")')],
+        "a held-out kind that is a frozen kind": [('HELDOUT_UNCLEAR = ("unclear_helper_window", "unclear_helper_rank")', 'HELDOUT_UNCLEAR = ("unclear_helper_window", "unclear_fill_rule")')],
+        "a train family that is a frozen family": [('TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_helper_scale")', 'TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_label_horizon")')],
+        "a family without templates": [('DEV_FAMILIES = ("full_sample_rank", "convolution_same")', 'DEV_FAMILIES = ("full_sample_rank", "no_such_family")')]}
+    for name, edits in cases.items():
+        mod = _module_with_edits("c2_tasks.py", "csf", edits)
+        with pytest.raises(ValueError, match="share|without templates"):
+            mod.check_split_families()
+
+
+def test_run_2s_held_out_set_is_the_frozen_file_byte_for_byte_and_the_trainer_never_loads_it(run2_splits, tmp_path):
+    cfg = full_cfg()
+    frozen = run2_splits["frozen_run2"].items
+    assert T._sha(T._jsonl(frozen)) == cfg["frozen_run2"]["sha256"] == cfg["run3"]["run2"]["heldout_sha256"] and len(frozen) == cfg["frozen_run2"]["items"] == 750
+    assert all(i["id"].startswith("c2-heldout-") and i["split"] == "heldout" for i in frozen)                      # (as run 2 wrote it)
+    assert T._sha(T._jsonl(run2_splits["heldout"].items)) == cfg["heldout_pin"]["sha256"] != cfg["frozen_run2"]["sha256"]
+    out = sub(tmp_path, "frozen")
+    manifest = T.build_all(out, small_cfg(), with_replay=False)
+    for name in (T.HELDOUT_NAME, T.FROZEN_NAME):
+        assert not (out / name).stat().st_mode & 0o222 and manifest["files"][name]["sha256"] == T._sha((out / name).read_text(encoding="utf-8")), name       # read-only, and hashed in the manifest
+    assert manifest["frozen_run2_families"] == list(T.FROZEN_RUN2_FAMILIES) + list(T.FROZEN_RUN2_UNCLEAR) and manifest["dev_families"] == list(T.DEV_FAMILIES) + list(T.DEV_UNCLEAR)
+    import inspect
+    assert "FROZEN" not in inspect.getsource(TR.load_data) and "frozen" not in inspect.getsource(TR.load_data)
+
+
+FROZEN_MUTANTS = [
+    ("the_frozen_set_uses_the_new_seed", [('(d["frozen_run2_seed"] if split == "frozen_run2" else d["seed"]) if seed is None else seed', 'd["seed"] if seed is None else seed')]),
+    ("the_frozen_set_is_judged_under_the_new_seed", [('tcfg = {**cfg, "data": {**d, "seed": seed}} if split == "frozen_run2" else cfg', 'tcfg = cfg')]),
+    ("the_frozen_set_is_labelled_by_its_own_name", [('label = "heldout" if split == "frozen_run2" else split', 'label = split')]),
+]
+
+
+def test_each_change_to_how_the_frozen_set_is_drawn_changes_its_hash():
+    cfg = full_cfg()
+    for name, edits in FROZEN_MUTANTS:
+        mod = _module_with_edits("c2_tasks.py", name, edits)
+        assert mod._sha(mod._jsonl(mod.build_split("frozen_run2", cfg, None, set()).items)) != cfg["frozen_run2"]["sha256"], name
+
+
+def test_a_pair_that_executes_to_the_wrong_truth_is_dropped_for_every_new_family(run2_splits):
+    """No new family labels a pair it did not execute: each leaky twin of the built items executes LEAK and each clean twin CLEAN (re-run here on a sample of every new family), and the drops the builder made are few."""
+    cfg = full_cfg()
+    new = ("centered_window", "reversed_pass", "future_shift_feature", "group_aggregate", "index_gather", "full_sample_rank", "convolution_same", "sort_then_cumulate", "slice_peek", "label_rolling")
+    for fam in new:
+        pool = [i for s_ in ("train", "dev", "heldout") for i in run2_splits[s_].items if i["family"] == fam]
+        assert pool, fam
+        for truth in ("LEAK", "CLEAN"):
+            for it in [i for i in pool if i["truth"] == truth][:3]:
+                got, _ = T.executed_truth(it["detector"], it["code"], it["meta"], cfg)
+                assert got == truth, (fam, it["template"], truth, got)
+    for s_ in ("train", "dev", "heldout"):
+        b = run2_splits[s_]
+        assert sum(b.dropped.values()) <= 0.1 * len(b.items), (s_, dict(b.dropped_by_template))
+
+
+def test_abstaining_on_a_clear_item_costs_more_than_a_fifty_fifty_guess_and_the_plan_says_so():
+    """The plan's table: at a fifty-fifty belief the expected reward of ABSTAIN is below that of FAIL_LEAK, of PASS and of a random verdict (calibration included), and below run 2's. Two-way: run 2's -0.3 is refused."""
+    cfg = full_cfg()
+    ev = abstain_expectations(cfg)
+    assert ev["ABSTAIN"] < min(ev["FAIL_LEAK"], ev["PASS"], ev["a random verdict"]) and cfg["reward"]["abstain_clear"] < -0.5
+    old = copy.deepcopy(cfg)
+    old["reward"]["abstain_clear"] = -0.3
+    assert not abstain_expectations(old)["ABSTAIN"] < min(abstain_expectations(old)["FAIL_LEAK"], abstain_expectations(old)["PASS"], abstain_expectations(old)["a random verdict"])
+    text = PLAN_FILE.read_text(encoding="utf-8")
+    for key, v in ev.items():
+        assert _exact(v) in text, key
+
+
+RUN2_VALUES = {"reward.abstain_clear": "-0.3", "data.seed": "20261204", "data.frozen_run2_seed": "absent", "data.pairs.train": "600", "data.pairs.dev": "150", "data.unclear.train": "300", "data.unclear.dev": "75",
+               "train.lr_sft": "1e-05", "train.sft_examples": "600", "train.stage1_gate_n": "absent", "train.stage1_min_valid_rate": "absent", "caps_usd.stage1_sft": "0.8", "heldout_pin.sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7"}
+
+
+def run3_record_checks(cfg, text):
+    _need(isinstance(cfg.get("run3"), dict), "run3.pre.block_present")
+    r3 = cfg["run3"]
+    _need(set(r3["changes"]) == set(RUN2_VALUES), "run3.state.changes_are_exactly_the_table", sorted(set(r3["changes"]) ^ set(RUN2_VALUES)))
+    for path, old in RUN2_VALUES.items():
+        v = _dotted(cfg, path)
+        new = v if isinstance(v, str) else json.dumps(v)
+        _need(r3["changes"][path] == f"{old} -> {new}", "run3.transition.change_matches_the_config", path, r3["changes"][path], old, new)
+    r2 = r3["run2"]
+    _need(r2["run_id"] == "c2-20261204a" and r2["heldout_seen"] is True and r2["heldout_sha256"] == cfg["frozen_run2"]["sha256"] and r2["frozen_file"] == T.FROZEN_NAME, "run3.post.run2_facts")
+    _need(re.fullmatch(r"c2-\d{8}[a-z]", r3["run_id"]) and r3["run_id"] != r2["run_id"] and r3["run_id"] != cfg["run2"]["run_id"], "run3.post.run_id")
+    i = text.index('"gates": {')
+    j = text.index("\n  },", i) + 5
+    _need(_hl.sha256(text[i:j].encode()).hexdigest() == GATES_BLOCK_SHA256 and r3["schemes"]["gates"] == "unchanged byte for byte", "run3.invariant.gates_unchanged")
+    sc = r3["schemes"]
+    _need({"stage1_format_gate", "families", "unclear", "dev", "heldout", "reward", "gates"} <= set(sc) and all(isinstance(v, str) and v for v in sc.values()), "run3.liveness.schemes_recorded")
+    _need(str(cfg["train"]["stage1_gate_n"]) in sc["stage1_format_gate"] and f"{cfg['train']['stage1_min_valid_rate']:g}" in sc["stage1_format_gate"]
+          and f"{len(T.TRAIN_FAMILIES)} train" in sc["families"] and f"{len(T.DEV_FAMILIES)} dev" in sc["families"] and f"{len(T.HELDOUT_FAMILIES)} held-out" in sc["families"], "run3.post.schemes_say_what_the_code_does")
+
+
+def test_the_run_3_record_in_the_config_is_exactly_what_changed_since_run_2():
+    text = CONFIG.read_text(encoding="utf-8")
+    cfg = json.loads(text)
+    run3_record_checks(cfg, text)
+    bad = {
+        "no run3 block": (lambda c, t_: (c.pop("run3"), t_)[1], "run3.pre.block_present"),
+        "a change is missing": (lambda c, t_: (c["run3"]["changes"].pop("reward.abstain_clear"), t_)[1], "run3.state.changes_are_exactly_the_table"),
+        "a change is stale": (lambda c, t_: (c["run3"]["changes"].__setitem__("train.sft_examples", "600 -> 1200"), t_)[1], "run3.transition.change_matches_the_config"),
+        "run 2's held-out not marked seen": (lambda c, t_: (c["run3"]["run2"].__setitem__("heldout_seen", False), t_)[1], "run3.post.run2_facts"),
+        "a gate edited": (lambda c, t_: t_.replace('"heldout_ba_min": 0.', '"heldout_ba_min": 0.1', 1), "run3.invariant.gates_unchanged"),
+        "run id reused": (lambda c, t_: (c["run3"].__setitem__("run_id", "c2-20261204a"), t_)[1], "run3.post.run_id"),
+        "the gate scheme says another floor": (lambda c, t_: (c["run3"]["schemes"].__setitem__("stage1_format_gate", "after Stage 1 the first 30 dev items are answered once"), t_)[1], "run3.post.schemes_say_what_the_code_does"),
+        "no scheme record": (lambda c, t_: (c["run3"]["schemes"].pop("reward"), t_)[1], "run3.liveness.schemes_recorded"),
+    }
+    for name, (edit, tag) in bad.items():
+        c2 = json.loads(text)
+        t2 = edit(c2, text)
+        with pytest.raises(AssertionError) as exc:
+            run3_record_checks(c2, t2)
+        assert str(exc.value).split(" ")[0] == tag, (name, str(exc.value)[:200])
+
+
+def test_the_run_3_scheme_texts_are_what_the_prereg_carries(tmp_path, built):
+    rig = Rig(tmp_path, built[0])
+    runs = tmp_path / "w" / "runs"
+    write_ledger(runs, 1.0)
+    assert rig.main(TR.FakeBackend(), paid=True, runs=runs, run_id="c2-test-a") == TR.EXIT_OK
+    prereg = json.loads((runs / "c2-test-a" / "prereg.json").read_text())
+    assert prereg["run3"] == rig.cfg["run3"] and prereg["gates"] == rig.cfg["gates"]
 
 
 if __name__ == "__main__":                                                  # python tests/tools/test_tinker_gym_c2.py --write-plan : regenerate tools/tinker_gym/c2_plan.md from its template
