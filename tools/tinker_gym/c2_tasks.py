@@ -37,9 +37,10 @@ Dev is leave-family-out: its families and kind are in no train or held-out item,
 checkpoint. No template, no code (comments dropped), no expression that tells a pair's twins apart and no id is in two
 splits; the new held-out set's ids start c2-heldout3- (run 2's start c2-heldout-). The UNCLEAR kinds of dev and of the
 held-out set are built by templates no train kind uses, and the decidable items of every split but run 2's sometimes define,
-in plain view and in lines both twins carry, the kinds of name an UNCLEAR item leaves undefined. The notes, decoy lines,
-signatures and line counts of an UNCLEAR item are drawn as those of a decidable one. The held-out set is written read-only with
-its hash in the manifest.
+in plain view and in lines both twins carry, the kinds of name an UNCLEAR item leaves undefined. Each split has a "visible" family: decidable items
+that read a name (a helper, a setting, a config object, a function) defined in view, the twins differing in what the definition does; an UNCLEAR item
+of the split is made by the same body generator with the definition of the name it reads left out (its block defines other names). The
+held-out set is written read-only with its hash in the manifest.
 
 The replay mix is C1's non-pit_audit TRAIN items (kalshi_traps, call 1 and call 2) for anti-forgetting. C1's held-out
 (eval) items are never read.
@@ -81,9 +82,9 @@ FROZEN_SPLITS = ("frozen_run2",)                 # run 2's held-out set, kept by
 
 # leak families, fixed by name: no family is in two splits (train, dev, held-out and the frozen run-2 set are four disjoint groups)
 TRAIN_FAMILIES = ("shift_align", "full_sample_scale", "bfill", "event_knowledge", "fill_close_open",
-                  "centered_window", "reversed_pass", "future_shift_feature", "group_aggregate", "index_gather")
-DEV_FAMILIES = ("full_sample_rank", "convolution_same")
-HELDOUT_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling")
+                  "centered_window", "reversed_pass", "future_shift_feature", "group_aggregate", "index_gather", "visible_helper")
+DEV_FAMILIES = ("full_sample_rank", "convolution_same", "visible_setting")
+HELDOUT_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling", "visible_config", "visible_callable")
 FROZEN_RUN2_FAMILIES = ("overlap_no_purge", "survivorship", "tape_lag")
 TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_helper_scale")
 DEV_UNCLEAR = ("unclear_setting",)
@@ -91,10 +92,11 @@ HELDOUT_UNCLEAR = ("unclear_config_object", "unclear_callable_argument")
 FROZEN_RUN2_UNCLEAR = ("unclear_label_horizon", "unclear_fill_rule")
 
 
-# How a split's items are shared out over its families and UNCLEAR kinds when not equally (the frozen run-2 set always is): the events family has twice a family's share of the pairs and the two events UNCLEAR kinds a seventh of a helper kind's,
-# so that no word of the events notes (macro, ts, events ...) is mostly in UNCLEAR items.
-FAMILY_WEIGHTS = {"event_knowledge": 2}
-UNCLEAR_WEIGHTS = {"unclear_timestamp": 1, "unclear_series_lag": 1, "unclear_helper_smooth": 7, "unclear_helper_scale": 7}
+# How a split's items are shared out over its families and UNCLEAR kinds when not equally (the frozen run-2 set always is): the events family has three times a family's share of the pairs and the two events UNCLEAR kinds a twelfth of a helper kind's,
+# so that no word of the events notes (macro, ts, events ...) is mostly in UNCLEAR items; the "visible" families (decidable items that read a name defined in view, built like the UNCLEAR items of their split) are about half of the
+# decidable items of train, dev and held-out, so that reading a name is not a mark of an UNCLEAR item.
+FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 20, "visible_setting": 2, "visible_config": 2, "visible_callable": 2}
+UNCLEAR_WEIGHTS = {"unclear_timestamp": 1, "unclear_series_lag": 1, "unclear_helper_smooth": 12, "unclear_helper_scale": 12}
 
 
 def split_families(split: str) -> tuple[tuple, tuple]:
@@ -373,6 +375,8 @@ class Draw:
     clean_line: str
     meta: dict
     decoy: bool = False
+    defs: tuple | None = None      # (the leaky twin's block of definitions, the clean twin's): put into the code after its style, in the order its decoration says
+    names: tuple = ()              # the names the body reads and the definitions define: no block of unrelated definitions defines them again
 
 
 @dataclass
@@ -380,7 +384,9 @@ class UDraw:
     code: str
     completions: list
     reason: str
-    undefined: tuple = ()          # the names the item leaves undefined (kept in its meta: they are the one signal an UNCLEAR item has)
+    undefined: tuple = ()          # the names the item leaves undefined (kept in its meta)
+    defs: str | None = None        # the block of definitions it has instead (of other names of the same kind)
+    avoid: tuple = ()              # the names that block defines
 
 
 @dataclass(frozen=True)
@@ -586,7 +592,7 @@ def _ev_loop(rng, _unused=None) -> Draw:
     body = (f"{_cols_note(c, rng)}\ndef feature(df, events):\n    {res} = []\n    for t in df['ts']:\n"
             f"        @P@\n"
             f"        {res}.append({seen}['{v}'].iloc[-1] if len({seen}) else np.nan)\n    return pd.Series({res}, index=df.index){sc}")
-    lp, cp = f"{seen} = events[events['{e}'] <= t]", f"{seen} = events[events['{k}'] <= t]"
+    lp, cp = f"{seen} = events.loc[events['{e}'] <= t]", f"{seen} = events.loc[events['{k}'] <= t]"
     return Draw(_fill(body, lp), _fill(body, cp), lp, cp, {"lag": rng.randint(2, 4), "cols": c})
 
 
@@ -601,9 +607,9 @@ _TS_NEUTRAL = ("# events has the columns ts and value", "# events: ts, value", "
                "# the figures table is called events", "# events is the table of figures", "# events: the figures, one row each", "# the figures are in events", "# events holds the figures table", "# events is sorted by ts", "# value is the figure itself")
 
 
-def _ts_body(rng, comment) -> str:
-    join = rng.choice(("asof", "mask"))
-    ev, out = rng.choice(_EV_VARS)
+def _ts_body(rng, comment, k=None) -> str:
+    join = rng.choice(("asof", "mask")) if k is None else ("asof", "mask")[(k + k // len(_TS_NEUTRAL)) % 2]               # (an UNCLEAR item is written by its draw number: each note, join and name pair comes up as often as any other)
+    ev, out = rng.choice(_EV_VARS) if k is None else _EV_VARS[(k // 2 + k // len(_TS_NEUTRAL)) % len(_EV_VARS)]
     sc = rng.choice(_EV_SCALE)
     if join == "asof":
         return (f"{comment}\ndef feature(df, events):\n    {ev} = events.sort_values('ts')\n"
@@ -641,8 +647,8 @@ def _ev_lagged(rng, _unused=None) -> Draw:
 
 
 # unclear: the timestamp column is not defined / the series lag is not stated
-def _u_timestamp(rng) -> UDraw:
-    code = _fill(_ts_body(rng, rng.choice(_TS_NEUTRAL)), "", "")
+def _u_timestamp(rng, k=0) -> UDraw:
+    code = _fill(_ts_body(rng, _TS_NEUTRAL[k % len(_TS_NEUTRAL)], k), "", "")
     base = {"lag": rng.randint(2, 4), "cols": ("period_end", "filed_at", "eps")}
     return UDraw(code, [{**base, "ts_means": "event"}, {**base, "ts_means": "known"}], "the meaning of ts is not given")
 
@@ -653,10 +659,10 @@ _LAG_NOTES_U = ("# macro: one reading per bar, indexed like df", "# macro[t] is 
                 "# macro has the same index as df", "# macro: a daily series", "# macro is the series that goes with df")
 
 
-def _u_series_lag(rng) -> UDraw:
-    k = rng.randint(1, 3)
-    note = rng.choice(_LAG_NOTES_U)
-    name = rng.choice(("lagged", "feat", "signal_in"))
+def _u_series_lag(rng, draw=0) -> UDraw:
+    k = 1 + (draw + draw // 4) % 3
+    note = _LAG_NOTES_U[draw % len(_LAG_NOTES_U)]
+    name = ("lagged", "feat", "signal_in")[(draw + draw // len(_LAG_NOTES_U)) % 3]
     body = f"{note}\ndef feature(df, macro):\n    {name} = macro.shift({k})\n    return {name}"
     code = _fill(body, "")
     cols = ("period", "published", "reading")
@@ -929,9 +935,9 @@ _SP_LOOP = [("out[i] = x[i:i + {W}].mean()", "out[i] = x[max(0, i - {W} + 1):i +
 _SP_COMP = [("np.array([x[i:i + {W}].mean() for i in range(len(x))])", "np.array([x[max(0, i - {W} + 1):i + 1].mean() for i in range(len(x))])"),
             ("np.array([np.nanmax(x[i:i + {W}]) for i in range(len(x))])", "np.array([np.nanmax(x[max(0, i - {W} + 1):i + 1]) for i in range(len(x))])"),
             ("np.array([x[i:].mean() for i in range(len(x))])", "np.array([x[:i + 1].mean() for i in range(len(x))])")]
-_LR_ROLL = [("y.rolling({W}).mean()", "y.shift(1).rolling({W}).mean()"), ("y.rolling({W}).sum()", "y.shift(1).rolling({W}).sum()"), ("y.rolling({W}).std()", "y.shift(1).rolling({W}).std()"),
-            ("y.ewm(span={W}).mean()", "y.shift(1).ewm(span={W}).mean()"), ("y.expanding().mean()", "y.shift(1).expanding().mean()")]
-_LR_EXPR = [("label.expanding().mean()", "label.shift(1).expanding().mean()"), ("label.rolling({W}).max()", "label.shift(1).rolling({W}).max()"),
+_LR_ROLL = [("y.rolling({W}).var()", "y.shift(1).rolling({W}).var()"), ("y.rolling({W}).skew()", "y.shift(1).rolling({W}).skew()"), ("y.rolling({W}).kurt()", "y.shift(1).rolling({W}).kurt()"),
+            ("y.ewm(span={W}).var()", "y.shift(1).ewm(span={W}).var()"), ("y.expanding().skew()", "y.shift(1).expanding().skew()")]
+_LR_EXPR = [("label.expanding().skew()", "label.shift(1).expanding().skew()"), ("label.rolling({W}).max()", "label.shift(1).rolling({W}).max()"),
             ("label.rolling({W}, min_periods=1).mean()", "label.shift(1).rolling({W}, min_periods=1).mean()")]
 
 
@@ -983,10 +989,11 @@ class _Lib:
         return (x - x.expanding().mean()) / (x.expanding().std() + 1e-9) if self.mode == "causal" else (x - x.mean()) / (x.std() + 1e-9)
 
 
-# The names a snippet can give to a helper namespace, to a setting, to a config object and to a function. The UNCLEAR items of the train, dev and held-out splits leave one of them undefined. Everything else about such an item is drawn from the
-# distributions of the decidable items (`_decoration`, `_u_body`): notes, decoy lines, a second parameter, blocks of lines that define names (in a decidable item the names are defined; an UNCLEAR item does not define the one it leaves
-# undefined), at the decidable items' rates or a little under them (`P_BLOCK_UNCLEAR`, `P_PARAM_UNCLEAR`). So no word, comment, signature or line count says which kind of item it is: only whether the snippet defines the names it uses (the tests
-# check a broad set of such features). The frozen run-2 set is as run 2 wrote it.
+# The names a snippet can give to a helper namespace, to a setting, to a config object and to a function. A decidable item of a "visible" family and an UNCLEAR item of the helper, setting, config-object and function kinds of its split are built by ONE reader
+# generator (`_reader_helper`, `_reader_setting`, `_reader_config`, `_reader_callable`): the same note, column line, decoy line, expression that reads a name, return line and block of definitions. The difference the generator builds in is the definition of
+# the name the body reads: in a decidable item it is in view (and what it does, backward or forward, decides the item); in an UNCLEAR item the block defines other names of the same kind and not that one. The other items of every split get the same notes,
+# decoy lines, second parameters and blocks of unrelated definitions (`_decoration`). Whether another difference is left is what the tests look for (a named set of surface features, singly and in pairs, and a logistic regression: the data guard of
+# tests/tools/test_tinker_gym_c2.py); the two events kinds of the train set (timestamp, series lag) are older and written their own way. The frozen run-2 set is as run 2 wrote it.
 _NAMESPACES = ("lib", "utils", "helpers", "tools", "shared")
 _SETTINGS = ("LAG", "SHIFT", "OFFSET", "STEP", "CENTERED", "SYMMETRIC", "FORWARD", "CAUSAL")
 _FLAGS = ("CENTERED", "SYMMETRIC", "FORWARD", "CAUSAL")
@@ -997,75 +1004,171 @@ _ATTRS = ("lag", "shift", "offset", "center", "centered", "symmetric")
 _NAME_NOTES = ("# {n} comes from the research package", "# see {n} for the definition", "# {n}: used by the research notebooks", "# {n} is set by the experiment runner",
                "# {n}: the team's research setup", "# {n} is imported from the research config", "# {n} is part of the daily research job", "# {n} comes from the experiment config")
 _OUT_NAMES = ("out",) * 14 + ("feat", "z")
-P_NOTE, P_BLOCK, P_PARAM, P_FREE = 0.3, 0.4, 0.4, 0.65            # a second note line, a block that defines names, a second parameter (decidable and UNCLEAR items alike); an UNCLEAR config object or function that is a free name, not a parameter
-P_BLOCK_UNCLEAR, P_PARAM_UNCLEAR = 0.3, 0.3                          # (a little under the decidable items' rates: a feature of a few dozen items has the share of UNCLEAR items by chance, give or take a third, and the margin keeps the draw off the line)
+P_NOTE, P_BLOCK, P_PARAM = 0.3, 0.4, 0.4      # a second note line, a block of unrelated definitions, a second parameter (decidable and UNCLEAR items alike)
+_HELPER_METHODS = {"smooth": ("w", "x.rolling(w, min_periods=1).mean()", "x.rolling(w, center=True, min_periods=1).mean()"),
+                   "scale": ("", "(x - x.expanding().mean()) / (x.expanding().std() + 1e-9)", "(x - x.mean()) / (x.std() + 1e-9)")}      # method -> (extra parameter, backward body, forward body)
 
 
 def _u_note(rng, name: str) -> str:
-    """The note line of an UNCLEAR item: one that names the undefined thing about as often as a decidable item has a block that defines a name (`P_BLOCK_UNCLEAR`), else a note of the decidable items' own."""
-    return rng.choice(_NAME_NOTES).format(n=name) if rng.random() < P_BLOCK_UNCLEAR else _note(rng)
+    """The note line of a reader item (decidable or UNCLEAR): one that names the name it reads about as often as a block of definitions is added, else a note of the decidable items' own."""
+    return rng.choice(_NAME_NOTES).format(n=name) if rng.random() < P_BLOCK else _note(rng)
 
 
 def _u_body(rng, note: str, col: str, name: str, expr: str, sig: str = "feature(df)") -> str:
     """The shape of the decidable feature items (`_feat`): a note, the function, the column, a decoy line now and then, the expression, the return."""
-    decoy = rng.choice(_F_DECOYS) if rng.random() < 0.2 else ""
+    decoy = rng.choice(_F_DECOYS) if rng.random() < 0.3 else ""
     return _fill(_indent_decoy(f"{note}\ndef {sig}:\n    x = df['{col}']\n@D@\n    {name} = {expr}\n    return {name}.to_frame('{name}')"), "", decoy)
 
 
-def _u_lib(method: str, args: str, reason: str, cols=("close", "volume", "ret")):
-    def make(rng) -> UDraw:
-        col, w, name, ns = rng.choice(cols), rng.choice(("3", "5", "8")), rng.choice(_OUT_NAMES), rng.choice(_NAMESPACES)
-        body = _u_body(rng, _u_note(rng, ns), col, name, f"{ns}.{method}(x{args.replace('{W}', w)})")
-        return UDraw(body, [{"lib": "causal", "ns": ns}, {"lib": "both_ways", "ns": ns}], reason, (ns, method))
-    return make
+@dataclass
+class Reader:
+    """One reader item before its definition is chosen: the body (`code`), the names it reads that a definition would define (`reads`), the completions that stand for an undefined one, and `define(defined, variant)` giving the block of definitions
+    (`defined`: the read name is defined, with `variant` 'causal' or 'forward'; else a block that defines other names of the same kind) and the line of it that tells the variants apart."""
+    code: str
+    reads: tuple
+    completions: list
+    reason: str
+    define: Callable
+    decoys: tuple = ()             # the names the block of an UNCLEAR item defines instead of the one it reads
 
 
-_u_helper_smooth = _u_lib("smooth", ", {W}", "what the helper's smooth looks at is not given")
-_u_helper_scale = _u_lib("scale", "", "what the helper's scale uses is not given")
+def _reader_helper(rng, k, methods=("smooth", "scale")) -> Reader:
+    method = methods[(k // len(_NAMESPACES)) % len(methods)]
+    extra = _HELPER_METHODS[method][0]
+    ns = _NAMESPACES[k % len(_NAMESPACES)]                                   # (the draw number picks the name: each name is read as often as any other, in a split of any size)
+    col, w, name = rng.choice(("close", "volume", "ret")), rng.choice(("3", "5", "8")), rng.choice(_OUT_NAMES)
+    code = _u_body(rng, _u_note(rng, ns), col, name, f"{ns}.{method}(x{', ' + w if extra else ''})")
+    ns2, note = rng.choice([n for n in _NAMESPACES if n != ns]), rng.choice(_NAME_NOTES)
+    other, other_variant = rng.choice([m for m in _HELPER_METHODS if m != method]), rng.choice(("causal", "forward"))
+    keep_other = rng.random() < 0.5
+    first_decoy = rng.choice(tuple(_HELPER_METHODS))                          # (the block of an UNCLEAR item has as many methods as the decidable item's, named the same way)
+    decoys = [(first_decoy, rng.choice(("causal", "forward")))] + ([([m for m in _HELPER_METHODS if m != first_decoy][0], rng.choice(("causal", "forward")))] if keep_other else [])
+
+    def method_text(m, variant):
+        extra_, backward, forward = _HELPER_METHODS[m]
+        return f"    @staticmethod\n    def {m}(x{', ' + extra_ if extra_ else ''}):\n        return {backward if variant == 'causal' else forward}"
+
+    def define(defined: bool, variant: str = "causal"):
+        if defined:
+            methods = [(method, variant)] + ([(other, other_variant)] if keep_other else [])
+            return note.format(n=ns) + f"\nclass {ns}:\n" + "\n\n".join(method_text(m, v) for m, v in methods), f"return {_HELPER_METHODS[method][1 if variant == 'causal' else 2]}"
+        return note.format(n=ns2) + f"\nclass {ns2}:\n" + "\n\n".join(method_text(m, v) for m, v in decoys), None
+    return Reader(code, (ns, method), [{"lib": "causal", "ns": ns}, {"lib": "both_ways", "ns": ns}], f"what the helper's {method} looks at is not given", define, (ns2,))
 
 
-def _u_setting(rng) -> UDraw:
-    """A module-level setting the snippet uses and does not define (dev): three shapes, each with its own setting name drawn from a pool."""
-    col, w, shape, name = rng.choice(("close", "volume", "ret")), rng.choice(("3", "5", "8")), rng.randrange(3), rng.choice(_OUT_NAMES)
+_SETTING_COMBOS = ((0, "CENTERED"), (0, "SYMMETRIC"), (1, "LAG"), (1, "SHIFT"), (1, "OFFSET"), (1, "STEP"), (2, "FORWARD"), (2, "CAUSAL"))
+
+
+def _reader_setting(rng, k) -> Reader:
+    col, w, name = rng.choice(("close", "volume", "ret")), rng.choice(("3", "5", "8")), rng.choice(_OUT_NAMES)
+    shape, s_ = _SETTING_COMBOS[k % len(_SETTING_COMBOS)]
     if shape == 0:
-        s_ = rng.choice(("CENTERED", "SYMMETRIC"))
-        expr, comp = f"x.rolling({w}, center={s_}).mean()", [{s_: False}, {s_: True}]
+        expr, comp, values = f"x.rolling({w}, center={s_}).mean()", [{s_: False}, {s_: True}], {"causal": "False", "forward": "True"}
     elif shape == 1:
-        s_ = rng.choice(("LAG", "SHIFT", "OFFSET", "STEP"))
-        expr, comp = f"x.shift({s_})", [{s_: 1}, {s_: -1}]
+        expr, comp, values = f"x.shift({s_})", [{s_: 1}, {s_: -1}], {"causal": "1", "forward": "-1"}
     else:
-        s_ = rng.choice(("FORWARD", "CAUSAL"))
-        expr, comp = f"x.cumsum() if {s_} else x[::-1].cumsum()[::-1]", [{s_: True}, {s_: False}]
-    return UDraw(_u_body(rng, _u_note(rng, s_), col, name, expr), [{"consts": c} for c in comp], f"what {s_} is set to is not given", (s_,))
+        expr, comp, values = f"x.cumsum() if {s_} else x[::-1].cumsum()[::-1]", [{s_: True}, {s_: False}], {"causal": "True", "forward": "False"}
+    code = _u_body(rng, _u_note(rng, s_), col, name, expr)
+    pool = [n for n in _SETTINGS if n != s_]
+    others = rng.sample(pool, rng.randint(1, 4))
+    position = rng.randrange(len(others) + 1)
+    note = rng.choice(_NAME_NOTES)
+
+    def value_of(n):
+        return rng.choice(("True", "False")) if n in _FLAGS else rng.choice(("1", "2", "3"))
+    other_values = {n: value_of(n) for n in others}
+
+    def define(defined: bool, variant: str = "causal"):
+        names = list(others)
+        if defined:
+            names.insert(position, s_)
+        lines = [f"{n} = {values[variant] if n == s_ else other_values[n]}" for n in names]
+        return note.format(n=names[0]) + "\n" + "\n".join(lines), (f"{s_} = {values[variant]}" if defined else None)
+    return Reader(code, (s_,), [{"consts": c} for c in comp], f"what {s_} is set to is not given", define, tuple(others))
 
 
-def _u_config_object(rng) -> UDraw:
-    """The snippet reads a config object it does not show (held-out): a free name or a parameter, its name and the attribute each drawn from a pool."""
-    col, w, shape, cfg, name = rng.choice(("close", "volume", "ret")), rng.choice(("3", "5", "8")), rng.randrange(2), rng.choice(_CONFIGS), rng.choice(_OUT_NAMES)
-    free = rng.random() < P_FREE
+_CONFIG_COMBOS = ((0, "lag"), (0, "shift"), (0, "offset"), (1, "center"), (1, "centered"), (1, "symmetric"))
+
+
+def _reader_config(rng, k) -> Reader:
+    col, w, name = rng.choice(("close", "volume", "ret")), rng.choice(("3", "5", "8")), rng.choice(_OUT_NAMES)
+    cfg = _CONFIGS[k % len(_CONFIGS)]
+    shape, a = _CONFIG_COMBOS[(k // len(_CONFIGS)) % len(_CONFIG_COMBOS)]
     if shape == 0:
-        a = rng.choice(("lag", "shift", "offset"))
-        expr, comp = f"x.shift({cfg}.{a})", [{a: 1}, {a: -1}]
+        expr, comp, values = f"x.shift({cfg}.{a})", [{a: 1}, {a: -1}], {"causal": "1", "forward": "-1"}
     else:
-        a = rng.choice(("center", "centered", "symmetric"))
-        expr, comp = f"x.rolling({w}, center={cfg}.{a}).mean()", [{a: False}, {a: True}]
-    body = _u_body(rng, _u_note(rng, cfg), col, name, expr, "feature(df)" if free else f"feature(df, {cfg})")
-    return UDraw(body, [{"cfg": c, **({"cfg_name": cfg} if free else {})} for c in comp], f"what {cfg}.{a} holds is not given", (cfg, a))
+        expr, comp, values = f"x.rolling({w}, center={cfg}.{a}).mean()", [{a: False}, {a: True}], {"causal": "False", "forward": "True"}
+    code = _u_body(rng, _u_note(rng, cfg), col, name, expr)
+    cfg2, note = rng.choice([n for n in _CONFIGS if n != cfg]), rng.choice(_NAME_NOTES)
+    rest = {n: rng.choice(("1", "2", "False")) for n in _ATTRS if n != a}
+    decoy_value = rng.choice(("1", "False"))
+
+    def line_of(n_, attrs):
+        return f"{n_} = SimpleNamespace({', '.join(f'{a_}={attrs[a_]}' for a_ in _ATTRS)})"
+
+    def define(defined: bool, variant: str = "causal"):
+        decoy = line_of(cfg2, {**rest, a: decoy_value})
+        if defined:
+            line = line_of(cfg, {**rest, a: values[variant]})
+            return note.format(n=cfg) + "\nfrom types import SimpleNamespace\n\n" + line, line
+        return note.format(n=cfg2) + "\nfrom types import SimpleNamespace\n\n" + decoy, None
+    return Reader(code, (cfg, a), [{"cfg": c, "cfg_name": cfg} for c in comp], f"what {cfg}.{a} holds is not given", define, (cfg2,))
 
 
-def _u_callable_argument(rng) -> UDraw:
-    """The snippet calls a function it does not show (held-out): a free name or a parameter, its name drawn from a pool; which side of the bar it reads is not given."""
-    col, shape, fn, name = rng.choice(("close", "volume", "ret")), rng.randrange(3), rng.choice(_FUNCS), rng.choice(_OUT_NAMES)
-    free = rng.random() < P_FREE
+def _reader_callable(rng, k) -> Reader:
+    col, name = rng.choice(("close", "volume", "ret")), rng.choice(_OUT_NAMES)
+    fn, shape = _FUNCS[k % len(_FUNCS)], (k // len(_FUNCS)) % 3
     expr = (f"{fn}(x)", f"{fn}(x).diff()", f"x - {fn}(x)")[shape]
-    body = _u_body(rng, _u_note(rng, fn), col, name, expr, "feature(df)" if free else f"feature(df, {fn})")
-    return UDraw(body, [{"callable": m, **({"callable_name": fn} if free else {})} for m in ("causal", "both_ways")], f"which side of the bar {fn} reads is not given", (fn,))
+    code = _u_body(rng, _u_note(rng, fn), col, name, expr)
+    fn2, note, win = rng.choice([n for n in _FUNCS if n != fn]), rng.choice(_NAME_NOTES), rng.choice(("3", "5", "8"))
+    decoy_variant = rng.choice(("causal", "forward"))
+
+    def body(variant):
+        return f"return v.rolling({win}, min_periods=1).mean()" if variant == "causal" else f"return v.rolling({win}, center=True, min_periods=1).mean()"
+
+    def define(defined: bool, variant: str = "causal"):
+        decoy = f"def {fn2}(v):\n    {body(decoy_variant)}"
+        if defined:
+            return note.format(n=fn) + f"\ndef {fn}(v):\n    {body(variant)}", body(variant)
+        return note.format(n=fn2) + "\n" + decoy, None
+    return Reader(code, (fn,), [{"callable": m, "callable_name": fn} for m in ("causal", "both_ways")], f"which side of the bar {fn} reads is not given", define, (fn2,))
 
 
-# --- what a decidable item and an UNCLEAR item of the new splits share: notes, blocks that define names, a second parameter ---------------------------------------------------------
+def _visible_pair(make: Callable):
+    """A template maker for a decidable item that reads a name defined in view: the twins differ only in what the definition does."""
+    def maker(rng, k=0) -> Draw:
+        r = make(rng, k)
+        (back, back_line), (fwd, fwd_line) = r.define(True, "causal"), r.define(True, "forward")
+        return Draw(r.code, r.code, fwd_line, back_line, {}, defs=(fwd, back), names=tuple(r.reads) + tuple(r.decoys))
+    maker.base, maker.indexed = make, True
+    return maker
+
+
+def _unclear_reader(make: Callable, base: Callable):
+    """A template maker for the UNCLEAR item made from the same body: the definition of the name it reads is not in view (the block it has defines other names of the same kind). `base` is the reader generator it is built on."""
+    def maker(rng, k=0) -> UDraw:
+        r = make(rng, k)
+        block, _line = r.define(False)
+        return UDraw(r.code, r.completions, r.reason, tuple(r.reads), defs=block, avoid=tuple(r.decoys))
+    maker.base, maker.indexed = base, True
+    return maker
+
+
+_u_helper_smooth = _unclear_reader(lambda rng, k: _reader_helper(rng, k, ("smooth",)), _reader_helper)
+_u_helper_scale = _unclear_reader(lambda rng, k: _reader_helper(rng, k, ("scale",)), _reader_helper)
+_u_setting = _unclear_reader(_reader_setting, _reader_setting)
+_u_config_object = _unclear_reader(_reader_config, _reader_config)
+_u_callable_argument = _unclear_reader(_reader_callable, _reader_callable)
+_vis_helper = _visible_pair(_reader_helper)
+_vis_setting = _visible_pair(_reader_setting)
+_vis_config = _visible_pair(_reader_config)
+_vis_callable = _visible_pair(_reader_callable)
+
+
+# --- what every item of the new splits shares: notes, blocks of unrelated definitions, a second parameter -------------------------------------------------------------------
 
 def _visible_block(rng, avoid=()) -> str:
-    """Lines that define, in plain view, names of the kinds an UNCLEAR item leaves undefined (never one in `avoid`: the names the item itself leaves undefined), under a note: a helper namespace with a call, settings, a config object, a function."""
+    """Lines that define, in plain view, names of the kinds an UNCLEAR item leaves undefined (never one in `avoid`: the names the item reads), under a note: a helper namespace with a call, settings, a config object, a function."""
     kind = rng.randrange(4)
     if kind == 0:
         ns, m = rng.choice([n for n in _NAMESPACES if n not in avoid]), rng.choice(("clip", "bound", "limit"))
@@ -1082,26 +1185,27 @@ def _visible_block(rng, avoid=()) -> str:
 
 
 def _decoration(rng, code: str, avoid=(), unclear: bool = False) -> tuple:
-    """What is added to a pair's twins (the same to both) or to an UNCLEAR item, drawn alike for both kinds (the UNCLEAR rates for a block and a parameter a little lower): (a note line, a block that defines names, a second parameter's name). Never a name in `avoid`. An item of the events kinds
-    (a table `events` or a series `macro` in its signature) always has a neutral note: the decidable ones get one beside the note that says what the column is, the UNCLEAR ones are written with one."""
+    """What is added to a pair's twins (the same to both) or to an UNCLEAR item, drawn alike for both kinds: (a note line, a block of definitions of other names, a second parameter's name, whether the item's own definition block comes first). Never a
+    name in `avoid`. An item of the events kinds (a table `events` or a series `macro` in its signature) always has a neutral note: the decidable ones get one beside the note that says what the column is, the UNCLEAR ones are written with one."""
     pool = _TS_NEUTRAL if "(df, events)" in code else _LAG_NOTES_U if "(df, macro)" in code else NOTES
     note = rng.choice(pool) if (rng.random() < P_NOTE if pool is NOTES else not unclear) else ""
-    block = _visible_block(rng, avoid) if rng.random() < (P_BLOCK_UNCLEAR if unclear else P_BLOCK) else ""
-    param = rng.choice([n for n in _PARAM_NAMES if n not in avoid]) if "def feature(df):" in code and rng.random() < (P_PARAM_UNCLEAR if unclear else P_PARAM) else ""
-    return note, block, param
+    block = _visible_block(rng, avoid) if rng.random() < P_BLOCK else ""
+    param = rng.choice([n for n in _PARAM_NAMES if n not in avoid]) if "def feature(df):" in code and rng.random() < P_PARAM else ""
+    return note, block, param, rng.random() < 0.5
 
 
-def _decorate(code: str, spec: tuple) -> str:
-    """`code` with its decoration: the second parameter, a note line above the function, the block after the imports."""
-    note, block, param = spec
+def _decorate(code: str, spec: tuple, definition: str = "") -> str:
+    """`code` with its decoration: the second parameter, a note line above the function, the block of unrelated definitions and the item's own definition block (in the order the spec says) after the imports."""
+    note, block, param, own_first = spec
     if param:
         code = code.replace("def feature(df):", f"def feature(df, {param}):", 1)
     if note:
         k = code.index("\ndef ") + 1
         code = code[:k] + note + "\n" + code[k:]
-    if block:
+    blocks = [b for b in ((definition, block) if own_first else (block, definition)) if b]
+    if blocks:
         k = code.index("\n\n\n") + 3
-        code = code[:k] + block + "\n\n\n" + code[k:]
+        code = code[:k] + "\n\n\n".join(blocks) + "\n\n\n" + code[k:]
     return code
 
 
@@ -1141,6 +1245,10 @@ TEMPLATES: dict[str, list[Template]] = {
                         Template("group_aggregate/relative", "group_aggregate", "feature", _feat(_GA_RELATIVE, widths=("10", "20", "30")))],
     "index_gather": [Template("index_gather/take", "index_gather", "feature", _feat(_IG_TAKE, shifts=("1", "2", "3", "5"))),
                      Template("index_gather/iloc", "index_gather", "feature", _feat(_IG_ILOC, shifts=("1", "2", "3", "5")))],
+    "visible_helper": [Template("visible_helper/read", "visible_helper", "feature", _vis_helper)],
+    "visible_setting": [Template("visible_setting/read", "visible_setting", "feature", _vis_setting)],
+    "visible_config": [Template("visible_config/read", "visible_config", "feature", _vis_config)],
+    "visible_callable": [Template("visible_callable/read", "visible_callable", "feature", _vis_callable)],
     "full_sample_rank": [Template("full_sample_rank/pandas", "full_sample_rank", "feature", _feat(_FR_PAIRS)),
                          Template("full_sample_rank/numpy", "full_sample_rank", "feature", _feat(_FR_NP))],
     "convolution_same": [Template("convolution_same/window", "convolution_same", "feature", _feat(_CS_NP, widths=("3", "5", "7"))),
@@ -1153,6 +1261,9 @@ TEMPLATES: dict[str, list[Template]] = {
                  Template("tape_lag/window", "tape_lag", "events", _tp_window),
                  Template("tape_lag/frame", "tape_lag", "events", _tp_frame)],
 }
+_u_timestamp.indexed = _u_series_lag.indexed = True
+
+
 UNCLEAR_TEMPLATES: dict[str, Template] = {
     "unclear_helper_smooth": Template("unclear_helper_smooth/lib", "unclear_helper_smooth", "feature", _u_helper_smooth, True),
     "unclear_helper_scale": Template("unclear_helper_scale/lib", "unclear_helper_scale", "feature", _u_helper_scale, True),
@@ -1255,9 +1366,17 @@ def _cnorm(code: str) -> str:
     return _norm("\n".join(lines))
 
 
-def _mask_numbers(line: str) -> str:
-    """A pivot line with its numbers masked: two expressions that differ only in a constant (`min_periods=1`, `min_periods=2`) are one expression."""
-    return re.sub(r"\d+(?:\.\d+)?", "#", line)
+_PIVOT_KEEP = {"True", "False", "None", "np", "pd", "lambda", "for", "in", "if", "else", "not", "and", "or", "return"}
+
+
+def _mask_pivot(line: str) -> str:
+    """A pivot line with what does not make it a different expression masked: a trailing comment is dropped, strings are `S`, numbers `#`, the name assigned to and every variable name (a name that is neither an attribute, a called function, a keyword
+    argument, a constant nor `np`/`pd`) `V`. `x.rolling(5, min_periods=1).sum()` and `y.rolling(3).sum()  # running` are `V.rolling(#, min_periods=#).sum()` and `V.rolling(#).sum()`; the two spellings of one expression with other letters are one."""
+    line = re.sub(r"\s+#.*$", "", line)
+    line = re.sub(r"(['\"]).*?\1", "S", line)
+    line = re.sub(r"\d+(?:\.\d+)?", "#", line)
+    line = re.sub(r"^\s*[A-Za-z_]\w*(\s*=)(?!=)", r"V\1", line)
+    return re.sub(r"(?<![\w.])[A-Za-z_]\w*\b(?!\s*(?:\(|=(?!=)))", lambda m: m.group(0) if m.group(0) in _PIVOT_KEEP else "V", line)
 
 
 def pivot_lines(items: list[dict]) -> set:
@@ -1334,12 +1453,13 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
             if tries > 60 * quota:
                 raise RuntimeError(f"{split}/{fam}: could not draw {quota} distinct executed pairs")
             tpl = templates[tries % len(templates)]
-            draw = tpl.make(rng)
+            draw = tpl.make(rng, tries) if getattr(tpl.make, "indexed", False) else tpl.make(rng)
             sty = rng.randrange(style_variants())
             draw.leaky, draw.clean = _style(draw.leaky, sty), _style(draw.clean, sty)
-            if not frozen:                                                         # (a note, a block that defines names, a second parameter: the same to both twins, and drawn as for an UNCLEAR item)
-                spec = _decoration(rng, draw.leaky)
-                draw.leaky, draw.clean = _decorate(draw.leaky, spec), _decorate(draw.clean, spec)
+            if not frozen:                                                         # (a note, a block of unrelated definitions, a second parameter, the item's own definition block: the same to both twins, and drawn as for an UNCLEAR item)
+                spec = _decoration(rng, draw.leaky, set(draw.names))
+                own_leaky, own_clean = draw.defs or ("", "")
+                draw.leaky, draw.clean = _decorate(draw.leaky, spec, own_leaky), _decorate(draw.clean, spec, own_clean)
             kl, kc = norm(draw.leaky), norm(draw.clean)
             if kl in seen or kc in seen or _norm(draw.leaky) == _norm(draw.clean) or _sha(_norm(draw.leaky)) in barred or _sha(_norm(draw.clean)) in barred:
                 out.duplicates_skipped += 1
@@ -1377,10 +1497,10 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
             tries += 1
             if tries > 60 * quota:
                 raise RuntimeError(f"{split}/{uname}: could not draw {quota} distinct executed unclear items")
-            ud = tpl.make(rng)
+            ud = tpl.make(rng, tries) if getattr(tpl.make, "indexed", False) else tpl.make(rng)
             ud.code = _style(ud.code, rng.randrange(style_variants()))
             if not frozen:
-                ud.code = _decorate(ud.code, _decoration(rng, ud.code, set(ud.undefined), True))
+                ud.code = _decorate(ud.code, _decoration(rng, ud.code, set(ud.undefined) | set(ud.avoid), True), ud.defs or "")
             k = norm(ud.code)
             if k in seen or _sha(_norm(ud.code)) in barred:
                 out.duplicates_skipped += 1
@@ -1416,11 +1536,11 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
 
 
 def split_overlap(a: list[dict], b: list[dict]) -> dict:
-    """What two item lists share: template ids, leak families, code (comments dropped, whitespace-normalised) and the lines that tell a pair's twins apart (`pivot_lines`: the expressions a split draws, with their numbers masked). All four must be empty between any two splits."""
+    """What two item lists share: template ids, leak families, code (comments dropped, whitespace-normalised) and the lines that tell a pair's twins apart (`pivot_lines`: the expressions a split draws, masked by `_mask_pivot`). All four must be empty between any two splits."""
     return {"templates": {i["template"] for i in a} & {i["template"] for i in b},
             "families": {i["family"] for i in a} & {i["family"] for i in b},
             "code": {_cnorm(i["code"]) for i in a} & {_cnorm(i["code"]) for i in b},
-            "pivots": {_mask_numbers(p) for p in pivot_lines(a)} & {_mask_numbers(p) for p in pivot_lines(b)}}
+            "pivots": {_mask_pivot(p) for p in pivot_lines(a)} & {_mask_pivot(p) for p in pivot_lines(b)}}
 
 
 def _unclear_truth(truth_fn, kind, ud: UDraw, cfg) -> str:
@@ -1429,9 +1549,13 @@ def _unclear_truth(truth_fn, kind, ud: UDraw, cfg) -> str:
 
 
 def _quota(total: int, parts: int, weights: tuple | None = None) -> list[int]:
-    """`total` split over `parts`: equal shares (the first `total % parts` get one more), or in proportion to `weights` (each share the whole part of its proportion, the rest to the first ones: with equal weights the same split)."""
+    """`total` split over `parts`: equal shares (the first `total % parts` get one more), or each part one and the rest in proportion to `weights` (each share the whole part of its proportion, what is left to the first ones). With equal weights the same
+    split as the equal one; with fewer items than parts, the first parts have one each."""
     weights = weights or (1,) * parts
-    shares = [total * w // sum(weights) for w in weights]
+    if total < parts:
+        return [1 if i < total else 0 for i in range(parts)]
+    rest = total - parts
+    shares = [1 + rest * w // sum(weights) for w in weights]
     return [n + (1 if i < total - sum(shares) else 0) for i, n in enumerate(shares)]
 
 
