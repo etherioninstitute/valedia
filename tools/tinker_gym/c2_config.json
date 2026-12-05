@@ -194,7 +194,7 @@
       "families": "11 train leak families (5 of run 2 and 6 new), 3 dev and 5 held-out families never in train or dev; every family is in one split only; the visible ones read a name defined in view",
       "unclear": "4 UNCLEAR kinds in train (2 events kinds, 2 the visible helper family's body minus its definition), 1 in dev and 2 in held-out built that way; dev and held-out generators are not train's",
       "dev": "the dev set is leave-family-out (families withheld from train and from the held-out set): the early stop and the best checkpoint are chosen on it",
-      "heldout": "a locked held-out set of five families and two UNCLEAR kinds, hash-pinned before any model sees it; no code or pair expression (comments, numbers, names, return and x = masked) is in two splits.",
+      "heldout": "a held-out set of five families and two UNCLEAR kinds, hash-pinned before any model sees it; no code or pair expression (comment, numbers, variable names, return and x = masked) is in two splits",
       "reward": "abstaining on a clear item costs more than a 50/50 guess: the plan states the expected values",
       "gates": "unchanged byte for byte",
       "ids": "the new held-out set's ids start c2-heldout3-, so no id of run 2's held-out set (c2-heldout-) is one of them; every id is unique across all splits",

@@ -10214,9 +10214,19 @@ def run3_record_checks(cfg, text):
     words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
     _need(f"{len(T.TRAIN_UNCLEAR)} UNCLEAR kinds in train" in sc["unclear"] and f"{len(T.DEV_UNCLEAR)} in dev and {len(T.HELDOUT_UNCLEAR)} in held-out" in sc["unclear"]
           and f"of {words[len(T.HELDOUT_FAMILIES)]} families and {words[len(T.HELDOUT_UNCLEAR)]} UNCLEAR kinds" in sc["heldout"], "run3.post.schemes_say_what_the_code_does", "a count in the unclear or held-out scheme", sc["unclear"], sc["heldout"])
+    _need("variable names" in sc["heldout"] and not re.search(r"(?<!variable )names", sc["heldout"]), "run3.post.schemes_say_what_the_pivot_mask_masks", sc["heldout"])      # the mask hides variable names, not every name (see `test_the_pivot_mask_hides_variable_names_and_keeps_method_attribute_and_keyword_names`)
     for key, text in sc.items():                                                          # no scheme names a count of families or kinds that the code does not have
         for count in re.findall(r"\b(\w+) (?:\w+ )?(?:families|UNCLEAR kinds)\b", text):
             _need(count in {words[len(T.HELDOUT_FAMILIES)], words[len(T.HELDOUT_UNCLEAR)], str(len(T.TRAIN_FAMILIES)), str(len(T.DEV_FAMILIES)), str(len(T.HELDOUT_FAMILIES)), str(len(T.TRAIN_UNCLEAR)), "new", "leak", "UNCLEAR"} or not (count.isdigit() or count in words), "run3.post.schemes_say_what_the_code_does", key, count)
+
+
+def test_the_pivot_mask_hides_variable_names_and_keeps_method_attribute_and_keyword_names():
+    """What the texts say (config scheme `heldout`, the plan's sentence) is what `_mask_pivot` does: a variable name, a number, the name assigned to and a leading `return` go; a method, an attribute and a keyword name stay."""
+    assert T._mask_pivot("out = x.rolling(window=5, min_periods=1).max()") == "V = V.rolling(V, min_periods=V).max()"
+    assert T.pivot_expression("    return v.rolling(3, min_periods=1).max()  # kept") == "V.rolling(V, min_periods=V).max()"
+    assert T.pivot_expression("out = cfg.lag") == "V.lag"
+    plan = PLAN_TEMPLATE.read_text(encoding="utf-8")
+    assert "variable names, a leading return or assignment masked" in plan and not re.search(r"(?<!variable )names, a leading return", plan)
 
 
 def test_the_run_3_record_in_the_config_is_exactly_what_changed_since_run_2():
@@ -10232,6 +10242,7 @@ def test_the_run_3_record_in_the_config_is_exactly_what_changed_since_run_2():
         "run id reused": (lambda c, t_: (c["run3"].__setitem__("run_id", "c2-20261204a"), t_)[1], "run3.post.run_id"),
         "the gate scheme says another floor": (lambda c, t_: (c["run3"]["schemes"].__setitem__("stage1_format_gate", "after Stage 1 the first 30 dev items are answered once"), t_)[1], "run3.post.schemes_say_what_the_code_does"),
         "no scheme record": (lambda c, t_: (c["run3"]["schemes"].pop("reward"), t_)[1], "run3.liveness.schemes_recorded"),
+        "the held-out scheme says every name is masked": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("variable names", "names")), t_)[1], "run3.post.schemes_say_what_the_pivot_mask_masks"),
         "the held-out scheme says three families": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("of five families", "of three families")), t_)[1], "run3.post.schemes_say_what_the_code_does"),
         "the held-out scheme says seven families": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("of five families", "of seven families")), t_)[1], "run3.post.schemes_say_what_the_code_does"),
         "the unclear scheme says another count": (lambda c, t_: (c["run3"]["schemes"].__setitem__("unclear", c["run3"]["schemes"]["unclear"].replace("4 UNCLEAR kinds in train", "3 UNCLEAR kinds in train")), t_)[1], "run3.post.schemes_say_what_the_code_does"),
@@ -10261,12 +10272,12 @@ def test_the_run_3_scheme_texts_are_what_the_prereg_carries(tmp_path, built):
 #   State         : every id is unique across train, dev, the new held-out set and the frozen run-2 set; the new held-out ids start `c2-heldout3-`, the frozen ids `c2-heldout-`.
 #   Transitions   : a draw is a duplicate when its code is one already drawn up to its comments and whitespace (`_cnorm`), not only up to whitespace.
 #   Postconditions: between any two splits, the frozen set included, no template, family, code (comments dropped) and no expression that tells a pair's twins apart (`pivot_lines`, written by `pivot_expression`: comment, strings, numbers, assigned and
-#                   variable names, a leading `return`) is shared, and no pivot expression with a method call of a dev or held-out reader family is, masked, a line of train code (`pivot_calls_in_train_code`).
+#                   variable names, a leading `return`) is shared, and no pivot expression with a method call of a held-out reader family is, masked and from its first method call on, a line of train code (`pivot_calls_in_train_code`).
 #   Invariants    : over a broad surface feature set (words of the code and comments, signature, line, blank-line and name counts, indentation, line shapes and their order, comment phrases and positions, definitions in view, whether a second
 #                   parameter is used, and per pool the counts of distinct names, of definitions and the pools read): (A) in train, in dev and in the held-out set no rule "feature present/absent -> ABSTAIN", and no conjunction of two such literals out of the 120 best features, abstains on at least the UNCLEAR gate's share of the UNCLEAR
 #                   items and on at most the clear gate's share of the decidable ones; (B) in train no token, signature, count, indentation or comment feature (the line-shape ones are left out: see `train_feature_shares`) with twenty items or more has more than twice the split's share of UNCLEAR items (an
 #                   UNCLEAR item's own read-and-undefined names are not counted for that item) and no feature of that set, once the twins' one differing line is left out, is more than two thirds LEAK or less than a third; (C) a logistic regression fit on the
-#                   train items (raw words, and with every pool name masked; without the pool count and read features, whose difference IS "a name is read that nothing defines": the one fact an UNCLEAR item has, which A tests one and two at a time) abstains, at a threshold fixed on train, on dev and on the held-out set without passing both gates, and ranks the items with an AUC between 0.30 and 0.70. What binds is the AUC band (a planted cue of 150 phrases is refused by it, an inverted one by its floor); the gate-rate half is kept as a second condition but has not fired in any case tried (the best planted classifier abstains on 0.847 of the UNCLEAR items and 0.305 of the decidable ones, short of the gates).
+#                   train items (raw words, and with every pool name masked; without the pool count and read features, whose difference IS "a name is read that nothing defines": the one fact an UNCLEAR item has, which A tests one and two at a time) abstains, at a threshold fixed on train, on dev and on the held-out set without passing both gates, and ranks the items with an AUC between 0.30 and 0.70. What binds is the AUC band (a planted cue of 150 phrases is refused by it, an inverted one by its floor); the gate-rate half is kept as a second condition but has not fired in any case tried (planted classifiers measured abstain on 0.847 of the UNCLEAR items and 0.305 of the decidable ones in one run and on 0.887 and 0.240 in another: short of the gates both times).
 #   Liveness      : every name an UNCLEAR item of a split leaves undefined (namespace, method, setting, config object, attribute, function) is read by decidable items of the split, per item at a quarter of the UNCLEAR items' rate or more; a third or more of the decidable items read a name that
 #                   is defined in view; the namespaces vary across the UNCLEAR items that use one.
 _POOL_NAMES = set(T._SETTINGS) | set(T._CONFIGS) | set(T._FUNCS) | {n + "." for n in T._NAMESPACES}
@@ -10431,18 +10442,19 @@ def pair_feature_rules(items, gates, top=120, features=surface_features):
     return sorted(out, key=lambda r: r[3] - r[2])
 
 
+def _chain(expression):
+    """The expression from its first method call on (`V[[S, S]].rolling(V).min()` and `V.rolling(V).min()` are `.rolling(V).min()`): the receiver is left out, so a subscripted or reversed receiver does not hide a call."""
+    return re.sub(r"^.*?(?=\.\w+\()", "", expression, count=1)
+
+
 def pivot_calls_in_train_code(splits):
-    """{split: expressions} for every expression a reader family of dev or the held-out set draws (the pivot lines of the `visible_*` families that contain a method call: `return v.rolling(3, min_periods=1).min()`) that is, as `pivot_expression` writes it (stripped, comment
-    dropped, masked, without `return ` or `<name> = `), the expression of a line of the code of any train item: a decoration block, a decoy line or a definition included. Both sides are written the same way, so an indented `return` line of a train block
-    is compared with a pivot line. A definition without a method call (`cfg = SimpleNamespace(...)`) has no operation to differ by and is left out."""
-    train_lines = {T.pivot_expression(re.sub(r"\s+#.*$", "", l)) for i in splits["train"] for l in i["code"].splitlines() if l.strip() and not l.strip().startswith("#")}
-    out = {}
-    for name in ("dev", "heldout"):
-        readers = [i for i in splits[name] if i["family"].startswith("visible_")]
-        calls = {T.pivot_expression(p_) for p_ in T.pivot_lines(readers) if re.search(r"\.\w+\(", p_)}
-        if calls & train_lines:
-            out[name] = sorted(calls & train_lines)
-    return out
+    """{"heldout": expressions} when an expression the held-out set's reader families draw (the pivot lines of its `visible_*` families that contain a method call: `return v.rolling(3, min_periods=1).min()`) is, as `pivot_expression` writes it (stripped,
+    comment dropped, masked, without `return ` or `<name> = `) and from its first method call on (`_chain`: the receiver does not count), the same as a line of the code of any train item: a decoration block, a decoy line or a definition included. Both sides
+    are written the same way, so an indented `return` line of a train block is compared with a pivot line. Dev is not looked at: its reader family (settings) draws definitions such as `LAG = 1`, which have no method call to compare."""
+    train_lines = {_chain(T.pivot_expression(re.sub(r"\s+#.*$", "", l))) for i in splits["train"] for l in i["code"].splitlines() if l.strip() and not l.strip().startswith("#")}
+    readers = [i for i in splits["heldout"] if i["family"].startswith("visible_")]
+    calls = {_chain(T.pivot_expression(p_)) for p_ in T.pivot_lines(readers) if re.search(r"\.\w+\(", p_)}
+    return {"heldout": sorted(calls & train_lines)} if calls & train_lines else {}
 
 
 def name_count_gaps(items, what="names", min_support=30):
@@ -10654,13 +10666,13 @@ def test_the_generated_splits_share_nothing_and_no_feature_gives_an_unclear_item
 
 
 def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
-    """The table on the committed splits passes, and each of these cases is refused at the property it names (the first four at no earlier one): (0) a repeated id; (1) a held-out set that took the frozen set's ids; (2) a code that differs from another
+    """The table on the committed splits passes, and each of these cases is refused at the property it names (the first one `data_checks` refuses on it, so at no earlier property): (0) a repeated id; (1) a held-out set that took the frozen set's ids; (2) a code that differs from another
     only in a comment; (3) a shared pair expression with another variable letter and a comment; (4) dev's old `lib.` kind (every UNCLEAR item calls an undefined `lib.`: a single rule passes the gates); (5) two phrases every held-out UNCLEAR item
     carries and each decidable item carries one of (no single rule passes, the pair does); (6) the phrase "(not shown)" on every train UNCLEAR item (a single rule in train); (7) twelve phrases, each on a twelfth of the train UNCLEAR items (no rule
     passes, property B sees each); (8) a comment only the leaky twins of train carry; (9) an undefined name that decidable items no longer read; (10) namespaces that do not vary; (11) a train block that has the held-out reader's expression
     (`return v.rolling(K, min_periods=1).min()`, indented: compared as the pivot is); (12) a held-out pair that draws a train expression as a `return` where train has an assignment; (13) forty phrases, each on about a fortieth of the train UNCLEAR items and,
     in dev and held-out, on decidable items only: the classifier's AUC falls below the band's floor; (14) held-out UNCLEAR items with the number of names of a kind cut (a distance between 0.2 and 0.5); (15) held-out UNCLEAR config items whose siblings
-    are not defined (the names stay, the definitions go). One thing is not refused and is said here: a blank line in every held-out UNCLEAR body (best single rule 1.0/0.36, best pair 1.0/0.24 against the gates 0.75/0.15: decidable held-out bodies have
+    are not defined (the names stay, the definitions go); (16) train lines that have the held-out reader's expression behind a subscripted receiver (`df[[..]].rolling(K, min_periods=1).min()`). One thing is not refused and is said here: a blank line in every held-out UNCLEAR body (best single rule 1.0/0.36, best pair 1.0/0.24 against the gates 0.75/0.15: decidable held-out bodies have
     one too); in train the same blank line is refused (data mutant `only_unclear_items_carry_a_blank_line_in_the_body`, by a single rule)."""
     good = {s_: list(run2_splits[s_].items) for s_ in T.SPLITS + T.FROZEN_SPLITS}
     data_checks(good)
@@ -10686,8 +10698,8 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
     cases.append(("data.invariant.no_layout_feature_separates_leak_from_clean", {**good, "train": [dict(i, code=re.sub(r"(\ndef [^\n]*:)", r"\1  # reviewed", i["code"], count=1)) if i["truth"] == "LEAK" else i for i in good["train"]]}))     # a comment only the leaky twins carry (on the def line: no line more)
     cases.append(("data.liveness.every_undefined_name_is_read_by_decidable_items_too", {**good, "dev": [dict(i, code=re.sub(r"\b(LAG|SHIFT|OFFSET|STEP|CENTERED|SYMMETRIC|FORWARD|CAUSAL)\b", "WIDTH", i["code"])) if i["truth"] != "UNCLEAR" else i for i in good["dev"]]}))
     cases.append(("data.liveness.the_namespace_varies", {**good, "train": [dict(i, code=re.sub(r"\b(utils|helpers|tools|shared)\b", "lib", i["code"])) if i["family"] in ("unclear_helper_smooth", "unclear_helper_scale", "visible_helper") else i for i in good["train"]]}))
-    ewm_block = lambda i: re.sub(r"return v\.rolling\((\d+), min_periods=1\)\.mean\(\)", r"return v.rolling(\1, min_periods=1).min()", i["code"])
-    cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=ewm_block(i)) for i in good["train"]]}))
+    min_block = lambda i: re.sub(r"return v\.rolling\((\d+), min_periods=1\)\.mean\(\)", r"return v.rolling(\1, min_periods=1).min()", i["code"])
+    cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=min_block(i)) for i in good["train"]]}))
     as_return = [dict(i, code=re.sub(r"(?m)^    \w+ = (x\.rolling\(.*)$", r"    return \1", i["code"], count=1), id=f"c2-heldout3-9998{k}", pair=998, template="z/z", family="z") for k, i in enumerate(train_pair)]
     cases.append(("data.post.nothing_is_shared_by_two_splits", {**good, "heldout": good["heldout"] + as_return}))
     def cue_word(i, family):                                                  # one of forty words of a family ("zq.." or "zr.."), the same for both twins of a pair
@@ -10697,11 +10709,11 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
         return dict(i, code=re.sub(r"(\ndef [^\n]*:)", lambda m_: m_.group(1) + "  # " + cue_word(i, "zq" if as_unclear else "zr"), i["code"], count=1))
     inverted = {**good, "train": [cue(i, i["truth"] == "UNCLEAR") for i in good["train"]], "dev": [cue(i, i["truth"] != "UNCLEAR") for i in good["dev"]], "heldout": [cue(i, i["truth"] != "UNCLEAR") for i in good["heldout"]]}      # in train a word of the first family says UNCLEAR and one of the second says decidable; in dev and held-out the other way round
     cases.append(("data.invariant.a_learned_classifier_ranks_near_chance_on_dev_and_held_out", inverted))
-    def cut_names(i):                                                      # an UNCLEAR config or function item with two or more siblings loses all but its first
+    def cut_names(i):                                                      # an UNCLEAR item with two or more sibling config objects keeps only the first of them (function and namespace items are left as they are)
         if i["truth"] != "UNCLEAR":
             return i
         code = i["code"]
-        n_sib = len({m for m in re.findall(r"^(\w+) = SimpleNamespace\(", code, re.M) if m in T._CONFIGS}) + len({m for m in re.findall(r"^def (\w+)\(v\):", code, re.M) if m in T._FUNCS})
+        n_sib = len({m for m in re.findall(r"^(\w+) = SimpleNamespace\(", code, re.M) if m in T._CONFIGS})
         if n_sib < 2:
             return i
         keep, out = 0, []
@@ -10716,6 +10728,8 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
     cases.append(("data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes", {**good, "heldout": [cut_names(i) for i in good["heldout"]]}))
     unload = lambda i: dict(i, code=i["code"].replace("SimpleNamespace(", "load_config(")) if i["truth"] == "UNCLEAR" else i
     cases.append(("data.invariant.the_number_of_definitions_of_a_kind_differs_by_the_read_name_only", {**good, "heldout": [unload(i) for i in good["heldout"]]}))
+    subscripted = lambda i: re.sub(r"x\.rolling\((\d+), min_periods=1\)\.max\(\)", r"df[['close', 'volume']].rolling(\1, min_periods=1).min()", i["code"])
+    cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=subscripted(i)) for i in good["train"]]}))                         # a subscripted receiver does not hide the call
     for n_case, (tag, splits) in enumerate(cases):
         try:
             data_checks(splits)
@@ -10838,6 +10852,7 @@ DATA_MUTANTS_R49 = [
     ("the_return_and_the_assignment_are_not_taken_off_a_pivot", [(r'''    return re.sub(r"^(?:return\s+|V\s*=\s*)", "", _mask_pivot(line.strip()))''', "    return _mask_pivot(line.strip())")], "overlap_unit"),
     ("a_train_block_draws_the_held_out_reader_expression", [(r'''    return rng.choice(_NAME_NOTES).format(n=fn) + f"\ndef {fn}(v):\n    return v.rolling({rng.choice(('3', '5', '8'))}, min_periods=1).mean()"''', r'''    return rng.choice(_NAME_NOTES).format(n=fn) + f"\ndef {fn}(v):\n    return v.rolling({rng.choice(('3', '5', '8'))}, min_periods=1).min()"''')], "views"),
     ("the_held_out_callable_draws_a_train_expression", [(r'''        return f"return v.rolling({w_}, min_periods=1).min()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).min()[::-1]"''', r'''        return f"return v.cumsum()" if variant == "causal" else f"return v[::-1].cumsum()[::-1]"''')], "views"),
+    ("the_held_out_callable_draws_a_train_clean_expression", [(r'''        return f"return v.rolling({w_}, min_periods=1).min()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).min()[::-1]"''', r'''        return f"return v.rolling({w_}, min_periods=1).max()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).max()[::-1]"''')], "views"),
     ("the_held_out_label_rolling_draws_a_train_expression", [('("label.rolling({W}, min_periods=1).median()", "label.shift(1).rolling({W}, min_periods=1).median()")', '("label.rolling({W}, min_periods=1).mean()", "label.shift(1).rolling({W}, min_periods=1).mean()")')], "views"),
     ("a_held_out_expression_is_a_train_one_with_its_window_named", [('_ST_PAIRS = [("x.sort_values().expanding().sum().sort_index()", "x.expanding().sum()"),', '_ST_PAIRS = [("x.rolling(window=5, center=True).mean()", "x.rolling(window=5).mean()"),')], "views"),
     ("only_unclear_setting_items_define_sibling_settings", [("        names = list(others)", "        names = [] if defined else list(others)")], "views"),
@@ -10858,6 +10873,7 @@ _VIEW_TAGS = {
     "the_namespace_is_always_lib": "data.liveness.the_namespace_varies",
     "a_train_block_draws_the_held_out_reader_expression": "data.post.no_reader_pivot_call_is_a_line_of_train_code",
     "the_held_out_callable_draws_a_train_expression": "data.post.nothing_is_shared_by_two_splits",
+    "the_held_out_callable_draws_a_train_clean_expression": "data.post.nothing_is_shared_by_two_splits",
     "the_held_out_label_rolling_draws_a_train_expression": "data.post.nothing_is_shared_by_two_splits",
     "a_held_out_expression_is_a_train_one_with_its_window_named": "data.post.nothing_is_shared_by_two_splits",
     "only_unclear_setting_items_define_sibling_settings": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
