@@ -470,7 +470,7 @@ def test_prereg_is_written_before_step_0_with_margins_caps_seed_model_and_head(t
     assert prereg["pass_margins"]["clean_twin_false_flag_max_increase"] == 0.02
     assert prereg["seed"] == 3 and prereg["base_model"] == FREE and prereg["git"]["head"] == GIT["head"]
     assert prereg["caps"]["cost_cap_usd"] == 10.0 and prereg["caps"]["max_steps"] == 2 and prereg["caps"]["epochs"] == 1
-    assert prereg["caps"]["owner_c1_cap_usd"] == 45.0 and prereg["caps"]["hard_cost_cap_usd"] == 25.0    # the owner's total, not a run's ceiling
+    assert prereg["caps"]["owner_c1_cap_usd"] == 62.0 and prereg["caps"]["hard_cost_cap_usd"] == 25.0    # the owner's total, not a run's ceiling
     assert prereg["caps"]["unmetered_reserve_usd"] == 0.5 and prereg["caps"]["metered_budget_usd"] == 9.5
     assert prereg["rendering"]["effort"] == 0.0
     assert prereg["adapter"] == {"rank": 16, "train_mlp": False, "train_attn": True, "train_unembed": False}
@@ -1293,12 +1293,12 @@ def test_every_paid_run_appends_a_reservation_and_a_close_and_an_error_exit_stil
 
 
 def test_an_open_reservation_counts_at_its_full_value_and_a_closed_run_at_actual_plus_reserve(tmp_path):
-    _seed(tmp_path, _reserve("crashed", 40.0))                                  # a crash or a kill: never closed
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 40.0
+    _seed(tmp_path, _reserve("crashed", 57.0))                                  # a crash or a kill: never closed
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 57.0
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5.01", *SMALL], run_id="c1-a")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 40 + 5.01 > 45
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 57 + 5.01 > 62
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5", *SMALL], run_id="c1-b")
-    assert code == 0                                                             # 40 + 5 = 45
+    assert code == 0                                                             # 57 + 5 = 62
     _seed(tmp_path, _reserve("r1", 10.0), _close("r1", 3.0, 0.5))                 # closed: 3 + 0.5, not the 10
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5
     _seed(tmp_path, _reserve("r1", 10.0), _close("r1", -1.0, 0.5))                # a negative spend is not a record at all
@@ -1315,54 +1315,60 @@ def test_an_open_reservation_counts_at_its_full_value_and_a_closed_run_at_actual
 
 
 def test_the_recorded_total_includes_the_unmetered_reserve(tmp_path):
-    _seed(tmp_path, _reserve("r", 45.0), _close("r", 44.5, 0.5))                  # 44.50 + 0.50 = 45.00 is all of it
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 45.0
+    _seed(tmp_path, _reserve("r", 62.0), _close("r", 61.5, 0.5))                  # 61.50 + 0.50 = 62.00 is all of it
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 62.0
     for cap in ("10", "1", "0.51"):
         code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", cap, *SMALL], run_id="c1-z")
         assert code == c1.EXIT_REFUSED and backend.opened == 0, cap
-    _seed(tmp_path, _reserve("r", 45.0), _close("r", 44.0, 0.5))                  # 44.50: room for a cap of 0.5
+    _seed(tmp_path, _reserve("r", 62.0), _close("r", 61.0, 0.5))                  # 61.50: room for a cap of 0.5
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "0.51", *SMALL, "--unmetered-reserve-usd", "0.25"],
                     run_id="c1-zz")
-    assert code == c1.EXIT_REFUSED                                               # 44.5 + 0.51 > 45
+    assert code == c1.EXIT_REFUSED                                               # 61.5 + 0.51 > 62
 
 
-def test_the_owners_total_is_forty_five_for_c1_and_c2_together_and_a_single_runs_cap_stays_at_twenty_five():
-    """The owner set the total to $45 (C1 and C2 together, 2026-12-03); the ceiling of ONE run's cap is a separate number and did not move."""
-    assert c1.OWNER_C1_CAP_USD == 45.0 and c1.HARD_CAP_USD == 25.0
+def test_the_owners_total_is_sixty_two_for_c1_and_c2_together_and_a_single_runs_cap_stays_at_twenty_five():
+    """The owner set the total to $62 (C1 and C2 together, 2026-12-04, for a 150-step C2 run 3); the ceiling of ONE run's cap is a separate number and did not move."""
+    assert c1.OWNER_C1_CAP_USD == 62.0 and c1.HARD_CAP_USD == 25.0
     assert c1.parse_args(["--mode", "dry", "--cost-cap-usd", "25"]).cost_cap_usd == 25.0
     with pytest.raises(SystemExit):
         c1.parse_args(["--mode", "dry", "--cost-cap-usd", "25.01"])
 
 
-# reserve_spend / the paid gate, the owner's total  -- prior + cap against $45
+# reserve_spend / the paid gate, the owner's total  -- prior + cap against $62
 #   State: the prior paid spend of the ledger (closed runs at actual + reserve, open reservations at their cap) and the cap asked for.
 #   Transitions: one reservation (reserve_spend) or one paid start (the gate), each over the same ledger.
-#   Preconditions: 0 < cap <= 25 (a run's ceiling); the total is refused when prior + cap > 45 in binary64, the rule the code uses.
-#   Postconditions: a fit appends one reservation of exactly the cap; a refusal says "over the owner's $45 for C1 and C2 together" and
+#   Preconditions: 0 < cap <= 25 (a run's ceiling); the total is refused when prior + cap > 62 in binary64, the rule the code uses.
+#   Postconditions: a fit appends one reservation of exactly the cap; a refusal says "over the owner's $62 for C1 and C2 together" and
 #     writes nothing (no line, no lock, no pin, no folder, no run folder).
 #   Invariants: the verdict is monotone in the prior and in the cap; it is the same for the direct caller and the gate.
 #   Liveness: every row returns a verdict.
-def test_the_owners_total_boundary_is_exactly_forty_five_for_the_direct_caller_and_the_gate(tmp_path, capsys):
-    ulp = 45.0 - math.nextafter(45.0, 0.0)                                              # the spacing of binary64 at the total
+def test_the_owners_total_boundary_is_exactly_sixty_two_for_the_direct_caller_and_the_gate(tmp_path, capsys):
+    """Both sides of the $62 total with the real prior of the ledger ($38.4961): a 19.5 cap fits (57.9961), a 23.0 cap (the 150-step run)
+    fits (61.4961), a 23.5 cap fits (61.9961), a 23.51 cap does not (62.0061) and nor does 23.6 (62.0961); and the exact sums, a cent
+    either side, the ulps around 62, a full ledger. The direct caller and the paid gate say the same; a refusal writes nothing."""
+    ulp = 62.0 - math.nextafter(62.0, 0.0)                                              # the spacing of binary64 at the total
     def prior_steps(base, k):                                                           # `base` moved k representable numbers (k < 0: down)
         x = base
         for _ in range(abs(k)):
             x = math.nextafter(x, math.inf if k > 0 else 0.0)
         return x
     rows = [  # (label, prior, cap, expected: True fits / False refused)
-        ("exactly 45 (25.5 + 19.5)", 25.5, 19.5, True), ("exactly 45 (20 + 25, the run ceiling)", 20.0, 25.0, True),
-        ("exactly 45 (32 + 13)", 32.0, 13.0, True),
-        ("a cent over (32.01 + 13)", 32.01, 13.0, False), ("a cent under (31.99 + 13)", 31.99, 13.0, True),
-        ("the old total no longer binds: 17.01 + 13", 17.01, 13.0, True), ("17 + 13", 17.0, 13.0, True),
-        ("the real ledger (c2-20261203a): 23.2935 + 19.5", 23.2935, 19.5, True), ("23.2935 + 21.71", 23.2935, 21.71, False),
-        ("23.2935 + 21.7", 23.2935, 21.7, True), ("fresh ledger, the ceiling alone", 0.0001, 25.0, True),
-        ("full ledger, the smallest cap", 45.0, 0.01, False), ("full ledger, a sliver", 45.0, 0.001, False),
-        ("a hair under full, a cap that fits", 44.99, 0.01, True), ("a hair under full, a cap that does not", 44.99, 0.011, False),
-        ("44 + 1", 44.0, 1.0, True), ("44 + 1.01", 44.0, 1.01, False)]
-    for k in (2, 3, 4):                                                                  # a few ulps above and below, 20 + 25 at the total
-        rows.append((f"{k} ulps above (prior 20 moved up {k} x ulp(20)*2)", prior_steps(20.0, 2 * k), 25.0, False))
-        rows.append((f"{k} ulps below", prior_steps(20.0, -2 * k), 25.0, True))
-    rows.append(("one step above, absorbed in the sum (20 + 3.5e-15 + 25 == 45.0)", prior_steps(20.0, 1), 25.0, prior_steps(20.0, 1) + 25.0 <= 45.0))
+        ("exactly 62 (42.5 + 19.5)", 42.5, 19.5, True), ("exactly 62 (37 + 25, the run ceiling)", 37.0, 25.0, True),
+        ("exactly 62 (49 + 13)", 49.0, 13.0, True),
+        ("a cent over (49.01 + 13)", 49.01, 13.0, False), ("a cent under (48.99 + 13)", 48.99, 13.0, True),
+        ("the old total no longer binds: 32.01 + 13", 32.01, 13.0, True), ("32 + 13", 32.0, 13.0, True),
+        ("the real ledger (38.4961) + 19.5 = 57.9961", 38.4961, 19.5, True),
+        ("the real ledger + 23.0 (the 150-step run) = 61.4961", 38.4961, 23.0, True),
+        ("the real ledger + 23.5 = 61.9961", 38.4961, 23.5, True),
+        ("the real ledger + 23.51 = 62.0061", 38.4961, 23.51, False), ("the real ledger + 23.6 = 62.0961", 38.4961, 23.6, False),
+        ("fresh ledger, the ceiling alone", 0.0001, 25.0, True),
+        ("full ledger, the smallest cap", 62.0, 0.01, False), ("full ledger, a sliver", 62.0, 0.001, False),
+        ("a hair under full, a cap that fits", 61.99, 0.01, True), ("a hair under full, a cap that does not", 61.99, 0.011, False),
+        ("61 + 1", 61.0, 1.0, True), ("61 + 1.01", 61.0, 1.01, False)]
+    for k in (2, 3, 4):                                                                  # a few ulps above and below, 37 + 25 at the total
+        rows.append((f"{k} ulps above (prior 37 moved up {2 * k} steps)", prior_steps(37.0, 2 * k), 25.0, False))
+        rows.append((f"{k} ulps below", prior_steps(37.0, -2 * k), 25.0, True))
+    rows.append(("one step above (37 + 1 step + 25)", prior_steps(37.0, 1), 25.0, prior_steps(37.0, 1) + 25.0 <= 62.0))
     for n, (label, prior, cap, fits) in enumerate(rows):
         for how in ("direct", "gate"):
             if how == "gate" and cap < 1.0:
@@ -1377,7 +1383,7 @@ def test_the_owners_total_boundary_is_exactly_forty_five_for_the_direct_caller_a
                     c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, cap)
                     assert lines(_ledger(case))[-1]["reserved_usd"] == cap, label
                 else:
-                    with pytest.raises(c1.LedgerRefused, match="over the owner's \\$45 for C1 and C2 together"):
+                    with pytest.raises(c1.LedgerRefused, match="over the owner's \\$62 for C1 and C2 together"):
                         c1.reserve_spend(_ledger(case), f"c1-new{n}", PAID, cap)
                     assert _dir_state(case) == before and not (case / "runs" / "spend_ledger.lock").exists(), label
                     assert not (case / "spend_ledger.pin").exists(), label
@@ -1388,9 +1394,9 @@ def test_the_owners_total_boundary_is_exactly_forty_five_for_the_direct_caller_a
                 if fits:
                     assert code == 0 and backend.opened == 1, (label, code, err[-200:])
                 else:
-                    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's $45 for C1 and C2 together" in err, (label, code, err[-200:])
+                    assert code == c1.EXIT_REFUSED and backend.opened == 0 and "over the owner's $62 for C1 and C2 together" in err, (label, code, err[-200:])
                     assert not run_dir.exists() and _dir_state(case) == before, label
-    assert ulp > 0 and 45.0 + ulp > 45.0
+    assert ulp > 0 and 62.0 + ulp > 62.0
 
 
 def _dir_state(root):
@@ -1399,7 +1405,7 @@ def _dir_state(root):
 
 
 def test_reserve_spend_refuses_a_cap_that_is_not_a_finite_number_above_zero_and_within_one_runs_ceiling_and_writes_nothing(tmp_path):
-    """A direct caller (C2 calls it directly) gets the command line's single-run ceiling: the owner's total ($45) is not a run's cap."""
+    """A direct caller (C2 calls it directly) gets the command line's single-run ceiling: the owner's total ($62) is not a run's cap."""
     _seed(tmp_path, _reserve("old", 1.0), _close("old", 0.5, 0.5))
     _pin_seeded(tmp_path)
     ledger = _ledger(tmp_path)
@@ -1428,20 +1434,20 @@ def test_a_paid_train_run_may_not_choose_its_own_spend_ledger_any_more_than_a_be
 
 def test_reserve_spend_counts_the_prior_spend_of_a_paid_model_it_is_not_booking_for(tmp_path):
     odd = "someone/else-1T"
-    _seed(tmp_path, _reserve("u1", 44.0, odd))
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 44.0 and c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0
-    with pytest.raises(c1.LedgerRefused, match="over the owner's \\$45 for C1 and C2 together"):
-        c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.01)            # 44 + 1.01 > 45, whatever model the 44 was booked for
-    c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.0)                  # 44 + 1 = 45 is the last that fits
+    _seed(tmp_path, _reserve("u1", 61.0, odd))
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 61.0 and c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0
+    with pytest.raises(c1.LedgerRefused, match="over the owner's \\$62 for C1 and C2 together"):
+        c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.01)            # 61 + 1.01 > 62, whatever model the 61 was booked for
+    c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.0)                  # 61 + 1 = 62 is the last that fits
     assert lines(_ledger(tmp_path))[-1]["run_id"] == "c1-direct"
 
 
 def test_the_main_gate_counts_a_foreign_models_prior_spend_and_a_refusal_there_makes_no_run_folder_and_no_pin(tmp_path):
     odd = "someone/else-1T"
-    _seed(tmp_path, _reserve("u1", 44.0, odd))
+    _seed(tmp_path, _reserve("u1", 61.0, odd))
     before = _ledger(tmp_path).read_bytes()
     code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1.01", *SMALL], run_id="c1-u")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 44 + 1.01 > 45
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                       # 61 + 1.01 > 62
     assert not run_dir.exists() and not (tmp_path / "spend_ledger.pin").exists()  # refused at the gate: before any folder, before any pin
     assert _ledger(tmp_path).read_bytes() == before and not _bak(tmp_path).exists()
 
@@ -1479,6 +1485,7 @@ def test_the_ledger_lock_is_exclusive_and_the_check_and_reservation_are_one_step
 
 def test_two_paid_runs_at_once_cannot_together_pass_the_total(tmp_path):
     inner = []
+    _seed(tmp_path, _close("c1-prior", 20.0, 0.0))                       # $20 already spent: the first run (25) fits, the second (21) would not
 
     def start_second_run():                 # while the first holds its reservation and has not spent a cent
         code, b2, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "21", *SMALL], run_id="c1-two")
@@ -1486,7 +1493,7 @@ def test_two_paid_runs_at_once_cannot_together_pass_the_total(tmp_path):
     backend = FakeBackend()
     backend.open_hook = start_second_run
     code, _, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "25", *SMALL], backend=backend)
-    assert code == 0 and inner == [(c1.EXIT_REFUSED, 0)]                         # 25 reserved + 21 > 45
+    assert code == 0 and inner == [(c1.EXIT_REFUSED, 0)]                         # 20 closed + 25 reserved + 21 > 62
 
 
 def test_a_failed_reservation_write_refuses_the_run_before_any_client(tmp_path, monkeypatch):
@@ -1586,7 +1593,7 @@ def test_two_paid_runs_racing_past_the_unlocked_check_reserve_exactly_one(tmp_pa
     prereg first, and a sibling's folder with no ledger line is, by design, refused as an orphan.) Fails if the check is
     not re-read under the lock."""
     import threading
-    _seed(tmp_path, _close("f", 0.0, 0.0, FREE))                      # a ledger with content
+    _seed(tmp_path, _close("f", 0.0, 0.0, FREE), _close("prior", 20.0, 0.0))     # a ledger with content and $20 spent: one 25 fits, two do not
     barrier = threading.Barrier(2, timeout=20)
     results = {}
     c1.RESERVE_TEST_HOOK = barrier.wait
@@ -1606,7 +1613,7 @@ def test_two_paid_runs_racing_past_the_unlocked_check_reserve_exactly_one(tmp_pa
         c1.RESERVE_TEST_HOOK = None
     assert sorted(results.values()) == ["refused", "reserved"], results
     assert sum(r["event"] == "reserve" for r in lines(_ledger(tmp_path))) == 1
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == 25.0 <= c1.OWNER_C1_CAP_USD
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == 45.0 <= c1.OWNER_C1_CAP_USD
 
 
 def test_a_missing_ledger_beside_a_paid_run_folder_looks_deleted(tmp_path, capsys):
@@ -1705,9 +1712,9 @@ def test_a_model_the_price_table_does_not_know_is_counted_not_skipped(tmp_path):
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 3.5
     _seed(tmp_path, {"event": "close", "run_id": "u2", "model": odd, "metered_spent_usd": 1.0, "recorded_usd": 4.0})
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 4.0                            # the larger of the two figures
-    _seed(tmp_path, _reserve("u1", 44.0, odd))
+    _seed(tmp_path, _reserve("u1", 61.0, odd))
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1.01", *SMALL], run_id="c1-u")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                          # 44 + 1.01 > 45
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                          # 61 + 1.01 > 62
     assert c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0                      # a one-model view still filters
 
 
@@ -1790,7 +1797,7 @@ def test_the_default_ledger_lives_in_the_runs_folder(tmp_path):
     assert c1.main(["--mode", "bench", "--run-id", "c1-fr", *SMALL], backend=b2, environ=ENV, cwd=tmp_path,
                    runs_dir=solo, git=GIT) == 0
     assert not (solo / "spend_ledger.jsonl").exists()
-    assert c1.OWNER_C1_CAP_USD == 45.0
+    assert c1.OWNER_C1_CAP_USD == 62.0
 
 
 # ------------------------------------------------------------------ repair round 5: tokens, backup, overflow
@@ -2327,7 +2334,7 @@ def _two_reservations(tmp_path):
 
 
 def _paid_reserve_is_refused(tmp_path, run_id):
-    """The $45 test: with the ledger gone, a fresh paid run reserving a full $25 must not be allowed."""
+    """The deleted-ledger test: with the ledger gone, a fresh paid run reserving a full $25 must not be allowed."""
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "25", *SMALL], run_id=run_id)
     assert code == c1.EXIT_REFUSED and backend.opened == 0
     with pytest.raises(c1.LedgerRefused):
@@ -2346,7 +2353,7 @@ def test_clear_orphan_cannot_launder_a_deleted_ledger_into_a_second_25_dollars(t
         assert code == c1.EXIT_REFUSED, variant
         assert _bak(tmp_path).read_bytes() == bak_before and not ledger.exists(), variant     # the backup is byte-identical
         assert (tmp_path / "runs" / "c1-b" / "prereg.json").exists()
-        _paid_reserve_is_refused(tmp_path, "c1-n" + variant[4])      # so $23 + $25 never happens (nor a fresh $45)
+        _paid_reserve_is_refused(tmp_path, "c1-n" + variant[4])      # so $23 + $25 never happens (nor a fresh $62)
         assert _bak(tmp_path).read_bytes() == bak_before
     # the cleared id is run A itself (its own folder looks like an orphan): refused as well
     d = _orphan(tmp_path, "c1-a")
@@ -2551,11 +2558,11 @@ def test_every_file_the_guard_writes_or_trusts_must_be_a_regular_file_or_absent(
 
 def test_the_paid_gate_pins_a_healthy_unpinned_ledger_only_after_it_has_decided_to_go_ahead(tmp_path, capsys):
     ledger = _ledger(tmp_path)
-    _seed(tmp_path, _close("old", 44.5, 0.5))                                # a live install: a close, no pin, no backup
+    _seed(tmp_path, _close("old", 61.5, 0.5))                                # a live install: a close, no pin, no backup
     pin = tmp_path / "spend_ledger.pin"
     assert not pin.exists()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *SMALL], run_id="c1-g1")
-    assert code == c1.EXIT_REFUSED and backend.opened == 0                    # 45 + 1 > 45: the gate says no ...
+    assert code == c1.EXIT_REFUSED and backend.opened == 0                    # 62 + 1 > 62: the gate says no ...
     assert not pin.exists() and not (tmp_path / "runs" / "c1-g1").exists()    # ... and a refusal creates no pin and no run folder
     other = tmp_path / "ahead"                                                # a healthy unpinned ledger with room: the run goes ahead
     _seed(other, _close("old", 1.0, 0.5))
@@ -2947,14 +2954,14 @@ def test_a_symlink_planted_between_the_check_and_the_open_is_refused_by_the_excl
 def test_the_reservation_refuses_on_a_read_first_and_pins_only_inside_the_lock_and_never_an_unhealthy_ledger(tmp_path):
     ledger = _ledger(tmp_path)
     pin = tmp_path / "spend_ledger.pin"
-    _seed(tmp_path, _close("old", 44.5, 0.5))                              # healthy, unpinned, full
+    _seed(tmp_path, _close("old", 61.5, 0.5))                              # healthy, unpinned, full
     before = _dir_state(tmp_path)
     with pytest.raises(c1.LedgerRefused):
         c1.reserve_spend(ledger, "c1-n", PAID, 1.0)                        # refused on cap by the read-only first look ...
     assert not pin.exists() and not (tmp_path / "runs" / "spend_ledger.lock").exists() and _dir_state(tmp_path) == before   # ... which writes nothing
     _seed(tmp_path, _close("old", 20.0, 0.5))                              # room: the first look passes ...
     def spend_meanwhile():                                                   # ... and another run books the room before the lock is taken
-        c1.append_ledger(ledger, _close("other", 24.0, 0.5))
+        c1.append_ledger(ledger, _close("other", 41.0, 0.5))
     c1.RESERVE_TEST_HOOK = spend_meanwhile
     try:
         with pytest.raises(c1.LedgerRefused, match="over the owner's"):
@@ -2988,7 +2995,7 @@ def test_a_paid_run_moves_the_pin_with_its_close_and_the_pin_matches_the_ledger_
 
 
 def test_the_cap_total_is_refused_at_the_gate_before_any_run_folder_exists(tmp_path):
-    _seed(tmp_path, {**_reserve("c1-a", 40.0), "token": "a" * 32})
+    _seed(tmp_path, {**_reserve("c1-a", 57.0), "token": "a" * 32})
     code, backend, run_dir = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "5.01", *SMALL], run_id="c1-gate")
     assert code == c1.EXIT_REFUSED and backend.opened == 0
     assert not run_dir.exists()                                              # the gate said no; the run never started
@@ -5951,7 +5958,7 @@ def test_a_bench_refused_over_the_cap_creates_no_pin_and_a_good_one_does(tmp_pat
     """Repair 24 (6): exit 2 means nothing changed on disk, so ensure_pin must not run before the refusals."""
     runs = tmp_path / "runs"
     runs.mkdir()
-    _seed(tmp_path, {**_reserve("c1-big", 25.0), "token": "b" * 32}, {**_close("c1-big", 24.0, 0.5), "token": "b" * 32})
+    _seed(tmp_path, {**_reserve("c1-big", 25.0), "token": "b" * 32}, {**_close("c1-big", 37.0, 0.5), "token": "b" * 32})
     _bak(tmp_path).write_bytes(_ledger(tmp_path).read_bytes())                                    # a healthy ledger, no pin
     assert not (tmp_path / "spend_ledger.pin").exists()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "25", *RES0, *SMALL], run_id="c1-over")
@@ -5990,14 +5997,14 @@ def test_an_incomplete_free_folder_with_only_a_checkpoint_is_not_counted_as_spen
     (free / "checkpoint_path.txt").write_text("tinker://x\n")                              # a free run's checkpoint costs nothing
     assert c1.close_evidence(free, "free") == {"metered": 0.0, "unmetered": 0.0, "recorded": 0.0}
     assert _adopt(tmp_path, "c1-freeckpt") == 0 and lines(_ledger(tmp_path))[-1]["recorded_usd"] == 0.0
-    # F7: a folder holding only a checkpoint is booked at the hard cap ($25): one leaves $20 of the owner's $45, two lock the
-    # install, and then the message says who decides
-    for name in ("c1-only-ckpt", "c1-only-ckpt2"):
+    # F7: a folder holding only a checkpoint is booked at the hard cap ($25): one leaves $37 of the owner's $62, two leave $12, three lock
+    # the install, and then the message says who decides
+    for name in ("c1-only-ckpt", "c1-only-ckpt2", "c1-only-ckpt3"):
         only = runs / name
         only.mkdir()
         (only / "checkpoint_path.txt").write_text("tinker://x\n")
         assert _adopt(tmp_path, name) == 0
-    assert c1.prior_paid_spend(_ledger(tmp_path)) == pytest.approx(2 * c1.HARD_CAP_USD) and 2 * c1.HARD_CAP_USD > c1.OWNER_C1_CAP_USD
+    assert c1.prior_paid_spend(_ledger(tmp_path)) == pytest.approx(3 * c1.HARD_CAP_USD) and 3 * c1.HARD_CAP_USD > c1.OWNER_C1_CAP_USD
     capsys.readouterr()
     code, backend, _ = go(tmp_path, ["--mode", "bench", "--base-model", PAID, *SMALL], run_id="c1-after")
     err = capsys.readouterr().err
@@ -6590,6 +6597,30 @@ def test_a_nested_run_folder_inside_the_clear_target_closes_clear_orphan_at_any_
         assert _clear(case, "c1-target")[0] == 0 and c1.folders_vs_ledger(case / "runs", ledger) is None, label
 
 
+def test_clear_orphan_scan_does_not_skip_the_targets_own_folder_so_a_link_to_it_inside_another_folder_is_a_second_path(tmp_path, capsys):
+    """Survivor clear_scan_skips_the_targets_own_insides (full mutant run on e229f9a): the clear-orphan scan looks at the target's own fresh
+    folder like any other one (only the filter `rel != run_id` ignores its own line). Layout: runs/d-archive/lnk -> ../c1-target. The scan
+    reaches c1-target first and records it, so lnk is "a folder already reached by another path"; if the scan skipped the target
+    (skip=run_id) nothing would be recorded and lnk would be judged as a paid run with no line instead. Either way nothing is cleared
+    (a nested entry always blocks); the words differ, and the real one is the second-path sentence. With the link gone the clearing goes
+    ahead. (A link directly in runs/ does not tell them apart: a link to a never-spent orphan counts as another plain orphan.)"""
+    _healthy(tmp_path)
+    runs = tmp_path / "runs"
+    orph = _orphan(tmp_path, "c1-target")
+    (runs / "d-archive").mkdir()
+    (runs / "d-archive" / "lnk").symlink_to(orph)
+    ledger = _ledger(tmp_path)
+    before = (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes())
+    capsys.readouterr()
+    assert _clear(tmp_path, "c1-target")[0] == c1.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "the gate is closed on another entry" in err and "already reached by another path" in err and "nothing is cleared" in err, err
+    assert (ledger.read_bytes(), _bak(tmp_path).read_bytes(), c1.pin_path(ledger).read_bytes()) == before
+    assert (orph / "prereg.json").exists() and not (orph / "prereg.json.cleared").exists()
+    (runs / "d-archive" / "lnk").unlink()                                                         # the way back
+    assert _clear(tmp_path, "c1-target")[0] == 0 and (orph / "prereg.json.cleared").exists()
+
+
 def test_the_clear_orphan_loop_names_each_other_folder_problem_before_the_gate_scan_does(tmp_path, capsys):
     """Survivors co_other_paid_folder_ignored, co_other_money_ignored, co_unreadable_other_ignored. The loop and the gate scan both
     refuse, so only the loop's own wording tells them apart: each layout must be refused by the loop's check, with nothing changed."""
@@ -6984,7 +7015,7 @@ def _tree(root):
 def test_no_refusal_path_writes_a_pin_a_lock_or_a_temp_file(tmp_path, monkeypatch, capsys):
     """Repair 26 (C): a live install with a healthy, UNPINNED ledger. Every refusal leaves the whole tree byte-identical."""
     ledger = _ledger(tmp_path)
-    _seed(tmp_path, _close("old", 20.0, 0.5))
+    _seed(tmp_path, _close("old", 37.0, 0.5))
     (tmp_path / "runs" / "c1-dup").mkdir()
     (tmp_path / "runs" / "c1-dup" / "prereg.json").write_text(json.dumps({"base_model": FREE}))
     base = ["--mode", "bench", "--base-model", PAID, "--cost-cap-usd", "1", *RES0, *SMALL]
@@ -7898,7 +7929,7 @@ def test_a_finished_link_is_not_adoptable(tmp_path):
 
 # ------------------------------------------------------------------ repair 37: Neon's five surviving mutants, the direct caller, `_sits_inside`
 
-def _unpinned_healthy(case, prior=39.5):
+def _unpinned_healthy(case, prior=56.5):
     """A healthy ledger with room-limited prior spend and no pin (a legacy install): the paid gate pins it only when a run goes ahead."""
     _seed(case, {**_reserve("c1-old", 25.0), "token": "d" * 32}, {**_close("c1-old", prior - 0.5, 0.5), "token": "d" * 32})
     _bak(case).write_bytes(_ledger(case).read_bytes())
@@ -7916,7 +7947,7 @@ def test_reserve_spend_accepts_a_whole_number_cap_as_c2_passes_it(tmp_path):
     for cap in (13, 13.0):
         case = tmp_path / f"c2-{cap!r}"
         _seed(case, _close("c2-prior", 15.1603, 0.0))
-        c1.reserve_spend(_ledger(case), "c2-run", PAID, cap)                         # 15.1603 + 13 = 28.1603 <= 45
+        c1.reserve_spend(_ledger(case), "c2-run", PAID, cap)                         # 15.1603 + 13 = 28.1603 <= 62
         assert lines(_ledger(case))[-1]["reserved_usd"] == cap, cap
 
 
@@ -7992,7 +8023,7 @@ def test_a_paid_train_run_over_the_total_or_on_a_damaged_ledger_is_refused_by_th
     """Neon's ver36_paid_train_skips_main_ledger_and_cap_gate: --mode train gets the same read-only gate as bench (no run folder,
     no pin, no prereg), not a refusal from inside the run after the folder, the pin and the prereg exist."""
     argv = ["--mode", "train", "--base-model", PAID, "--cost-cap-usd", "10", *RES0, *SMALL]
-    _unpinned_healthy(tmp_path)                                                         # 39.5 + 10 > 45
+    _unpinned_healthy(tmp_path)                                                         # 56.5 + 10 > 62
     before = _dir_state(tmp_path)
     capsys.readouterr()
     code, backend, run_dir = go(tmp_path, argv, run_id="c1-over")
@@ -8740,12 +8771,12 @@ def test_every_refusal_of_a_reservation_leaves_a_folder_with_no_lock_byte_identi
     rows.append(("cap too big, folder not made", tmp_path / "c0", None, ("c1-a", PAID, 30.0), c1.LedgerRefused, "a run's cap"))
     rows.append(("bad run id, folder not made", tmp_path / "c1x", None, ("", PAID, 1.0), c1.LedgerRefused, "run id"))
     rows.append(("free model, folder not made", tmp_path / "c2x", None, ("c1-a", FREE, 1.0), c1.LedgerRefused, "is free"))
-    over_unpinned = seed("over_unpinned", _close("old", 44.5, 0.5))
+    over_unpinned = seed("over_unpinned", _close("old", 61.5, 0.5))
     rows.append(("over the total, unpinned healthy", over_unpinned, None, ("c1-n", PAID, 1.0), c1.LedgerRefused, "over the owner's"))
-    over_pinned = seed("over_pinned", _close("old", 44.5, 0.5), pin=True)
+    over_pinned = seed("over_pinned", _close("old", 61.5, 0.5), pin=True)
     rows.append(("over the total, pinned", over_pinned, None, ("c1-n", PAID, 1.0), c1.LedgerRefused, "over the owner's"))
-    prior = seed("prior_33", _close("old", 32.51, 0.5))
-    rows.append(("$33.01 prior + $13.00", prior, None, ("c1-n", PAID, 13.0), c1.LedgerRefused, "over the owner's"))
+    prior = seed("prior_49", _close("old", 48.51, 0.5))
+    rows.append(("$49.01 prior + $13.00", prior, None, ("c1-n", PAID, 13.0), c1.LedgerRefused, "over the owner's"))
     reused = seed("reused", _close("c1-used", 1.0, 0.5))
     rows.append(("run id already in the ledger", reused, None, ("c1-used", PAID, 1.0), c1.LedgerRefused, "already in the ledger"))
     cut = seed("cut", _close("c1-a", 1.0, 0.5), _close("c1-b", 1.0, 0.5))
@@ -8781,7 +8812,7 @@ def test_every_refusal_of_a_reservation_leaves_a_folder_with_no_lock_byte_identi
     # the one refusal that CAN leave the lock: decided inside the lock because the state changed between the two looks
     case = seed("race", _close("old", 20.0, 0.5))
     ledger = _ledger(case)
-    c1.RESERVE_TEST_HOOK = lambda: c1.append_ledger(ledger, _close("other", 24.0, 0.5))
+    c1.RESERVE_TEST_HOOK = lambda: c1.append_ledger(ledger, _close("other", 41.0, 0.5))
     try:
         with pytest.raises(c1.LedgerRefused, match="over the owner's"):
             c1.reserve_spend(ledger, "c1-n", PAID, 1.0)
@@ -9088,7 +9119,7 @@ def test_every_judge_of_a_run_folder_counts_one_that_cannot_be_searched_as_spend
 #     train.log (if any) that can be read and names only that model, no final.json and no sign of spend. Anything else is judged like
 #     every other folder (hidden spend, a link, a nested folder, an unreadable or garbled file, anti_gaming.json included, a C0 pair, another model's log).
 #   Invariants: a refusal changes nothing (ledger, backup, pin or no pin, run-folder names); an accepted reservation of a fresh or
-#     missing own folder fits the owner's total ($23.2935 + $19.5 fits); the verdict is the same with or without pathlib raising.
+#     missing own folder fits the owner's total ($38.4961 + $19.5 fits); the verdict is the same with or without pathlib raising.
 #   Liveness: every row returns.
 
 def _own_world(root, state, prior):
@@ -9198,7 +9229,7 @@ def _own_table(tmp_path, capsys, behaviour):
     for n, state in enumerate(_OWN_STATES):
         label = f"{behaviour}/{state}"
         skipped = state in _OWN_NOT_SPEND
-        prior, cap = (23.2935, 19.5) if skipped else (2.0, 5.0)                             # a clean fitting run is accepted: 23.2935 + 19.5 <= 45
+        prior, cap = (38.4961, 19.5) if skipped else (2.0, 5.0)                             # a clean fitting run is accepted: 38.4961 + 19.5 <= 62
         # --- the judges, read only
         runs, ledger, own, _c = _own_world(tmp_path / f"j{n}", state, prior)
         try:

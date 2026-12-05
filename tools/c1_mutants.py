@@ -741,8 +741,8 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ('ver40_missing_reason_names_restore_unchecked', C, [('                _pin_for_restore(ledger)                  # name restore-from-pin only when the pin can be restored from\n', '                pass\n')], ''),
     ('ver40_pin_for_restore_accepts_old_format', C, [('        if (rec.get("version") != PIN_VERSION or not isinstance(rec["ledger"], str)', '        if (not isinstance(rec["ledger"], str)')], ''),
     ('ver40_remedy_has_no_name_check', C, [('    if not _command_name(d.name):\n        return _OWNER_FOLDER\n    if os.path.islink(d):\n        return "it is "', '    if os.path.islink(d):\n        return "it is "')], ''),
-    ('ver40_owner_total_is_thirty', C, [('OWNER_C1_CAP_USD = 45.0 ', 'OWNER_C1_CAP_USD = 30.0 ')], ''),
-    ('ver40_owner_total_is_forty_six', C, [('OWNER_C1_CAP_USD = 45.0 ', 'OWNER_C1_CAP_USD = 46.0 ')], ''),
+    ('ver40_owner_total_is_thirty', C, [('OWNER_C1_CAP_USD = 62.0 ', 'OWNER_C1_CAP_USD = 30.0 ')], ''),
+    ('ver40_owner_total_is_sixty_three', C, [('OWNER_C1_CAP_USD = 62.0 ', 'OWNER_C1_CAP_USD = 63.0 ')], ''),
     ('ver40_owner_total_compare_is_at_least_in_reserve', C, [('    if prior + cap_usd > OWNER_C1_CAP_USD:', '    if prior + cap_usd >= OWNER_C1_CAP_USD:')], ''),
     ('ver40_owner_total_compare_is_at_least_in_the_gate', C, [('                if prior + args.cost_cap_usd > OWNER_C1_CAP_USD:', '                if prior + args.cost_cap_usd >= OWNER_C1_CAP_USD:')], ''),
     # ---- repair 41: a run folder that can be listed but not searched is unreadable, wherever a run folder is judged

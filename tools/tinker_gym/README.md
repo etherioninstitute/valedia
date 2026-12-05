@@ -225,7 +225,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
 - **Models and prices** (USD per 1M tokens, a constant table; any other id is refused): `thinkingmachines/Inkling-2-Mini`
   prefill 0.15, cached 0.015, sample 0.50, train 0.75; `...:peft:65536:free` all 0 (the default). Eval tokens are priced
   as uncached prefill plus one sampled token; training tokens as the whole rendered sequence.
-- **Caps:** `--cost-cap-usd` (default 10; a run cap above 25 is refused at parse time; the owner's total over all runs, C1 and C2 together, is 45), `--max-steps`, `--max-train-tokens`,
+- **Caps:** `--cost-cap-usd` (default 10; a run cap above 25 is refused at parse time; the owner's total over all runs, C1 and C2 together, is 62), `--max-steps`, `--max-train-tokens`,
   `--epochs` 1 or 2, `--lr` (finite, above 0). Each call is projected and charged BEFORE it is made; a training step
   also keeps back the cost of the last slice-a eval and of the full eval of the selected checkpoint (plus 1e-5 USD), so
   both can still run. At the cap it prints `cost cap reached`, evaluates what it trained, writes `final.json` and exits 3
@@ -251,7 +251,7 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   opening any client a paid run takes an exclusive `flock` on `spend_ledger.lock` in the ledger's real folder and, inside
   the lock, re-reads everything: it refuses a missing or empty ledger when `spend_ledger.jsonl.bak` holds records ("restore
   from .bak") or a run folder shows a paid run, refuses a run id that is already on any ledger line, and refuses a total
-  over 45 USD (prior spend + this run's cap, the owner's total for C1 and C2 together). It then appends a RESERVATION of the full cost
+  over 62 USD (prior spend + this run's cap, the owner's total for C1 and C2 together). It then appends a RESERVATION of the full cost
   cap (unmetered reserve included, status "open") with a fresh unique token, and copies the ledger to
   `spend_ledger.jsonl.bak` (temp file, fsync, rename). At the end the CLOSE line, under the same lock, carries the same
   token, the metered spend, the unmetered reserve and the checkpoint figures, and the backup is refreshed. Closes match
