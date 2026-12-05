@@ -34,12 +34,12 @@ How the truth is made (never by trusting the template's intended label):
 Splits. The leak families and UNCLEAR kinds of train, dev, the new held-out set and run 2's held-out set (kept as
 frozen_run2.LOCKED.jsonl, byte for byte, for comparison: never trained on) are four disjoint groups, fixed by name below.
 Dev is leave-family-out: its families and kind are in no train or held-out item, and it is the set that picks the
-checkpoint. No template, no code (comments dropped), no expression that tells a pair's twins apart and no id is in two
-splits; the new held-out set's ids start c2-heldout3- (run 2's start c2-heldout-). The UNCLEAR kinds of dev and of the
+checkpoint. No template, no code (comments dropped), no expression that tells a pair's twins apart (compared with its comment, numbers and variable names masked)
+and no id is in two splits; the new held-out set's ids start c2-heldout3- (run 2's start c2-heldout-). The UNCLEAR kinds of dev and of the
 held-out set are built by templates no train kind uses, and the decidable items of every split but run 2's sometimes define,
 in plain view and in lines both twins carry, the kinds of name an UNCLEAR item leaves undefined. Each split has a "visible" family: decidable items
 that read a name (a helper, a setting, a config object, a function) defined in view, the twins differing in what the definition does; an UNCLEAR item
-of the split is made by the same body generator with the definition of the name it reads left out (its block defines other names). The
+of the split is made by the same body generator with the definition of the name it reads left out (its block defines other names of the same kind, as many as the decidable item's block defines besides the name it reads). The
 held-out set is written read-only with its hash in the manifest.
 
 The replay mix is C1's non-pit_audit TRAIN items (kalshi_traps, call 1 and call 2) for anti-forgetting. C1's held-out
@@ -95,7 +95,7 @@ FROZEN_RUN2_UNCLEAR = ("unclear_label_horizon", "unclear_fill_rule")
 # How a split's items are shared out over its families and UNCLEAR kinds when not equally (the frozen run-2 set always is): the events family has three times a family's share of the pairs and the two events UNCLEAR kinds a twelfth of a helper kind's,
 # so that no word of the events notes (macro, ts, events ...) is mostly in UNCLEAR items; the "visible" families (decidable items that read a name defined in view, built like the UNCLEAR items of their split) are about half of the
 # decidable items of train, dev and held-out, so that reading a name is not a mark of an UNCLEAR item.
-FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 20, "visible_setting": 2, "visible_config": 2, "visible_callable": 2}
+FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 20, "visible_setting": 4, "visible_config": 2, "visible_callable": 2}
 UNCLEAR_WEIGHTS = {"unclear_timestamp": 1, "unclear_series_lag": 1, "unclear_helper_smooth": 12, "unclear_helper_scale": 12}
 
 
@@ -990,10 +990,12 @@ class _Lib:
 
 
 # The names a snippet can give to a helper namespace, to a setting, to a config object and to a function. A decidable item of a "visible" family and an UNCLEAR item of the helper, setting, config-object and function kinds of its split are built by ONE reader
-# generator (`_reader_helper`, `_reader_setting`, `_reader_config`, `_reader_callable`): the same note, column line, decoy line, expression that reads a name, return line and block of definitions. The difference the generator builds in is the definition of
-# the name the body reads: in a decidable item it is in view (and what it does, backward or forward, decides the item); in an UNCLEAR item the block defines other names of the same kind and not that one. The other items of every split get the same notes,
-# decoy lines, second parameters and blocks of unrelated definitions (`_decoration`). Whether another difference is left is what the tests look for (a named set of surface features, singly and in pairs, and a logistic regression: the data guard of
-# tests/tools/test_tinker_gym_c2.py); the two events kinds of the train set (timestamp, series lag) are older and written their own way. The frozen run-2 set is as run 2 wrote it.
+# generator (`_reader_helper`, `_reader_setting`, `_reader_config`, `_reader_callable`): the same note, column line, decoy line, expression that reads a name, return line and block of definitions. The block defines `s` sibling names of the read
+# name's kind, the same `s` (drawn the same way) in a decidable item and in an UNCLEAR one; the decidable item defines the name the body reads besides (in view: what it does, backward or forward, decides the item), the UNCLEAR item does not. So the
+# two kinds have the same number of distinct names of the kind in the snippet and differ by one in the number of definitions in view: the difference the generator builds in is the relation of the name the body reads to its definition, and the
+# number of definitions overlaps (an UNCLEAR item with s siblings has as many as a decidable one with s - 1). The other items of every split get the same notes, decoy lines, second parameters and blocks of unrelated definitions (`_decoration`).
+# Whether another difference is left is what the tests look for (a named set of surface features, singly and in pairs, in train, dev and held-out, and a logistic regression: the data guard of tests/tools/test_tinker_gym_c2.py); the two events
+# kinds of the train set (timestamp, series lag) are older and written their own way. The frozen run-2 set is as run 2 wrote it.
 _NAMESPACES = ("lib", "utils", "helpers", "tools", "shared")
 _SETTINGS = ("LAG", "SHIFT", "OFFSET", "STEP", "CENTERED", "SYMMETRIC", "FORWARD", "CAUSAL")
 _FLAGS = ("CENTERED", "SYMMETRIC", "FORWARD", "CAUSAL")
@@ -1033,27 +1035,31 @@ class Reader:
 
 
 def _reader_helper(rng, k, methods=("smooth", "scale")) -> Reader:
-    method = methods[(k // len(_NAMESPACES)) % len(methods)]
+    method = methods[(k // (3 * len(_NAMESPACES))) % len(methods)]
     extra = _HELPER_METHODS[method][0]
-    ns = _NAMESPACES[k % len(_NAMESPACES)]                                   # (the draw number picks the name: each name is read as often as any other, in a split of any size)
+    ns = _NAMESPACES[k % len(_NAMESPACES)]                                   # (the draw number picks the name and the number of sibling namespaces: each is read as often as any other, in a split of any size)
+    siblings = (k // len(_NAMESPACES)) % 3                                    # the namespaces the block defines besides the one read: the same number in a decidable item and in an UNCLEAR one
     col, w, name = rng.choice(("close", "volume", "ret")), rng.choice(("3", "5", "8")), rng.choice(_OUT_NAMES)
     code = _u_body(rng, _u_note(rng, ns), col, name, f"{ns}.{method}(x{', ' + w if extra else ''})")
-    ns2, note = rng.choice([n for n in _NAMESPACES if n != ns]), rng.choice(_NAME_NOTES)
-    other, other_variant = rng.choice([m for m in _HELPER_METHODS if m != method]), rng.choice(("causal", "forward"))
-    keep_other = rng.random() < 0.5
-    first_decoy = rng.choice(tuple(_HELPER_METHODS))                          # (the block of an UNCLEAR item has as many methods as the decidable item's, named the same way)
-    decoys = [(first_decoy, rng.choice(("causal", "forward")))] + ([([m for m in _HELPER_METHODS if m != first_decoy][0], rng.choice(("causal", "forward")))] if keep_other else [])
+    sibs, note = rng.sample([n for n in _NAMESPACES if n != ns], siblings), rng.choice(_NAME_NOTES)
+    other = [m for m in _HELPER_METHODS if m != method][0]
+    position = rng.randrange(siblings + 1)
+
+    sib_methods = {n: [(other, rng.choice(("causal", "forward")))] for n in sibs}      # (a sibling namespace defines the other method, never the one read: a line of the read method's text is then in one place only, so the twins differ in exactly one line)
 
     def method_text(m, variant):
         extra_, backward, forward = _HELPER_METHODS[m]
         return f"    @staticmethod\n    def {m}(x{', ' + extra_ if extra_ else ''}):\n        return {backward if variant == 'causal' else forward}"
 
     def define(defined: bool, variant: str = "causal"):
+        classes = [(n, sib_methods[n]) for n in sibs]
         if defined:
-            methods = [(method, variant)] + ([(other, other_variant)] if keep_other else [])
-            return note.format(n=ns) + f"\nclass {ns}:\n" + "\n\n".join(method_text(m, v) for m, v in methods), f"return {_HELPER_METHODS[method][1 if variant == 'causal' else 2]}"
-        return note.format(n=ns2) + f"\nclass {ns2}:\n" + "\n\n".join(method_text(m, v) for m, v in decoys), None
-    return Reader(code, (ns, method), [{"lib": "causal", "ns": ns}, {"lib": "both_ways", "ns": ns}], f"what the helper's {method} looks at is not given", define, (ns2,))
+            classes.insert(position, (ns, [(method, variant)]))
+        if not classes:
+            return "", None
+        text = note.format(n=classes[0][0]) + "\n" + "\n\n\n".join(f"class {n}:\n" + "\n\n".join(method_text(m, v) for m, v in ms) for n, ms in classes)
+        return text, (f"return {_HELPER_METHODS[method][1 if variant == 'causal' else 2]}" if defined else None)
+    return Reader(code, (ns, method), [{"lib": "causal", "ns": ns}, {"lib": "both_ways", "ns": ns}], f"what the helper's {method} looks at is not given", define, tuple(sibs))
 
 
 _SETTING_COMBOS = ((0, "CENTERED"), (0, "SYMMETRIC"), (1, "LAG"), (1, "SHIFT"), (1, "OFFSET"), (1, "STEP"), (2, "FORWARD"), (2, "CAUSAL"))
@@ -1070,7 +1076,7 @@ def _reader_setting(rng, k) -> Reader:
         expr, comp, values = f"x.cumsum() if {s_} else x[::-1].cumsum()[::-1]", [{s_: True}, {s_: False}], {"causal": "True", "forward": "False"}
     code = _u_body(rng, _u_note(rng, s_), col, name, expr)
     pool = [n for n in _SETTINGS if n != s_]
-    others = rng.sample(pool, rng.randint(1, 4))
+    others = rng.sample(pool, 1 + (k // len(_SETTING_COMBOS)) % 4)           # (the sibling settings the block defines besides the one read: as many in a decidable item as in an UNCLEAR one)
     position = rng.randrange(len(others) + 1)
     note = rng.choice(_NAME_NOTES)
 
@@ -1094,44 +1100,54 @@ def _reader_config(rng, k) -> Reader:
     col, w, name = rng.choice(("close", "volume", "ret")), rng.choice(("3", "5", "8")), rng.choice(_OUT_NAMES)
     cfg = _CONFIGS[k % len(_CONFIGS)]
     shape, a = _CONFIG_COMBOS[(k // len(_CONFIGS)) % len(_CONFIG_COMBOS)]
+    siblings = (k // (len(_CONFIGS) * len(_CONFIG_COMBOS))) % 3              # the config objects the block defines besides the one read: the same number in a decidable item and in an UNCLEAR one
     if shape == 0:
         expr, comp, values = f"x.shift({cfg}.{a})", [{a: 1}, {a: -1}], {"causal": "1", "forward": "-1"}
     else:
         expr, comp, values = f"x.rolling({w}, center={cfg}.{a}).mean()", [{a: False}, {a: True}], {"causal": "False", "forward": "True"}
     code = _u_body(rng, _u_note(rng, cfg), col, name, expr)
-    cfg2, note = rng.choice([n for n in _CONFIGS if n != cfg]), rng.choice(_NAME_NOTES)
+    sibs, note = rng.sample([n for n in _CONFIGS if n != cfg], siblings), rng.choice(_NAME_NOTES)
     rest = {n: rng.choice(("1", "2", "False")) for n in _ATTRS if n != a}
-    decoy_value = rng.choice(("1", "False"))
+    sib_value = {n: rng.choice(("1", "False")) for n in sibs}
+    position = rng.randrange(siblings + 1)
 
     def line_of(n_, attrs):
         return f"{n_} = SimpleNamespace({', '.join(f'{a_}={attrs[a_]}' for a_ in _ATTRS)})"
 
     def define(defined: bool, variant: str = "causal"):
-        decoy = line_of(cfg2, {**rest, a: decoy_value})
+        lines = [(n, line_of(n, {**rest, a: sib_value[n]})) for n in sibs]
         if defined:
-            line = line_of(cfg, {**rest, a: values[variant]})
-            return note.format(n=cfg) + "\nfrom types import SimpleNamespace\n\n" + line, line
-        return note.format(n=cfg2) + "\nfrom types import SimpleNamespace\n\n" + decoy, None
-    return Reader(code, (cfg, a), [{"cfg": c, "cfg_name": cfg} for c in comp], f"what {cfg}.{a} holds is not given", define, (cfg2,))
+            lines.insert(position, (cfg, line_of(cfg, {**rest, a: values[variant]})))
+        if not lines:
+            return "", None
+        return note.format(n=lines[0][0]) + "\nfrom types import SimpleNamespace\n\n" + "\n".join(l for _n, l in lines), (line_of(cfg, {**rest, a: values[variant]}) if defined else None)
+    return Reader(code, (cfg, a), [{"cfg": c, "cfg_name": cfg} for c in comp], f"what {cfg}.{a} holds is not given", define, tuple(sibs))
 
 
 def _reader_callable(rng, k) -> Reader:
     col, name = rng.choice(("close", "volume", "ret")), rng.choice(_OUT_NAMES)
     fn, shape = _FUNCS[k % len(_FUNCS)], (k // len(_FUNCS)) % 3
+    siblings = (k // (len(_FUNCS) * 3)) % 3                                  # the functions the block defines besides the one read: the same number in a decidable item and in an UNCLEAR one
     expr = (f"{fn}(x)", f"{fn}(x).diff()", f"x - {fn}(x)")[shape]
     code = _u_body(rng, _u_note(rng, fn), col, name, expr)
-    fn2, note, win = rng.choice([n for n in _FUNCS if n != fn]), rng.choice(_NAME_NOTES), rng.choice(("3", "5", "8"))
-    decoy_variant = rng.choice(("causal", "forward"))
+    sibs, note, win = rng.sample([n for n in _FUNCS if n != fn], siblings), rng.choice(_NAME_NOTES), rng.choice(("3", "5", "8"))
+    sib_variant = {n: rng.choice(("causal", "forward")) for n in sibs}
+    position = rng.randrange(siblings + 1)
 
-    def body(variant):
-        return f"return v.rolling({win}, min_periods=1).mean()" if variant == "causal" else f"return v.rolling({win}, center=True, min_periods=1).mean()"
+    sib_win = {n: rng.choice([w_ for w_ in ("2", "3", "4", "6", "8", "10", "12") if w_ != win]) for n in sibs}        # (a sibling function has another span: no line of the read function's text is anywhere else)
+
+    def body(variant, w_=None):
+        w_ = w_ or win
+        return f"return v.ewm(span={w_}).mean()" if variant == "causal" else f"return v[::-1].ewm(span={w_}).mean()[::-1]"
 
     def define(defined: bool, variant: str = "causal"):
-        decoy = f"def {fn2}(v):\n    {body(decoy_variant)}"
+        defs = [(n, f"def {n}(v):\n    {body(sib_variant[n], sib_win[n])}") for n in sibs]
         if defined:
-            return note.format(n=fn) + f"\ndef {fn}(v):\n    {body(variant)}", body(variant)
-        return note.format(n=fn2) + "\n" + decoy, None
-    return Reader(code, (fn,), [{"callable": m, "callable_name": fn} for m in ("causal", "both_ways")], f"which side of the bar {fn} reads is not given", define, (fn2,))
+            defs.insert(position, (fn, f"def {fn}(v):\n    {body(variant)}"))
+        if not defs:
+            return "", None
+        return note.format(n=defs[0][0]) + "\n" + "\n\n\n".join(t for _n, t in defs), (body(variant) if defined else None)
+    return Reader(code, (fn,), [{"callable": m, "callable_name": fn} for m in ("causal", "both_ways")], f"which side of the bar {fn} reads is not given", define, tuple(sibs))
 
 
 def _visible_pair(make: Callable):
@@ -1179,7 +1195,7 @@ def _visible_block(rng, avoid=()) -> str:
         return rng.choice(_NAME_NOTES).format(n=rng.choice(names)) + "\n" + "\n".join(f"{n} = {rng.choice(('True', 'False') if n in _FLAGS else ('1', '2', '3'))}" for n in names)
     if kind == 2:
         cfg = rng.choice([n for n in _CONFIGS if n not in avoid])
-        return rng.choice(_NAME_NOTES).format(n=cfg) + f"\nfrom types import SimpleNamespace\n\n{cfg} = SimpleNamespace({', '.join(f'{a}=1' for a in _ATTRS)})"
+        return rng.choice(_NAME_NOTES).format(n=cfg) + f"\nfrom types import SimpleNamespace\n\n{cfg} = SimpleNamespace({', '.join(f'{a}=0' for a in _ATTRS)})"
     fn = rng.choice([n for n in _FUNCS if n not in avoid])
     return rng.choice(_NAME_NOTES).format(n=fn) + f"\ndef {fn}(v):\n    return v.rolling({rng.choice(('3', '5', '8'))}, min_periods=1).mean()"
 
@@ -1366,17 +1382,24 @@ def _cnorm(code: str) -> str:
     return _norm("\n".join(lines))
 
 
-_PIVOT_KEEP = {"True", "False", "None", "np", "pd", "lambda", "for", "in", "if", "else", "not", "and", "or", "return"}
+_PIVOT_KEEP = {"True", "False", "None", "np", "pd", "lambda", "for", "in", "if", "else", "not", "and", "or", "return", "S"}
 
 
 def _mask_pivot(line: str) -> str:
-    """A pivot line with what does not make it a different expression masked: a trailing comment is dropped, strings are `S`, numbers `#`, the name assigned to and every variable name (a name that is neither an attribute, a called function, a keyword
-    argument, a constant nor `np`/`pd`) `V`. `x.rolling(5, min_periods=1).sum()` and `y.rolling(3).sum()  # running` are `V.rolling(#, min_periods=#).sum()` and `V.rolling(#).sum()`; the two spellings of one expression with other letters are one."""
+    """A pivot line with what does not make it a different expression masked: a trailing comment is dropped, a string is `S`, a number `#`, the name assigned to and every variable name (a name that is neither an attribute, a called function, a
+    keyword argument, a constant nor `np`/`pd`) `V`, and a number inside brackets is `V` too, so a literal and a parameter in one argument position are the same. `x.rolling(5, min_periods=1).sum()` and `y.rolling(w).sum()  # running` are `V.rolling(V, min_periods=V).sum()` and
+    `V.rolling(V).sum()`; the two spellings of one expression with other letters or other numbers are one."""
     line = re.sub(r"\s+#.*$", "", line)
+    line = re.sub(r"\bwindow=", "", line)                  # (`rolling(window=5)` is `rolling(5)`)
     line = re.sub(r"(['\"]).*?\1", "S", line)
     line = re.sub(r"\d+(?:\.\d+)?", "#", line)
     line = re.sub(r"^\s*[A-Za-z_]\w*(\s*=)(?!=)", r"V\1", line)
-    return re.sub(r"(?<![\w.])[A-Za-z_]\w*\b(?!\s*(?:\(|=(?!=)))", lambda m: m.group(0) if m.group(0) in _PIVOT_KEEP else "V", line)
+    line = re.sub(r"(?<![\w.])[A-Za-z_]\w*\b(?!\s*(?:\(|=(?!=)))", lambda m: m.group(0) if m.group(0) in _PIVOT_KEEP else "V", line)
+    depth, out = 0, []
+    for ch in line:                                        # (inside a call's parentheses a number is a variable: `rolling(8)` and `rolling(w)` are one; on its own, as in `LAG = 1`, it stays `#`)
+        depth += (ch in "([{") - (ch in ")]}")
+        out.append("V" if ch == "#" and depth > 0 else ch)
+    return "".join(out)
 
 
 def pivot_lines(items: list[dict]) -> set:

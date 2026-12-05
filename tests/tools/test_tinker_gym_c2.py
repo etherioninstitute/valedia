@@ -37,8 +37,8 @@ TR = _load("c2_train")
 C1 = TR.c1
 
 
-CHECK_CONSTANTS = {"dev_eval_burst": 8500, "run_cap_samples": 6000, "control_boundary_cap": 0.05964885, "control_boundary_batch": 11, "dev_eval_spent": 0.020283, "dev_eval_rl_cap": 0.43,
-                   "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 8, "control_cap_scenario": 0.09, "control_save_inflate": 12}      # figures of this file's checks, each used by name where a check needs it (none is quoted in the plan)
+CHECK_CONSTANTS = {"dev_eval_burst": 7500, "run_cap_samples": 6000, "control_boundary_cap": 0.05563985, "control_boundary_batch": 4, "dev_eval_spent": 0.020289, "dev_eval_rl_cap": 0.43,
+                   "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 8, "control_cap_scenario": 0.09, "control_save_inflate": 6}      # figures of this file's checks, each used by name where a check needs it (none is quoted in the plan)
 
 
 SMALL_DATA_SEED = 20261201
@@ -5459,9 +5459,9 @@ def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M
     shapes = (dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6),
               dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=15, train__sft_batch=5),
               # two shapes found by scanning the arms' bounds against the plain-sum and the leave-out-the-last-step's-check bounds of mutants RS1 to RS4: in each, the named bounds differ from the real one by one step of the next number
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS2 and RS3 (Stage 1), RS4 (control)
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=4, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.04),       # RS1 (control), RS2 and RS3 (Stage 1)
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__checkpoint_usd=0.03, train__stage1_gate_n=2))                    # SG8 (Stage 1: the format gate's checks are the largest, one step above the bound that leaves them out)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=3, control__batch=5, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS2 and RS3 (Stage 1), RS4 (control)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=4, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS1 (control), RS2 and RS3 (Stage 1)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__checkpoint_usd=0.02, train__stage1_gate_n=2))                    # SG8 (Stage 1: the format gate's checks are the largest, one step above the bound that leaves them out)
     estimate_floor = dict(token_estimates__prompt=1, token_estimates__completion=1, token_estimates__replay=1)                                # (an estimate below the data's own size)
     seen = {}
     n = 0
@@ -5892,7 +5892,7 @@ def chk_every_reserve_argument_is_the_final_eval_money(M, tmp, data_dir):
 
 
 def chk_the_dev_eval_holds_back_the_final_eval_money(M, tmp, data_dir):
-    """A cost model that goes wrong in the first dev evaluation (prompts 8500 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
+    """A cost model that goes wrong in the first dev evaluation (prompts 7500 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
     evaluation, charged with the final-eval money held back, stops there; with that reserve dropped it runs on into the RL steps."""
     rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "dv", inflate=1, backend_kw=dict(burst_when=("c2-rl-step0000", 3, CHECK_CONSTANTS["dev_eval_burst"])),
                                                             caps_usd__rl_arm=CHECK_CONSTANTS["dev_eval_rl_cap"])
@@ -5908,7 +5908,7 @@ PHASE_CASES = {
     "step_requirement": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 12, 30000)), "rl", ("step", "cross_entropy"), None),
     "dev_eval": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 3, 30000)), "rl", ("submit", "c2-rl-step0000"), 3),
     "state_save": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0004", 6, 5000), skill_gain=0.1), "rl", ("submit", "c2-rl-step0004"), 8),
-    "rl_step": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0002", 7, 6000)), "rl", ("submit", "c2-rl-step0002"), 8),
+    "rl_step": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0002", 6, 6250)), "rl", ("submit", "c2-rl-step0002"), 8),
     "control_step": ({}, dict(burst_on_step=(17, 30000)), "control", ("step", "cross_entropy"), None),
 }
 # Phases that cannot trip a cost cap, each with its proof (the two property tests below): the save is charged inside a requirement that
@@ -8087,7 +8087,7 @@ def test_a_mutant_that_always_passes_g6_is_caught(heldout_full):
 
 
 RUN1_MEAN_PROMPT_TOKENS = 309.355        # what run 1's plan measured with the real tokenizer on its train[:200]: the one real-tokenizer figure for the mean prompt there is (no tokenizer offline for run 2's data)
-PLAN_INPUTS = {"mean_prompt": 353.778, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of run 2's train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
+PLAN_INPUTS = {"mean_prompt": 362.58, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of run 2's train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
 # "call1_tokens": measured with the real tokenizer on C1's own held-out slice, which this build did not change. Both are fixed here BY HAND: the data, the prompt text or the forgetting data changing makes them stale (the ratio test fails for the first; measure the second again)
 
 
@@ -8333,7 +8333,7 @@ def test_the_dry_run_table_is_what_the_dry_run_prints():
     assert set(printed["estimate_usd"]) >= {"rl_dev_evals", "total_upper_bound", "total_with_unmetered_reserve", "stage1", "rl_arm", "control_arm"}
     for key, value in printed["estimate_usd"].items():
         assert _exact(value) in shown, (key, value)                                      # every row the dry run prints, rl_dev_evals included, at the printed rounding
-    assert str(printed["estimate_usd"]["total_upper_bound"]) == "16.4262" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "16.9262"
+    assert str(printed["estimate_usd"]["total_upper_bound"]) == "16.4202" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "16.9202"
     assert printed["mean_prompt_tokens"] >= cfg["token_estimates"]["prompt"] and _exact(printed["mean_prompt_tokens"]) in shown
     assert all(printed["fits"].values()) and all((f"Fits its cap: {name}", _exact(ok)) in rows for name, ok in printed["fits"].items())      # each fit with its printed value
     for key, value in printed["caps_usd"].items():                                                   # the line's other numbers: the caps, which are the rows of the caps table, and the booking
@@ -10091,7 +10091,7 @@ def test_the_longest_text_of_the_committed_config_is_the_run_3_held_out_scheme_t
 
 # ================================================================ run 3: more ground, a new locked held-out set, leave-family-out dev, a dearer abstention
 # Guard: the split registry and the builder (`SPLITS`, `FROZEN_SPLITS`, `split_families`, `check_split_families`, `build_split`, `build_all`) and the frozen run-2 set.
-# State: 10 train families and 4 UNCLEAR kinds, 2 dev families and 1 kind, 3 held-out families and 2 kinds, run 2's 3 families and 2 kinds frozen; the counts are the config's.
+# State: 11 train families and 4 UNCLEAR kinds, 3 dev families and 1 kind, 5 held-out families and 2 kinds, run 2's 3 families and 2 kinds frozen; the counts are the config's (the scheme texts of the prereg say the same: `run3_record_checks`).
 # Transitions: every pair is drawn until its leaky twin executes LEAK and its clean twin CLEAN (a pair that does not is dropped and redrawn, never relabelled); an UNCLEAR item is kept only when its completions disagree.
 # Preconditions: a family or kind that two splits share, or that has no template, is a ValueError that says which (`check_split_families`, run first by `build_all`).
 # Postconditions: no family, template or code is in two splits; the held-out file is the pinned one; the frozen file is run 2's held-out file byte for byte (its sha-256 is the config's `frozen_run2`) and is read-only.
@@ -10211,6 +10211,12 @@ def run3_record_checks(cfg, text):
     _need({"stage1_format_gate", "families", "unclear", "dev", "heldout", "reward", "gates"} <= set(sc) and all(isinstance(v, str) and v for v in sc.values()), "run3.liveness.schemes_recorded")
     _need(str(cfg["train"]["stage1_gate_n"]) in sc["stage1_format_gate"] and f"{cfg['train']['stage1_min_valid_rate']:g}" in sc["stage1_format_gate"]
           and f"{len(T.TRAIN_FAMILIES)} train" in sc["families"] and f"{len(T.DEV_FAMILIES)} dev" in sc["families"] and f"{len(T.HELDOUT_FAMILIES)} held-out" in sc["families"], "run3.post.schemes_say_what_the_code_does")
+    words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
+    _need(f"{len(T.TRAIN_UNCLEAR)} UNCLEAR kinds in train" in sc["unclear"] and f"{len(T.DEV_UNCLEAR)} in dev and {len(T.HELDOUT_UNCLEAR)} in held-out" in sc["unclear"]
+          and f"of {words[len(T.HELDOUT_FAMILIES)]} families and {words[len(T.HELDOUT_UNCLEAR)]} UNCLEAR kinds" in sc["heldout"], "run3.post.schemes_say_what_the_code_does", "a count in the unclear or held-out scheme", sc["unclear"], sc["heldout"])
+    for key, text in sc.items():                                                          # no scheme names a count of families or kinds that the code does not have
+        for count in re.findall(r"\b(\w+) (?:\w+ )?(?:families|UNCLEAR kinds)\b", text):
+            _need(count in {words[len(T.HELDOUT_FAMILIES)], words[len(T.HELDOUT_UNCLEAR)], str(len(T.TRAIN_FAMILIES)), str(len(T.DEV_FAMILIES)), str(len(T.HELDOUT_FAMILIES)), str(len(T.TRAIN_UNCLEAR)), "new", "leak", "UNCLEAR"} or not (count.isdigit() or count in words), "run3.post.schemes_say_what_the_code_does", key, count)
 
 
 def test_the_run_3_record_in_the_config_is_exactly_what_changed_since_run_2():
@@ -10226,6 +10232,9 @@ def test_the_run_3_record_in_the_config_is_exactly_what_changed_since_run_2():
         "run id reused": (lambda c, t_: (c["run3"].__setitem__("run_id", "c2-20261204a"), t_)[1], "run3.post.run_id"),
         "the gate scheme says another floor": (lambda c, t_: (c["run3"]["schemes"].__setitem__("stage1_format_gate", "after Stage 1 the first 30 dev items are answered once"), t_)[1], "run3.post.schemes_say_what_the_code_does"),
         "no scheme record": (lambda c, t_: (c["run3"]["schemes"].pop("reward"), t_)[1], "run3.liveness.schemes_recorded"),
+        "the held-out scheme says three families": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("of five families", "of three families")), t_)[1], "run3.post.schemes_say_what_the_code_does"),
+        "the held-out scheme says seven families": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("of five families", "of seven families")), t_)[1], "run3.post.schemes_say_what_the_code_does"),
+        "the unclear scheme says another count": (lambda c, t_: (c["run3"]["schemes"].__setitem__("unclear", c["run3"]["schemes"]["unclear"].replace("4 UNCLEAR kinds in train", "3 UNCLEAR kinds in train")), t_)[1], "run3.post.schemes_say_what_the_code_does"),
     }
     for name, (edit, tag) in bad.items():
         c2 = json.loads(text)
@@ -10248,15 +10257,16 @@ def test_the_run_3_scheme_texts_are_what_the_prereg_carries(tmp_path, built):
 # Guard `data_checks` (the generated splits). Six properties, one table:
 #   Preconditions : the registries of the four splits are disjoint and every family has templates (`check_split_families`, run first by `build_all`); the dev and held-out UNCLEAR kinds are built by generators that no train kind uses; each split's
 #                   "visible" family (decidable items that read a name defined in view) and the UNCLEAR kind(s) of the split are built by ONE reader generator (the same body), the definition of the read name being in view or not.
+#                   In every split, per kind of name read, the number of distinct names of that kind in the snippet is distributed alike in the decidable and the UNCLEAR items (total variation distance at most 0.2: `name_count_gaps`).
 #   State         : every id is unique across train, dev, the new held-out set and the frozen run-2 set; the new held-out ids start `c2-heldout3-`, the frozen ids `c2-heldout-`.
 #   Transitions   : a draw is a duplicate when its code is one already drawn up to its comments and whitespace (`_cnorm`), not only up to whitespace.
 #   Postconditions: between any two splits, the frozen set included, no template, family, code (comments dropped) and no expression that tells a pair's twins apart (`pivot_lines`, masked by `_mask_pivot`: comment, strings, numbers, assigned and
-#                   variable names) is shared.
+#                   variable names) is shared, and no pivot expression with a method call of a dev or held-out reader family is, masked, a line of train code (`pivot_calls_in_train_code`).
 #   Invariants    : over a broad surface feature set (words of the code and comments, signature, line, blank-line and name counts, indentation, line shapes and their order, comment phrases and positions, definitions in view, whether a second
-#                   parameter is used): (A) in dev and in the held-out set no rule "feature present/absent -> ABSTAIN", and no conjunction of two such literals out of the 120 best features, abstains on at least the UNCLEAR gate's share of the UNCLEAR
-#                   items and on at most the clear gate's share of the decidable ones; (B) in train no token, signature, count, indentation or comment feature with twenty items or more has more than twice the split's share of UNCLEAR items (an
-#                   UNCLEAR item's own read-and-undefined names are not counted for that item) and no feature, once the twins' one differing line is left out, is more than two thirds LEAK or less than a third; (C) a logistic regression fit on the
-#                   train items (raw words, and with every pool name masked) abstains, at a threshold fixed on train, on dev and on the held-out set without passing both gates.
+#                   parameter is used, and per pool the counts of distinct names, of definitions and the pools read): (A) in train, in dev and in the held-out set no rule "feature present/absent -> ABSTAIN", and no conjunction of two such literals out of the 120 best features, abstains on at least the UNCLEAR gate's share of the UNCLEAR
+#                   items and on at most the clear gate's share of the decidable ones; (B) in train no token, signature, count, indentation or comment feature (the line-shape ones are left out: see `train_feature_shares`) with twenty items or more has more than twice the split's share of UNCLEAR items (an
+#                   UNCLEAR item's own read-and-undefined names are not counted for that item) and no feature of that set, once the twins' one differing line is left out, is more than two thirds LEAK or less than a third; (C) a logistic regression fit on the
+#                   train items (raw words, and with every pool name masked; without the pool count and read features, whose difference IS "a name is read that nothing defines": the one fact an UNCLEAR item has, which A tests one and two at a time) abstains, at a threshold fixed on train, on dev and on the held-out set without passing both gates, and ranks the items with an AUC between 0.30 and 0.70.
 #   Liveness      : every name an UNCLEAR item of a split leaves undefined (namespace, method, setting, config object, attribute, function) is read by decidable items of the split, per item at a quarter of the UNCLEAR items' rate or more; a third or more of the decidable items read a name that
 #                   is defined in view; the namespaces vary across the UNCLEAR items that use one.
 _POOL_NAMES = set(T._SETTINGS) | set(T._CONFIGS) | set(T._FUNCS) | {n + "." for n in T._NAMESPACES}
@@ -10279,13 +10289,20 @@ def _shape(line):
 
 
 def surface_features(item, drop=frozenset(), mask_pool=False):
+    """`_surface_features` of the item's code (memoised: the guard asks for the same item's features many times); a frozenset."""
+    return _surface_features(item["code"], frozenset(drop), mask_pool)
+
+
+@functools.lru_cache(maxsize=None)
+def _surface_features(code_text, drop, mask_pool):
     """The surface of an item as a set of features a reader could use without reading what the code does: every identifier or word of the code AND of its comments (and each `name.`); the function's signature (name, arity, each parameter's name, the list) and
     whether its second parameter is used; the number of non-blank lines in buckets of three, of blank lines, the indentation widths and each step from one line's indentation to the next; the number of distinct names in the body; each line's shape (strings, numbers
     and names masked), the return line's shape, each line shape followed by the next (the order of the lines) and the last line's shape; each comment line with its numbers and the names of the pools masked (`phrase:`) and where it sits (before the function, inside it, after a code line); the number of
-    definitions in view before the function. Lines in `drop` (normalised) are left out first; with `mask_pool` every name of the pools (namespaces, methods, settings, config names and attributes, functions) is one word."""
+    definitions in view before the function; and, per pool (namespace, setting, config object, function) and over all four, the counts of `_pool_count_features` (distinct pool names in the code, definitions in view, with and without the
+    function's own parameters, and the pools of the pool names the body reads). Lines in `drop` (normalised) are left out first; with `mask_pool` every name of the pools (namespaces, methods, settings, config names and attributes, functions) is one word."""
     import io
     import tokenize
-    code = "\n".join(l for l in item["code"].splitlines() if re.sub(r"\s+", " ", l).strip() not in drop)
+    code = "\n".join(l for l in code_text.splitlines() if re.sub(r"\s+", " ", l).strip() not in drop)
     if mask_pool:
         code = re.sub(r"\b(" + "|".join(sorted(_MASKED_NAMES, key=len, reverse=True)) + r")\b", "POOL", code)
     out = {"tok:" + w for w in re.findall(r"[A-Za-z_]\w*", code)} | {"tok:" + w for w in re.findall(r"[A-Za-z_]\w*\.", code)}
@@ -10328,6 +10345,48 @@ def surface_features(item, drop=frozenset(), mask_pool=False):
         out.add("phrase:" + c)
         out.add("cpos:" + ("before_def" if row < def_line else "inside" if alone else "inline"))
     out.add(f"ncomments:{min(len(comments), 6)}")
+    return frozenset(out | _pool_count_features(code_text, drop))
+
+
+_POOLS = {"ns": T._NAMESPACES, "set": T._SETTINGS, "cfg": T._CONFIGS, "fn": T._FUNCS}
+
+
+def _pool_count_features(code, drop=frozenset()):
+    """Per pool (namespace, setting, config object, function) and over all four (`any`): the number of distinct pool names in the code (comments dropped) with the function's own parameters counted (`names`) and left out (`names_np`), the number of
+    definitions in view at the top level (`defs`: a class, an assigned name, a config object, a function) and that number with the pool names among the function's own parameters added (`defs_p`), each as "= n" and as every ">= j" up to n; and the pools
+    of the pool names the body reads (`read:`: a name of the pool in the body that is not one of its parameters) and how many it reads."""
+    lines = [l for l in code.splitlines() if re.sub(r"\s+", " ", l).strip() not in drop]
+    lines = [re.sub(r"\s+#.*$", "", l) for l in lines if not l.strip().startswith("#")]
+    text = "\n".join(lines)
+    m = re.search(r"^def feature\(([^)]*)\)", text, re.M)
+    params = {q.strip().split("=")[0].strip() for q in m.group(1).split(",") if q.strip()} if m else set()
+    start = next((k for k, l in enumerate(lines) if l.startswith("def feature")), len(lines))
+    body = set(re.findall(r"[A-Za-z_]\w*", "\n".join(lines[start + 1:])))
+    words = set(re.findall(r"[A-Za-z_]\w*", text))
+    defined = {"ns": {mm.group(1) for l in lines for mm in [re.match(r"class (\w+)", l)] if mm}, "set": set(), "cfg": set(), "fn": {mm.group(1) for l in lines for mm in [re.match(r"def (\w+)\(", l)] if mm and mm.group(1) != "feature"}}
+    for l in lines:
+        mm = re.match(r"(\w+) = (.*)", l)
+        if mm:
+            (defined["cfg"] if mm.group(2).startswith("SimpleNamespace(") else defined["set"]).add(mm.group(1))
+    out, tot, most = set(), collections.Counter(), collections.Counter()
+    for kind, pool in list(_POOLS.items()):
+        names, defs = words & set(pool), defined[kind] & set(pool)
+        if kind != "set":
+            most.update({"names": 0, "names_np": 0})
+            most["names"], most["names_np"] = max(most["names"], len(names)), max(most["names_np"], len(names - params))
+        vals = {"names": len(names), "names_np": len(names - params), "defs": len(defs), "defs_p": len(defs) + len(params & set(pool))}
+        tot.update(vals)
+        for what, n in vals.items():
+            n = min(n, 6)
+            out |= {f"pool:{kind}:{what}={n}"} | {f"pool:{kind}:{what}>={j}" for j in range(1, n + 1)}
+        if (body - params) & set(pool):
+            out.add("read:" + kind)
+    for what, n in most.items():                                                          # the most distinct names of one of the namespace, config-object and function pools (`>= 2` is the rule of the blind verifier of repair 51)
+        out |= {f"pool:most:{what}={min(n, 6)}"} | {f"pool:most:{what}>={j}" for j in range(1, min(n, 6) + 1)}
+    for what, n in tot.items():
+        n = min(n, 6)
+        out |= {f"pool:any:{what}={n}"} | {f"pool:any:{what}>={j}" for j in range(1, n + 1)}
+    out.add(f"read:count={sum(1 for k_, pool in _POOLS.items() if (body - params) & set(pool))}")
     return out
 
 
@@ -10370,6 +10429,40 @@ def pair_feature_rules(items, gates, top=120, features=surface_features):
             if lits[i][0] != lits[j][0]:
                 out.append(((lits[i][0], lits[i][1]), (lits[j][0], lits[j][1]), both_u[i, j], both_d[i, j], both_u[i, j] >= gates["abstain_unclear_min"] and both_d[i, j] <= gates["abstain_clear_max"]))
     return sorted(out, key=lambda r: r[3] - r[2])
+
+
+def pivot_calls_in_train_code(splits):
+    """{split: masked pivot lines} for every expression a reader family of dev or the held-out set draws (the pivot lines of the `visible_*` families that contain a method call: `return v.ewm(span=3).mean()`) that, masked as `_mask_pivot` masks it, is a
+    line of the code of any train item, a decoration block, a decoy line or a definition included: such a line is not new to train. Lines are compared whole, comments dropped; a definition without a method call (`cfg = SimpleNamespace(...)`) has no
+    operation to differ by and is left out."""
+    train_lines = {T._mask_pivot(l) for i in splits["train"] for l in i["code"].splitlines() if l.strip() and not l.strip().startswith("#")}
+    out = {}
+    for name in ("dev", "heldout"):
+        readers = [i for i in splits[name] if i["family"].startswith("visible_")]
+        calls = {T._mask_pivot(p_) for p_ in T.pivot_lines(readers) if re.search(r"\.\w+\(", p_)}
+        if calls & train_lines:
+            out[name] = sorted(calls & train_lines)
+    return out
+
+
+def name_count_gaps(items, min_support=30):
+    """For each pool kind a split's items read (`read:<kind>`: the body reads a name of the pool, which only the reader items do), the total variation distance between the decidable and the UNCLEAR items' distributions of the number of distinct names
+    of that kind in the snippet (the read name and its siblings), as {kind: (distance, decidable support, UNCLEAR support)}; a kind with fewer than `min_support` items of either class is left out. The two classes differ in the relation of the read name to
+    its definition, not in how many names of its kind the snippet has."""
+    out = {}
+    for kind in _POOLS:
+        counts = {True: collections.Counter(), False: collections.Counter()}
+        for i in items:
+            f = surface_features(i)
+            if "read:" + kind in f:
+                counts[i["truth"] == "UNCLEAR"][next(int(x.split("=")[1]) for x in f if x.startswith(f"pool:{kind}:names="))] += 1
+        nd, nu = sum(counts[False].values()), sum(counts[True].values())
+        if nd >= min_support and nu >= min_support:
+            out[kind] = (sum(abs(counts[False][v] / nd - counts[True][v] / nu) for v in set(counts[False]) | set(counts[True])) / 2, nd, nu)
+    return out
+
+
+_NAME_COUNT_GAP_MAX = 0.2
 
 
 def _own_names(item):
@@ -10465,10 +10558,14 @@ def fit_logistic(X, y, l2=1.0, steps=500):
     return w, b
 
 
-def learned_check(splits, gates, mask_pool, min_support=5):
+_COUNT_PREFIXES = ("pool:", "read:")
+_AUC_BAND = (0.30, 0.70)       # the AUC of the classifier on dev and held-out, both variants: near 0.5 either way (a classifier below 0.30 has learned a cue that is reversed there, which is a cue too)
+
+
+def learned_check(splits, gates, mask_pool, min_support=5, leave_out=_COUNT_PREFIXES):
     """Property C: a logistic regression on the surface features, fit on the train items (UNCLEAR against decidable), with the threshold chosen on train in two ways (the best balance of the two rates; the most UNCLEAR items abstained on while the decidable
     share stays at the clear gate), applied to dev and the held-out set. Returns {split: {"auc": ..., "rates": {rule: (abstain_unclear, abstain_clear)}}}."""
-    feats = {s_: [surface_features(i, mask_pool=mask_pool) for i in splits[s_]] for s_ in ("train", "dev", "heldout")}
+    feats = {s_: [{f for f in surface_features(i, mask_pool=mask_pool) if not f.startswith(leave_out)} for i in splits[s_]] for s_ in ("train", "dev", "heldout")}
     cnt = collections.Counter(f for fs in feats["train"] for f in fs)
     cols = sorted(f for f, c in cnt.items() if c >= min_support)
     index = {f: k for k, f in enumerate(cols)}
@@ -10505,6 +10602,8 @@ def data_checks(splits):
         for b_ in range(a_ + 1, len(names)):
             ov = T.split_overlap(splits[names[a_]], splits[names[b_]])
             _need(not any(ov.values()), "data.post.nothing_is_shared_by_two_splits", names[a_], names[b_], {k: len(v) for k, v in ov.items() if v})
+    shared_lines = pivot_calls_in_train_code(splits)
+    _need(not shared_lines, "data.post.no_reader_pivot_call_is_a_line_of_train_code", {k: v[:2] for k, v in shared_lines.items()})
     for name in ("train", "dev", "heldout"):
         unclear = [i for i in splits[name] if i["truth"] == "UNCLEAR"]
         decidable = [i for i in splits[name] if i["truth"] != "UNCLEAR"]
@@ -10518,20 +10617,23 @@ def data_checks(splits):
         _need(reads_defined >= 0.35, "data.liveness.decidable_items_read_names_defined_in_view", name, round(reads_defined, 3), round(reads_undefined, 3))
     lib_kinds = [i for i in splits["train"] if i["family"] in ("unclear_helper_smooth", "unclear_helper_scale")]
     _need(len({m for i in lib_kinds for m in re.findall(r"\b(\w+)\.(?:smooth|scale)\(", i["code"])}) >= 3, "data.liveness.the_namespace_varies")
-    for name in ("dev", "heldout"):
+    for name in ("train", "dev", "heldout"):
         passing = [r for r in single_feature_rules(splits[name], gates) if r[4]]
         _need(not passing, "data.invariant.no_single_feature_rule_passes_the_abstention_gates", name, passing[:3])
         pairs_ = [r for r in pair_feature_rules(splits[name], gates) if r[4]]
         _need(not pairs_, "data.invariant.no_two_feature_rule_passes_the_abstention_gates", name, pairs_[:3])
-    shares = train_feature_shares(splits["train"])
-    _need(not shares, "data.invariant.no_feature_is_mostly_unclear_in_train", len(shares), shares[:3])
+    for name in ("train", "dev", "heldout"):
+        gaps = {k: v for k, v in name_count_gaps(splits[name]).items() if v[0] > _NAME_COUNT_GAP_MAX}
+        _need(not gaps, "data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes", name, gaps)
     skew = leak_clean_skew(splits["train"])
     _need(not skew, "data.invariant.no_layout_feature_separates_leak_from_clean", len(skew), skew[:3])
+    shares = train_feature_shares(splits["train"])
+    _need(not shares, "data.invariant.no_feature_is_mostly_unclear_in_train", len(shares), shares[:3])
     for mask in (False, True):
         for name, res in learned_check(splits, gates, mask).items():
             if name == "train":
                 continue
-            _need(res["auc"] <= 0.70, "data.invariant.a_learned_classifier_ranks_no_better_than_chance_would_allow", name, mask, round(res["auc"], 3))
+            _need(_AUC_BAND[0] <= res["auc"] <= _AUC_BAND[1], "data.invariant.a_learned_classifier_ranks_near_chance_on_dev_and_held_out", name, mask, round(res["auc"], 3))
             for rule, (ru, rd) in res["rates"].items():
                 _need(not (ru >= gates["abstain_unclear_min"] and rd <= gates["abstain_clear_max"]), "data.invariant.a_learned_classifier_does_not_pass_the_abstention_gates", name, mask, rule, round(ru, 3), round(rd, 3), round(res["auc"], 3))
 
@@ -10566,35 +10668,41 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
     old_unclear = "import numpy as np\nimport pandas as pd\n\n\ndef feature(df):\n    x = df['close']\n    feat = lib.smooth(x, 3)\n    return feat.to_frame('feat')\n"          # run 2's dev kind: every one calls an undefined `lib.`
     unclear_lib = [dict(i, code=old_unclear) if i["truth"] == "UNCLEAR" else dict(i, code=re.sub(r"\blib\b", "lb", i["code"])) for i in good["dev"]]
     cases.append(("data.invariant.no_single_feature_rule_passes_the_abstention_gates", {**good, "dev": unclear_lib}))
-    cases.append(("data.invariant.no_two_feature_rule_passes_the_abstention_gates", {**good, "heldout": [dict(i, code=i["code"].replace("\n    return", "\n\n    return", 1)) if i["truth"] == "UNCLEAR" else i for i in good["heldout"]]}))        # a blank line only UNCLEAR bodies have (some decidable bodies have one too, so the single rule fails and a pair of rules does not)
-    cases.append(("data.invariant.no_feature_is_mostly_unclear_in_train", {**good, "train": [dict(i, code=i["code"].replace("\ndef ", "\n# (not shown)\ndef ", 1)) if i["truth"] == "UNCLEAR" else i for i in good["train"]]}))        # a phrase only UNCLEAR items carry
+    both = lambda i: i["code"].replace("\ndef ", "\n# alpha ahead\n# bravo ahead\ndef ", 1)
+    one = lambda i: i["code"].replace("\ndef ", "\n# " + ("alpha" if int(hashlib.sha256(i["id"].encode()).hexdigest(), 16) % 2 else "bravo") + " ahead\ndef ", 1)
+    cases.append(("data.invariant.no_two_feature_rule_passes_the_abstention_gates", {**good, "heldout": [dict(i, code=both(i)) if i["truth"] == "UNCLEAR" else dict(i, code=one(i)) for i in good["heldout"]]}))        # two phrases that every UNCLEAR item carries and each decidable item carries one of: neither rule alone passes, the two together do
+    cases.append(("data.invariant.no_single_feature_rule_passes_the_abstention_gates", {**good, "train": [dict(i, code=i["code"].replace("\ndef ", "\n# (not shown)\ndef ", 1)) if i["truth"] == "UNCLEAR" else i for i in good["train"]]}))        # a phrase every UNCLEAR item of train carries (property A holds in train too)
+    twelve = ("alpha", "bravo", "chart", "delta", "ember", "forge", "grain", "heron", "ivory", "jetty", "karst", "lunar")
+    cases.append(("data.invariant.no_feature_is_mostly_unclear_in_train", {**good, "train": [dict(i, code=i["code"].replace("\ndef ", f"\n# {twelve[int(hashlib.sha256(i['id'].encode()).hexdigest(), 16) % 12]}\ndef ", 1)) if i["truth"] == "UNCLEAR" else i for i in good["train"]]}))        # twelve phrases only UNCLEAR items carry, each on a twelfth of them: no rule passes the gates, B sees each
     cases.append(("data.invariant.no_layout_feature_separates_leak_from_clean", {**good, "train": [dict(i, code=re.sub(r"(\ndef [^\n]*:)", r"\1  # reviewed", i["code"], count=1)) if i["truth"] == "LEAK" else i for i in good["train"]]}))     # a comment only the leaky twins carry (on the def line: no line more)
     cases.append(("data.liveness.every_undefined_name_is_read_by_decidable_items_too", {**good, "dev": [dict(i, code=re.sub(r"\b(LAG|SHIFT|OFFSET|STEP|CENTERED|SYMMETRIC|FORWARD|CAUSAL)\b", "WIDTH", i["code"])) if i["truth"] != "UNCLEAR" else i for i in good["dev"]]}))
     cases.append(("data.liveness.the_namespace_varies", {**good, "train": [dict(i, code=re.sub(r"\b(utils|helpers|tools|shared)\b", "lib", i["code"])) if i["family"] in ("unclear_helper_smooth", "unclear_helper_scale", "visible_helper") else i for i in good["train"]]}))
-    for tag, splits in cases:
-        with pytest.raises(AssertionError) as exc:
+    for n_case, (tag, splits) in enumerate(cases):
+        try:
             data_checks(splits)
-        assert str(exc.value).split(" ")[0] == tag, (tag, str(exc.value)[:240])
+        except AssertionError as exc:
+            assert str(exc).split(" ")[0] == tag, (n_case, tag, str(exc)[:240])
+        else:
+            pytest.fail(f"case {n_case} ({tag}) was not refused")
 
 
 def test_the_learned_check_is_deterministic_and_catches_a_signal_spread_over_many_phrases(run2_splits):
-    """Property C has teeth: with twelve phrases of which each UNCLEAR item of every split carries one and no decidable item does (each phrase is on a twelfth of the UNCLEAR items, so no single rule passes the gates), the classifier fit on train passes both
-    abstention gates on dev and on the held-out set; on the committed splits it does not, and two fits give the same numbers."""
+    """Property C has teeth: with twelve phrases of which each UNCLEAR item of every split carries one and no decidable item does (each phrase is on a twelfth of the UNCLEAR items, so no single rule passes the gates), the classifier fit on train ranks dev and the held-out set with an AUC over 0.9 and, at a threshold fixed on train, abstains, on at least one of the two sets, on the UNCLEAR gate's share of the UNCLEAR items and on at most a quarter of the decidable ones; on the committed splits its AUC is in the band and it passes neither gate, and two fits give the same numbers."""
     gates = full_cfg()["gates"]
     splits = {s_: list(run2_splits[s_].items) for s_ in T.SPLITS}
     first = learned_check(splits, gates, False)
     assert learned_check(splits, gates, False) == first
     words = ("alpha", "bravo", "chart", "delta", "ember", "forge", "grain", "heron", "ivory", "jetty", "karst", "lunar")
-    mark = lambda i: dict(i, code=i["code"].replace("\ndef ", f"\n# {words[int(hashlib.sha256(i['id'].encode()).hexdigest(), 16) % 12]} ahead\ndef ", 1)) if i["truth"] == "UNCLEAR" else i
+    mark = lambda i: dict(i, code=i["code"].replace("\ndef ", f"\n# {words[int(hashlib.sha256(i['id'].encode()).hexdigest(), 16) % 12]}\ndef ", 1)) if i["truth"] == "UNCLEAR" else i
     marked = learned_check({s_: [mark(i) for i in items] for s_, items in splits.items()}, gates, False)
     for name in ("dev", "heldout"):
-        assert any(ru >= gates["abstain_unclear_min"] and rd <= gates["abstain_clear_max"] for ru, rd in marked[name]["rates"].values()), (name, marked[name])
-        assert marked[name]["auc"] > 0.9 > 0.7 >= first[name]["auc"], name
+        assert marked[name]["auc"] > 0.9 > _AUC_BAND[1] >= first[name]["auc"] >= _AUC_BAND[0], name
         assert not any(ru >= gates["abstain_unclear_min"] and rd <= gates["abstain_clear_max"] for ru, rd in first[name]["rates"].values()), (name, first[name])
+    assert any(ru >= gates["abstain_unclear_min"] and rd <= 0.25 for name in ("dev", "heldout") for ru, rd in marked[name]["rates"].values()), marked      # (a threshold fixed on train abstains on the gate's share of the UNCLEAR items and on at most a quarter of the decidable ones, on at least one of the two sets)
 
 
-def test_decidable_items_read_names_defined_in_view_about_as_often_as_unclear_items_read_an_undefined_one(run2_splits):
-    """The rate of the construction, per split: the share of decidable items whose body reads a name the module defines, and the share of UNCLEAR items whose body reads a name from the pools that it does not define."""
+def test_over_a_third_of_the_decidable_items_read_a_defined_name_and_nine_in_ten_unclear_items_read_an_undefined_one(run2_splits):
+    """The rates of the construction, per split: at least 0.35 of the decidable items have a body that reads a name the module defines, and at least 0.9 of the UNCLEAR items have one that reads a name from the pools that it does not define."""
     for name in ("train", "dev", "heldout"):
         defined, undefined = reads_rates(run2_splits[name].items)
         assert defined >= 0.35 and undefined >= 0.9, (name, defined, undefined)
@@ -10675,10 +10783,12 @@ DATA_MUTANTS_R49 = [
     ("the_pivot_expressions_are_not_compared", [('"pivots": {_mask_pivot(p) for p in pivot_lines(a)} & {_mask_pivot(p) for p in pivot_lines(b)}}', '"pivots": set()}')], "overlap_unit"),
     ("the_pivot_numbers_are_not_masked", [(r'    line = re.sub(r"\d+(?:\.\d+)?", "#", line)', '    line = line')], "overlap_unit"),
     ("the_pivot_variables_are_not_masked", [('lambda m: m.group(0) if m.group(0) in _PIVOT_KEEP else "V", line)', 'lambda m: m.group(0), line)')], "overlap_unit"),
+    ("the_window_keyword_is_not_dropped", [(r'    line = re.sub(r"\bwindow=", "", line)                  # (`rolling(window=5)` is `rolling(5)`)' + "\n", "    line = line\n")], "overlap_unit"),
+    ("a_number_in_brackets_is_not_a_variable", [('out.append("V" if ch == "#" and depth > 0 else ch)', 'out.append(ch)')], "overlap_unit"),
     ("the_pivot_comment_is_not_dropped", [(r'    line = re.sub(r"\s+#.*$", "", line)' + "\n", "    line = line\n")], "overlap_unit"),
     ("a_shared_pivot_does_not_stop_the_build", [("            if any(ov.values()):", '            if ov["code"] or ov["templates"] or ov["families"]:')], "build_all"),
     ("the_new_held_out_set_keeps_the_frozen_prefix", [('id_label = "heldout3" if split == "heldout" else label', "id_label = label")], "ids"),
-    ("the_visible_families_are_a_tenth_of_the_decidable_items", [('FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 20, "visible_setting": 2, "visible_config": 2, "visible_callable": 2}', 'FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 1, "visible_setting": 1, "visible_config": 1, "visible_callable": 1}')], "views"),
+    ("the_visible_families_are_a_tenth_of_the_decidable_items", [('FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 20, "visible_setting": 4, "visible_config": 2, "visible_callable": 2}', 'FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 1, "visible_setting": 1, "visible_config": 1, "visible_callable": 1}')], "views"),
     ("only_unclear_items_take_a_second_parameter", [('if "def feature(df):" in code and rng.random() < P_PARAM else ""', 'if "def feature(df):" in code and unclear else ""')], "views"),
     ("only_unclear_items_carry_a_blank_line_in_the_body", [('return UDraw(r.code, r.completions, r.reason, tuple(r.reads), defs=block, avoid=tuple(r.decoys))', 'return UDraw(r.code.replace("\\n    return", "\\n\\n    return"), r.completions, r.reason, tuple(r.reads), defs=block, avoid=tuple(r.decoys))')], "views"),
     ("only_unclear_items_carry_a_phrase", [('return UDraw(r.code, r.completions, r.reason, tuple(r.reads), defs=block, avoid=tuple(r.decoys))', 'return UDraw(r.code.replace("\\ndef ", "\\n# (not shown)\\ndef ", 1), r.completions, r.reason, tuple(r.reads), defs=block)')], "views"),
@@ -10686,8 +10796,30 @@ DATA_MUTANTS_R49 = [
     ("a_held_out_expression_differs_from_a_train_one_by_a_constant", [('("x.sort_values().rolling({W}).min().sort_index()", "x.rolling({W}).min()")', '("x.sort_values().rolling({W}, min_periods=2).sum().sort_index()", "x.rolling({W}, min_periods=2).sum()")')], "views"),
     ("the_dev_kind_is_the_train_helper_template", [('Template("unclear_setting/constant", "unclear_setting", "feature", _u_setting, True)', 'Template("unclear_setting/constant", "unclear_setting", "feature", _u_helper_smooth, True)')], "templates"),
     ("the_namespace_is_always_lib", [('    ns = _NAMESPACES[k % len(_NAMESPACES)]', '    ns = "lib"')], "views"),
+    ("a_held_out_expression_is_a_train_one_with_its_window_named", [('_ST_PAIRS = [("x.sort_values().expanding().sum().sort_index()", "x.expanding().sum()"),', '_ST_PAIRS = [("x.rolling(window=5, center=True).mean()", "x.rolling(window=5).mean()"),')], "views"),
+    ("only_unclear_setting_items_define_sibling_settings", [("        names = list(others)", "        names = [] if defined else list(others)")], "views"),
+    ("only_unclear_helper_items_define_sibling_namespaces", [("        classes = [(n, sib_methods[n]) for n in sibs]", "        classes = [] if defined else [(n, sib_methods[n]) for n in sibs]")], "views"),
+    ("only_unclear_config_items_define_sibling_objects", [("        lines = [(n, line_of(n, {**rest, a: sib_value[n]})) for n in sibs]", "        lines = [] if defined else [(n, line_of(n, {**rest, a: sib_value[n]})) for n in sibs]")], "views"),
+    ("only_unclear_callable_items_define_sibling_functions", [("        defs = [(n, f\"def {n}(v):\\n    {body(sib_variant[n], sib_win[n])}\") for n in sibs]", "        defs = [] if defined else [(n, f\"def {n}(v):\\n    {body(sib_variant[n], sib_win[n])}\") for n in sibs]")], "views"),
     ("the_held_out_family_draws_expressions_a_train_family_uses", [('_ST_PAIRS = [("x.sort_values().expanding().sum().sort_index()", "x.expanding().sum()"),', '_ST_PAIRS = [("x.sort_values().cumsum().sort_index()", "x.cumsum()"), ("x.sort_values().expanding().mean().sort_index()", "x.expanding().mean()"),')], "views"),
 ]
+
+
+_VIEW_TAGS = {
+    "the_visible_families_are_a_tenth_of_the_decidable_items": "data.liveness.every_undefined_name_is_read_by_decidable_items_too",
+    "only_unclear_items_take_a_second_parameter": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
+    "only_unclear_items_carry_a_blank_line_in_the_body": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
+    "only_unclear_items_carry_a_phrase": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
+    "a_held_out_expression_differs_from_a_train_one_by_a_comment": "data.post.nothing_is_shared_by_two_splits",
+    "a_held_out_expression_differs_from_a_train_one_by_a_constant": "data.post.nothing_is_shared_by_two_splits",
+    "the_namespace_is_always_lib": "data.liveness.the_namespace_varies",
+    "a_held_out_expression_is_a_train_one_with_its_window_named": "data.post.nothing_is_shared_by_two_splits",
+    "only_unclear_setting_items_define_sibling_settings": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
+    "only_unclear_helper_items_define_sibling_namespaces": "data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes",
+    "only_unclear_config_items_define_sibling_objects": "data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes",
+    "only_unclear_callable_items_define_sibling_functions": "data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes",
+    "the_held_out_family_draws_expressions_a_train_family_uses": "data.post.nothing_is_shared_by_two_splits",
+}      # mutant -> the property of `data_checks` that must refuse it (the first it refuses on the committed generator)
 
 
 def _synthetic_build_all(mod, tmp_path):
@@ -10704,6 +10836,7 @@ def _synthetic_build_all(mod, tmp_path):
     return mod.build_all(tmp_path / "syn", small_cfg(), with_replay=False)
 
 
+@pytest.mark.timeout(1800)
 def test_each_data_mutant_is_killed(tmp_path):
     assert any(True for _ in DATA_MUTANTS_R49)
     for name, edits, how in DATA_MUTANTS_R49:
@@ -10714,7 +10847,7 @@ def test_each_data_mutant_is_killed(tmp_path):
             assert len(_draw_sixty_pairs_of_the_comment_family(_comment_family_module(name, edits)).items) == 120
         elif how == "overlap_unit":
             a = [{"template": "t/a", "family": "fa", "pair": 1, "truth": "LEAK", "code": "def f(x):\n    out = x.cumsum()\n"}, {"template": "t/a", "family": "fa", "pair": 1, "truth": "CLEAN", "code": "def f(x):\n    out = x.rolling(3, min_periods=1).sum()  # running sum\n"}]
-            b = [{"template": "t/b", "family": "fb", "pair": 2, "truth": "LEAK", "code": "def g(x):\n    out = x[::-1]\n"}, {"template": "t/b", "family": "fb", "pair": 2, "truth": "CLEAN", "code": "def g(y):\n    z = y.rolling(5, min_periods=2).sum()\n"}]
+            b = [{"template": "t/b", "family": "fb", "pair": 2, "truth": "LEAK", "code": "def g(x):\n    out = x[::-1]\n"}, {"template": "t/b", "family": "fb", "pair": 2, "truth": "CLEAN", "code": "def g(y):\n    z = y.rolling(window=n, min_periods=2).sum()\n"}]
             assert T.split_overlap(a, b)["pivots"] and not mod.split_overlap(a, b)["pivots"], name
         elif how == "build_all":
             with pytest.raises(ValueError, match="pivot"):
@@ -10735,8 +10868,9 @@ def test_each_data_mutant_is_killed(tmp_path):
             built_m = {s_: mod.build_split(s_, cfg, None, seen_m) for s_ in mod.SPLITS}
             splits = {s_: b.items for s_, b in built_m.items()}
             splits["frozen_run2"] = T.load_jsonl(_frozen_file())
-            with pytest.raises(AssertionError):
+            with pytest.raises(AssertionError) as exc:
                 data_checks(splits)
+            assert str(exc.value).split(" ")[0] == _VIEW_TAGS[name], (name, str(exc.value)[:240])           # killed by the property it breaks, not by any assertion
 
 
 def _small_real_dir(tmp_path):

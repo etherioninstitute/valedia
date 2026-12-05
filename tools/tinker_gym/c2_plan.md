@@ -10,21 +10,21 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 
 | What | US dollars (an upper bound) |
 |---|---|
-| Stage 1 | 0.9077854000000002 |
-| Stage 1 format check (the gate: the first dev items, answered once) | 0.006184002 |
-| Stage 1 with its format check and its reference evaluation | 1.025332579 |
-| One final evaluation | 0.11136317699999998 |
-| One RL step | 0.11204504 |
-| RL arm, all steps | 13.4454048 |
-| RL arm, dev evaluations with their sampler saves | 0.46098006500000005 |
-| RL arm, dev evaluations with their sampler saves and state saves | 0.720980065 |
-| RL arm, total | 14.277748042 |
-| Control arm, all steps | 1.38608064 |
+| Stage 1 | 0.923629 |
+| Stage 1 format check (the gate: the first dev items, answered once) | 0.006263219999999999 |
+| Stage 1 with its format check and its reference evaluation | 1.0402371000000001 |
+| One final evaluation | 0.11034487999999999 |
+| One RL step | 0.1136294 |
+| RL arm, all steps | 13.635528 |
+| RL arm, dev evaluations with their sampler saves | 0.46355464999999996 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.72355465 |
+| RL arm, total | 14.46942753 |
+| Control arm, all steps | 1.4114304 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 1.5374438170000002 |
-| Everything metered, upper bound | 16.840524438000003 |
-| Everything metered plus the unmetered reserve | 17.340524438000003 |
-| Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data | 353.778 |
+| Control arm, total | 1.56177528 |
+| Everything metered, upper bound | 17.071439910000002 |
+| Everything metered plus the unmetered reserve | 17.571439910000002 |
+| Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data | 362.58 |
 | Tokens of the Call-1 slice, measured offline with the real tokenizer | 117861 |
 | Items of the Call-1 slice, counted from C1's own slices | 400 |
 | Fits its cap: stage1 | yes |
@@ -52,18 +52,18 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 |---|---|
 | Stage 1 | 0.883 |
 | Stage 1 format check (the gate: the first dev items, answered once) | 0.0061 |
-| Stage 1 with its format check and its reference evaluation | 0.9844 |
-| One final evaluation | 0.0953 |
+| Stage 1 with its format check and its reference evaluation | 0.9824 |
+| One final evaluation | 0.0933 |
 | One RL step | 0.1096 |
 | RL arm, all steps | 13.1478 |
 | RL arm, dev evaluations with their sampler saves | 0.457 |
 | RL arm, dev evaluations with their sampler saves and state saves | 0.7169 |
-| RL arm, total | 13.9601 |
+| RL arm, total | 13.9581 |
 | Control arm, all steps | 1.3464 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 1.4817 |
-| Everything metered, upper bound | 16.4262 |
-| Everything metered plus the unmetered reserve | 16.9262 |
+| Control arm, total | 1.4797 |
+| Everything metered, upper bound | 16.4202 |
+| Everything metered plus the unmetered reserve | 16.9202 |
 | Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt) | 340 |
 | Fits its cap: control | yes |
 | Fits its cap: rl | yes |
@@ -72,7 +72,7 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 
 ## What changed since run two
 
-Run two's held-out set was seen in the analysis, so this run has a new locked held-out set of leak families and UNCLEAR kinds that no split shares, hash-pinned before any model sees it; run two's set is kept byte for byte as a comparison that is never trained on, never a dev set and never a gate. The dev set withholds families from the train set (it is leave-family-out) and chooses the best checkpoint. The six gates are unchanged byte for byte. The first stage has a gate of its own: after it the first 60 dev items are answered once, and a valid rate under 0.95 stops the run before the reference evaluation and before any RL step is paid for. A run that this gate stops ends with exit code 5: the first stage is paid and booked, the reserve and close lines are written and nothing more is spent (exit code 4 or 1 when the close line's backup, pin or write then fails); exit code 2 is kept for a refusal before anything is booked. The new held-out set's ids carry a prefix of their own, so none is an id of run two's set, no code (comments aside) and no pair expression is in two splits, and the UNCLEAR items of the dev and held-out sets are built by templates that no train kind uses, with decidable items that define, in plain view, the kinds of name an UNCLEAR item leaves undefined. The UNCLEAR items of the helper, setting, config-object and function kinds are built from the body of a decidable item of the same split that reads a name defined in view, with the definition of that name left out (their block defines other names of the same kind); the two events kinds of the train set are not. The tests check a named set of surface features of the dev and held-out items, singly and in pairs, and a logistic regression fit on the train items, against both abstention gates, and the train items for any feature that is mostly UNCLEAR. Every answer the run teaches is checked against the answer budget of 100 tokens in the run's own tokens, end token included, before anything is booked. Each change of the config is a row of the table (the config path, the old value and the new one).
+Run two's held-out set was seen in the analysis, so this run has a new locked held-out set of leak families and UNCLEAR kinds that no split shares, hash-pinned before any model sees it; run two's set is kept byte for byte as a comparison that is never trained on, never a dev set and never a gate. The dev set withholds families from the train set (it is leave-family-out) and chooses the best checkpoint. The six gates are unchanged byte for byte. The first stage has a gate of its own: after it the first 60 dev items are answered once, and a valid rate under 0.95 stops the run before the reference evaluation and before any RL step is paid for. A run that this gate stops ends with exit code 5: the first stage is paid and booked, the reserve and close lines are written and nothing more is spent (exit code 4 or 1 when the close line's backup, pin or write then fails); exit code 2 is kept for a refusal before anything is booked. The new held-out set's ids carry a prefix of their own, so none is an id of run two's set, no code (comments aside) and no pair expression (comments, numbers and variable names masked) is in two splits, and the UNCLEAR items of the dev and held-out sets are built by templates that no train kind uses, with decidable items that define, in plain view, the kinds of name an UNCLEAR item leaves undefined. The UNCLEAR items of the helper, setting, config-object and function kinds are built from the body of a decidable item of the same split that reads a name defined in view, with the definition of that name left out (their block defines other names of the same kind, as many as the decidable item's block does); the two events kinds of the train set are not. The tests check a named set of surface features of the train, dev and held-out items (among them the number of distinct names and of definitions of each kind), singly and in pairs, and a logistic regression fit on the train items on the features without those counts, against both abstention gates, and the train items for any feature that is mostly UNCLEAR. Every answer the run teaches is checked against the answer budget of 100 tokens in the run's own tokens, end token included, before anything is booked. Each change of the config is a row of the table (the config path, the old value and the new one).
 
 | Config path | From -> to |
 |---|---|
@@ -88,7 +88,7 @@ Run two's held-out set was seen in the analysis, so this run has a new locked he
 | train.stage1_gate_n | absent -> 60 |
 | train.stage1_min_valid_rate | absent -> 0.95 |
 | caps_usd.stage1_sft | 0.8 -> 1.29 |
-| heldout_pin.sha256 | fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7 -> 216b8ee6136c4cfc0807d76b4194c1b505ebd8406d696bb24dbc5042974b6b95 |
+| heldout_pin.sha256 | fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7 -> da8f7db25c96b493b8843f72871cc3bcc1e20672d59c046207693fb9cb95be91 |
 
 ## What abstaining on a clear item costs
 
@@ -109,18 +109,18 @@ The same dry run with 150 RL steps and a control arm of 200 steps, long enough t
 |---|---|
 | Stage 1 | 0.883 |
 | Stage 1 format check (the gate: the first dev items, answered once) | 0.0061 |
-| Stage 1 with its format check and its reference evaluation | 0.9844 |
-| One final evaluation | 0.0953 |
+| Stage 1 with its format check and its reference evaluation | 0.9824 |
+| One final evaluation | 0.0933 |
 | One RL step | 0.1096 |
 | RL arm, all steps | 16.4348 |
 | RL arm, dev evaluations with their sampler saves | 0.5624 |
 | RL arm, dev evaluations with their sampler saves and state saves | 0.8824 |
-| RL arm, total | 17.4125 |
+| RL arm, total | 17.4105 |
 | Control arm, all steps | 1.683 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 1.8183 |
-| Everything metered, upper bound | 20.2152 |
-| Everything metered plus the unmetered reserve | 20.7152 |
+| Control arm, total | 1.8163 |
+| Everything metered, upper bound | 20.2092 |
+| Everything metered plus the unmetered reserve | 20.7092 |
 | Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt) | 340 |
 | Fits its cap: control | yes |
 | Fits its cap: rl | yes |

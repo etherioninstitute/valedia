@@ -132,7 +132,7 @@
     "items": 750
   },
   "heldout_pin": {
-    "sha256": "216b8ee6136c4cfc0807d76b4194c1b505ebd8406d696bb24dbc5042974b6b95",
+    "sha256": "da8f7db25c96b493b8843f72871cc3bcc1e20672d59c046207693fb9cb95be91",
     "items": 750
   },
   "preflight": {
@@ -187,14 +187,14 @@
       "train.stage1_gate_n": "absent -> 60",
       "train.stage1_min_valid_rate": "absent -> 0.95",
       "caps_usd.stage1_sft": "0.8 -> 1.29",
-      "heldout_pin.sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7 -> 216b8ee6136c4cfc0807d76b4194c1b505ebd8406d696bb24dbc5042974b6b95"
+      "heldout_pin.sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7 -> da8f7db25c96b493b8843f72871cc3bcc1e20672d59c046207693fb9cb95be91"
     },
     "schemes": {
       "stage1_format_gate": "after Stage 1 the first 60 dev items are sampled once; a valid rate under 0.95 stops the run before the reference evaluation and any RL step",
       "families": "11 train leak families (5 of run 2 and 6 new), 3 dev and 5 held-out families never in train or dev; every family is in one split only; the visible ones read a name defined in view",
       "unclear": "4 UNCLEAR kinds in train (2 events kinds, 2 the visible helper family's body minus its definition), 1 in dev and 2 in held-out built that way; dev and held-out generators are not train's",
       "dev": "the dev set is leave-family-out (families withheld from train and from the held-out set): the early stop and the best checkpoint are chosen on it",
-      "heldout": "a new locked held-out set of three families and two UNCLEAR kinds, hash-pinned before any model sees it; no code or pair expression is in two splits; run 2's set is kept byte for byte, read-only",
+      "heldout": "a new locked held-out set of five families and two UNCLEAR kinds, hash-pinned before any model sees it; no code and no pair expression (comments, numbers, variable names masked) is in two splits",
       "reward": "abstaining on a clear item costs more than a 50/50 guess: the plan states the expected values",
       "gates": "unchanged byte for byte",
       "ids": "the new held-out set's ids start c2-heldout3-, so no id of run 2's held-out set (c2-heldout-) is one of them; every id is unique across all splits",
