@@ -303,8 +303,9 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   model; its kind or cost evidence cannot be read) is skipped, not booked and not a refusal. Every plan is checked before the first
   line is written. The pin is moved last, so a failure in between leaves it alone and the command can be run again. When the folder
   gate is still closed afterwards (a skipped folder, an archive, a nested or unreadable folder), the ledger and pin are already
-  restored and the command ends in exit 4, PARTLY DONE, naming what is left; running it again then refuses (the ledger matches the pin). The final total is at least the pin's spend
-  and at least the lines kept plus each folder's evidence, and no more than the larger of the two. The ledger's folder comes from the passwd database, not `$HOME`. Names that share an inode count as
+  restored and the command ends in exit 4, PARTLY DONE, naming what is left; running it again then refuses (the ledger matches the pin),
+  so what is left is repaired or decided by the owner, then booked with `adopt-folder` where that applies. The final total is at least the pin's spend
+  and at least the lines kept plus the evidence of each folder it books, and no more than the larger of the two. The ledger's folder comes from the passwd database, not `$HOME`. Names that share an inode count as
   the same file, and names that differ only in case (or in canonical form) count as the same only where the volume holding them
   folds case (asked of the file system; when it cannot be asked, a free run's `--spend-ledger` is refused as if they matched), so on
   a volume that folds case (APFS) a free run cannot name the default ledger, its `.bak`, `.bak.tmp`, lock or pin (in any case) as
@@ -322,16 +323,19 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   (`c0-*`, with their checkpoint files) need no ledger line; one that names another model, or whose log is garbled, counts as
   spend. The scan of `runs/` is recursive (a run folder moved into a sub-folder is still judged by its name), and any entry
   that is neither a run folder nor a known ledger file (`spend_ledger.jsonl`, `.bak`, `.bak.tmp`, the lock),
-  such as a zip or a stray file, blocks the gate and is named. Every refusal that names a folder names the command that
-  clears it: `--mode clear-orphan --run-id X` for a paid run that stopped before it reserved, and
-  `--mode adopt-folder --run-id X` for any other folder the ledger has no line for. `adopt-folder`, under the lock and
+  such as a zip or a stray file, blocks the gate and is named. Every refusal that names a folder says what to do about
+  it: usually the command that clears it, `--mode clear-orphan --run-id X` for a paid run that stopped before it reserved and
+  `--mode adopt-folder --run-id X` for any other folder the ledger has no line for; for a link, a name no command accepts, a folder a
+  ledger line already blocks, or a stray entry it says instead what to restore, or that the owner decides, and it never advises removing it. `adopt-folder`, under the lock and
   once the pin check passes and the ledger holds every line of its `.bak` (no pin and no ledger are needed), appends a close-style
   line for it (its spend is the larger of its cost lines and its final.json, 0 if none and its evidence is complete, else the rule
-  below; booked under the model its prereg names when that is a paid model, else under the paid model), refreshes the backup and
+  below; booked under the paid model its prereg names or, for a C0-style folder, its `train.log` names; a free or otherwise unknown
+  folder is booked under the default paid model), refreshes the backup and
   moves an existing pin. It can only raise the prior and refuses a folder whose kind or cost evidence cannot be read, and one that
   already has a line (same id, another case or the same folder, a close, a reservation or a free-model line; a clearing does not
   count), except a finished paid run whose lines are open reservations only: that is closed at no less than its reservation.
-  The gate advises `adopt-folder` only for a folder it would accept; for one a line blocks it says the owner decides. The asking run's own folder is
+  The gate advises `adopt-folder` only for a folder it would accept (a nested one: once moved back into runs/ under its own name);
+  for one a ledger line blocks, nested or not, it says the owner decides what it cost. The asking run's own folder is
   skipped only while it is a real folder (not a link) that can be examined and holds nothing but regular files of a run that has
   not opened its client (`prereg.json`, `train.log`, `anti_gaming.json`, `metrics.jsonl`), with a readable paid prereg, a log (if
   any) that can be read and names only that model, no `final.json` and no sign of spend; any other state of that folder (a hidden or
@@ -350,7 +354,8 @@ The C1 driver: an attention-only rank-16 LoRA trained with the cookbook's `recip
   restored, never moved out or removed. An archive stays treated as spend even after its folder is extracted back (the name of
   a zip says nothing about what it holds: it may hold two runs, or a paid run under a free run's name), until the owner has
   checked it; the gate never says it may be removed. A run folder nested inside another run folder (any depth) that holds run
-  files is refused as a stray. When the pin says the ledger was longer and it was cut (even to nothing, with no backup) the
+  files is refused as a stray (the message says to move it back into runs/ and then record it with `adopt-folder`, but only when
+  `adopt-folder` would then accept it: a nested folder a ledger line blocks gets "the owner decides"). When the pin says the ledger was longer and it was cut (even to nothing, with no backup) the
   message names `--mode restore-from-pin`. A folder booked at its run cap because its evidence is incomplete (only metrics,
   or only a checkpoint) can fill the owner's total; the over-cap refusal then says the owner must decide (restore from
   backup, or confirm the run's real spend); no command books lower. Ordinary files do not block the gate (`.DS_Store`, `.localized`, `Icon\r`, `._*`,

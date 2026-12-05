@@ -30,7 +30,7 @@ eval point and one cost line per call), bench_step0.json, final.json, checkpoint
 
 Exit codes: 0 done; 1 error; 2 refused (nothing was changed); 3 cost cap reached (final state written); 4 partly done (a
 recovery command changed the ledger or moved the pin and then failed, or restore-from-pin finished but the folder gate is still
-closed: the message says exactly what changed).
+closed, or a paid run's close line landed but the backup or pin step after it failed: the message says exactly what changed).
 
 Parked (known, not fixed here): a ledger line forged by someone who can already write the ledger, such as a $0 close
 carrying a reservation's token, cancels that reservation. The billing reconcile is the backstop.
@@ -355,7 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="C1: attention-only rank-16 LoRA on the decisions form (pit_audit + kalshi_traps)",
                                  epilog="exit codes: 0 done; 1 error; 2 refused (nothing was changed); 3 cost cap reached; "
                                         "4 partly done (a recovery command changed the ledger or moved the pin and then failed, or restore-from-pin finished "
-                                        "but the folder gate is still closed: read its message)")
+                                        "but the folder gate is still closed, or a paid run's close line landed but its backup or pin step failed: read the message)")
     ap.add_argument("--mode", choices=("dry", "bench", "train", "clear-orphan", "adopt-folder", "restore-from-pin"), required=True,
                     help="clear-orphan --run-id X: recover a first paid run that stopped before it reserved; "
                          "adopt-folder --run-id X: record a run folder the ledger has no line for; "
@@ -1814,8 +1814,10 @@ _OWNER_DECIDES = ("If a run folder was booked at its run cap because its own evi
                   "metrics or only a checkpoint), the owner must decide: restore spend_ledger.jsonl from its backup, or confirm "
                   "the run's real spend. No command books lower.")
 _CURE_PINNED = ("Restore spend_ledger.jsonl from its backup so that it matches the pin; or run --mode restore-from-pin, "
-                "which only adds: it books every run folder the gate counts at its evidence (or its run cap) and tops the "
-                "total up to the pin's recorded spend, then pins the result. If neither fits, ask the owner.")
+                "which only adds: it books each top-level run folder the gate counts that adopt-folder would accept, at its "
+                "evidence (or its run cap), SKIPS the others (a nested one, one a ledger line blocks, one with "
+                "unreadable files: the gate stays closed on them and the command ends in exit 4), tops the total up to the pin's recorded "
+                "spend, then pins the result. If neither fits, ask the owner.")
 
 
 def _ledger_lines(path: Path) -> list[str]:
@@ -2144,8 +2146,8 @@ def _ignorable_file(d: Path) -> bool:
 
 
 _LINE_BLOCKS_ADOPT = ("adopt-folder refuses it, because the ledger already has a line for that run id (under that spelling, another case or "
-                      "another model): the owner decides what it cost (restore spend_ledger.jsonl from its backup, or confirm the run's "
-                      "real spend). This gate never advises moving it out or removing it")
+                      "another model): the owner decides what it cost (confirm the run's real spend, or put an earlier copy of "
+                      "spend_ledger.jsonl back if that line is wrong). This gate never advises removing it")
 _OWNER_FOLDER = ("its name cannot be given to a command (it is not a plain run id: no leading dot and no leading dash, "
                  "1 to 64 characters of A-Z a-z 0-9 . _ -), so no command can book it: the owner decides what it cost (restore spend_ledger.jsonl "
                  "from its backup, or confirm the run's real spend). This gate never advises moving or removing it")
@@ -2369,14 +2371,17 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
         if not shows:
             return None
         nested = "/" in rel
-        # adoptable: a TOP-LEVEL plain run folder that `_adopt_plan` would accept (`_adopt_blocker` is the one test: a ledger line of any
-        # model or spelling, a kind that cannot be read, cost evidence that cannot be read): restore-from-pin passes every adoptable
-        # folder to it, and the advice names adopt-folder only for such a folder
-        eligible = not nested and _command_name(d.name) and not os.path.islink(d)
+        # `_adopt_blocker` is the one test of what `_adopt_plan` accepts (a ledger line of any model or spelling, a kind that cannot be
+        # read, cost evidence that cannot be read). It judges every folder by its own name, a nested one as if it were moved back into
+        # runs/ (the advice for it is "move it back, then adopt-folder", so it must hold after the move). `can_adopt` (a TOP-LEVEL plain
+        # folder it accepts) is what restore-from-pin books; adopt-folder is advised only where `evidence_ok`, and a folder a ledger
+        # line blocks says the owner decides, nested or not.
+        named = _command_name(d.name) and not os.path.islink(d)
+        eligible = not nested and named
         _mine, _res, refusal, by_line = _adopt_blocker(root, recs, d, d.name, kind)
         evidence_ok = refusal is None
         can_adopt = eligible and evidence_ok
-        owner_only = _LINE_BLOCKS_ADOPT if (eligible and by_line) else None
+        owner_only = _LINE_BLOCKS_ADOPT if (named and by_line) else None
         cleared_ok = d.name in cleared and d.name not in booked and _only_a_never_spent_run(d, cleared[d.name])
         covered = d.name in booked or cleared_ok               # only a PAID booking (or a clearing of a never-spent run) covers evidence of spend
         if not covered:
@@ -2387,7 +2392,8 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
             else:
                 what = "shows a paid run or real spend"
             has = (f"the spend ledger's only line for it is a clearing or a free-model line, which books no paid spend"
-                   if d.name in ids else "the spend ledger has no line for it")
+                   if d.name in ids else
+                   "the spend ledger has no line for it under that exact name" if by_line else "the spend ledger has no line for it")
             return can_adopt, (f"run folder {_n(rel)} {what} but {has}: the ledger "
                                   f"was cut or replaced, or the folder was never ledgered. "
                                   + (owner_only if owner_only else
@@ -2420,11 +2426,20 @@ def _scan_folders(runs_root: Path, ledger: Path, skip: str | None = None):
                        f"run folder {_n(rel)} holds {_n(x.name)}, which is " + _link_words(_link_kind(x, root))
                        + "; what it leads to could hide spend, so it is treated as spend")
             elif _holds_run(x):
+                named = _command_name(x.name)
+                if named:                                             # the advice is "move it out, then adopt-folder": it must hold after the move
+                    nkind, _nm = _folder_status(x)
+                    _l, _r, why, by_line = _adopt_blocker(root, recs, x, x.name, nkind)
+                else:
+                    why = by_line = None
                 yield (False, rel + "/" + x.name, x,
                        f"run folder {_n(rel)} holds a nested folder {_n(x.name)}/ with run files in it (a run folder inside a run "
                        f"folder): its spend could be hidden, so it is treated as spend; "
-                       + (f"move it out to its own folder directly in runs/ (it must stay inside runs/), then record it with "
-                          f"--mode adopt-folder --run-id {_n(x.name)}" if _command_name(x.name) else _OWNER_FOLDER))
+                       + (_OWNER_FOLDER if not named else _LINE_BLOCKS_ADOPT if by_line else
+                          f"move it out to its own folder directly in runs/ (it must stay inside runs/), repair it first (restore its "
+                          f"permissions or contents; do not remove it), then record it with --mode adopt-folder --run-id {_n(x.name)}" if why else
+                          f"move it out to its own folder directly in runs/ (it must stay inside runs/), then record it with "
+                          f"--mode adopt-folder --run-id {_n(x.name)}"))
 
     seen = {k for k in (_dir_key(root),) if k is not None}               # every folder is visited once: the scan is linear
 
@@ -2973,7 +2988,8 @@ def adopt_folder(runs_root: Path, ledger: Path, run_id: str) -> float:
     lock, once `pin_problem` is None (no pin is needed) and the ledger, if it has content, holds every line of its `.bak` (a
     missing or empty ledger beside an empty `.bak` is fine: the folders are what is left), a close-style line is appended for it: its
     spend is what the folder's own cost evidence shows (0 if none and complete; its run cap when the evidence is incomplete), booked
-    under the model its prereg names when that is a paid model, else under the paid model (a free, unknown or C0-style folder). It
+    under the paid model its prereg names, or, for a C0-style folder (no prereg, a train.log), the model its log names; a free or
+    otherwise unknown folder is booked under the default paid model (PAID_MODEL). It
     can only RAISE the prior (a closed amount is never negative); the backup is refreshed and an existing pin is moved. Refused,
     by `_adopt_blocker`, for a folder that already has a line under that id, another case or the same folder, whatever its model
     (a clearing, `orphan_cleared`, books nothing and does not count; a finished paid run whose lines are open reservations only,
@@ -3013,9 +3029,9 @@ def _adopt_booking(runs_root: Path, ledger: Path, folder: Path, run_id: str, mov
 
 def _adopt_blocker(runs_root: Path, recs: list, folder: Path, run_id: str, kind: str):
     """(the ledger lines that already belong to this run, its open reservations, why adopt-folder refuses the folder or None, True when
-    that is because of the ledger lines). The
-    ONE place that decides it, for `_adopt_plan` (which raises) and for the scan (which marks a folder adoptable, and so advises
-    `adopt-folder` and hands it to restore-from-pin, only when this says None). A line belongs to the run when its id is the run id
+    that is because of the ledger lines). The ONE place that decides it, for `_adopt_plan` (which raises) and for the scan (which asks it
+    for every folder it flags, by the folder's own name, and so marks a top-level one adoptable, hands it to restore-from-pin and
+    advises `adopt-folder` for it, or for a nested one once moved back into runs/, only when this says None). A line belongs to the run when its id is the run id
     or its case variant or the same folder (`same_run`), whatever its model (a free-model line included); a clearing books nothing and
     does not count. A folder with such lines is refused, except a FINISHED paid run (a final.json) whose lines are open reservations
     only (its close was cut). A kind that cannot be read, or cost evidence that cannot be read, is refused too."""
@@ -3041,7 +3057,7 @@ def _adopt_plan(runs_root: Path, ledger: Path, folder: Path, run_id: str) -> dic
         recs = _read_ledger(ledger) if _exists_strict(ledger) else []
         kind, model = _folder_status(folder)
         _mine, reserves, refusal, _by_line = _adopt_blocker(runs_root, recs, folder, run_id, kind)
-        if refusal:                                       # (a finished paid run whose reservation survived but whose close was cut is the one folder with lines that passes)
+        if refusal:                                       # (a folder with lines passes only when they are open reservations of a finished paid run; a clearing is no line)
             raise LedgerRefused(refusal)
         ev = close_evidence(folder, kind)
         rec = {"event": "close", "run_id": run_id, "model": model if kind == "paid" else PAID_MODEL,
@@ -3075,7 +3091,7 @@ def _pin_for_restore(ledger: Path) -> tuple:
     except OSError as exc:
         raise LedgerRefused(f"{_n(pin.name)} cannot be examined ({_exc_text(exc)}): {_OWNER_CURE}")
     if not has_pin:
-        raise LedgerRefused("there is no pin to restore from: use --mode adopt-folder for each folder the gate names, "
+        raise LedgerRefused("there is no pin to restore from: use --mode adopt-folder for each folder the gate names it for, "
                             "or " + _OWNER_CURE)
     try:
         rec = json.loads(pin.read_text(encoding="utf-8"))
@@ -3116,7 +3132,7 @@ def restore_from_pin(runs_root: Path, ledger: Path) -> dict:
     gate counts and marks adoptable (one that `_adopt_blocker` accepts: no line of any model or spelling for it, a readable kind and
     readable cost evidence; a finished run missing only its close line included) is booked exactly as adopt-folder would book it (its
     evidence, or its run cap when the evidence is incomplete); a folder it would refuse is SKIPPED (neither booked nor a refusal); then, if the total is still below the pin's recorded spend, ONE line books the
-    difference. So the final total is at least the pin's spend AND at least the current lines plus every folder's evidence.
+    difference. So the final total is at least the pin's spend AND at least the current lines plus the evidence of every folder it books.
     Nothing is ever deleted or lowered. Then the backup is refreshed and the pin moved to the new ledger. Returns
     {"adopted": [(run_id, usd)], "topped_up": usd, "total": usd, "pin_usd": usd, "left": message or None}; `left` is
     what the folder gate still says once the pin has been moved (a skipped folder, an archive, a nested or unreadable folder), which
@@ -3886,7 +3902,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         print(f"restored from the pin: topped up ${out['topped_up']:.6f}; the ledger now holds ${out['total']:.6f} "
               f"(pin ${out['pin_usd']:.6f}); pinned again")
         if out["left"]:
-            what = ("the ledger was changed (booked as printed above) and the pin moved" if out["adopted"] or out["topped_up"] > 0
+            what = ("the ledger was changed (as printed above) and the pin moved" if out["adopted"] or out["topped_up"] > 0
                     else "nothing was booked and nothing was topped up ($0.000000): only the pin was moved, to match the ledger")
             print(f"PARTLY DONE (not a refusal of nothing): {what}, but the "
                   f"folder gate is still closed: {_safe_line(scrub(out['left']))}", file=sys.stderr)
@@ -3933,11 +3949,18 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     if args.mode in ("bench", "train") and is_paid(args.base_model) and run_id in ledger_run_ids(args.ledger_path):
         print(f"refused: run id {run_id} is already in the spend ledger (a run id is never reused): nothing was written", file=sys.stderr)
         return EXIT_REFUSED
-    run_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        run_dir.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:                                     # runs/ is a file, or a folder above it cannot be written
+        print(f"refused: the runs folder cannot be made ({_exc_text(exc)}): nothing was written", file=sys.stderr)
+        return EXIT_REFUSED
     try:
         run_dir.mkdir(exist_ok=False)
     except FileExistsError:                                    # an id taken meanwhile (or named by --run-id)
         print(f"refused: run folder {run_id} already exists", file=sys.stderr)
+        return EXIT_REFUSED
+    except OSError as exc:                                     # runs/ cannot be written (mode 0o555)
+        print(f"refused: the run folder cannot be made ({_exc_text(exc)}): nothing was written", file=sys.stderr)
         return EXIT_REFUSED
     if args.mode in ("bench", "train") and is_paid(args.base_model):
         try:
