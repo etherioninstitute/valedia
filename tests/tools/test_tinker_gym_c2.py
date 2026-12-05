@@ -37,8 +37,8 @@ TR = _load("c2_train")
 C1 = TR.c1
 
 
-CHECK_CONSTANTS = {"dev_eval_burst": 9500, "run_cap_samples": 6000, "control_boundary_cap": 0.05905855, "control_boundary_batch": 11, "dev_eval_spent": 0.020278, "dev_eval_rl_cap": 0.43,
-                   "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 8, "control_cap_scenario": 0.09, "control_save_inflate": 6}      # figures of this file's checks, each used by name where a check needs it (none is quoted in the plan)
+CHECK_CONSTANTS = {"dev_eval_burst": 8500, "run_cap_samples": 6000, "control_boundary_cap": 0.059563450000000004, "control_boundary_batch": 11, "dev_eval_spent": 0.020279, "dev_eval_rl_cap": 0.43,
+                   "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 8, "control_cap_scenario": 0.09, "control_save_inflate": 12}      # figures of this file's checks, each used by name where a check needs it (none is quoted in the plan)
 
 
 SMALL_DATA_SEED = 20261201
@@ -3545,7 +3545,7 @@ def chk_a_long_item_beyond_the_estimates_sample_is_refused_by_the_data_size_chec
     the estimate fits. With the cap between the two, the run is one refusal naming `'rl': False` (exit 2, no session opened, nothing booked): the estimate cannot refuse it, only `worst_case_costs` can."""
     bad = Path(tmp) / "data_long_late"
     big = small_cfg()
-    big["data"]["pairs"]["train"], big["data"]["unclear"]["train"] = 110, 20                  # 240 train items (the held-out set is the same: its pin holds)
+    big["data"]["pairs"]["train"], big["data"]["unclear"]["train"] = 160, 20                  # 340 train items (the held-out set is the same: its pin holds)
     T.build_all(bad, big)
     man = json.loads((bad / "manifest.json").read_text())
     path = bad / "train.jsonl"
@@ -5460,8 +5460,8 @@ def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M
               dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=15, train__sft_batch=5),
               # two shapes found by scanning the arms' bounds against the plain-sum and the leave-out-the-last-step's-check bounds of mutants RS1 to RS4: in each, the named bounds differ from the real one by one step of the next number
               dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=4, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS2 and RS3 (Stage 1), RS4 (control)
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=3, control__batch=6, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS1 (control), RS2 and RS3 (Stage 1)
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__checkpoint_usd=0.025, train__stage1_gate_n=4))                    # SG8 (Stage 1: the format gate's checks are the largest, one step above the bound that leaves them out)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=4, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.03),       # RS1 (control), RS2 and RS3 (Stage 1)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__checkpoint_usd=0.03, train__stage1_gate_n=2))                    # SG8 (Stage 1: the format gate's checks are the largest, one step above the bound that leaves them out)
     estimate_floor = dict(token_estimates__prompt=1, token_estimates__completion=1, token_estimates__replay=1)                                # (an estimate below the data's own size)
     seen = {}
     n = 0
@@ -5892,7 +5892,7 @@ def chk_every_reserve_argument_is_the_final_eval_money(M, tmp, data_dir):
 
 
 def chk_the_dev_eval_holds_back_the_final_eval_money(M, tmp, data_dir):
-    """A cost model that goes wrong in the first dev evaluation (prompts 9500 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
+    """A cost model that goes wrong in the first dev evaluation (prompts 8500 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
     evaluation, charged with the final-eval money held back, stops there; with that reserve dropped it runs on into the RL steps."""
     rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "dv", inflate=1, backend_kw=dict(burst_when=("c2-rl-step0000", 3, CHECK_CONSTANTS["dev_eval_burst"])),
                                                             caps_usd__rl_arm=CHECK_CONSTANTS["dev_eval_rl_cap"])
@@ -5907,7 +5907,7 @@ PHASE_CASES = {
     # phase: (run kwargs, backend kwargs, stopped_at, the last client call before the cap, how many times that call is made)
     "step_requirement": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 12, 30000)), "rl", ("step", "cross_entropy"), None),
     "dev_eval": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 3, 30000)), "rl", ("submit", "c2-rl-step0000"), 3),
-    "state_save": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0004", 7, 6000), skill_gain=0.1), "rl", ("submit", "c2-rl-step0004"), 8),
+    "state_save": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0004", 7, 5500), skill_gain=0.1), "rl", ("submit", "c2-rl-step0004"), 8),
     "rl_step": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0002", 7, 7250)), "rl", ("submit", "c2-rl-step0002"), 8),
     "control_step": ({}, dict(burst_on_step=(17, 30000)), "control", ("step", "cross_entropy"), None),
 }
@@ -6693,7 +6693,9 @@ def chk_a_format_gate_stop_ends_with_its_own_code_and_a_true_ledger(M, tmp, data
     said = " ".join(lines)
     assert "\\x" not in said and said.startswith("stopped by the Stage-1 format gate: Stage 1 did not teach the answer format: the valid rate on 16 dev items is 0.0, under the 0.95 the run requires; no reference evaluation and no RL step"), lines[:2]
     final = json.loads((runs / "c2-test-gs" / "final.json").read_text())
-    assert final["exit_code"] == 5 and final["verdict"].startswith("STOPPED by the Stage-1 format gate") and "INVALID" not in final["verdict"] and final["status"].startswith("stopped by the Stage-1 format gate: "), final
+    assert final["exit_code"] == 5 and final["status"].startswith("stopped by the Stage-1 format gate: "), final
+    assert final["verdict"] == ("STOPPED by the Stage-1 format gate: its answer format was not learned (valid rate 0.0); no reference evaluation, no RL step and no final evaluation was run; "
+                                "no gate verdict counts [stopped by a quality gate]"), final["verdict"]
     assert final["stopped_at"] == "stage1_gate" and final["stage1_gate"] == {"n": 16, "valid_rate": 0.0, "min_valid_rate": 0.95, "passed": False} and final["final_evals"] == {} and final["reference"] is None, final
     assert backend.closed == "interrupted" and all(c["loss_fn"] == "cross_entropy" for c in backend.steps) and backend.trainer.sampler_saves == ["c2-stage1-sampler"] and backend.trainer.state_saves == ["c2-stage1"]
     led = [json.loads(l) for l in C1.default_ledger(runs).read_text().splitlines()]
@@ -6708,6 +6710,37 @@ def chk_a_format_gate_stop_ends_with_its_own_code_and_a_true_ledger(M, tmp, data
     again = json.loads((runs / "c2-test-gs2" / "final.json").read_text())
     assert again["stage1_gate"] == {"n": 16, "valid_rate": 1.0, "min_valid_rate": 0.95, "passed": True} and again["stopped_at"] is None and again["verdict"].startswith("RL ")
     assert "5 (this file only)" in M.__doc__ and "Exit codes as C1" not in M.__doc__ and "5 stopped by the Stage-1 quality gate" in M.build_parser().format_help()
+    assert "the ending is 4 or 1 as for any run, not 5" in M.__doc__ and "4 or 1 instead when the close line's backup, pin or write failed" in M.build_parser().format_help()
+    # the close line landed and only its backup failed: exit 4 wins over 5, final.json still says what the gate did, the ledger holds the close line with the run's own code
+    runs4 = sub(tmp, "gs4") / "runs"
+    write_ledger(runs4, 1.0)
+    rig4 = Rig(sub(tmp, "gs4"), data_dir, M=M)
+    real_backup, bad4 = M.c1.backup_ledger, M.FakeBackend()
+    bad4._codec.unfinished = True
+
+    def backup_that_fails_after_the_close_line(path):
+        if json.loads(Path(path).read_text().splitlines()[-1]).get("event") == "close":
+            raise OSError("the backup failed")
+        return real_backup(path)
+    M.c1.backup_ledger = backup_that_fails_after_the_close_line
+    try:
+        code4, lines4, _out4, _b4 = _refusal_through_main(M, rig4, backend=bad4, paid=True, runs=runs4, run_id="c2-test-gs4")
+    finally:
+        M.c1.backup_ledger = real_backup
+    final4 = json.loads((runs4 / "c2-test-gs4" / "final.json").read_text())
+    closed4 = [json.loads(l) for l in C1.default_ledger(runs4).read_text().splitlines() if '"c2-test-gs4"' in l and '"close"' in l]
+    assert code4 == M.EXIT_PARTIAL == 4 and final4["exit_code"] == 4 and final4["run_exit_code"] == 5 and final4["stage1_gate"]["passed"] is False and final4["verdict"].startswith("STOPPED by the Stage-1 format gate"), (code4, final4)
+    assert len(closed4) == 1 and closed4[0]["exit_code"] == 5
+    # the gate's record is in final.json whatever the ending (an errored run, a failed ledger write, a changed prereg)
+    rec = {"n": 16, "valid_rate": 0.5, "min_valid_rate": 0.95, "passed": False}
+    run_meter, meters = M.build_meters(rig.cfg)
+    fin_dir = sub(tmp, "fin")
+    (fin_dir / "prereg.json").write_text("{}", encoding="utf-8")
+    import types as _t
+    for state, code_ in (({"ledger_failed": True}, 1), ({}, 1), ({}, 5), ({}, 0)):
+        got = M._final(fin_dir, _t.SimpleNamespace(paid=True), dict(state), {"stage1_gate": rec}, run_meter, meters, code_, 0.5)
+        assert got["stage1_gate"] == rec, (state, code_)
+    assert M._final(fin_dir, _t.SimpleNamespace(paid=True), {}, {}, run_meter, meters, 1, 0.5)["stage1_gate"] is None
 
 
 def chk_the_format_gate_asks_the_stage1_sampler(M, tmp, data_dir):
@@ -6748,7 +6781,22 @@ def chk_the_answers_the_run_teaches_fit_max_tokens_in_the_runs_own_tokens(M, tmp
     answers stops the run."""
     rig = Rig(sub(tmp, "ab"), data_dir, M=M)
     codec = M.FakeBackend().codec("m")
-    longest, who = max((len(codec.encode_answer(M.budget_answer(i))), i["id"]) for n in ("train", "dev", "heldout") for i in rig.data[n])
+    def longest_spelling(i):                                                                    # (written here, not taken from the trainer: p_leak to three decimals, the longest spelling `answer_text` makes)
+        return json.dumps({"verdict": {"LEAK": "FAIL_LEAK", "CLEAN": "PASS", "UNCLEAR": "ABSTAIN"}[i["truth"]], "p_leak": 0.123, "evidence": (i.get("leaky_line") or "").strip() if i["truth"] == "LEAK" else ""}, sort_keys=True)
+    assert all(M.budget_answer(i) == longest_spelling(i) for n in ("train", "dev", "heldout") for i in rig.data[n])
+    longest, who = max((len(codec.encode_answer(longest_spelling(i))), i["id"]) for n in ("train", "dev", "heldout") for i in rig.data[n])
+    for evidence in ("x" * 60, "x" * 61):                                                       # an item whose answer takes one token more with 0.123 than with 0.12 (the fake's tokens hold two bytes)
+        item = {"id": "c2-x-edge", "truth": "LEAK", "leaky_line": evidence}
+        t12, t123 = (len(codec.encode_answer(M.rw.answer_text("FAIL_LEAK", p, evidence))) for p in (0.12, 0.123))
+        if t123 == t12 + 1:
+            edge = {n: [item] for n in ("train", "dev", "heldout")}
+            for mt, ok in ((t123, True), (t12, False)):
+                cfg = copy.deepcopy(rig.cfg)
+                cfg["train"]["max_tokens"] = mt
+                assert (M.answer_budget_problem(cfg, edge, codec) is None) == ok, (mt, ok)
+            break
+    else:
+        raise AssertionError("no edge item found")
     assert M.answer_budget_problem(rig.cfg, rig.data, codec) is None and longest <= rig.cfg["train"]["max_tokens"]
     for mt, ok in ((longest, True), (longest + 1, True), (longest - 1, False)):
         cfg = copy.deepcopy(rig.cfg)
@@ -7709,14 +7757,17 @@ MUTANTS.extend([
     ("SG11_the_gate_holds_back_half_of_what_it_charges", [('    return _eval_cost(ctx, meter, ctx.dev[: ctx.cfg["train"]["stage1_gate_n"]])', '    return _eval_cost(ctx, meter, ctx.dev[: ctx.cfg["train"]["stage1_gate_n"] // 2])')], ["gate_money_held_back_is_charged"]),
     ("SG12_the_estimate_prices_gate_items_the_dev_set_does_not_have", [('    gate_n = min(t["stage1_gate_n"], len(data["dev"]))', '    gate_n = t["stage1_gate_n"]')], ["gate_estimate_counts_items_asked"]),
     ("SG13_the_gate_stop_is_not_recorded_as_the_stage_it_stopped_in", [('    except (c1.CostCapReached, Stage1FormatStop):', '    except c1.CostCapReached:')], _GATE_STOP_KILLER),
-    ("SG14_the_final_report_leaves_out_the_gate_record", [('        final["stage1_gate"] = result.get("stage1_gate")', '        final["stage1_gate"] = None')], _GATE_STOP_KILLER),
+    ("SG14_the_final_report_leaves_out_the_gate_record", [('"stage1_gate": result.get("stage1_gate")}', '"stage1_gate": None}')], _GATE_STOP_KILLER),
+    ("SG18_the_gate_stop_verdict_says_the_run_went_on", [('no reference evaluation, no RL step and no final evaluation was run; no gate verdict counts [stopped by a quality gate]', 'the reference evaluation and the RL steps were run; no gate verdict counts [stopped by a quality gate]')], _GATE_STOP_KILLER),
     ("SG15_a_gate_stop_is_an_invalid_run", [('    elif code not in (EXIT_OK, EXIT_COST_CAP, EXIT_GATE_STOP):\n', '    elif code not in (EXIT_OK, EXIT_COST_CAP):\n')], _GATE_STOP_KILLER),
     ("SG16_the_gate_stop_closes_the_session_as_errored", [('    return c1.session_status(EXIT_COST_CAP if code == EXIT_GATE_STOP else code, interrupted)', '    return c1.session_status(code, interrupted)')], _GATE_STOP_KILLER),
     ("SG17_the_gate_stop_line_escapes_its_own_punctuation", [('+ gate_stop_text(result["stage1_gate"])), EXIT_GATE_STOP', '+ _exc_text(Exception(gate_stop_text(result["stage1_gate"])), 400)), EXIT_GATE_STOP')], _GATE_STOP_KILLER),
     ("AB1_the_answer_budget_is_not_checked", [('        why = answer_budget_problem(cfg, data, codec)', '        why = None')], ["answers_fit_max_tokens"]),
     ("AB2_the_answer_budget_allows_one_token_over", [('    if worst[0] > mt:', '    if worst[0] > mt + 1:')], ["answers_fit_max_tokens"]),
-    ("AB3_only_the_train_answers_are_checked_against_the_budget", [('for name in ("train", "dev", "heldout") for it in data[name]), key=lambda w: w[0])', 'for name in ("train",) for it in data[name]), key=lambda w: w[0])')], ["answers_fit_max_tokens"]),
+    ("AB3_only_the_train_answers_are_checked_against_the_budget", [('for name in ("train", "dev", "heldout") for it in data[name] for text in', 'for name in ("train",) for it in data[name] for text in')], ["answers_fit_max_tokens"]),
     ("LF1_load_data_leaves_out_the_family_check", [('        if fams[a] & fams[b]:', '        if False:')], ["load_data_refuses_shared_families"]),
+    ("AB4_the_taught_targets_and_the_oracle_answers_are_not_tokenised_EQUIVALENT", [('for text in (sft_target, rw.oracle_answer, budget_answer)), key=lambda w: w[0])', 'for text in (budget_answer,)), key=lambda w: w[0])')], ["answers_fit_max_tokens"]),       # (with the fake's two-byte tokens `budget_answer` is the longest of the three: `chk` proves it, item by item; the real tokenizer can order them otherwise)
+    ("AB5_the_budget_answer_has_a_shorter_p_leak", [('return rw.answer_text(target["verdict"], 0.123, target["evidence"])', 'return rw.answer_text(target["verdict"], 0.12, target["evidence"])')], ["answers_fit_max_tokens"]),
     ("FC1_the_fake_does_not_cut_an_over_long_answer", [('.encode_answer(ans)[:max_tokens]', '.encode_answer(ans)')], ["answers_fit_max_tokens"]),
     ("FC2_the_fake_decodes_a_cut_answer_as_finished", [('return bytes(raw).decode("utf-8"), ended and not self.unfinished', 'return bytes(raw).decode("utf-8"), not self.unfinished')], ["answers_fit_max_tokens"]),
     ("FC3_the_fake_answer_has_no_end_token", [('for i in range(0, len(raw), 2)] + [self.END]', 'for i in range(0, len(raw), 2)]')], ["answers_fit_max_tokens"]),
@@ -8036,7 +8087,7 @@ def test_a_mutant_that_always_passes_g6_is_caught(heldout_full):
 
 
 RUN1_MEAN_PROMPT_TOKENS = 309.355        # what run 1's plan measured with the real tokenizer on its train[:200]: the one real-tokenizer figure for the mean prompt there is (no tokenizer offline for run 2's data)
-PLAN_INPUTS = {"mean_prompt": 315.687, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of run 2's train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
+PLAN_INPUTS = {"mean_prompt": 323.979, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of run 2's train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
 # "call1_tokens": measured with the real tokenizer on C1's own held-out slice, which this build did not change. Both are fixed here BY HAND: the data, the prompt text or the forgetting data changing makes them stale (the ratio test fails for the first; measure the second again)
 
 
@@ -8180,7 +8231,7 @@ def plan_more_cfg(cfg):
 def plan_values(cfg):
     return {"USD.total": cfg["caps_usd"]["total"], "USD.owner_cap": C1.OWNER_C1_CAP_USD, "TEXT.test_file": str(Path(__file__).resolve().relative_to(GYM.parents[1])),
             "GATE.n": cfg["train"]["stage1_gate_n"], "GATE.floor": cfg["train"]["stage1_min_valid_rate"], "STEPS.more": PLAN_MORE_STEPS,
-            "EXIT.gate_stop": TR.EXIT_GATE_STOP, "EXIT.refused": TR.EXIT_REFUSED, "TRAIN.max_tokens": cfg["train"]["max_tokens"], "MORE.control_steps": PLAN_MORE_OVER["control"]["steps"],
+            "EXIT.gate_stop": TR.EXIT_GATE_STOP, "EXIT.refused": TR.EXIT_REFUSED, "EXIT.partial": TR.EXIT_PARTIAL, "EXIT.error": TR.EXIT_ERROR, "TRAIN.max_tokens": cfg["train"]["max_tokens"], "MORE.control_steps": PLAN_MORE_OVER["control"]["steps"],
             "MORE.rl": PLAN_MORE_OVER["caps_usd"]["rl_arm"], "MORE.control": PLAN_MORE_OVER["caps_usd"]["control_arm"], "MORE.total": PLAN_MORE_OVER["caps_usd"]["total"]}
 
 
@@ -10199,9 +10250,13 @@ def test_the_run_3_scheme_texts_are_what_the_prereg_carries(tmp_path, built):
 #   State         : every id is unique across train, dev, the new held-out set and the frozen run-2 set; the new held-out ids start `c2-heldout3-`, the frozen ids `c2-heldout-`.
 #   Transitions   : a draw is a duplicate when its code is one already drawn up to its comments and whitespace (`_cnorm`), not only up to whitespace.
 #   Postconditions: between any two splits, the frozen set included, no template, family, code (comments dropped) and no expression that tells a pair's twins apart (`pivot_lines`) is shared, and no `out = <call>` line is shared.
-#   Invariants    : in train, dev and the held-out set, no word of the code (an identifier, or a name with its dot, comments dropped) is in every UNCLEAR item and in no decidable one, or in every decidable item and in no UNCLEAR one.
+#   Invariants    : over a broad surface feature set (every word of the code and of its comments, the signature's arity and parameter names, the line count in buckets of three, each comment line with names and numbers masked): (A) in dev and in the
+#                   held-out set no rule "feature present -> ABSTAIN" or "feature absent -> ABSTAIN" abstains on at least the UNCLEAR gate's share of the UNCLEAR items and on at most the clear gate's share of the decidable ones; (B) in train no feature with
+#                   twenty items or more has more than twice the split's share of UNCLEAR items (an UNCLEAR item's own undefined names are not counted: they are its one signal) and none, once the twins' own differing lines are left out, is more than two thirds
+#                   LEAK or less than a third.
 #   Liveness      : every helper namespace, setting, config object and function name an UNCLEAR item of a split leaves undefined is defined in plain view in a decidable item of the split; the namespaces vary across the UNCLEAR items that use one.
 _POOL_NAMES = set(T._SETTINGS) | set(T._CONFIGS) | set(T._FUNCS) | {n + "." for n in T._NAMESPACES}
+_MASKED_NAMES = set(T._SETTINGS) | set(T._CONFIGS) | set(T._FUNCS) | set(T._NAMESPACES) | set(T._ATTRS)
 
 
 def _code_words(code):
@@ -10210,11 +10265,94 @@ def _code_words(code):
     return set(re.findall(r"[A-Za-z_]\w*", body)) | set(re.findall(r"[A-Za-z_]\w*\.", body))
 
 
-def separating_words(items):
-    """(words in every UNCLEAR item and in no decidable one, words in every decidable item and in no UNCLEAR one)."""
-    unclear = [_code_words(i["code"]) for i in items if i["truth"] == "UNCLEAR"]
-    decidable = [_code_words(i["code"]) for i in items if i["truth"] != "UNCLEAR"]
-    return (sorted(set.intersection(*unclear) - set.union(*decidable)), sorted(set.intersection(*decidable) - set.union(*unclear)))
+def surface_features(item, drop=frozenset()):
+    """The surface of an item as a set of features a reader could use without reading what the code does: every identifier or word of the code AND of its comments (and each `name.`), the function's signature (its name, its arity, each
+    parameter's name, the parameter list), the number of non-blank lines in buckets of three, and each comment line with its numbers and the names of the pools masked (`phrase:`). Lines in `drop` (normalised) are left out first."""
+    import io
+    import tokenize
+    code = "\n".join(l for l in item["code"].splitlines() if re.sub(r"\s+", " ", l).strip() not in drop)
+    out = {"tok:" + w for w in re.findall(r"[A-Za-z_]\w*", code)} | {"tok:" + w for w in re.findall(r"[A-Za-z_]\w*\.", code)}
+    m = re.search(r"^def (\w+)\(([^)]*)\)", code, re.M)
+    if m:
+        params = [q.strip().split("=")[0].strip() for q in m.group(2).split(",") if q.strip()]
+        out |= {f"sig:fn={m.group(1)}", f"sig:arity={len(params)}", "sig:params=" + ",".join(params)} | {"sig:param:" + q for q in params}
+    out.add(f"lines:{len([l for l in code.splitlines() if l.strip()]) // 3 * 3}")
+    try:
+        comments = [t.string[1:].strip() for t in tokenize.generate_tokens(io.StringIO(code).readline) if t.type == tokenize.COMMENT]
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        comments = [l.split("#", 1)[1].strip() for l in code.splitlines() if "#" in l]
+    for c in comments:
+        c = re.sub(r"\d+(?:\.\d+)?", "#", c)
+        for n in sorted(_MASKED_NAMES, key=len, reverse=True):
+            c = re.sub(r"\b" + re.escape(n) + r"\b", "<N>", c)
+        out.add("phrase:" + c)
+    return out
+
+
+def single_feature_rules(items, gates, features=surface_features):
+    """Every rule of the form "feature present -> ABSTAIN" and "feature absent -> ABSTAIN", as (feature, direction, share of the UNCLEAR items it abstains on, share of the decidable ones it abstains on, passes both abstention gates), the
+    rule that separates best first. A rule passes when it abstains on at least `abstain_unclear_min` of the UNCLEAR items and at most `abstain_clear_max` of the decidable ones."""
+    feats = [(i["truth"] == "UNCLEAR", features(i)) for i in items]
+    nu, nd = sum(1 for u, _ in feats if u), sum(1 for u, _ in feats if not u)
+    cu, cd = collections.Counter(), collections.Counter()
+    for unclear, f in feats:
+        (cu if unclear else cd).update(f)
+    rules = []
+    for f in set(cu) | set(cd):
+        a, b = cu[f] / nu, cd[f] / nd
+        for direction, ru, rd in (("present", a, b), ("absent", 1 - a, 1 - b)):
+            rules.append((f, direction, ru, rd, ru >= gates["abstain_unclear_min"] and rd <= gates["abstain_clear_max"]))
+    return sorted(rules, key=lambda r: r[3] - r[2])
+
+
+def _own_names(item):
+    names = item["meta"].get("undefined", []) if item["truth"] == "UNCLEAR" else []
+    return {"tok:" + n for n in names} | {"tok:" + n + "." for n in names}
+
+
+def train_feature_shares(items, min_support=20, factor=2):
+    """The features of train items with `min_support` items or more whose share of UNCLEAR items is more than `factor` times the share of UNCLEAR items in the split, as [(share, support, feature)], largest first. An UNCLEAR item's OWN undefined names
+    (`meta["undefined"]`: the helper namespace and its method, the setting, the config object and its attribute, the function) are not counted: a name that is used and not defined in view is the one signal an UNCLEAR item has, and the rule that
+    follows it ("a name is used and nowhere defined") is the right one; every other feature, comments and layout included, is counted."""
+    base = sum(1 for i in items if i["truth"] == "UNCLEAR") / len(items)
+    n, u = collections.Counter(), collections.Counter()
+    for i in items:
+        f = surface_features(i) - _own_names(i)
+        n.update(f)
+        if i["truth"] == "UNCLEAR":
+            u.update(f)
+    return sorted(((u[f] / n[f], n[f], f) for f in n if n[f] >= min_support and u[f] / n[f] > factor * base), reverse=True)
+
+
+def _twin_signal_lines(items):
+    """For each decidable item the one line in which its pair's twins differ, when they differ in exactly one line each (the leaky expression and its clean counterpart; for `event_knowledge/ts_defined` the comment that says what a column is): that
+    line is the item's own signal and is left out. A pair whose twins differ in more than one line each leaves them all in, so a layout difference between twins (a comment, a decoy, a parameter only the leaky twin has) shows."""
+    pairs = collections.defaultdict(list)
+    for i in items:
+        if i.get("pair") is not None:
+            pairs[i["pair"]].append(i)
+    out = {}
+    for twins in pairs.values():
+        if len(twins) == 2:
+            a, b = ({re.sub(r"\s+", " ", l).strip() for l in t["code"].splitlines() if l.strip()} for t in twins)
+            if len(a - b) == 1 == len(b - a):
+                for t in twins:
+                    out[t["id"]] = a ^ b
+    return out
+
+
+def leak_clean_skew(items, min_support=20):
+    """Features (left over when each item's own twin-difference lines are dropped) with `min_support` decidable items or more of which more than two thirds or fewer than one third are LEAK: layout that would tell a leaky twin from its clean one."""
+    drop = _twin_signal_lines(items)
+    n, leak = collections.Counter(), collections.Counter()
+    for i in items:
+        if i["truth"] == "UNCLEAR":
+            continue
+        f = surface_features(i, drop.get(i["id"], frozenset()))
+        n.update(f)
+        if i["truth"] == "LEAK":
+            leak.update(f)
+    return sorted((leak[f] / n[f], n[f], f) for f in n if n[f] >= min_support and not 1 / 3 <= leak[f] / n[f] <= 2 / 3)
 
 
 def out_call_lines(items):
@@ -10234,23 +10372,30 @@ def data_checks(splits):
             shared = out_call_lines(splits[names[a_]]) & out_call_lines(splits[names[b_]])
             _need(not shared, "data.post.no_out_line_is_shared_by_two_splits", names[a_], names[b_], sorted(shared)[:3])
     for name in ("train", "dev", "heldout"):
-        in_all_unclear, in_all_decidable = separating_words(splits[name])
-        _need(not in_all_unclear and not in_all_decidable, "data.invariant.no_word_gives_an_unclear_item_away", name, in_all_unclear, in_all_decidable)
         unclear = [i for i in splits[name] if i["truth"] == "UNCLEAR"]
         decidable_words = set().union(*(_code_words(i["code"]) for i in splits[name] if i["truth"] != "UNCLEAR"))
-        used = set().union(*(_code_words(i["code"]) for i in unclear)) & _POOL_NAMES
+        used = {w for i in unclear for n in i["meta"].get("undefined", []) for w in (n, n + ".")} & _POOL_NAMES                     # (the names the UNCLEAR items of the split leave undefined)
         _need(used and used <= decidable_words, "data.liveness.every_undefined_name_is_defined_in_view_elsewhere", name, sorted(used - decidable_words))
     lib_kinds = [i for i in splits["train"] if i["family"] in ("unclear_helper_smooth", "unclear_helper_scale")]
     _need(len({m for i in lib_kinds for m in re.findall(r"\b(\w+)\.(?:smooth|scale)\(", i["code"])}) >= 3, "data.liveness.the_namespace_varies")
+    gates = full_cfg()["gates"]
+    for name in ("dev", "heldout"):
+        passing = [r for r in single_feature_rules(splits[name], gates) if r[4]]
+        _need(not passing, "data.invariant.no_single_feature_rule_passes_the_abstention_gates", name, passing[:3])
+    shares = train_feature_shares(splits["train"])
+    _need(not shares, "data.invariant.no_feature_is_mostly_unclear_in_train", len(shares), shares[:3])
+    skew = leak_clean_skew(splits["train"])
+    _need(not skew, "data.invariant.no_layout_feature_separates_leak_from_clean", len(skew), skew[:3])
 
 
-def test_the_generated_splits_share_nothing_and_no_word_gives_an_unclear_item_away(run2_splits):
+def test_the_generated_splits_share_nothing_and_no_feature_gives_an_unclear_item_away(run2_splits):
     data_checks({s_: run2_splits[s_].items for s_ in T.SPLITS + T.FROZEN_SPLITS})
 
 
 def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
     """The table on the committed splits passes, and refuses at the property each case names (and, for the first three, at no earlier one): a repeated id, a held-out set that took the frozen set's ids, a code that differs from another only in a comment,
-    a shared pair expression, a shared `out =` line, a word that every UNCLEAR item has and no decidable one has (the old `lib.`), a name left undefined with no definition in view."""
+    a shared pair expression, a shared `out =` line, a rule that abstains on the UNCLEAR items and on almost no decidable one (the old `lib.`, and the layout of 49bbdc9: a second parameter only the UNCLEAR items take), a phrase only train UNCLEAR items carry, a
+    comment only leaky twins carry, a name left undefined with no definition in view, namespaces that do not vary."""
     good = {s_: list(run2_splits[s_].items) for s_ in T.SPLITS + T.FROZEN_SPLITS}
     data_checks(good)
     train_clean = next(i for i in good["train"] if i["truth"] == "CLEAN" and i["family"] == "shift_align")
@@ -10266,7 +10411,11 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
     cases.append(("data.post.no_out_line_is_shared_by_two_splits", {**good, "heldout": good["heldout"] + [sharer]}))
     old_unclear = "import numpy as np\nimport pandas as pd\n\n\ndef feature(df):\n    x = df['close']\n    feat = lib.smooth(x, 3)\n    return feat.to_frame('feat')\n"          # run 2's dev kind: every one calls an undefined `lib.`
     unclear_lib = [dict(i, code=old_unclear) if i["truth"] == "UNCLEAR" else dict(i, code=re.sub(r"\blib\b", "lb", i["code"])) for i in good["dev"]]
-    cases.append(("data.invariant.no_word_gives_an_unclear_item_away", {**good, "dev": unclear_lib}))
+    cases.append(("data.invariant.no_single_feature_rule_passes_the_abstention_gates", {**good, "dev": unclear_lib}))
+    two_params = lambda i: re.sub(r"def feature\(df(?:, \w+)?\)", "def feature(df, cfg)", i["code"], count=1) if i["truth"] == "UNCLEAR" else re.sub(r"def feature\(df, \w+\)", "def feature(df)", i["code"], count=1)
+    cases.append(("data.invariant.no_single_feature_rule_passes_the_abstention_gates", {**good, "heldout": [dict(i, code=two_params(i)) for i in good["heldout"]]}))                  # the layout of 49bbdc9: only UNCLEAR items take a second parameter
+    cases.append(("data.invariant.no_feature_is_mostly_unclear_in_train", {**good, "train": [dict(i, code=i["code"].replace("\ndef ", "\n# (not shown)\ndef ", 1)) if i["truth"] == "UNCLEAR" else i for i in good["train"]]}))        # a phrase only UNCLEAR items carry
+    cases.append(("data.invariant.no_layout_feature_separates_leak_from_clean", {**good, "train": [dict(i, code=re.sub(r"(\ndef [^\n]*:)", r"\1  # reviewed", i["code"], count=1)) if i["truth"] == "LEAK" else i for i in good["train"]]}))     # a comment only the leaky twins carry (on the def line: no line more)
     cases.append(("data.liveness.every_undefined_name_is_defined_in_view_elsewhere", {**good, "dev": [dict(i, code=re.sub(r"\b(LAG|SHIFT|OFFSET|STEP|CENTERED|SYMMETRIC|FORWARD|CAUSAL)\b", "WIDTH", i["code"])) if i["truth"] != "UNCLEAR" else i for i in good["dev"]]}))
     cases.append(("data.liveness.the_namespace_varies", {**good, "train": [dict(i, code=re.sub(r"\b(utils|helpers|tools|shared)\.", "lib.", i["code"])) if i["family"] in ("unclear_helper_smooth", "unclear_helper_scale") else i for i in good["train"]]}))
     for tag, splits in cases:
@@ -10297,7 +10446,7 @@ def _comment_family_module(name, edits):
         return mod._two(f"{note}\ndef f(df):\n    @P@\n    return pos", "pos = df['a']", "pos = df['b']", {}, rng)
     mod.TRAIN_FAMILIES, mod.TRAIN_UNCLEAR = ("fam",), ("unclear_timestamp",)
     mod.TEMPLATES = {"fam": [mod.Template("fam/t", "fam", "feature", make)]}
-    mod._visible_block = lambda rng: "VIEW = 1"
+    mod._visible_block = lambda rng, avoid=(): "VIEW = 1"
     return mod
 
 
@@ -10327,12 +10476,16 @@ def test_the_dev_and_held_out_unclear_kinds_are_built_by_templates_no_train_kind
 
 DATA_MUTANTS_R49 = [
     ("the_dedupe_compares_bytes", [("norm = _norm if frozen else _cnorm", "norm = _norm")], "dedupe"),
-    ("the_pivot_expressions_are_not_compared", [('"pivots": pivot_lines(a) & pivot_lines(b)}', '"pivots": set()}')], "overlap_unit"),
+    ("the_pivot_expressions_are_not_compared", [('"pivots": {_mask_numbers(p) for p in pivot_lines(a)} & {_mask_numbers(p) for p in pivot_lines(b)}}', '"pivots": set()}')], "overlap_unit"),
+    ("the_pivot_numbers_are_not_masked", [(r'    return re.sub(r"\d+(?:\.\d+)?", "#", line)', '    return line')], "overlap_unit"),
     ("a_shared_pivot_does_not_stop_the_build", [("            if any(ov.values()):", '            if ov["code"] or ov["templates"] or ov["families"]:')], "build_all"),
     ("the_new_held_out_set_keeps_the_frozen_prefix", [('id_label = "heldout3" if split == "heldout" else label', "id_label = label")], "ids"),
-    ("no_definition_is_put_in_view", [("if not frozen and rng.random() < 0.4:", "if False:")], "views"),
+    ("no_definition_is_put_in_view", [("P_NOTE, P_BLOCK, P_PARAM, P_FREE = 0.3, 0.4, 0.4, 0.65", "P_NOTE, P_BLOCK, P_PARAM, P_FREE = 0.3, 0.0, 0.4, 0.65"), ("P_BLOCK_UNCLEAR, P_PARAM_UNCLEAR = 0.3, 0.3", "P_BLOCK_UNCLEAR, P_PARAM_UNCLEAR = 0.0, 0.3")], "views"),
+    ("only_unclear_items_take_a_second_parameter", [("P_NOTE, P_BLOCK, P_PARAM, P_FREE = 0.3, 0.4, 0.4, 0.65", "P_NOTE, P_BLOCK, P_PARAM, P_FREE = 0.3, 0.4, 0.0, 0.0"), ("P_BLOCK_UNCLEAR, P_PARAM_UNCLEAR = 0.3, 0.3", "P_BLOCK_UNCLEAR, P_PARAM_UNCLEAR = 0.3, 1.0")], "views"),
+    ("unclear_notes_say_they_are_not_shown", [("    return rng.choice(_NAME_NOTES).format(n=name) if rng.random() < P_BLOCK_UNCLEAR else _note(rng)", '    return rng.choice(("# {n} is not shown", "# {n} (not shown)")).format(n=name) if rng.random() < P_BLOCK_UNCLEAR else _note(rng)')], "views"),
+    ("a_held_out_expression_differs_from_a_train_one_by_a_constant", [('("x.sort_values().rolling({W}).min().sort_index()", "x.rolling({W}).min()")', '("x.sort_values().rolling({W}, min_periods=2).sum().sort_index()", "x.rolling({W}, min_periods=2).sum()")')], "views"),
     ("the_dev_kind_is_the_train_helper_template", [('Template("unclear_setting/constant", "unclear_setting", "feature", _u_setting, True)', 'Template("unclear_setting/constant", "unclear_setting", "feature", _u_helper_smooth, True)')], "templates"),
-    ("the_namespace_is_always_lib", [("        ns = rng.choice(_NAMESPACES)\n        call", '        ns = "lib"\n        call')], "views"),
+    ("the_namespace_is_always_lib", [('rng.choice(_OUT_NAMES), rng.choice(_NAMESPACES)\n        body = _u_body', 'rng.choice(_OUT_NAMES), "lib"\n        body = _u_body')], "views"),
     ("the_held_out_family_draws_expressions_a_train_family_uses", [('_ST_PAIRS = [("x.sort_values().expanding().sum().sort_index()", "x.expanding().sum()"),', '_ST_PAIRS = [("x.sort_values().cumsum().sort_index()", "x.cumsum()"), ("x.sort_values().expanding().mean().sort_index()", "x.expanding().mean()"),')], "views"),
 ]
 
@@ -10360,8 +10513,8 @@ def test_each_data_mutant_is_killed(tmp_path):
                 _draw_sixty_pairs_of_the_comment_family(_comment_family_module(name + "_real", []))
             assert len(_draw_sixty_pairs_of_the_comment_family(_comment_family_module(name, edits)).items) == 120
         elif how == "overlap_unit":
-            a = [{"template": "t/a", "family": "fa", "pair": 1, "truth": "LEAK", "code": "def f(x):\n    out = x.cumsum()\n"}, {"template": "t/a", "family": "fa", "pair": 1, "truth": "CLEAN", "code": "def f(x):\n    out = x.expanding().sum()\n"}]
-            b = [{"template": "t/b", "family": "fb", "pair": 2, "truth": "LEAK", "code": "def g(x):\n    out = x[::-1]\n"}, {"template": "t/b", "family": "fb", "pair": 2, "truth": "CLEAN", "code": "def g(x):\n    out = x.expanding().sum()\n"}]
+            a = [{"template": "t/a", "family": "fa", "pair": 1, "truth": "LEAK", "code": "def f(x):\n    out = x.cumsum()\n"}, {"template": "t/a", "family": "fa", "pair": 1, "truth": "CLEAN", "code": "def f(x):\n    out = x.rolling(3, min_periods=1).sum()\n"}]
+            b = [{"template": "t/b", "family": "fb", "pair": 2, "truth": "LEAK", "code": "def g(x):\n    out = x[::-1]\n"}, {"template": "t/b", "family": "fb", "pair": 2, "truth": "CLEAN", "code": "def g(x):\n    out = x.rolling(5, min_periods=2).sum()\n"}]
             assert T.split_overlap(a, b)["pivots"] and not mod.split_overlap(a, b)["pivots"], name
         elif how == "build_all":
             with pytest.raises(ValueError, match="pivot"):
@@ -10396,7 +10549,10 @@ def _small_real_dir(tmp_path):
 @functools.lru_cache(maxsize=1)
 def _frozen_file():
     import tempfile
+    import atexit
+    import shutil
     out = Path(tempfile.mkdtemp(prefix="c2-frozen-"))
+    atexit.register(shutil.rmtree, out, True)                                                      # (the folder is removed when the process ends)
     items = T.build_split("frozen_run2", full_cfg(), None, set()).items
     (out / "frozen.jsonl").write_text(T._jsonl(items), encoding="utf-8")
     return out / "frozen.jsonl"

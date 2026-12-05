@@ -132,7 +132,7 @@
     "items": 750
   },
   "heldout_pin": {
-    "sha256": "d2a44282314e967c3d155bd6b20ba129b0a8b42eafbbcfd700fecd155fdd9fae",
+    "sha256": "d2f77874c4f951e77f5748183907a6ffc42125f1cfa2f39e72a7dbfdebda04c3",
     "items": 750
   },
   "preflight": {
@@ -187,7 +187,7 @@
       "train.stage1_gate_n": "absent -> 60",
       "train.stage1_min_valid_rate": "absent -> 0.95",
       "caps_usd.stage1_sft": "0.8 -> 1.29",
-      "heldout_pin.sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7 -> d2a44282314e967c3d155bd6b20ba129b0a8b42eafbbcfd700fecd155fdd9fae"
+      "heldout_pin.sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7 -> d2f77874c4f951e77f5748183907a6ffc42125f1cfa2f39e72a7dbfdebda04c3"
     },
     "schemes": {
       "stage1_format_gate": "after Stage 1 the first 60 dev items are sampled once; a valid rate under 0.95 stops the run before the reference evaluation and any RL step",
@@ -199,7 +199,8 @@
       "gates": "unchanged byte for byte",
       "ids": "the new held-out set's ids start c2-heldout3-, so no id of run 2's held-out set (c2-heldout-) is one of them; every id is unique across all splits",
       "answers": "every answer the run teaches is checked against max_tokens in the run's own tokens, end token included, before anything is booked; a longer one refuses the run",
-      "exit": "a run stopped by the Stage-1 gate ends with exit code 5: Stage 1 is paid, every ledger line is written, nothing more is spent"
+      "exit": "a run stopped by the Stage-1 gate ends with exit code 5 (4 or 1 if the close line's backup, pin or write fails); Stage 1 is paid, nothing more is spent",
+      "surface": "notes, decoys, signatures and layout of an UNCLEAR item are drawn as a decidable one's: no single feature passes both abstention gates in dev and held-out, none is mostly UNCLEAR in train"
     }
   }
 }

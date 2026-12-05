@@ -24,7 +24,8 @@ Default is a dry run with a fake client and the network blocked. TINKER_TELEMETR
 
 Exit codes, those of C1 and one of this file's own: 0 done; 1 error; 2 refused (before any booking: nothing changed); 3 cost cap reached (final state written); 4 partly done (a spend-ledger
 write landed or half-landed: the run says whether the ledger is complete, only its backup or pin to refresh, or different, to be restored from its backup first); 5 (this file only) stopped by
-the Stage-1 quality gate: Stage 1 was paid, its answer format was not learned, nothing more was spent, and every ledger line (reserve and close, with what Stage 1 spent) was written.
+the Stage-1 quality gate: Stage 1 was paid, its answer format was not learned, nothing more was spent, and the reserve and close lines (with what Stage 1 spent) were written. When the close line's write landed but its backup or pin
+could not be refreshed, or its write failed, the ending is 4 or 1 as for any run, not 5 (final.json says the gate's verdict beside it).
 """
 from __future__ import annotations
 
@@ -123,7 +124,7 @@ def tasks():
 
 
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP, EXIT_PARTIAL = c1.EXIT_OK, c1.EXIT_ERROR, c1.EXIT_REFUSED, c1.EXIT_COST_CAP, c1.EXIT_PARTIAL
-EXIT_GATE_STOP = 5                       # C2 only (C1 has no such code): the run was stopped by a quality gate after money moved; every ledger line is written and the close line books the spend
+EXIT_GATE_STOP = 5                       # C2 only (C1 has no such code): the run was stopped by a quality gate after money moved; the close line books the spend (exit 4 or 1 wins when that line's backup, pin or write fails)
 
 
 def session_status(code: int, interrupted: bool = False) -> str:
@@ -1170,17 +1171,18 @@ def sft_target(item: dict) -> str:
 
 
 def budget_answer(item: dict) -> str:
-    """The longest answer the run teaches or hopes for on `item`: its Stage-1 target with p_leak written to three decimals (five characters: `0.123`, one more than any value of the target's grid or of the oracle's 0.97)."""
+    """The longest answer `rw.answer_text` writes for `item`: its Stage-1 target with p_leak to three decimals, which `answer_text` rounds to (five characters, `0.123`: one more than any value of the target's grid or of the oracle's)."""
     target = json.loads(sft_target(item))
     return rw.answer_text(target["verdict"], 0.123, target["evidence"])
 
 
 def answer_budget_problem(cfg: dict, data: dict, codec) -> str | None:
-    """Why the answers this run teaches and asks for cannot fit `max_tokens`, else None. The answer of every train, dev and held-out item (`budget_answer`: the right verdict, a p_leak of the longest spelling, and for a leak the leaky line as evidence)
-    is tokenised by the run's own codec, end token included, and must fit: an answer the sampler cuts at `max_tokens` is unfinished and is graded as a schema violation, so a target longer than the budget would teach the format and then lose its answer
-    to the cut. The real tokenizer measures this before anything is booked; the fake client of the dry run takes two bytes to a token (`FakeCodec`)."""
+    """Why the answers this run teaches and asks for cannot fit `max_tokens`, else None. For every train, dev and held-out item three texts are tokenised by the run's own codec, end token included, and each must fit: the real Stage-1 target
+    (`sft_target`, what Stage 1 and the control arm are taught), the oracle answer (`rw.oracle_answer`, what a policy that has learned the best answer writes) and `budget_answer` (the longest spelling of p_leak the answer writer produces). A sample
+    that writes more digits than that can be cut, and a cut answer is unfinished and is graded as a schema violation: that costs the sample its reward, not the run its money. The real tokenizer measures this before anything is booked; the fake
+    client of the dry run takes two bytes to a token (`FakeCodec`), where `budget_answer` is the longest of the three."""
     mt = cfg["train"]["max_tokens"]
-    worst = max(((len(codec.encode_answer(budget_answer(it))), it["id"]) for name in ("train", "dev", "heldout") for it in data[name]), key=lambda w: w[0])
+    worst = max(((len(codec.encode_answer(text(it))), it["id"]) for name in ("train", "dev", "heldout") for it in data[name] for text in (sft_target, rw.oracle_answer, budget_answer)), key=lambda w: w[0])
     if worst[0] > mt:
         return f"the answer to {_n(worst[1])} takes {_n(worst[0])} tokens, over train.max_tokens {_n(mt)}: a sample is cut at that length and an unfinished answer is a schema violation"
     return None
@@ -1417,7 +1419,7 @@ def run_control(ctx: Ctx, stage1: dict) -> dict:
 
 class Stage1FormatStop(Exception):
     """Stage 1 did not teach the answer format: the valid rate on the dev sample is under the run's floor. `run_all` raises it after Stage 1 and before the reference evaluation or any RL step; `_run` ends the run with the numbers in
-    the message (exit 5, `EXIT_GATE_STOP`: the close line books what Stage 1 spent). The message (`gate_stop_text`) is fixed words and numbers that went through `_n`: it is printed as it is."""
+    the message (exit 5, `EXIT_GATE_STOP`: the close line books what Stage 1 spent; exit 4 or 1 when that line's backup, pin or write fails). The message (`gate_stop_text`) is fixed words and numbers that went through `_n`: it is printed as it is."""
 
 
 def gate_stop_text(gate: dict) -> str:
@@ -1433,7 +1435,7 @@ def stage1_gate_cost(ctx: Ctx, meter) -> float:
 
 def stage1_format_gate(ctx: Ctx, stage1: dict) -> dict:
     """The pre-RL gate: the Stage-1 sampler answers the first `stage1_gate_n` dev items (charged item by item on the Stage-1 meter, the reference evaluation still held back); a valid rate under `stage1_min_valid_rate` (a missing rate counts as zero) is
-    a `Stage1FormatStop` before any RL money is spent. Returns the record {n, valid_rate, min_valid_rate, passed} that is written to the metrics; `run_all` keeps it in the run's result and `_final` puts it into final.json (`stage1_gate`), on a pass and on a stop."""
+    a `Stage1FormatStop` before any RL money is spent. Returns the record {n, valid_rate, min_valid_rate, passed} that is written to the metrics; `run_all` keeps it in the run's result and `_final` puts it into final.json (`stage1_gate`), whatever the ending (None when the run ended before the gate)."""
     t = ctx.cfg["train"]
     meter = ctx.meters["stage1"]
     items = ctx.dev[: t["stage1_gate_n"]]
@@ -1776,7 +1778,7 @@ class _GuardedParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     ap = _GuardedParser(description="C2: RL for the look-ahead auditor (dry run by default)", formatter_class=argparse.RawDescriptionHelpFormatter,
                         epilog="exit codes: 0 done; 1 error; 2 refused (before any booking: nothing changed); 3 cost cap reached; 4 partly done (a spend-ledger write landed or half-landed); "
-                               "5 stopped by the Stage-1 quality gate (Stage 1 was paid, its answer format was not learned, nothing more was spent, every ledger line was written)")
+                               "5 stopped by the Stage-1 quality gate (Stage 1 was paid, its answer format was not learned, nothing more was spent, the reserve and close lines were written; 4 or 1 instead when the close line's backup, pin or write failed)")
     ap.add_argument("--data-dir", required=True, help="the folder c2_tasks.py wrote (train, dev, locked held-out, replay)")
     ap.add_argument("--paid", action="store_true", help="a paid run: through C1's spend guard, real Tinker calls")
     ap.add_argument("--run-id", default=None)
@@ -2155,7 +2157,8 @@ class _Stop(Exception):
 def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, code: int, unmetered_reserve: float) -> dict:
     final = {**state, "exit_code": code, "spent_usd": run_meter.spent, "unmetered_reserve_usd": unmetered_reserve,       # (C1's close_evidence reads both)
              "spent_by_phase": {k: m.spent for k, m in meters.items()},
-             "checkpoints": run_meter.checkpoints}
+             "checkpoints": run_meter.checkpoints,
+             "stage1_gate": result.get("stage1_gate")}               # {n, valid_rate, min_valid_rate, passed}: the format check after Stage 1, whatever the ending (None when the run ended before it)
     if state.get("ledger_partial"):                           # PARTLY DONE wins: the process exits 4 and final.json says 4, with the run's own ending beside it
         final.update({"exit_code": EXIT_PARTIAL, "run_exit_code": code, "cap_hit": code == EXIT_COST_CAP})
     prereg_path = run_dir / "prereg.json"
@@ -2176,7 +2179,6 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
         final["result"] = {k: {kk: vv for kk, vv in v.items() if kk != "final"} for k, v in arms.items()}
         final["final_evals"] = {k: v["final"] for k, v in done.items()}
         final["stopped_at"], final["stopped_in"] = result.get("stopped_at"), result.get("stopped_in")
-        final["stage1_gate"] = result.get("stage1_gate")               # {n, valid_rate, min_valid_rate, passed}: the format check after Stage 1, on a pass and on a stop (None when the run ended before it)
         prefix = "DRY RUN (fake client): no gate means anything. " if not args.paid else ""
         if code == EXIT_GATE_STOP:
             final["verdict"] = (f"{prefix}STOPPED by the Stage-1 format gate: its answer format was not learned (valid rate "
