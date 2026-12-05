@@ -1812,7 +1812,7 @@ _OWNER_DECIDES = ("If a run folder was booked at its run cap because its own evi
                   "metrics or only a checkpoint), the owner must decide: restore spend_ledger.jsonl from its backup, or confirm "
                   "the run's real spend. No command books lower.")
 _CURE_PINNED = ("Restore spend_ledger.jsonl from its backup so that it matches the pin; or run --mode restore-from-pin, "
-                "which only adds: it books each top-level run folder that adopt-folder would accept, skips the others, tops the "
+                "which only adds: it books each top-level run folder the gate counts that adopt-folder would accept, skips the others, tops the "
                 "total up to the pin's recorded spend and pins the result. If neither fits, ask the owner.")
 
 

@@ -5158,8 +5158,9 @@ def test_a_dangling_prereg_link_in_a_folder_with_no_spend_is_unreadable_and_coun
 def test_restore_from_pin_skips_a_folder_it_cannot_book_and_a_partial_has_its_own_exit_code(tmp_path, capsys):
     """Repair 22 F3 and Neon r40 F4: folder A booked, then folder B (a NaN cost) cannot be booked. The gate used to call B adoptable
     (`restore-from-pin` then refused, exit 2, restoring neither the healthy folder nor the top-up); it is not adoptable (its evidence
-    cannot be read), so it is SKIPPED: A is booked, the ledger is topped up to the pin, the gate stays closed on B ("repair it first"),
-    and the exit code is EXIT_PARTIAL (4), never a refusal that says nothing changed."""
+    cannot be read), so it is SKIPPED: A is booked, the gate stays closed on B ("repair it first"), and the exit code is
+    EXIT_PARTIAL (4), never a refusal that says nothing changed. After B is removed the gate is open and the ledger's total is at least the
+    pin's spend (whether a top-up line was needed is not asserted here)."""
     runs, ledger, pin_usd = _pinned_live(tmp_path)
     for name, cost in (("c1-20261130b", "1.5"), ("c1-20261130c", "NaN")):
         d = runs / name
@@ -9779,7 +9780,7 @@ def test_dry_and_the_recovery_modes_never_enter_the_free_spend_ledger_branch(tmp
 
 def test_a_run_folder_the_gate_calls_adoptable_is_one_adopt_folder_would_accept(tmp_path):
     """Neon r40 F4 and F6, table: every state of a top-level run folder the gate does not cover; `adoptable` (the first field of the scan)
-    must equal "adopt-folder would accept it" (it books it), and a folder that it would refuse says "repair it first", whether its
+    must equal "adopt-folder would accept it" (it books it), and a folder that it would refuse says "repair it", whether its
     evidence is a truncated metrics line, a 0-byte or cut final.json, a bench_step0.json that is no object, or a C0 folder with no
     prereg.json (an empty train.log that names no model, a lone tasks.jsonl). (The ENOSPC shape with an OPEN RESERVATION is the next test.)"""
     states = {
@@ -9996,7 +9997,7 @@ def test_restore_from_pin_skips_a_folder_a_ledger_line_blocks_and_ends_in_exit_4
 
 def test_restore_from_pin_checks_every_plan_before_it_writes_the_first_line(tmp_path, monkeypatch):
     """Repair 22 F3, kept as its own test: two adoptable folders, the SECOND plan refuses; nothing is written (ledger, backup and pin are
-    byte-identical) and the refusal is exit 2 / LedgerRefused, never a partly done restore."""
+    byte-identical) and the refusal is a LedgerRefused (which main prints as exit 2), never a partly done restore."""
     runs, ledger = _pinned_world(tmp_path, _close("c1-a", 1.0, 0.0), _close("c1-b", 1.0, 0.0))
     first = ledger.read_text().splitlines()[0] + "\n"
     ledger.write_text(first)
@@ -10017,8 +10018,9 @@ def test_restore_from_pin_checks_every_plan_before_it_writes_the_first_line(tmp_
 
 def test_a_free_run_on_a_runs_folder_that_cannot_be_examined_says_so_not_26_runs_today(tmp_path, capsys):
     """Neon r43 F3: an empty runs/ at 0o444 or 0o000 made every automatic id look taken ("26 runs today already"), and --run-id crashed at
-    mkdir. A free bench run is refused once, saying runs/ cannot be examined, with or without --run-id; make_run_id RAISES the same
-    thing on both pathlib behaviours; with the permissions back the run goes."""
+    mkdir. A free bench or train run on runs/ at 0o444, 0o000 or 0o311 is refused once, saying runs/ cannot be examined, with or without
+    --run-id; make_run_id itself RAISES the same thing at 0o444 and 0o000 (not 0o311, which can be searched) on both pathlib behaviours;
+    with the permissions back the run goes."""
     if os.geteuid() == 0:
         pytest.skip("root reads and searches every folder")
     for mode in (0o444, 0o000, 0o311):
@@ -10163,11 +10165,12 @@ def test_a_nested_run_folder_is_advised_adopt_folder_only_when_adopt_folder_acce
 
 
 def test_the_pin_cure_says_what_restore_from_pin_really_does(tmp_path):
-    """Neon r44 F2: the cure shown on every pin refusal said restore-from-pin "books every run folder the gate counts"; it books each
-    top-level folder adopt-folder would accept, skips the others and ends in exit 4 when the gate stays closed. The text says that, and a NaN
-    folder (unbookable) really is skipped with exit 4 beside a booked one."""
+    """Neon r44 F2 and r46 F1: the cure shown on every pin refusal says restore-from-pin books each top-level run folder THE GATE COUNTS
+    that adopt-folder would accept, and skips the others. Asserted: the text; that it is shown on the refusal; and three folders beside a
+    cut ledger: a readable paid one is booked, a NaN one (adopt-folder refuses it) is skipped with exit 4, and a finished FREE run (adopt-folder
+    would accept it, but the gate does not count a folder that shows no money) is not booked."""
     cure = " ".join(c1._CURE_PINNED.split())
-    assert "books every run folder" not in cure and "adopt-folder would accept" in cure and "skips the others" in cure
+    assert "books every run folder" not in cure and "the gate counts that adopt-folder would accept" in cure and "skips the others" in cure
     runs, ledger = _pinned_world(tmp_path, _close("c1-cut", 3.0, 0.0))
     first = ledger.read_text().splitlines()[0] + "\n"
     ledger.write_text(first)
@@ -10177,9 +10180,17 @@ def test_the_pin_cure_says_what_restore_from_pin_really_does(tmp_path):
     _paid_folder(runs, "c1-cut", cost=3.0)
     nan = _paid_folder(runs, "c1-nan", cost=1.0)
     (nan / "metrics.jsonl").write_text('{"kind": "cost", "usd": NaN}\n')
+    free = _mkdir(runs / "c1-free")                                                         # a finished free run: what every free run leaves
+    (free / "prereg.json").write_text(json.dumps({"base_model": FREE}))
+    (free / "metrics.jsonl").write_text(json.dumps({"kind": "cost", "usd": 0.0}) + "\n")
+    (free / "final.json").write_text(json.dumps({"status": "done", "spent_usd": 0.0, "unmetered_reserve_usd": 0.0}))
+    (free / "train.log").write_text(_c0_line(FREE, "c1-free"))
+    kind, _m = c1._folder_status(free)
+    assert c1._adopt_blocker(runs, lines(ledger), free, "c1-free", kind)[2] is None            # adopt-folder's own test accepts it ...
     code = c1.main(["--mode", "restore-from-pin"], backend=FakeBackend(), environ=ENV, cwd=tmp_path, runs_dir=runs, git=GIT)
     recs = lines(ledger)
     assert code == c1.EXIT_PARTIAL and any(r["run_id"] == "c1-cut" for r in recs) and not any(r["run_id"] == "c1-nan" for r in recs)
+    assert not any(r["run_id"] == "c1-free" for r in recs)                                  # ... yet restore books only what the gate counts
 
 
 def test_adopt_folder_refuses_a_run_that_already_has_its_close_and_one_that_is_not_a_paid_run(tmp_path):
@@ -10255,11 +10266,13 @@ def test_restore_from_pin_ends_in_exit_4_not_a_refusal_when_the_gate_cannot_be_e
         with pytest.MonkeyPatch.context() as mp:
             if swallow:
                 mp.setattr(Path, "exists", lambda self, *a, **k: os.path.exists(self))
+                mp.setattr(Path, "is_dir", lambda self, *a, **k: os.path.isdir(self))
                 mp.setattr(Path, "is_file", lambda self, *a, **k: os.path.isfile(self))
             code = _restore(case)
         err = capsys.readouterr().err
         assert code == c1.EXIT_PARTIAL and "PARTLY DONE" in err and "refused" not in err.split("PARTLY DONE")[0], (swallow, code, err)
         assert "could not be examined afterwards" in err and "the folder gate has not been shown open" in err, (swallow, err)
+        assert "appended c1-cut" in err, (swallow, err)                                        # the message names what WAS written (Neon r46 M1)
         assert any(r["run_id"] == "c1-cut" and r.get("adopted") for r in lines(ledger)) and c1.pin_path(ledger).read_bytes() != pin_before
 
 
@@ -10329,3 +10342,12 @@ def test_a_free_run_with_no_runs_folder_under_an_unwritable_parent_is_refused_on
         assert os.listdir(parent) == []
     finally:
         parent.chmod(0o755)
+
+
+def test_restore_from_pin_writes_no_top_up_line_when_the_bookings_bring_the_total_exactly_to_the_pin(tmp_path):
+    """Neon r46 M2: the booked folder brings the total to exactly the pin's recorded spend ($2 kept + $3 booked = $5): no pin-restore line."""
+    runs, ledger, _d = _cut_world(tmp_path, _close("c1-cut", 3.0, 0.0),
+                                  final={"status": "done", "spent_usd": 3.0, "unmetered_reserve_usd": 0.0})
+    out = c1.restore_from_pin(runs, ledger)
+    assert out["total"] == out["pin_usd"] == 5.0 and out["topped_up"] == 0.0, out
+    assert not any(str(r["run_id"]).startswith("pin-restore") for r in lines(ledger))
