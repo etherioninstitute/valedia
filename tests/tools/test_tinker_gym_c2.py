@@ -10193,6 +10193,10 @@ RUN2_VALUES = {"reward.abstain_clear": "-0.3", "data.seed": "20261204", "data.fr
                "train.lr_sft": "1e-05", "train.sft_examples": "600", "train.stage1_gate_n": "absent", "train.stage1_min_valid_rate": "absent", "caps_usd.stage1_sft": "0.8", "heldout_pin.sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7"}
 
 
+MASK_WORDING = "(comment, variables, numbers, strings, return, x = masked)"                                        # what the held-out scheme says `_mask_pivot` hides (the plan's longer sentence: `PLAN_MASK_WORDING`)
+PLAN_MASK_WORDING = "(comments, variables, numbers and strings masked, a leading return or assignment and a `window=` keyword dropped)"
+
+
 def run3_record_checks(cfg, text):
     _need(isinstance(cfg.get("run3"), dict), "run3.pre.block_present")
     r3 = cfg["run3"]
@@ -10214,19 +10218,24 @@ def run3_record_checks(cfg, text):
     words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
     _need(f"{len(T.TRAIN_UNCLEAR)} UNCLEAR kinds in train" in sc["unclear"] and f"{len(T.DEV_UNCLEAR)} in dev and {len(T.HELDOUT_UNCLEAR)} in held-out" in sc["unclear"]
           and f"of {words[len(T.HELDOUT_FAMILIES)]} families and {words[len(T.HELDOUT_UNCLEAR)]} UNCLEAR kinds" in sc["heldout"], "run3.post.schemes_say_what_the_code_does", "a count in the unclear or held-out scheme", sc["unclear"], sc["heldout"])
-    _need("variable names" in sc["heldout"] and not re.search(r"(?<!variable )names", sc["heldout"]), "run3.post.schemes_say_what_the_pivot_mask_masks", sc["heldout"])      # the mask hides variable names, not every name (see `test_the_pivot_mask_hides_variable_names_and_keeps_method_attribute_and_keyword_names`)
+    _need(MASK_WORDING in sc["heldout"], "run3.post.schemes_say_what_the_pivot_mask_masks", sc["heldout"])      # the list of what the mask hides is exactly this one, no longer and no shorter (what the mask does: `test_the_pivot_mask_says_what_it_masks`)
     for key, text in sc.items():                                                          # no scheme names a count of families or kinds that the code does not have
         for count in re.findall(r"\b(\w+) (?:\w+ )?(?:families|UNCLEAR kinds)\b", text):
             _need(count in {words[len(T.HELDOUT_FAMILIES)], words[len(T.HELDOUT_UNCLEAR)], str(len(T.TRAIN_FAMILIES)), str(len(T.DEV_FAMILIES)), str(len(T.HELDOUT_FAMILIES)), str(len(T.TRAIN_UNCLEAR)), "new", "leak", "UNCLEAR"} or not (count.isdigit() or count in words), "run3.post.schemes_say_what_the_code_does", key, count)
 
 
-def test_the_pivot_mask_hides_variable_names_and_keeps_method_attribute_and_keyword_names():
-    """What the texts say (config scheme `heldout`, the plan's sentence) is what `_mask_pivot` does: a variable name, a number, the name assigned to and a leading `return` go; a method, an attribute and a keyword name stay."""
-    assert T._mask_pivot("out = x.rolling(window=5, min_periods=1).max()") == "V = V.rolling(V, min_periods=V).max()"
-    assert T.pivot_expression("    return v.rolling(3, min_periods=1).max()  # kept") == "V.rolling(V, min_periods=V).max()"
-    assert T.pivot_expression("out = cfg.lag") == "V.lag"
+def test_the_pivot_mask_says_what_it_masks():
+    """What the texts say (config scheme `heldout`: `MASK_WORDING`; the plan's sentence: `PLAN_MASK_WORDING`) is what `_mask_pivot` and `pivot_expression` do, input by input: a variable and the name assigned to become `V`, a number inside brackets `V` (outside them it stays `#`), a
+    string `S`, a comment and a `window=` keyword are dropped, a leading `return` or `<name> =` is taken off by `pivot_expression`; a method name, an attribute name and every other keyword name stay."""
+    assert T._mask_pivot("out = x.rolling(5, min_periods=1).max()") == "V = V.rolling(V, min_periods=V).max()"       # variable, assigned name, number in brackets -> V; method, keyword name stay
+    assert T._mask_pivot("key = df['close']") == "V = V[S]"                                                          # a string -> S
+    assert T._mask_pivot("LAG = 1") == "V = #"                                                                       # a number outside brackets stays
+    assert T._mask_pivot("x.rolling(window=5)") == "V.rolling(V)"                                                    # `window=` is dropped
+    assert T._mask_pivot("x.cumsum()  # running sum") == "V.cumsum()"                                                # a comment is dropped
+    assert T.pivot_expression("    return v.rolling(3, min_periods=1).max()  # kept") == "V.rolling(V, min_periods=V).max()"          # a leading `return` is taken off
+    assert T.pivot_expression("out = cfg.lag") == "V.lag"                                                            # `<name> =` is taken off, an attribute name stays
     plan = PLAN_TEMPLATE.read_text(encoding="utf-8")
-    assert "variable names, a leading return or assignment masked" in plan and not re.search(r"(?<!variable )names, a leading return", plan)
+    assert PLAN_MASK_WORDING in plan and "variable names" not in plan
 
 
 def test_the_run_3_record_in_the_config_is_exactly_what_changed_since_run_2():
@@ -10242,7 +10251,9 @@ def test_the_run_3_record_in_the_config_is_exactly_what_changed_since_run_2():
         "run id reused": (lambda c, t_: (c["run3"].__setitem__("run_id", "c2-20261204a"), t_)[1], "run3.post.run_id"),
         "the gate scheme says another floor": (lambda c, t_: (c["run3"]["schemes"].__setitem__("stage1_format_gate", "after Stage 1 the first 30 dev items are answered once"), t_)[1], "run3.post.schemes_say_what_the_code_does"),
         "no scheme record": (lambda c, t_: (c["run3"]["schemes"].pop("reward"), t_)[1], "run3.liveness.schemes_recorded"),
-        "the held-out scheme says every name is masked": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("variable names", "names")), t_)[1], "run3.post.schemes_say_what_the_pivot_mask_masks"),
+        "the held-out scheme says every name is masked": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("variables", "names")), t_)[1], "run3.post.schemes_say_what_the_pivot_mask_masks"),
+        "the held-out scheme says identifiers too": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("variables, numbers", "variables, identifiers, numbers")), t_)[1], "run3.post.schemes_say_what_the_pivot_mask_masks"),
+        "the held-out scheme says less": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("variables, numbers, strings, ", "variables, numbers, ")), t_)[1], "run3.post.schemes_say_what_the_pivot_mask_masks"),
         "the held-out scheme says three families": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("of five families", "of three families")), t_)[1], "run3.post.schemes_say_what_the_code_does"),
         "the held-out scheme says seven families": (lambda c, t_: (c["run3"]["schemes"].__setitem__("heldout", c["run3"]["schemes"]["heldout"].replace("of five families", "of seven families")), t_)[1], "run3.post.schemes_say_what_the_code_does"),
         "the unclear scheme says another count": (lambda c, t_: (c["run3"]["schemes"].__setitem__("unclear", c["run3"]["schemes"]["unclear"].replace("4 UNCLEAR kinds in train", "3 UNCLEAR kinds in train")), t_)[1], "run3.post.schemes_say_what_the_code_does"),
@@ -10443,18 +10454,24 @@ def pair_feature_rules(items, gates, top=120, features=surface_features):
 
 
 def _chain(expression):
-    """The expression from its first method call on (`V[[S, S]].rolling(V).min()` and `V.rolling(V).min()` are `.rolling(V).min()`): the receiver is left out, so a subscripted or reversed receiver does not hide a call."""
+    """The expression from its first method call on (`V[[S, S]].rolling(V).min()` and `V.rolling(V).min()` are `.rolling(V).min()`)."""
     return re.sub(r"^.*?(?=\.\w+\()", "", expression, count=1)
 
 
 def pivot_calls_in_train_code(splits):
-    """{"heldout": expressions} when an expression the held-out set's reader families draw (the pivot lines of its `visible_*` families that contain a method call: `return v.rolling(3, min_periods=1).min()`) is, as `pivot_expression` writes it (stripped,
-    comment dropped, masked, without `return ` or `<name> = `) and from its first method call on (`_chain`: the receiver does not count), the same as a line of the code of any train item: a decoration block, a decoy line or a definition included. Both sides
-    are written the same way, so an indented `return` line of a train block is compared with a pivot line. Dev is not looked at: its reader family (settings) draws definitions such as `LAG = 1`, which have no method call to compare."""
-    train_lines = {_chain(T.pivot_expression(re.sub(r"\s+#.*$", "", l))) for i in splits["train"] for l in i["code"].splitlines() if l.strip() and not l.strip().startswith("#")}
+    """{"heldout": chains} when a method chain a held-out reader family draws (`_chain` of a pivot line of its `visible_*` families that contains a method call: `return v.rolling(3, min_periods=1).min()`, as `pivot_expression` writes it: stripped, comment dropped,
+    masked, without `return ` or `<name> = `) is IN a line of the code of any train item written the same way, a decoration block, a decoy line or a definition included. A chain is looked for anywhere in the train expression, so no receiver hides it: a
+    subscripted one (`df[[..]]`), a namespaced call (`pd.Series(x)`), a parenthesised one. No method name is assumed: any call counts. Dev is not compared (its reader pivots draw definitions such as `LAG = 1`); `dev_reader_pivots_with_a_call` says so loudly if that changes."""
+    train_lines = {T.pivot_expression(re.sub(r"\s+#.*$", "", l)) for i in splits["train"] for l in i["code"].splitlines() if l.strip() and not l.strip().startswith("#")}
     readers = [i for i in splits["heldout"] if i["family"].startswith("visible_")]
-    calls = {_chain(T.pivot_expression(p_)) for p_ in T.pivot_lines(readers) if re.search(r"\.\w+\(", p_)}
-    return {"heldout": sorted(calls & train_lines)} if calls & train_lines else {}
+    chains = {_chain(T.pivot_expression(p_)) for p_ in T.pivot_lines(readers) if re.search(r"\.\w+\(", p_)}
+    hit = sorted(c_ for c_ in chains if any(c_ in t_ for t_ in train_lines))
+    return {"heldout": hit} if hit else {}
+
+
+def dev_reader_pivots_with_a_call(splits):
+    """The pivot lines of dev's `visible_*` families that contain a method call (none today: the dev reader family draws settings, `LAG = 1`). If a generator change gives one, `data_checks` refuses it here, in words, until the comparison with train code is extended to dev."""
+    return sorted(p_ for p_ in T.pivot_lines([i for i in splits["dev"] if i["family"].startswith("visible_")]) if re.search(r"\.\w+\(", p_))
 
 
 def name_count_gaps(items, what="names", min_support=30):
@@ -10616,6 +10633,8 @@ def data_checks(splits):
         for b_ in range(a_ + 1, len(names)):
             ov = T.split_overlap(splits[names[a_]], splits[names[b_]])
             _need(not any(ov.values()), "data.post.nothing_is_shared_by_two_splits", names[a_], names[b_], {k: len(v) for k, v in ov.items() if v})
+    dev_calls = dev_reader_pivots_with_a_call(splits)
+    _need(not dev_calls, "data.post.dev_reader_pivots_have_no_method_call", "a dev reader pivot has a method call: extend `pivot_calls_in_train_code` to dev", dev_calls[:2])
     shared_lines = pivot_calls_in_train_code(splits)
     _need(not shared_lines, "data.post.no_reader_pivot_call_is_a_line_of_train_code", {k: v[:2] for k, v in shared_lines.items()})
     for name in ("train", "dev", "heldout"):
@@ -10672,7 +10691,7 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
     passes, property B sees each); (8) a comment only the leaky twins of train carry; (9) an undefined name that decidable items no longer read; (10) namespaces that do not vary; (11) a train block that has the held-out reader's expression
     (`return v.rolling(K, min_periods=1).min()`, indented: compared as the pivot is); (12) a held-out pair that draws a train expression as a `return` where train has an assignment; (13) forty phrases, each on about a fortieth of the train UNCLEAR items and,
     in dev and held-out, on decidable items only: the classifier's AUC falls below the band's floor; (14) held-out UNCLEAR items with the number of names of a kind cut (a distance between 0.2 and 0.5); (15) held-out UNCLEAR config items whose siblings
-    are not defined (the names stay, the definitions go); (16) train lines that have the held-out reader's expression behind a subscripted receiver (`df[[..]].rolling(K, min_periods=1).min()`). One thing is not refused and is said here: a blank line in every held-out UNCLEAR body (best single rule 1.0/0.36, best pair 1.0/0.24 against the gates 0.75/0.15: decidable held-out bodies have
+    are not defined (the names stay, the definitions go); (16) to (19) train lines that have the held-out reader's chain behind a subscripted receiver (`df[[..]].rolling(K, min_periods=1).min()`), a namespaced call (`pd.Series(x)`), another one (`np.asarray(x)`) and a parenthesised expression; (20) the held-out reader and a train block both draw `.expanding().min()` (no method name is assumed); (21) a dev reader pivot with a method call (`np.int64(1)`). One thing is not refused and is said here: a blank line in every held-out UNCLEAR body (best single rule 1.0/0.36, best pair 1.0/0.24 against the gates 0.75/0.15: decidable held-out bodies have
     one too); in train the same blank line is refused (data mutant `only_unclear_items_carry_a_blank_line_in_the_body`, by a single rule)."""
     good = {s_: list(run2_splits[s_].items) for s_ in T.SPLITS + T.FROZEN_SPLITS}
     data_checks(good)
@@ -10728,8 +10747,16 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
     cases.append(("data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes", {**good, "heldout": [cut_names(i) for i in good["heldout"]]}))
     unload = lambda i: dict(i, code=i["code"].replace("SimpleNamespace(", "load_config(")) if i["truth"] == "UNCLEAR" else i
     cases.append(("data.invariant.the_number_of_definitions_of_a_kind_differs_by_the_read_name_only", {**good, "heldout": [unload(i) for i in good["heldout"]]}))
-    subscripted = lambda i: re.sub(r"x\.rolling\((\d+), min_periods=1\)\.max\(\)", r"df[['close', 'volume']].rolling(\1, min_periods=1).min()", i["code"])
-    cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=subscripted(i)) for i in good["train"]]}))                         # a subscripted receiver does not hide the call
+    for receiver in ("df[['close', 'volume']]", "pd.Series(x)", "np.asarray(x)", "(x"):                               # (16) a subscripted receiver, (17) a namespaced call, (18) another one, (19) a parenthesised expression do not hide the call
+        close = ")" if receiver == "(x" else ""
+        train_with = lambda i, r_=receiver, c_=close: re.sub(r"x\.rolling\((\d+), min_periods=1\)\.max\(\)", lambda m_: f"{r_}.rolling({m_.group(1)}, min_periods=1).min(){c_}", i["code"])
+        cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=train_with(i)) for i in good["train"]]}))
+    def other_method(i):                                                   # (20) the held-out reader draws `.expanding().min()` and so does a train block: the check does not assume `.rolling`
+        return re.sub(r"rolling\((\d+), min_periods=1\)\.(?:min|mean)\(\)", "expanding().min()", i["code"]) if "return v" in i["code"] else i["code"]
+    cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=other_method(i)) for i in good["train"]], "heldout": [dict(i, code=other_method(i)) for i in good["heldout"]]}))
+    def dev_with_call(i):                                                  # (21) a dev reader pivot with a method call
+        return re.sub(r"(?m)^(\w+) = (-?\d+)$", r"\1 = np.int64(\2)", i["code"]) if i["family"] == "visible_setting" else i["code"]
+    cases.append(("data.post.dev_reader_pivots_have_no_method_call", {**good, "dev": [dict(i, code=dev_with_call(i)) for i in good["dev"]]}))
     for n_case, (tag, splits) in enumerate(cases):
         try:
             data_checks(splits)
@@ -10853,6 +10880,7 @@ DATA_MUTANTS_R49 = [
     ("a_train_block_draws_the_held_out_reader_expression", [(r'''    return rng.choice(_NAME_NOTES).format(n=fn) + f"\ndef {fn}(v):\n    return v.rolling({rng.choice(('3', '5', '8'))}, min_periods=1).mean()"''', r'''    return rng.choice(_NAME_NOTES).format(n=fn) + f"\ndef {fn}(v):\n    return v.rolling({rng.choice(('3', '5', '8'))}, min_periods=1).min()"''')], "views"),
     ("the_held_out_callable_draws_a_train_expression", [(r'''        return f"return v.rolling({w_}, min_periods=1).min()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).min()[::-1]"''', r'''        return f"return v.cumsum()" if variant == "causal" else f"return v[::-1].cumsum()[::-1]"''')], "views"),
     ("the_held_out_callable_draws_a_train_clean_expression", [(r'''        return f"return v.rolling({w_}, min_periods=1).min()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).min()[::-1]"''', r'''        return f"return v.rolling({w_}, min_periods=1).max()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).max()[::-1]"''')], "views"),
+    ("a_train_clean_expression_is_behind_a_namespaced_call", [('("x.rolling({W}, center=True, min_periods=1).max()", "x.rolling({W}, min_periods=1).max()")', '("x.rolling({W}, center=True, min_periods=1).max()", "pd.Series(x).rolling({W}, min_periods=1).min()")')], "views"),
     ("the_held_out_label_rolling_draws_a_train_expression", [('("label.rolling({W}, min_periods=1).median()", "label.shift(1).rolling({W}, min_periods=1).median()")', '("label.rolling({W}, min_periods=1).mean()", "label.shift(1).rolling({W}, min_periods=1).mean()")')], "views"),
     ("a_held_out_expression_is_a_train_one_with_its_window_named", [('_ST_PAIRS = [("x.sort_values().expanding().sum().sort_index()", "x.expanding().sum()"),', '_ST_PAIRS = [("x.rolling(window=5, center=True).mean()", "x.rolling(window=5).mean()"),')], "views"),
     ("only_unclear_setting_items_define_sibling_settings", [("        names = list(others)", "        names = [] if defined else list(others)")], "views"),
@@ -10874,6 +10902,7 @@ _VIEW_TAGS = {
     "a_train_block_draws_the_held_out_reader_expression": "data.post.no_reader_pivot_call_is_a_line_of_train_code",
     "the_held_out_callable_draws_a_train_expression": "data.post.nothing_is_shared_by_two_splits",
     "the_held_out_callable_draws_a_train_clean_expression": "data.post.nothing_is_shared_by_two_splits",
+    "a_train_clean_expression_is_behind_a_namespaced_call": "data.post.no_reader_pivot_call_is_a_line_of_train_code",
     "the_held_out_label_rolling_draws_a_train_expression": "data.post.nothing_is_shared_by_two_splits",
     "a_held_out_expression_is_a_train_one_with_its_window_named": "data.post.nothing_is_shared_by_two_splits",
     "only_unclear_setting_items_define_sibling_settings": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
