@@ -1458,7 +1458,7 @@ def test_reserve_spend_counts_the_prior_spend_of_a_paid_model_it_is_not_booking_
     _seed(tmp_path, _reserve("u1", 67.0, odd))
     assert c1.prior_paid_spend(_ledger(tmp_path)) == 67.0 and c1.prior_paid_spend(_ledger(tmp_path), PAID) == 0.0
     with pytest.raises(c1.LedgerRefused, match="over the owner's \\$68 for C1 and C2 together"):
-        c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.01)            # 67 + 1.01 > 68, whatever model the 61 was booked for
+        c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.01)            # 67 + 1.01 > 68, whatever model the 67 was booked for
     c1.reserve_spend(_ledger(tmp_path), "c1-direct", PAID, 1.0)                  # 67 + 1 = 68 is the last that fits
     assert lines(_ledger(tmp_path))[-1]["run_id"] == "c1-direct"
 
@@ -1609,7 +1609,7 @@ def test_a_symlinked_or_hard_linked_ledger_is_refused_and_the_lock_follows_the_r
 
 
 def test_two_paid_runs_racing_past_the_unlocked_check_reserve_exactly_one(tmp_path):
-    """Both runs reach `reserve_spend` together (a barrier at its top, before the lock) with the ledger still empty:
+    """Both runs reach `reserve_spend` together (a barrier at its top, before the lock) with $20 already spent:
     exactly one may reserve, and the total stays within the limit. (The reservations are made directly: a full run writes its
     prereg first, and a sibling's folder with no ledger line is, by design, refused as an orphan.) Fails if the check is
     not re-read under the lock."""
