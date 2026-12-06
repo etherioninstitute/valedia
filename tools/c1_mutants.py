@@ -650,7 +650,7 @@ MUTANTS: list[tuple[str, str, list[tuple[str, str]], str]] = [
     ("anti_gaming_precheck_ignored", C, [("        if not anti[\"pass\"]:", "        if False:")], ""),
     ("prereg_after_step_zero", C, [("prereg_path, prereg_sha = write_prereg(run_dir, args, adapter, lr, git, counts, render_info)   # BEFORE step 0",
                                     "prereg_sha = \"x\"")], ""),
-    # ---- ver35/ver36: the owner's total (30) is not a run's cap (25); a direct caller of reserve_spend is held to the run ceiling
+    # ---- ver35/ver36: the owner's total (OWNER_C1_CAP_USD) is not a run's cap (HARD_CAP_USD, 25); a direct caller of reserve_spend is held to the run ceiling
     ("ver35_paid_gate_skips_train_mode", C, [('    if args.mode in ("bench", "train") and is_paid(args.base_model):       # the owner\'s total across runs',
                                               '    if args.mode == "bench" and is_paid(args.base_model):       # the owner\'s total across runs')], ""),
     ("ver35_prereg_owner_cap_is_hard_cap", C, [('"owner_c1_cap_usd": OWNER_C1_CAP_USD', '"owner_c1_cap_usd": HARD_CAP_USD')], ""),
