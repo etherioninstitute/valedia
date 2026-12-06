@@ -59,7 +59,7 @@
     "stage1_min_valid_rate": 0.95,
     "group_size": 6,
     "prompts_per_step": 32,
-    "rl_max_steps": 120,
+    "rl_max_steps": 150,
     "replay_per_step": 6,
     "kl_coef": 0.05,
     "loss_fn": "importance_sampling",
@@ -78,14 +78,14 @@
     "weight_leak": 2.0,
     "weight_clean": 1.0,
     "weight_unclear": 1.5,
-    "steps": 160,
+    "steps": 200,
     "batch": 24
   },
   "caps_usd": {
-    "total": 19.5,
+    "total": 23.0,
     "stage1_sft": 1.29,
-    "rl_arm": 15.5,
-    "control_arm": 2.2,
+    "rl_arm": 18.5,
+    "control_arm": 2.7,
     "final_heldout_eval_each": 0.15,
     "unmetered_reserve": 0.5,
     "max_checkpoints": 200
@@ -187,6 +187,11 @@
       "train.stage1_gate_n": "absent -> 60",
       "train.stage1_min_valid_rate": "absent -> 0.95",
       "caps_usd.stage1_sft": "0.8 -> 1.29",
+      "train.rl_max_steps": "120 -> 150",
+      "control.steps": "160 -> 200",
+      "caps_usd.rl_arm": "15.5 -> 18.5",
+      "caps_usd.control_arm": "2.2 -> 2.7",
+      "caps_usd.total": "19.5 -> 23.0",
       "heldout_pin.sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7 -> 22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe"
     },
     "schemes": {

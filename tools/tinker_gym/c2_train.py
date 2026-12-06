@@ -134,7 +134,7 @@ CONFIG_PATH = HERE / "c2_config.json"
 _SCHEMA_PATH = HERE / "c2_config.json"                 # the committed file the types are read from (never swapped, unlike CONFIG_PATH in tests)
 PLAN_PATH = HERE / "c2_plan.md"
 MICRO_DOLLAR = Decimal("0.000001")                       # the arm caps and the reserve must leave this much of the total over: float rounding (about 1e-12) can never matter
-PAID_TOTAL_CAP = 19.5                                   # a paid run books exactly this (run 2's booking: inside the room the owner's total leaves, and inside one run's ceiling), never another
+PAID_TOTAL_CAP = 23.0                                   # a paid run books exactly this (run 3's booking: inside the room the owner's total leaves, and inside one run's ceiling), never another
 CONFIG_IN_REPO = "tools/tinker_gym/c2_config.json"
 
 

@@ -42,7 +42,7 @@ CHECK_CONSTANTS = {"dev_eval_burst": 7500, "run_cap_samples": 6000, "control_bou
 
 
 SMALL_DATA_SEED = 20261201
-RUN2_TOTAL_CEILING = 23.50                                    # what the owner's total leaves for the next run (62 less the 38.4961 the ledger holds), rounded down
+RUN2_TOTAL_CEILING = 24.58                                    # what the owner's total leaves for the next run (68 less the 43.4129 the ledger holds), rounded down
 
 
 def full_cfg():
@@ -776,7 +776,7 @@ def test_guarded_meter_refuses_on_either_cap_and_charges_neither_then():
 
 
 def no_room_spend(owner: float, total: float, over: float = 0.1) -> float:
-    """The `spent` of a ledger close that, with C1's $0.50 unmetered reserve and a run booking `total`, goes `over` past the owner's total `owner`: the refusal it asks for holds at any owner total (30, 62, ...)."""
+    """The `spent` of a ledger close that, with C1's $0.50 unmetered reserve and a run booking `total`, goes `over` past the owner's total `owner`: the refusal it asks for holds at any owner total (30, 68, ...)."""
     return owner - total + over - 0.5
 
 
@@ -1382,7 +1382,7 @@ def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
     off = Rig(sub(tmp, "o"), data_dir, M=M, caps_usd__total=M.PAID_TOTAL_CAP - 0.5)                # not exactly the booking: with the committed arm caps `check_config` refuses it first (a below-the-booking total that reaches `paid_config_problems` is `chk_a_paid_run_books_exactly_the_cap_not_more`'s)
     b2 = M.FakeBackend()
     assert off.main(b2, paid=True, runs=sub(tmp, "o2") / "runs") == M.EXIT_REFUSED and not b2.checkpoint_calls
-    assert M.PAID_TOTAL_CAP == full_cfg()["caps_usd"]["total"] <= RUN2_TOTAL_CEILING and M.PAID_TOTAL_CAP <= M.c1.HARD_CAP_USD      # run 2's booking: the committed file's, inside what the owner's total leaves and one run's ceiling
+    assert M.PAID_TOTAL_CAP == full_cfg()["caps_usd"]["total"] <= RUN2_TOTAL_CEILING and M.PAID_TOTAL_CAP <= M.c1.HARD_CAP_USD      # run 3's booking: the committed file's, inside what the owner's total leaves and one run's ceiling
     fine = M.FakeBackend()
     assert rig.main(fine, paid=True, runs=runs) == M.EXIT_OK                     # the committed file's booking runs
 
@@ -4896,8 +4896,9 @@ def chk_a_paid_run_books_exactly_the_cap_not_more(M, tmp, data_dir):
     ACCEPTS it (the arm caps and the unmetered reserve fit inside the lower total: only `paid_config_problems` can refuse it), are each ONE refusal at the start that says what the booking is: nothing opened, nothing written."""
     over = M.PAID_TOTAL_CAP + 1.0
     under = M.PAID_TOTAL_CAP - 0.5
+    committed = full_cfg()["caps_usd"]
     cases = {"above": dict(caps_usd__total=over),
-             "below": dict(caps_usd__total=under, caps_usd__rl_arm=under - 0.8 - 2.2 - 0.5 - 1.0)}
+             "below": dict(caps_usd__total=under, caps_usd__rl_arm=under - committed["stage1_sft"] - committed["control_arm"] - committed["unmetered_reserve"] - 1.0)}
     for name, over_cfg in cases.items():
         rig = Rig(sub(tmp, name), data_dir, M=M, **over_cfg)
         M.check_config(rig.cfg)                                                  # valid on its own: the booking check is what refuses it
@@ -5609,13 +5610,13 @@ def chk_the_gates_of_the_config_have_their_bounds(M, tmp, data_dir):
 
 def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
     """Every dollar cap of `caps_usd` is at least 0: a negative one is one refusal at the config load (exit 2, no client call), also when it would make the sum of the others fit the total (a control cap of -5 with an RL cap
-    of 19: the other caps alone (Stage 1, the RL arm, the unmetered reserve) add up to more than the committed total, and the -5 brings the sum back inside it, which the check asserts of its own inputs) (NM4: a negative control cap in range)."""
+    of 22: the other caps alone (Stage 1, the RL arm, the unmetered reserve) add up to more than the committed total, and the -5 brings the sum back inside it, which the check asserts of its own inputs) (NM4: a negative control cap in range)."""
     keys = ("stage1_sft", "rl_arm", "control_arm", "unmetered_reserve", "total", "final_heldout_eval_each")
     for n, key in enumerate(keys):
         rig = Rig(sub(tmp, f"nc{n}"), data_dir, M=M, **{f"caps_usd__{key}": -0.5})
         code, lines, out, backend = _refusal_through_main(M, rig)
         assert code == M.EXIT_REFUSED and len(lines) == 1 and f"caps_usd.{key}" in lines[0] and "must be between" in lines[0].replace("\\x20", " ") and backend.call_log == [] and not backend.opened, (key, code, lines[:2])
-    rig = Rig(sub(tmp, "nc_sum"), data_dir, M=M, caps_usd__control_arm=-5.0, caps_usd__rl_arm=19.0)
+    rig = Rig(sub(tmp, "nc_sum"), data_dir, M=M, caps_usd__control_arm=-5.0, caps_usd__rl_arm=22.0)
     cp = rig.cfg["caps_usd"]
     others = cp["stage1_sft"] + cp["rl_arm"] + cp["unmetered_reserve"]
     assert others > cp["total"] > others + cp["control_arm"], (others, cp)                  # the negative cap is what makes the sum fit: without the range check nothing else refuses this config
@@ -6198,13 +6199,13 @@ def chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path(M,
 
 def chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens(M, tmp, data_dir):
     """C2's paid path writes nothing into the runs folder before it books: the run folder is made only after `reserve_spend`, so C1's `_fresh_own`, which skips an asking run's own fresh folder, never sees one. Every claim below is asserted.
-    (1) With the ledger run 2 meets (a prior of 23.2935 on it, this run booking `caps_usd.total` = 19.5 = `PAID_TOTAL_CAP`, the owner's total read from C1) the run is ACCEPTED end to end when that leaves room: `reserve_spend` is called once with the cap 19.5 and with
-    `runs/<run id>` ABSENT (a spy), the client opens, and the ledger holds exactly one reserve for the id (reserved_usd 19.5) and one close that carries its token. (2) With an owner total a cent too short the same run is one refusal line ("refused: ...", nothing on stdout, no client call, `reserve_spend`
+    (1) With a ledger prior of 23.2935 (the one run 2 met) on it, this run booking `caps_usd.total` = 23.0 = `PAID_TOTAL_CAP` and the owner's total read from C1, the run is ACCEPTED end to end when that leaves room: `reserve_spend` is called once with the cap 23.0 and with
+    `runs/<run id>` ABSENT (a spy), the client opens, and the ledger holds exactly one reserve for the id (reserved_usd 23.0) and one close that carries its token. (2) With an owner total a cent too short the same run is one refusal line ("refused: ...", nothing on stdout, no client call, `reserve_spend`
     never reached) and the runs tree and ledger are byte-for-byte as they were. (3) A `runs/<run id>` that is already there (an empty folder, a folder of exactly the files `_fresh_own` skips, a link to a folder, a plain file) is one such refusal at the start checks, the same bytes left, and only the
     fresh folder is one `_fresh_own` accepts (asserted, so the case is the one C1's skip rule would let through). (4) A blank ledger beside a genuine fresh `runs/<run id>` is refused for the ledger (not as "already exists"): the start checks do not skip the asking run's own folder. (5) A `reserve_spend`
     that refuses, on a machine with no runs folder yet, leaves no runs folder: the folder is not made before the booking."""
     total = Rig(sub(tmp, "probe"), data_dir, M=M).cfg["caps_usd"]["total"]
-    assert total == 19.5 == M.PAID_TOTAL_CAP
+    assert total == 23.0 == M.PAID_TOTAL_CAP
     prior = 23.2935
     paid = json.dumps({"base_model": M.c1.PAID_MODEL, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
 
@@ -8169,15 +8170,15 @@ def _full_data_dir(data_json):
     return out
 
 
-@functools.lru_cache(maxsize=8)
+@functools.lru_cache(maxsize=32)
 def _dry_run_plan_line(cfg_json):
     """The `{"plan": ...}` object the DRY RUN of `cfg_json` prints on stdout, from a real dry run (the real `main`, the fake client, the data the config builds): the dry-run table is that very output."""
     import contextlib
     import io
     cfg = json.loads(cfg_json)
     data = _full_data_dir(json.dumps(cfg["data"], sort_keys=True))
-    work = data / ("dry-" + hashlib.sha256(cfg_json.encode()).hexdigest()[:12])
-    work.mkdir()
+    import tempfile
+    work = Path(tempfile.mkdtemp(prefix="dry-" + hashlib.sha256(cfg_json.encode()).hexdigest()[:12] + "-", dir=data))      # (a folder of its own: the same config run again, after the cache let go of it, does not meet the first one's)
     cfg_path = work / "cfg.json"
     cfg_path.write_text(cfg_json, encoding="utf-8")
     out, err = io.StringIO(), io.StringIO()
@@ -8195,8 +8196,8 @@ def render_table(name, cfg):
         return _estimate_table(plan_estimate(cfg), [["Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data", _exact(PLAN_INPUTS["mean_prompt"])],
                                                     ["Tokens of the Call-1 slice, measured offline with the real tokenizer", _exact(PLAN_INPUTS["call1_tokens"])],
                                                     ["Items of the Call-1 slice, counted from C1's own slices", _exact(_call1_items(cfg))]])
-    if name in ("dry_run", "dry_run_more"):
-        plan = _dry_run_plan_line(json.dumps(cfg if name == "dry_run" else plan_more_cfg(cfg), sort_keys=True))
+    if name in ("dry_run", "dry_run_fewer"):
+        plan = _dry_run_plan_line(json.dumps(cfg if name == "dry_run" else plan_fewer_cfg(cfg), sort_keys=True))
         known = {key for _label, key in _ESTIMATE_ROWS}
         shown = dict(plan["estimate_usd"])
         rows = [[label, _exact(shown[key])] for label, key in _ESTIMATE_ROWS if key in shown] + [[key, _exact(v)] for key, v in sorted(shown.items()) if key not in known]
@@ -8217,22 +8218,21 @@ def render_table(name, cfg):
     raise KeyError(name)
 
 
-PLAN_MORE_STEPS = 150                                         # the second dry run of the plan: this many RL steps, with the caps that many steps need
-PLAN_MORE_OVER = {"train": {"rl_max_steps": PLAN_MORE_STEPS}, "control": {"steps": 200}, "caps_usd": {"rl_arm": 18.5, "control_arm": 2.7, "total": 23.0}}
+PLAN_FEWER_STEPS = 120                                        # the second dry run of the plan: the shape of the run before this one (this many RL steps), under the committed caps
+PLAN_FEWER_OVER = {"train": {"rl_max_steps": PLAN_FEWER_STEPS}, "control": {"steps": 160}}
 
 
-def plan_more_cfg(cfg):
+def plan_fewer_cfg(cfg):
     out = copy.deepcopy(cfg)
-    for sec, kv in PLAN_MORE_OVER.items():
+    for sec, kv in PLAN_FEWER_OVER.items():
         out[sec].update(kv)
     return out
 
 
 def plan_values(cfg):
     return {"USD.total": cfg["caps_usd"]["total"], "USD.owner_cap": C1.OWNER_C1_CAP_USD, "TEXT.test_file": str(Path(__file__).resolve().relative_to(GYM.parents[1])),
-            "GATE.n": cfg["train"]["stage1_gate_n"], "GATE.floor": cfg["train"]["stage1_min_valid_rate"], "STEPS.more": PLAN_MORE_STEPS,
-            "EXIT.gate_stop": TR.EXIT_GATE_STOP, "EXIT.refused": TR.EXIT_REFUSED, "EXIT.partial": TR.EXIT_PARTIAL, "EXIT.error": TR.EXIT_ERROR, "TRAIN.max_tokens": cfg["train"]["max_tokens"], "MORE.control_steps": PLAN_MORE_OVER["control"]["steps"],
-            "MORE.rl": PLAN_MORE_OVER["caps_usd"]["rl_arm"], "MORE.control": PLAN_MORE_OVER["caps_usd"]["control_arm"], "MORE.total": PLAN_MORE_OVER["caps_usd"]["total"]}
+            "GATE.n": cfg["train"]["stage1_gate_n"], "GATE.floor": cfg["train"]["stage1_min_valid_rate"], "STEPS.fewer": PLAN_FEWER_STEPS, "STEPS.committed": cfg["train"]["rl_max_steps"],
+            "EXIT.gate_stop": TR.EXIT_GATE_STOP, "EXIT.refused": TR.EXIT_REFUSED, "EXIT.partial": TR.EXIT_PARTIAL, "EXIT.error": TR.EXIT_ERROR, "TRAIN.max_tokens": cfg["train"]["max_tokens"], "FEWER.control_steps": PLAN_FEWER_OVER["control"]["steps"], "COMMITTED.control_steps": cfg["control"]["steps"]}
 
 
 def abstain_expectations(cfg):
@@ -8264,15 +8264,15 @@ def template_digits(template):
     return [(m.start(), masked[max(0, m.start() - 8):m.end() + 8]) for m in re.finditer(r"\d", masked)]
 
 
-def test_the_longer_run_the_plan_describes_does_not_fit_the_committed_caps():
-    """The second dry run of the plan assumes caps the config does not have (the RL arm, the control arm and the total of `PLAN_MORE_OVER`): with the committed caps the same 150 steps do not fit, the plan says the owner sets them, and the caps it names are the ones the table was run with."""
+def test_the_committed_run_and_the_shorter_run_the_plan_describes_both_fit_the_committed_caps():
+    """The plan's first dry run is the committed config (`rl_max_steps` 150, a control arm of 200 steps, the arm caps and the total the owner approved) and fits its caps; the second is the shape of the run before this one (`PLAN_FEWER_OVER`: fewer RL steps and a shorter
+    control arm) under the same caps and also fits, with room to spare; the plan says each in words and nothing in it says that a run of the committed length is refused."""
     cfg = full_cfg()
-    longer = plan_more_cfg(cfg)
-    kept = copy.deepcopy(longer)
-    kept["caps_usd"] = cfg["caps_usd"]
-    assert not all(plan_estimate(kept)["fits"].values()) and all(plan_estimate(longer)["fits"].values())
+    assert all(plan_estimate(cfg)["fits"].values()) and all(plan_estimate(plan_fewer_cfg(cfg))["fits"].values())
+    shorter = plan_estimate(plan_fewer_cfg(cfg))["total_with_unmetered_reserve"]
+    assert shorter < plan_estimate(cfg)["total_with_unmetered_reserve"] < cfg["caps_usd"]["total"]
     text = PLAN_FILE.read_text(encoding="utf-8")
-    assert f"the RL arm {_exact(longer['caps_usd']['rl_arm'])}, the control arm {_exact(longer['caps_usd']['control_arm'])} and the total {_exact(longer['caps_usd']['total'])} US dollars" in text and "The owner sets the real caps" in text
+    assert f"The same dry run with {PLAN_FEWER_STEPS} RL steps and a control arm of {PLAN_FEWER_OVER['control']['steps']} steps" in text and "is refused" not in text and "assumes caps the committed config does not have" not in text
 
 
 def test_the_plan_is_what_its_template_and_the_code_render_byte_for_byte():
@@ -8333,7 +8333,7 @@ def test_the_dry_run_table_is_what_the_dry_run_prints():
     assert set(printed["estimate_usd"]) >= {"rl_dev_evals", "total_upper_bound", "total_with_unmetered_reserve", "stage1", "rl_arm", "control_arm"}
     for key, value in printed["estimate_usd"].items():
         assert _exact(value) in shown, (key, value)                                      # every row the dry run prints, rl_dev_evals included, at the printed rounding
-    assert str(printed["estimate_usd"]["total_upper_bound"]) == "16.4202" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "16.9202"
+    assert str(printed["estimate_usd"]["total_upper_bound"]) == "20.2092" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "20.7092"
     assert printed["mean_prompt_tokens"] >= cfg["token_estimates"]["prompt"] and _exact(printed["mean_prompt_tokens"]) in shown
     assert all(printed["fits"].values()) and all((f"Fits its cap: {name}", _exact(ok)) in rows for name, ok in printed["fits"].items())      # each fit with its printed value
     for key, value in printed["caps_usd"].items():                                                   # the line's other numbers: the caps, which are the rows of the caps table, and the booking
@@ -9938,8 +9938,8 @@ def test_the_run_2_record_in_the_config_is_exactly_what_changed_since_run_1():
 def test_run_2_steps_and_caps_fit_the_owners_room():
     cfg = full_cfg()
     caps, t = cfg["caps_usd"], cfg["train"]
-    assert t["rl_max_steps"] == 120 and cfg["run2"]["run_id"] == "c2-20261204a"
-    assert caps["total"] == TR.PAID_TOTAL_CAP <= RUN2_TOTAL_CEILING <= C1.HARD_CAP_USD                  # the owner's $62 less the ledger's $38.4961, rounded down; and one run's hard cap
+    assert t["rl_max_steps"] == 150 and cfg["control"]["steps"] == 200 and cfg["run2"]["run_id"] == "c2-20261204a"
+    assert caps["total"] == TR.PAID_TOTAL_CAP <= RUN2_TOTAL_CEILING <= C1.HARD_CAP_USD                  # the owner's $68 less the ledger's $43.4129, rounded down; and one run's hard cap
     assert caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"] <= caps["total"] + 1e-9
     assert cfg["control"]["steps"] * cfg["control"]["batch"] >= t["prompts_per_step"] * t["rl_max_steps"]   # the control arm sees at least the RL arm's prompts
     TR.check_config(cfg)
@@ -9988,9 +9988,9 @@ def test_the_checkpoint_schedule_counted_from_the_config_is_what_a_run_makes(tmp
 def test_the_checkpoint_budget_of_run_2_covers_its_schedule_and_the_table_rejects_the_rest():
     cfg = full_cfg()
     total, parts = checkpoint_schedule(cfg["train"])
-    assert (total, parts) == (137, {"stage1": 2, "rl_sampler": 121, "rl_state": 12, "control": 2, "final_evals": 0})       # 137 * 1.1 = 150.7 <= 200
-    table = {"committed": ({}, True), "max_checkpoints 145": ({"caps_usd": {"max_checkpoints": 145}}, False), "max_checkpoints 150": ({"caps_usd": {"max_checkpoints": 150}}, False),
-             "max_checkpoints 151": ({"caps_usd": {"max_checkpoints": 151}}, True), "eval_every 1": ({"train": {"eval_every": 1}}, False), "eval_every 5": ({"train": {"eval_every": 5}}, True),
+    assert (total, parts) == (170, {"stage1": 2, "rl_sampler": 151, "rl_state": 15, "control": 2, "final_evals": 0})       # 170 * 1.1 = 187 <= 200
+    table = {"committed": ({}, True), "max_checkpoints 145": ({"caps_usd": {"max_checkpoints": 145}}, False), "max_checkpoints 186": ({"caps_usd": {"max_checkpoints": 186}}, False),
+             "max_checkpoints 188": ({"caps_usd": {"max_checkpoints": 188}}, True), "eval_every 1": ({"train": {"eval_every": 1}}, False), "eval_every 5": ({"train": {"eval_every": 5}}, False), "eval_every 6": ({"train": {"eval_every": 6}}, True),
              "rl_max_steps 160": ({"train": {"rl_max_steps": 160}}, True), "rl_max_steps 170": ({"train": {"rl_max_steps": 170}}, False)}
     for name, (change, ok) in table.items():
         c = copy.deepcopy(cfg)
@@ -10020,7 +10020,7 @@ def test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length(run
 
 # ------------------------------------------------------------------------------------------------------ the owner's total is read, never written here
 def ledger_amounts_that_refuse_at_one_owner_total_only(source):
-    """[(line, amount)] of the `write_ledger(...)` calls of a test source whose amount is a number above $5: a small amount seeds a ledger that leaves room at any owner total (30, 62, ...); a large literal refuses
+    """[(line, amount)] of the `write_ledger(...)` calls of a test source whose amount is a number above $5: a small amount seeds a ledger that leaves room at any owner total (30, 68, ...); a large literal refuses
     at one owner total and opens the backend at another. A refusal for lack of room is seeded with `no_room_spend(owner, total)`."""
     import ast
     found = []
@@ -10039,7 +10039,7 @@ def test_no_c2_test_hardcodes_a_ledger_amount_that_only_refuses_at_one_owner_tot
     assert bad != src and [a for _l, a in ledger_amounts_that_refuse_at_one_owner_total_only(bad)] == [24.0]       # two-way: the old literal is found
 
 
-@pytest.mark.parametrize("owner", (30.0, 62.0))
+@pytest.mark.parametrize("owner", (30.0, 68.0))
 def test_the_owner_room_refusal_and_the_room_that_fits_hold_at_any_owner_total(owner, rig, monkeypatch):
     monkeypatch.setattr(C1, "OWNER_C1_CAP_USD", owner)
     total = rig.cfg["caps_usd"]["total"]
@@ -10052,13 +10052,14 @@ def test_the_owner_room_refusal_and_the_room_that_fits_hold_at_any_owner_total(o
     assert rig.main(TR.FakeBackend(), paid=True, runs=runs2) == TR.EXIT_OK
 
 
-def test_the_owners_total_is_62_and_the_real_ledger_prior_leaves_room_for_the_booking_through_main(rig):
-    """At the owner's $62 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`, pinned here) and the booking of 19.5 a paid run makes: the ledger prior of $38.4961 the real ledger holds fits (57.9961), the last prior that fits (42.5, exactly 62) fits, and a cent
-    more (42.51) is one refusal at C2's start check: exit 2, no client call, nothing written."""
-    assert C1.OWNER_C1_CAP_USD == 62.0
-    assert rig.cfg["caps_usd"]["total"] == 19.5
-    for n, (prior, fits) in enumerate(((38.4961, True), (42.5, True), (42.51, False))):
-        runs = rig.tmp / f"o62_{n}" / "runs"
+def test_the_owners_total_is_68_and_the_real_ledger_prior_leaves_room_for_the_booking_through_main(rig):
+    """At the owner's $68 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`, pinned here) and the booking of 23.0 a paid run makes (`PAID_TOTAL_CAP`): a ledger prior of $43.4129 (the one the ledger held when this was written; it is not the live one and nothing
+    depends on it) fits (66.4129), the last prior that fits (the owner's total less the booking, 45.0, exactly 68) fits, and a cent more is one refusal at C2's start check: exit 2, no client call, nothing written."""
+    assert C1.OWNER_C1_CAP_USD == 68.0
+    assert rig.cfg["caps_usd"]["total"] == 23.0 == TR.PAID_TOTAL_CAP
+    room = C1.OWNER_C1_CAP_USD - TR.PAID_TOTAL_CAP
+    for n, (prior, fits) in enumerate(((43.4129, True), (room, True), (room + 0.01, False))):
+        runs = rig.tmp / f"o68_{n}" / "runs"
         write_ledger(runs, prior - 0.5)                                                                     # (a close of `prior - 0.5` plus C1's $0.50 reserve is `prior` on the ledger)
         before = raw_tree(runs.parent)
         backend = TR.FakeBackend()
@@ -10082,19 +10083,19 @@ def usd_reason_check(owner, mut_edits=()):
 
 
 def test_the_dollar_range_reason_names_the_owner_total_c1_enforces_at_any_value():
-    for owner in (30.0, 62.0):
+    for owner in (30.0, 68.0):
         usd_reason_check(owner)
     src = (GYM / "c2_train.py").read_text(encoding="utf-8")
     old = "owner's total cap for C1 and C2 together is ${c1.OWNER_C1_CAP_USD:g}"
     assert src.count(old) == 1
-    for literal in ("30", "62"):                                                                         # a number written into the text is wrong at the other owner total (killed there), right at its own (equivalent there)
+    for literal in ("30", "68"):                                                                         # a number written into the text is wrong at the other owner total (killed there), right at its own (equivalent there)
         killed = []
-        for owner in (30.0, 62.0):
+        for owner in (30.0, 68.0):
             try:
                 usd_reason_check(owner, [(old, "owner's total cap for C1 and C2 together is $" + literal)])
             except AssertionError:
                 killed.append(owner)
-        assert killed == [o for o in (30.0, 62.0) if f"{o:g}" != literal], (literal, killed)
+        assert killed == [o for o in (30.0, 68.0) if f"{o:g}" != literal], (literal, killed)
 
 
 def test_the_longest_text_of_the_committed_config_is_the_run_3_held_out_scheme_the_limit_comment_names():
@@ -10207,7 +10208,7 @@ def test_abstaining_on_a_clear_item_costs_more_than_a_fifty_fifty_guess_and_the_
 
 
 RUN2_VALUES = {"reward.abstain_clear": "-0.3", "data.seed": "20261204", "data.frozen_run2_seed": "absent", "data.pairs.train": "600", "data.pairs.dev": "150", "data.unclear.train": "300", "data.unclear.dev": "75",
-               "train.lr_sft": "1e-05", "train.sft_examples": "600", "train.stage1_gate_n": "absent", "train.stage1_min_valid_rate": "absent", "caps_usd.stage1_sft": "0.8", "heldout_pin.sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7"}
+               "train.lr_sft": "1e-05", "train.sft_examples": "600", "train.stage1_gate_n": "absent", "train.stage1_min_valid_rate": "absent", "caps_usd.stage1_sft": "0.8", "train.rl_max_steps": "120", "control.steps": "160", "caps_usd.rl_arm": "15.5", "caps_usd.control_arm": "2.2", "caps_usd.total": "19.5", "heldout_pin.sha256": "fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7"}
 
 
 MASK_WORDING = "(comment, variables, numbers, strings, return, x = masked)"                                        # what the held-out scheme says `_mask_pivot` hides (the plan's longer sentence: `PLAN_MASK_WORDING`)

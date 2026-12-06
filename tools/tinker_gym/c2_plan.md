@@ -2,7 +2,7 @@
 
 This run asks one question: does reinforcement learning on the calibrated, abstaining reward make the supervised look-ahead auditor better than a weighted cross-entropy control, trained on the same prompts, when both are judged once on the locked held-out set?
 
-The money is booked once, before anything is paid: the run reserves 19.5 US dollars on the spend ledger, inside the owner's 62 US dollar cap for the supervised auditor and the reinforcement-learning run together, and the arm caps plus the unmetered reserve add up to less than that booking.
+The money is booked once, before anything is paid: the run reserves 23 US dollars on the spend ledger, inside the owner's 68 US dollar cap for the supervised auditor and the reinforcement-learning run together, and the arm caps plus the unmetered reserve add up to less than that booking.
 
 The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in tests/tools/test_tinker_gym_c2.py. The tables below are rendered by that file from the code, the config and the generated data, and it fails when the plan on disk differs from what it renders; the only figures it holds by hand are two inputs of the first table: the mean prompt length, an estimate (the first run's real-tokenizer figure scaled by how much longer this data's prompts are, which that file recomputes), and the token count of the held-out slice of the supervised auditor's first call, which only the real tokenizer gives. The run itself measures both with the real tokenizer before it books anything.
 
@@ -15,15 +15,15 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 | Stage 1 with its format check and its reference evaluation | 1.0402371000000001 |
 | One final evaluation | 0.11034487999999999 |
 | One RL step | 0.1136294 |
-| RL arm, all steps | 13.635528 |
-| RL arm, dev evaluations with their sampler saves | 0.46355464999999996 |
-| RL arm, dev evaluations with their sampler saves and state saves | 0.72355465 |
-| RL arm, total | 14.46942753 |
-| Control arm, all steps | 1.4114304 |
+| RL arm, all steps | 17.04441 |
+| RL arm, dev evaluations with their sampler saves | 0.5705288 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.8905288 |
+| RL arm, total | 18.045283679999997 |
+| Control arm, all steps | 1.764288 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 1.56177528 |
-| Everything metered, upper bound | 17.071439910000002 |
-| Everything metered plus the unmetered reserve | 17.571439910000002 |
+| Control arm, total | 1.91463288 |
+| Everything metered, upper bound | 21.000153659999995 |
+| Everything metered plus the unmetered reserve | 21.500153659999995 |
 | Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data | 362.58 |
 | Tokens of the Call-1 slice, measured offline with the real tokenizer | 117861 |
 | Items of the Call-1 slice, counted from C1's own slices | 400 |
@@ -36,15 +36,15 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 
 | Cap (US dollars, or a count) | Value |
 |---|---|
-| total | 19.5 |
+| total | 23 |
 | stage1_sft | 1.29 |
-| rl_arm | 15.5 |
-| control_arm | 2.2 |
+| rl_arm | 18.5 |
+| control_arm | 2.7 |
 | final_heldout_eval_each | 0.15 |
 | unmetered_reserve | 0.5 |
 | max_checkpoints | 200 |
-| the arm caps and the unmetered reserve, added | 19.490000000000002 |
-| the owner's cap for the supervised auditor and the reinforcement-learning run together | 62 |
+| the arm caps and the unmetered reserve, added | 22.990000000000002 |
+| the owner's cap for the supervised auditor and the reinforcement-learning run together | 68 |
 
 ## What the dry run prints, with the fake client
 
@@ -55,15 +55,15 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 | Stage 1 with its format check and its reference evaluation | 0.9824 |
 | One final evaluation | 0.0933 |
 | One RL step | 0.1096 |
-| RL arm, all steps | 13.1478 |
-| RL arm, dev evaluations with their sampler saves | 0.457 |
-| RL arm, dev evaluations with their sampler saves and state saves | 0.7169 |
-| RL arm, total | 13.9581 |
-| Control arm, all steps | 1.3464 |
+| RL arm, all steps | 16.4348 |
+| RL arm, dev evaluations with their sampler saves | 0.5624 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.8824 |
+| RL arm, total | 17.4105 |
+| Control arm, all steps | 1.683 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 1.4797 |
-| Everything metered, upper bound | 16.4202 |
-| Everything metered plus the unmetered reserve | 16.9202 |
+| Control arm, total | 1.8163 |
+| Everything metered, upper bound | 20.2092 |
+| Everything metered plus the unmetered reserve | 20.7092 |
 | Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt) | 340 |
 | Fits its cap: control | yes |
 | Fits its cap: rl | yes |
@@ -88,6 +88,11 @@ Run two's held-out set was seen in the analysis, so this run has a new locked he
 | train.stage1_gate_n | absent -> 60 |
 | train.stage1_min_valid_rate | absent -> 0.95 |
 | caps_usd.stage1_sft | 0.8 -> 1.29 |
+| train.rl_max_steps | 120 -> 150 |
+| control.steps | 160 -> 200 |
+| caps_usd.rl_arm | 15.5 -> 18.5 |
+| caps_usd.control_arm | 2.2 -> 2.7 |
+| caps_usd.total | 19.5 -> 23.0 |
 | heldout_pin.sha256 | fcb9a21e1360af83eb3500c65436405fc639dd1533a314a01b3eaf74bddb59a7 -> 22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe |
 
 ## What abstaining on a clear item costs
@@ -101,9 +106,9 @@ An item that is clearly a leak or clearly clean should not be answered with ABST
 | ABSTAIN | -0.8 |
 | a random verdict | -0.11390226979397128 |
 
-## The dry run at more steps
+## The dry run at fewer steps
 
-The same dry run with 150 RL steps and a control arm of 200 steps, long enough to see as many prompts. It assumes caps the committed config does not have: the RL arm 18.5, the control arm 2.7 and the total 23 US dollars. The owner sets the real caps; under the committed ones a run of this length is refused.
+The same dry run with 120 RL steps and a control arm of 160 steps, the shape of the run before this one, under the committed caps. It is shown for comparison: it fits them with room to spare. The run this plan describes has 150 RL steps and a control arm of 200 steps (the first dry run above), and its figures fit the committed caps too.
 
 | What the dry run prints | US dollars, to four decimals as it prints them |
 |---|---|
@@ -112,15 +117,15 @@ The same dry run with 150 RL steps and a control arm of 200 steps, long enough t
 | Stage 1 with its format check and its reference evaluation | 0.9824 |
 | One final evaluation | 0.0933 |
 | One RL step | 0.1096 |
-| RL arm, all steps | 16.4348 |
-| RL arm, dev evaluations with their sampler saves | 0.5624 |
-| RL arm, dev evaluations with their sampler saves and state saves | 0.8824 |
-| RL arm, total | 17.4105 |
-| Control arm, all steps | 1.683 |
+| RL arm, all steps | 13.1478 |
+| RL arm, dev evaluations with their sampler saves | 0.457 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.7169 |
+| RL arm, total | 13.9581 |
+| Control arm, all steps | 1.3464 |
 | Control arm, saves | 0.04 |
-| Control arm, total | 1.8163 |
-| Everything metered, upper bound | 20.2092 |
-| Everything metered plus the unmetered reserve | 20.7092 |
+| Control arm, total | 1.4797 |
+| Everything metered, upper bound | 16.4202 |
+| Everything metered plus the unmetered reserve | 16.9202 |
 | Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt) | 340 |
 | Fits its cap: control | yes |
 | Fits its cap: rl | yes |

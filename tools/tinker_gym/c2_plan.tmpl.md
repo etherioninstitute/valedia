@@ -30,8 +30,8 @@ An item that is clearly a leak or clearly clean should not be answered with ABST
 
 {{TABLE.abstain}}
 
-## The dry run at more steps
+## The dry run at fewer steps
 
-The same dry run with {{STEPS.more}} RL steps and a control arm of {{MORE.control_steps}} steps, long enough to see as many prompts. It assumes caps the committed config does not have: the RL arm {{MORE.rl}}, the control arm {{MORE.control}} and the total {{MORE.total}} US dollars. The owner sets the real caps; under the committed ones a run of this length is refused.
+The same dry run with {{STEPS.fewer}} RL steps and a control arm of {{FEWER.control_steps}} steps, the shape of the run before this one, under the committed caps. It is shown for comparison: it fits them with room to spare. The run this plan describes has {{STEPS.committed}} RL steps and a control arm of {{COMMITTED.control_steps}} steps (the first dry run above), and its figures fit the committed caps too.
 
-{{TABLE.dry_run_more}}
+{{TABLE.dry_run_fewer}}
