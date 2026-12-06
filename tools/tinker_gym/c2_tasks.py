@@ -1403,8 +1403,8 @@ def _mask_pivot(line: str) -> str:
 
 
 def pivot_expression(line: str) -> str:
-    """The expression a pivot line draws: the line masked by `_mask_pivot` with the `return ` or `<name> = ` in front of it taken off, so that `return v.rolling(3).min()` and `out = x.rolling(5).min()` are one expression (and a held-out set may not draw one a train set has). Whitespace at either end is dropped first."""
-    return re.sub(r"^(?:return\s+|V\s*=\s*)", "", _mask_pivot(line.strip()))
+    """The expression a pivot line draws: the line masked by `_mask_pivot` with the `return ` or `<name> = ` in front of it taken off (a leading `==` is a comparison and stays), so that `return v.rolling(3).min()` and `out = x.rolling(5).min()` are one expression (and a held-out set may not draw one a train set has). Whitespace at either end is dropped first."""
+    return re.sub(r"^(?:return\s+|V\s*=(?!=)\s*)", "", _mask_pivot(line.strip()))
 
 
 def pivot_lines(items: list[dict]) -> set:

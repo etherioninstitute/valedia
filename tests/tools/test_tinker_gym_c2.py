@@ -42,7 +42,7 @@ CHECK_CONSTANTS = {"dev_eval_burst": 7500, "run_cap_samples": 6000, "control_bou
 
 
 SMALL_DATA_SEED = 20261201
-RUN2_TOTAL_CEILING = 21.70                                    # what the owner's total leaves for run 2 (45 less the 23.2935 the ledger holds), rounded down
+RUN2_TOTAL_CEILING = 23.50                                    # what the owner's total leaves for the next run (62 less the 38.4961 the ledger holds), rounded down
 
 
 def full_cfg():
@@ -776,7 +776,7 @@ def test_guarded_meter_refuses_on_either_cap_and_charges_neither_then():
 
 
 def no_room_spend(owner: float, total: float, over: float = 0.1) -> float:
-    """The `spent` of a ledger close that, with C1's $0.50 unmetered reserve and a run booking `total`, goes `over` past the owner's total `owner`: the refusal it asks for holds at any owner total (30, 45, ...)."""
+    """The `spent` of a ledger close that, with C1's $0.50 unmetered reserve and a run booking `total`, goes `over` past the owner's total `owner`: the refusal it asks for holds at any owner total (30, 62, ...)."""
     return owner - total + over - 0.5
 
 
@@ -9939,7 +9939,7 @@ def test_run_2_steps_and_caps_fit_the_owners_room():
     cfg = full_cfg()
     caps, t = cfg["caps_usd"], cfg["train"]
     assert t["rl_max_steps"] == 120 and cfg["run2"]["run_id"] == "c2-20261204a"
-    assert caps["total"] == TR.PAID_TOTAL_CAP <= RUN2_TOTAL_CEILING <= C1.HARD_CAP_USD                  # the owner's $45 less the ledger's $23.2935, rounded down; and one run's hard cap
+    assert caps["total"] == TR.PAID_TOTAL_CAP <= RUN2_TOTAL_CEILING <= C1.HARD_CAP_USD                  # the owner's $62 less the ledger's $38.4961, rounded down; and one run's hard cap
     assert caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"] <= caps["total"] + 1e-9
     assert cfg["control"]["steps"] * cfg["control"]["batch"] >= t["prompts_per_step"] * t["rl_max_steps"]   # the control arm sees at least the RL arm's prompts
     TR.check_config(cfg)
@@ -10020,7 +10020,7 @@ def test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length(run
 
 # ------------------------------------------------------------------------------------------------------ the owner's total is read, never written here
 def ledger_amounts_that_refuse_at_one_owner_total_only(source):
-    """[(line, amount)] of the `write_ledger(...)` calls of a test source whose amount is a number above $5: a small amount seeds a ledger that leaves room at any owner total (30, 45, ...); a large literal refuses
+    """[(line, amount)] of the `write_ledger(...)` calls of a test source whose amount is a number above $5: a small amount seeds a ledger that leaves room at any owner total (30, 62, ...); a large literal refuses
     at one owner total and opens the backend at another. A refusal for lack of room is seeded with `no_room_spend(owner, total)`."""
     import ast
     found = []
@@ -10039,7 +10039,7 @@ def test_no_c2_test_hardcodes_a_ledger_amount_that_only_refuses_at_one_owner_tot
     assert bad != src and [a for _l, a in ledger_amounts_that_refuse_at_one_owner_total_only(bad)] == [24.0]       # two-way: the old literal is found
 
 
-@pytest.mark.parametrize("owner", (30.0, 45.0))
+@pytest.mark.parametrize("owner", (30.0, 62.0))
 def test_the_owner_room_refusal_and_the_room_that_fits_hold_at_any_owner_total(owner, rig, monkeypatch):
     monkeypatch.setattr(C1, "OWNER_C1_CAP_USD", owner)
     total = rig.cfg["caps_usd"]["total"]
@@ -10050,6 +10050,23 @@ def test_the_owner_room_refusal_and_the_room_that_fits_hold_at_any_owner_total(o
     runs2 = rig.tmp / "room" / "runs"
     write_ledger(runs2, no_room_spend(owner, total, over=-0.1))                                         # 0.1 inside it
     assert rig.main(TR.FakeBackend(), paid=True, runs=runs2) == TR.EXIT_OK
+
+
+def test_the_owners_total_is_62_and_the_real_ledger_prior_leaves_room_for_the_booking_through_main(rig):
+    """At the owner's $62 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`, pinned here) and the booking of 19.5 a paid run makes: the ledger prior of $38.4961 the real ledger holds fits (57.9961), the last prior that fits (42.5, exactly 62) fits, and a cent
+    more (42.51) is one refusal at C2's start check: exit 2, no client call, nothing written."""
+    assert C1.OWNER_C1_CAP_USD == 62.0
+    assert rig.cfg["caps_usd"]["total"] == 19.5
+    for n, (prior, fits) in enumerate(((38.4961, True), (42.5, True), (42.51, False))):
+        runs = rig.tmp / f"o62_{n}" / "runs"
+        write_ledger(runs, prior - 0.5)                                                                     # (a close of `prior - 0.5` plus C1's $0.50 reserve is `prior` on the ledger)
+        before = raw_tree(runs.parent)
+        backend = TR.FakeBackend()
+        code = rig.main(backend, paid=True, runs=runs)
+        if fits:
+            assert code == TR.EXIT_OK and backend.opened, (prior, code)
+        else:
+            assert code == TR.EXIT_REFUSED and backend.opened is False and backend.call_log == [] and raw_tree(runs.parent) == before, (prior, code)
 
 
 # the reason the config's dollar ranges print names the owner's total and the hard cap that C1 enforces (read from C1, at any value of them)
@@ -10065,19 +10082,19 @@ def usd_reason_check(owner, mut_edits=()):
 
 
 def test_the_dollar_range_reason_names_the_owner_total_c1_enforces_at_any_value():
-    for owner in (30.0, 45.0):
+    for owner in (30.0, 62.0):
         usd_reason_check(owner)
     src = (GYM / "c2_train.py").read_text(encoding="utf-8")
     old = "owner's total cap for C1 and C2 together is ${c1.OWNER_C1_CAP_USD:g}"
     assert src.count(old) == 1
-    for literal in ("30", "45"):                                                                         # a number written into the text is wrong at the other owner total (killed there), right at its own (equivalent there)
+    for literal in ("30", "62"):                                                                         # a number written into the text is wrong at the other owner total (killed there), right at its own (equivalent there)
         killed = []
-        for owner in (30.0, 45.0):
+        for owner in (30.0, 62.0):
             try:
                 usd_reason_check(owner, [(old, "owner's total cap for C1 and C2 together is $" + literal)])
             except AssertionError:
                 killed.append(owner)
-        assert killed == [o for o in (30.0, 45.0) if f"{o:g}" != literal], (literal, killed)
+        assert killed == [o for o in (30.0, 62.0) if f"{o:g}" != literal], (literal, killed)
 
 
 def test_the_longest_text_of_the_committed_config_is_the_run_3_held_out_scheme_the_limit_comment_names():
@@ -10226,7 +10243,7 @@ def run3_record_checks(cfg, text):
 
 def test_the_pivot_mask_says_what_it_masks():
     """What the texts say (config scheme `heldout`: `MASK_WORDING`; the plan's sentence: `PLAN_MASK_WORDING`) is what `_mask_pivot` and `pivot_expression` do, input by input: a variable and the name assigned to become `V`, a number inside brackets `V` (outside them it stays `#`), a
-    string `S`, a comment and a `window=` keyword are dropped, a leading `return` or `<name> =` is taken off by `pivot_expression` (a subscript assignment such as `out[i] =` stays); a method name, an attribute name and every other keyword name stay."""
+    string `S`, a comment and a `window=` keyword are dropped, a leading `return` or `<name> =` is taken off by `pivot_expression` (a subscript or attribute assignment, `out[i] =` and `self.out =`, an augmented one, `+=`, and a leading `==` stay); a method name, an attribute name and every other keyword name stay."""
     assert T._mask_pivot("out = x.rolling(5, min_periods=1).max()") == "V = V.rolling(V, min_periods=V).max()"       # variable, assigned name, number in brackets -> V; method, keyword name stay
     assert T._mask_pivot("key = df['close']") == "V = V[S]"                                                          # a string -> S
     assert T._mask_pivot("LAG = 1") == "V = #"                                                                       # a number outside brackets becomes `#` (inside brackets it is `V`)
@@ -10235,6 +10252,9 @@ def test_the_pivot_mask_says_what_it_masks():
     assert T.pivot_expression("    return v.rolling(3, min_periods=1).max()  # kept") == "V.rolling(V, min_periods=V).max()"          # a leading `return` is taken off
     assert T.pivot_expression("out = cfg.lag") == "V.lag"                                                            # `<name> =` is taken off, an attribute name stays
     assert T.pivot_expression("out[i] = x[i:i + w].mean()") == "V[V] = V[V:V + V].mean()"                            # a subscript assignment is not `<name> =`: it stays
+    assert T.pivot_expression("self.out = x.mean()") == "V.out = V.mean()"                                           # an attribute assignment is not `<name> =` either
+    assert T.pivot_expression("total += x.sum()") == "V += V.sum()"                                                  # nor is an augmented assignment
+    assert T.pivot_expression("a == b.min()") == "V == V.min()"                                                      # a leading `==` is a comparison, not an assignment
     plan = PLAN_TEMPLATE.read_text(encoding="utf-8")
     assert PLAN_MASK_WORDING in plan and "variable names" not in plan
 
@@ -10458,7 +10478,7 @@ def pair_feature_rules(items, gates, top=120, features=surface_features):
 def _chain(expression):
     """The expression from its first method call on (`V[[S, S]].rolling(V).min()` and `V.rolling(V).min()` are `.rolling(V).min()`), with its spaces taken out (`.rolling(V,min_periods=V).min()` is the same chain). Why the receiver rule is not
     tested alone (a mutant that keeps a plain-word receiver, `^\\w+(?=...)`, is equivalent): the held-out readers' receivers are `V` or `V[::-V]`, and the reversed chain `.rolling(..).min()[::-V]` contains the plain chain `.rolling(..).min()` as a prefix, so
-    a train line that holds the reversed chain also holds the plain one, which the plain-receiver rule finds. A mutant that drops the receiver rule altogether is killed (cases 16 to 19)."""
+    a train line that holds the reversed chain also holds the plain one, which the plain-receiver rule finds. A mutant that drops the receiver rule altogether is killed by cases 16 to 18 (a subscripted receiver, `pd.Series(x)`, `np.asarray(x)`); case 19 does not kill it, since the chain also sits inside the parenthesised line."""
     return re.sub(r"\s+", "", re.sub(r"^.*?(?=\.\w+\()", "", expression, count=1))
 
 
@@ -10883,7 +10903,7 @@ DATA_MUTANTS_R49 = [
     ("a_held_out_expression_differs_from_a_train_one_by_a_constant", [('("x.sort_values().rolling({W}).min().sort_index()", "x.rolling({W}).min()")', '("x.sort_values().rolling({W}, min_periods=2).sum().sort_index()", "x.rolling({W}, min_periods=2).sum()")')], "views"),
     ("the_dev_kind_is_the_train_helper_template", [('Template("unclear_setting/constant", "unclear_setting", "feature", _u_setting, True)', 'Template("unclear_setting/constant", "unclear_setting", "feature", _u_helper_smooth, True)')], "templates"),
     ("the_namespace_is_always_lib", [('    ns = _NAMESPACES[k % len(_NAMESPACES)]', '    ns = "lib"')], "views"),
-    ("the_return_and_the_assignment_are_not_taken_off_a_pivot", [(r'''    return re.sub(r"^(?:return\s+|V\s*=\s*)", "", _mask_pivot(line.strip()))''', "    return _mask_pivot(line.strip())")], "overlap_unit"),
+    ("the_return_and_the_assignment_are_not_taken_off_a_pivot", [(r'''    return re.sub(r"^(?:return\s+|V\s*=(?!=)\s*)", "", _mask_pivot(line.strip()))''', "    return _mask_pivot(line.strip())")], "overlap_unit"),
     ("a_train_block_draws_the_held_out_reader_expression", [(r'''    return rng.choice(_NAME_NOTES).format(n=fn) + f"\ndef {fn}(v):\n    return v.rolling({rng.choice(('3', '5', '8'))}, min_periods=1).mean()"''', r'''    return rng.choice(_NAME_NOTES).format(n=fn) + f"\ndef {fn}(v):\n    return v.rolling({rng.choice(('3', '5', '8'))}, min_periods=1).min()"''')], "views"),
     ("the_held_out_callable_draws_a_train_expression", [(r'''        return f"return v.rolling({w_}, min_periods=1).min()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).min()[::-1]"''', r'''        return f"return v.cumsum()" if variant == "causal" else f"return v[::-1].cumsum()[::-1]"''')], "views"),
     ("the_held_out_callable_draws_a_train_clean_expression", [(r'''        return f"return v.rolling({w_}, min_periods=1).min()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).min()[::-1]"''', r'''        return f"return v.rolling({w_}, min_periods=1).max()" if variant == "causal" else f"return v[::-1].rolling({w_}, min_periods=1).max()[::-1]"''')], "views"),
