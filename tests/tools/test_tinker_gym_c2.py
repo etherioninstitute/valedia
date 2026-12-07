@@ -42,7 +42,7 @@ CHECK_CONSTANTS = {"dev_eval_burst": 7500, "run_cap_samples": 6000, "control_bou
 
 
 SMALL_DATA_SEED = 20261201
-RUN2_TOTAL_CEILING = 24.58                                    # what the owner's total leaves for the next run (68 less the 43.4129 the ledger holds), rounded down
+RUN3_TOTAL_CEILING = 24.58                                    # what the owner's total left for run 3 (68 less the 43.4129, to 4 places, the ledger held before it), rounded down
 
 
 def full_cfg():
@@ -1382,7 +1382,7 @@ def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
     off = Rig(sub(tmp, "o"), data_dir, M=M, caps_usd__total=M.PAID_TOTAL_CAP - 0.5)                # not exactly the booking: with the committed arm caps `check_config` refuses it first (a below-the-booking total that reaches `paid_config_problems` is `chk_a_paid_run_books_exactly_the_cap_not_more`'s)
     b2 = M.FakeBackend()
     assert off.main(b2, paid=True, runs=sub(tmp, "o2") / "runs") == M.EXIT_REFUSED and not b2.checkpoint_calls
-    assert M.PAID_TOTAL_CAP == full_cfg()["caps_usd"]["total"] <= RUN2_TOTAL_CEILING and M.PAID_TOTAL_CAP <= M.c1.HARD_CAP_USD      # run 3's booking: the committed file's, inside what the owner's total leaves and one run's ceiling
+    assert M.PAID_TOTAL_CAP == full_cfg()["caps_usd"]["total"] <= RUN3_TOTAL_CEILING and M.PAID_TOTAL_CAP <= M.c1.HARD_CAP_USD      # run 3's booking: the committed file's, inside what the owner's total leaves and one run's ceiling
     fine = M.FakeBackend()
     assert rig.main(fine, paid=True, runs=runs) == M.EXIT_OK                     # the committed file's booking runs
 
@@ -9934,12 +9934,13 @@ def test_the_run_2_record_in_the_config_is_exactly_what_changed_since_run_1():
 
 
 
-# ------------------------------------------------------------------------------------------------------------------- run 2: steps and caps
-def test_run_2_steps_and_caps_fit_the_owners_room():
+# ------------------------------------------------------------------------------------------------------------------- run 3: steps and caps
+def test_run_3_steps_and_caps_fit_the_owners_room():
     cfg = full_cfg()
     caps, t = cfg["caps_usd"], cfg["train"]
-    assert t["rl_max_steps"] == 150 and cfg["control"]["steps"] == 200 and cfg["run2"]["run_id"] == "c2-20261204a"
-    assert caps["total"] == TR.PAID_TOTAL_CAP <= RUN2_TOTAL_CEILING <= C1.HARD_CAP_USD                  # the owner's $68 less the ledger's $43.4129, rounded down; and one run's hard cap
+    assert t["rl_max_steps"] == 150 and cfg["control"]["steps"] == 200 and cfg["run2"]["run_id"] == "c2-20261204a"   # run 2's record
+    assert cfg["run3"]["run_id"] == "c2-20261205a"                                                     # run 3's record
+    assert caps["total"] == TR.PAID_TOTAL_CAP <= RUN3_TOTAL_CEILING <= C1.HARD_CAP_USD                  # the owner's $68 less the 43.4129 (to 4 places) the ledger held before run 3, rounded down; and one run's hard cap
     assert caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"] <= caps["total"] + 1e-9
     assert cfg["control"]["steps"] * cfg["control"]["batch"] >= t["prompts_per_step"] * t["rl_max_steps"]   # the control arm sees at least the RL arm's prompts
     TR.check_config(cfg)
@@ -9985,7 +9986,7 @@ def test_the_checkpoint_schedule_counted_from_the_config_is_what_a_run_makes(tmp
     assert checkpoint_schedule({"rl_max_steps": 12, "eval_every": 5, "sampler_refresh_every": 3})[1] == {"stage1": 2, "rl_sampler": 7, "rl_state": 3, "control": 2, "final_evals": 0}   # (refreshes at 0 3 5 6 9 10 12; states at 5 10 12: by hand)
 
 
-def test_the_checkpoint_budget_of_run_2_covers_its_schedule_and_the_table_rejects_the_rest():
+def test_the_checkpoint_budget_of_run_3_covers_its_schedule_and_the_table_rejects_the_rest():
     cfg = full_cfg()
     total, parts = checkpoint_schedule(cfg["train"])
     assert (total, parts) == (170, {"stage1": 2, "rl_sampler": 151, "rl_state": 15, "control": 2, "final_evals": 0})       # 170 * 1.1 = 187 <= 200
@@ -10053,7 +10054,7 @@ def test_the_owner_room_refusal_and_the_room_that_fits_hold_at_any_owner_total(o
 
 
 def test_the_owners_total_is_68_and_the_real_ledger_prior_leaves_room_for_the_booking_through_main(rig):
-    """At the owner's $68 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`, pinned here) and the booking of 23.0 a paid run makes (`PAID_TOTAL_CAP`): a ledger prior of $43.4129 (the one the ledger held when this was written; it is not the live one and nothing
+    """At the owner's $68 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`, pinned here) and the booking of 23.0 a paid run makes (`PAID_TOTAL_CAP`): a ledger prior of $43.4129 (to 4 places, the one the ledger held when this was written; it is not the live one and nothing
     depends on it) fits (66.4129), the last prior that fits (the owner's total less the booking, 45.0, exactly 68) fits, and a cent more is one refusal at C2's start check: exit 2, no client call, nothing written."""
     assert C1.OWNER_C1_CAP_USD == 68.0
     assert rig.cfg["caps_usd"]["total"] == 23.0 == TR.PAID_TOTAL_CAP
