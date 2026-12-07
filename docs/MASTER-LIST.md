@@ -735,6 +735,10 @@ passing idea can trade at once.
     95% 0.807-0.856); `up_15m` (0.240 against 0.188/0.177), `down_15m` (0.274 against 0.198/0.184) and `toxic_15m`
     (0.268 against 0.249/0.244) are worse than the plain rate. This matches the prediction (skill on `move_15m` only;
     about one chance in fifteen of passing). The pooling test (locked 12-02, `959b573`) is being built next.
+    POOLING TEST RUN 12-07 (single run, 12-06 backup copy, scorer 4932553 on feat/pooling-test, unmerged): VERDICT PASS,
+    4 of 4 questions (2 needed), none fragile. 13 counted days, scored 7 from 11-25. Elephant-1 adds to Kalshi's mid out of
+    sample: D_log move_15m +0.077, toxic +0.0079, up +0.0037, down +0.0016 (p 0.0005-0.0100, alpha 0.0125; clustered CIs
+    exclude 0). Small on up/down. Not yet shown: post-fee EV. Result ~/valedia-data/pooling/run-20261207/result.json.
 
 ## 4. Finding what makes money (tests and ideas)
 
