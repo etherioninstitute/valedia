@@ -712,6 +712,29 @@ passing idea can trade at once.
     (base 0.657), clean-twin false flags 0, anti-gaming pass. Weak spot: held-out `pit_audit` BA 0.775 with NLL 2.53
     (confident misses). Adapter downloaded outside the repo. Parked for the owner: mini logit parity, the RAM record
     and the GGUF converter run.
+  - 2026-12-03 THE 12-01 RE-PIN LANDED (owner's "Thu after 12:30 PM", then "Yes, 7:12"): merge `cd965aa` (main
+    `fbef2c0` + `rc/repin-12-01` @ `1fdc6f7`) at 7:12 PM PST on the fifth window. Attempts at 2:12, 3:12, 4:12 and
+    5:12 PM stopped at the lead's own collector precheck (one more cause: the lead's script left out the committer
+    identity). Cause of the repeated stops: `picks-hourly` runs at :07 and makes one collector decision late each
+    hour; the precheck now measures from :08. Rehearsal: all 7 gates would match; check, other-gates and gate-line 0;
+    orderpath/forecast/grading pinned `cd965aa`. Morning check 12-04 5:45 AM: all 5 gates MATCH. Backups and
+    `rc/repin-12-01` kept (cleanup is the owner's). **Order #1 still waits for the owner's attended propose/approve
+    pair (Gate #7).**
+  - 2026-12-04 / 12-05 PAID TINKER C2 RUNS 2 AND 3 DONE (owner's go each time; caps raised by the owner): run 2
+    (120 RL steps) RL FAIL, held-out BA 0.588; run 3 (150 RL steps, new locked held-out, more families, dearer
+    abstention) **RL FAIL, held-out BA 0.860 against 0.88 and ECE 0.113 against 0.06**; passes: beats the best
+    constant policy (CI low 0.608), abstention, no forgetting (call1 0.9125), 0 confident misses. Control arm fails.
+    Weakest family `label_rolling`. Spend inside the owner's caps; about $9 left, not enough for a full run.
+    Test labels fixed and blind-verified afterwards (C1 `09fb742`, C2 `5e6b8eb` on it; branches, not merged).
+  - 2026-12-06 ORDER-BOOK LOOP TEST SCORED ONCE (the locked prediction of 11-13; `orderbook_eval` @ `cd965aa` on a
+    copy of the verified 12-06 nightly backup of the collector's store, the live store untouched; the evaluation's
+    own store is outside the repo). The 11-19 "first fit" had never been run, so `fit` (development days 11-14..11-18
+    only) ran first, then `score`. Test period 11-19..12-02, 13 counted days (12-01 at 74.9% does not count),
+    42,614 decisions scored. **FAIL by its own pass line: 1 of 4 questions passes (needs 2), and the model's quoting
+    rule quoted 0 slots.** `move_15m` passes (Brier 0.163 against 0.228 plain and 0.180 split; ranking 0.831,
+    95% 0.807-0.856); `up_15m` (0.240 against 0.188/0.177), `down_15m` (0.274 against 0.198/0.184) and `toxic_15m`
+    (0.268 against 0.249/0.244) are worse than the plain rate. This matches the prediction (skill on `move_15m` only;
+    about one chance in fifteen of passing). The pooling test (locked 12-02, `959b573`) is being built next.
 
 ## 4. Finding what makes money (tests and ideas)
 
