@@ -1435,7 +1435,7 @@ def _note_stat(stats: dict, tid: str, truth: str, v: float) -> None:
     stats[f"{tid}|{truth}"] = [min(lo, v), max(hi, v)]
 
 
-# Run 1's held-out set was seen (its rows were read to diagnose the run), so run 2 draws no item whose code is in it: `c2_run1_heldout_content.txt` holds the SHA-256 of the
+# Run 1's held-out set was seen (its rows were read to diagnose the run), so no split drawn with the exclusion (run 2's and every later run's) holds an item whose code is in it: `c2_run1_heldout_content.txt` holds the SHA-256 of the
 # whitespace-normalised code of each of its 750 items (one per line, sorted); the file's own SHA-256 is pinned here. With `data.exclude_run1_heldout` true, `build_split` skips
 # a pair (or an UNCLEAR item) when the code of either twin is in it, in every split.
 RUN1_HELDOUT_CONTENT_FILE = HERE / "c2_run1_heldout_content.txt"

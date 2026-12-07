@@ -9699,12 +9699,12 @@ def test_run_1s_fill_clean_twins_are_refused_by_the_cue_invariant():
 
 
 # ---------------------------------------------------------------------------------------- the committed data draw (run 3's seed) and run 1's held-out set
-# Guard: the committed data draw, run 3's (`data.seed`, `data.exclude_run1_heldout`, `build_split`'s barred set, `run1_heldout_content`, the committed list of run 1's held-out content hashes).
+# Guard: the committed data draw, run 3's (`data.seed`), and run 2's frozen draw (`data.frozen_run2_seed`), with `data.exclude_run1_heldout`, `build_split`'s barred set, `run1_heldout_content`, the committed list of run 1's held-out content hashes).
 # State: run 1's generator is frozen in tests/tools/c2_tasks_run1_frozen.txt; rebuilt from run 1's seed it gives run 1's held-out set exactly (its sha-256 is the one run 1 pinned, 750 items).
 # Transitions: the committed list holds the content hash (sha-256 of the whitespace-normalised code) of each of those 750 items, sorted, and nothing else.
 # Preconditions: the list is refused (ValueError) when its sha-256 is not the pinned one, or when it is not 750 distinct lowercase 64-digit hex lines (checked with the pin pointed at each bad list).
 # Postconditions: no item of any committed split (train, dev, held-out; run 3's draw) has the content hash of an item of run 1's held-out set; the committed held-out set hashes to the config's pin; the data seed is not run 1's.
-# Invariants: without the exclusion the same seed does draw run 1's held-out code (161 of 750 items, in tape_lag, survivorship, overlap_no_purge and two UNCLEAR families): the exclusion is what removes them.
+# Invariants: without the exclusion run 2's seed (`data.frozen_run2_seed`, the frozen set) does draw run 1's held-out code (161 of 750 items, in tape_lag, survivorship, overlap_no_purge and two UNCLEAR families): the exclusion is what removes them.
 # Liveness: the committed held-out set still has its 750 items (2 x pairs + unclear, the config's) in its 5 leak families and 2 UNCLEAR kinds, every template of them, and none of its families is run 1's.
 FROZEN_RUN1_GENERATOR = Path(__file__).resolve().parent / "c2_tasks_run1_frozen.txt"
 RUN1_DATA_SEED = 20261201
@@ -9817,7 +9817,7 @@ SEED_MUTANTS = [
 
 
 def test_each_seed_mutant_is_killed_by_the_disjointness_table(run1_rebuilt, committed_splits):
-    """Each mutant draws the held-out split again and must fail the disjointness table at the property it names."""
+    """Each mutant draws run 2's frozen held-out split (`frozen_run2`) again and must fail the disjointness table at the property it names."""
     cfg = full_cfg()
     rebuilt = _content_hashes(run1_rebuilt[1]["heldout"].items, run1_rebuilt[0])
     for name, fname, edits, tag in SEED_MUTANTS:
