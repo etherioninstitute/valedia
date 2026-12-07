@@ -947,6 +947,10 @@ Queued (roadmap):
   a methods consult advised against relaxing it. FINDING: the collector's decisions now land ~47 s into each minute with
   no test load, and 7 'late' decisions came in the hour to 10:00 AM with the machine near idle (load ~2-4). Next: find
   why the cycle grew (watch-list size, Kalshi response time, network) before any mechanism test. Pull gate unchanged.
+  CAUSE FOUND 12-07 (on the 12-06 backup copy): the catch-up check scanned all of markets once per dropped ticker each minute
+  (~1 s and growing; first snapshot slipped 0.3 s -> 7.4 s, 11-13 -> 12-05; per-snapshot time flat). Fix 5c4a3de (index
+  markets(ticker), branch fix/markets-ticker-index, Codex PASS) is pinned into valedia-deploy/collector; it takes effect at
+  the collector's next start (owner yes 12-07). Re-measure the slip after that start; then re-run the load test.
   Owner 2026-11-23: YES to the Mac mini as arm 2 of that test (that arm only), and YES to excluding the collector's
   store from Spotlight. The exclusion is a System Settings change, so the owner makes it himself (Spotlight -> Search
   Privacy -> add the repo's memory/ folder).
