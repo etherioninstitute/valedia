@@ -942,6 +942,11 @@ Queued (roadmap):
   T-5 and T-2 with Holm (min p < 0.025); YoY (G <= 25) secondary only, +1 trial in K if pursued alone; SA/NSA to be
   confirmed from the full rules text. After 12-03: 4-arm crossover for mechanism (arm 1 not sec.gov: its UA policy
   conflicts with our generic UA; arm 2 on the Mac mini needs the owner's yes).
+  2026-12-07 4-arm crossover RUN: NOT_RUN (no arm sent). Amendment A6 measured the collector's own pre-slot baseline
+  slip B = 47.5 then 47.7 s (busy-minute median; 31.6 s on 11-23, 37-40 s on 12-02..12-04 mornings) > the 42 s ceiling;
+  a methods consult advised against relaxing it. FINDING: the collector's decisions now land ~47 s into each minute with
+  no test load, and 7 'late' decisions came in the hour to 10:00 AM with the machine near idle (load ~2-4). Next: find
+  why the cycle grew (watch-list size, Kalshi response time, network) before any mechanism test. Pull gate unchanged.
   Owner 2026-11-23: YES to the Mac mini as arm 2 of that test (that arm only), and YES to excluding the collector's
   store from Spotlight. The exclusion is a System Settings change, so the owner makes it himself (Spotlight -> Search
   Privacy -> add the repo's memory/ folder).
