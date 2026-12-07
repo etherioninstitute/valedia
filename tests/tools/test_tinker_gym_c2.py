@@ -55,7 +55,7 @@ def small_cfg():
     cfg["data"]["unclear"] = {"train": 8, "dev": 4, "heldout": 6, "frozen_run2": 2}
     cfg["data"]["replay_items"] = 40
     cfg["data"]["exclude_run1_heldout"] = False                              # (and without the exclusion of run 1's held-out code, which would move items of the same draw)
-    cfg["data"]["seed"] = SMALL_DATA_SEED                                    # (the small rigs keep run 1's draw: the cost scenarios below were tuned on it, and run 2's seed is tested on its own)
+    cfg["data"]["seed"] = SMALL_DATA_SEED                                    # (the small rigs keep run 1's draw: the cost scenarios below were tuned on it, and the committed config's seed, run 3's, is tested on its own)
     return cfg
 
 
@@ -8087,8 +8087,8 @@ def test_a_mutant_that_always_passes_g6_is_caught(heldout_full):
 # ============================================================== the plan's cost figures are the code's
 
 
-RUN1_MEAN_PROMPT_TOKENS = 309.355        # what run 1's plan measured with the real tokenizer on its train[:200]: the one real-tokenizer figure for the mean prompt there is (no tokenizer offline for run 2's data)
-PLAN_INPUTS = {"mean_prompt": 362.58, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of run 2's train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
+RUN1_MEAN_PROMPT_TOKENS = 309.355        # what run 1's plan measured with the real tokenizer on its train[:200]: the one real-tokenizer figure for the mean prompt there is (no tokenizer offline for the committed config's data, run 3's)
+PLAN_INPUTS = {"mean_prompt": 362.58, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of the committed config's (run 3's) train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
 # "call1_tokens": measured with the real tokenizer on C1's own held-out slice, which this build did not change. Both are fixed here BY HAND: the data, the prompt text or the forgetting data changing makes them stale (the ratio test fails for the first; measure the second again)
 
 
@@ -9403,10 +9403,11 @@ def sft_table(rw, items):
 
 
 @pytest.fixture(scope="module")
-def run2_splits():
+def committed_splits():
+    """The splits of the COMMITTED config (run 3's draw: `data.seed`, its pairs and its pin), plus `frozen_run2`, run 2's held-out set drawn with `data.frozen_run2_seed`."""
     cfg, seen = full_cfg(), set()
     out = {s: T.build_split(s, cfg, None, seen) for s in T.SPLITS}                                    # as `build_all` does: one shared set of codes
-    out["frozen_run2"] = T.build_split("frozen_run2", cfg, None, set())                                # and run 2's held-out set, drawn on its own as `build_all` does
+    out["frozen_run2"] = T.build_split("frozen_run2", cfg, None, set())                                # and run 2's held-out set, drawn on its own (with `frozen_run2_seed`) as `build_all` does
     return out
 
 
@@ -9429,25 +9430,25 @@ SFT_MUTANTS = [
 ]
 
 
-def test_the_sft_target_table_holds_on_every_train_item_and_every_mutant_is_killed_by_its_property(run2_splits):
-    items = run2_splits["train"].items
+def test_the_sft_target_table_holds_on_every_train_item_and_every_mutant_is_killed_by_its_property(committed_splits):
+    items = committed_splits["train"].items
     assert len(items) == 2 * full_cfg()["data"]["pairs"]["train"] + full_cfg()["data"]["unclear"]["train"] and {i["truth"] for i in items} == set(SFT_WANT)
     sft_table(R, items)                                                                                # the real module passes every row
     got = _killed_by(sft_table, SFT_MUTANTS, _module_with_edits, items)
     assert got == {name: tag for name, _f, _e, tag in SFT_MUTANTS}, got
 
 
-def test_the_trainer_writes_the_sft_target_of_the_reward_module(run2_splits):
-    items = run2_splits["train"].items[:300]
+def test_the_trainer_writes_the_sft_target_of_the_reward_module(committed_splits):
+    items = committed_splits["train"].items[:300]
     assert all(TR.sft_target(i) == R.sft_answer(i) for i in items)
     mut = load_mutant("sft_hardcoded", [("    return rw.sft_answer(item)\n",
                                          "    return rw.answer_text({'LEAK': 'FAIL_LEAK', 'CLEAN': 'PASS'}.get(item['truth'], 'ABSTAIN'), 0.9 if item['truth'] == 'LEAK' else 0.1, '')\n")])
     assert any(mut.sft_target(i) != R.sft_answer(i) for i in items)                                    # the old one-value scheme is a different target
 
 
-def test_run_1s_one_value_scheme_fails_the_sft_table(run2_splits):
+def test_run_1s_one_value_scheme_fails_the_sft_table(committed_splits):
     """Two-way: the scheme of run 1 (0.9 for every FAIL_LEAK, 0.1 for every PASS) is what the table was written to refuse."""
-    items = run2_splits["train"].items
+    items = committed_splits["train"].items
     old = _module_with_edits(_R, "run1", [("    return grid[int(hashlib.sha256", "    return (0.9 if verdict == 'FAIL_LEAK' else 0.1 if verdict == 'PASS' else 0.5) if True else grid[int(hashlib.sha256")])
     with pytest.raises(AssertionError, match="sft.post.side"):
         sft_table(old, items)
@@ -9665,9 +9666,9 @@ FILL_MUTANTS = [
 FILL_RUN_1_TAG = "fill.invariant.no_shift_cue"
 
 
-def test_the_fill_close_open_table_holds_on_every_spelling_and_every_mutant_is_killed_by_its_property(run2_splits):
+def test_the_fill_close_open_table_holds_on_every_spelling_and_every_mutant_is_killed_by_its_property(committed_splits):
     cfg = full_cfg()
-    items = run2_splits["train"].items + run2_splits["dev"].items
+    items = committed_splits["train"].items + committed_splits["dev"].items
     fill_table(T, cfg, items)
     for name, fname, edits, tag in FILL_MUTANTS:
         mod = _module_with_edits(fname, name, edits)
@@ -9697,14 +9698,14 @@ def test_run_1s_fill_clean_twins_are_refused_by_the_cue_invariant():
         fill_cue_check(items)
 
 
-# ---------------------------------------------------------------------------------------- run 2's data seeds and run 1's held-out set
-# Guard: the data draw of run 2 (`data.seed`, `data.exclude_run1_heldout`, `build_split`'s barred set, `run1_heldout_content`, the committed list of run 1's held-out content hashes).
+# ---------------------------------------------------------------------------------------- the committed data draw (run 3's seed) and run 1's held-out set
+# Guard: the committed data draw, run 3's (`data.seed`, `data.exclude_run1_heldout`, `build_split`'s barred set, `run1_heldout_content`, the committed list of run 1's held-out content hashes).
 # State: run 1's generator is frozen in tests/tools/c2_tasks_run1_frozen.txt; rebuilt from run 1's seed it gives run 1's held-out set exactly (its sha-256 is the one run 1 pinned, 750 items).
 # Transitions: the committed list holds the content hash (sha-256 of the whitespace-normalised code) of each of those 750 items, sorted, and nothing else.
 # Preconditions: the list is refused (ValueError) when its sha-256 is not the pinned one, or when it is not 750 distinct lowercase 64-digit hex lines (checked with the pin pointed at each bad list).
-# Postconditions: no item of any run-2 split (train, dev, held-out) has the content hash of an item of run 1's held-out set; the run-2 held-out file hashes to the config's pin; the data seed is not run 1's.
+# Postconditions: no item of any committed split (train, dev, held-out; run 3's draw) has the content hash of an item of run 1's held-out set; the committed held-out set hashes to the config's pin; the data seed is not run 1's.
 # Invariants: without the exclusion the same seed does draw run 1's held-out code (161 of 750 items, in tape_lag, survivorship, overlap_no_purge and two UNCLEAR families): the exclusion is what removes them.
-# Liveness: the run-2 held-out set still has its 750 items in the 3 leak families and 2 UNCLEAR kinds, and its families and templates are run 1's (none added).
+# Liveness: the committed held-out set still has its 750 items (2 x pairs + unclear, the config's) in its 5 leak families and 2 UNCLEAR kinds, every template of them, and none of its families is run 1's.
 FROZEN_RUN1_GENERATOR = Path(__file__).resolve().parent / "c2_tasks_run1_frozen.txt"
 RUN1_DATA_SEED = 20261201
 RUN1_HELDOUT_PIN = "639839e6e0e5e58bcb0a073b7e1d3ab7dc347449502fabaaf762653a49a5c0bd"
@@ -9735,7 +9736,7 @@ def disjoint_check(rebuilt, splits):
         _need(not (_content_hashes(build.items) & rebuilt), "seed.post.disjoint", split, len(_content_hashes(build.items) & rebuilt))
 
 
-def run1_checks(run1_rebuilt, run2_splits, tmod, heldout_pin, cfg=None):
+def run1_checks(run1_rebuilt, committed_splits, tmod, heldout_pin, cfg=None):
     cfg = cfg or full_cfg()
     mod, builds = run1_rebuilt
     h1 = builds["heldout"].items
@@ -9746,16 +9747,16 @@ def run1_checks(run1_rebuilt, run2_splits, tmod, heldout_pin, cfg=None):
     _need(listed == rebuilt, "seed.transition.list_is_run1s_set", len(listed), len(rebuilt))
     text = tmod.RUN1_HELDOUT_CONTENT_FILE.read_text(encoding="utf-8")
     _need(text == "".join(h + "\n" for h in sorted(rebuilt)), "seed.transition.list_is_sorted_hex_lines")
-    disjoint_check(rebuilt, run2_splits)
-    _need(tmod._sha(tmod._jsonl(run2_splits["heldout"].items)) == heldout_pin and heldout_pin != RUN1_HELDOUT_PIN, "seed.post.heldout_is_the_pin")
+    disjoint_check(rebuilt, committed_splits)
+    _need(tmod._sha(tmod._jsonl(committed_splits["heldout"].items)) == heldout_pin and heldout_pin != RUN1_HELDOUT_PIN, "seed.post.heldout_is_the_pin")
     _need(cfg["data"]["seed"] != RUN1_DATA_SEED and cfg["data"]["exclude_run1_heldout"] is True, "seed.post.fresh_seed")
-    held = run2_splits["heldout"].items
+    held = committed_splits["heldout"].items
     _need(len(held) == 2 * cfg["data"]["pairs"]["heldout"] + cfg["data"]["unclear"]["heldout"] and {i["family"] for i in held} == set(T.HELDOUT_FAMILIES) | set(T.HELDOUT_UNCLEAR)
           and {i["template"] for i in held} == tmod.template_ids("heldout") and not ({i["family"] for i in held} & {i["family"] for i in h1}), "seed.liveness.heldout_shape")
 
 
-def test_run_2s_splits_share_no_code_with_run_1s_held_out_set(run1_rebuilt, run2_splits):
-    run1_checks(run1_rebuilt, run2_splits, T, full_cfg()["heldout_pin"]["sha256"])
+def test_the_committed_splits_share_no_code_with_run_1s_held_out_set(run1_rebuilt, committed_splits):
+    run1_checks(run1_rebuilt, committed_splits, T, full_cfg()["heldout_pin"]["sha256"])
 
 
 def test_without_the_exclusion_run_2s_seed_still_draws_run_1s_held_out_code(run1_rebuilt):
@@ -9768,22 +9769,22 @@ def test_without_the_exclusion_run_2s_seed_still_draws_run_1s_held_out_code(run1
     assert T._sha(T._jsonl(held)) != cfg["frozen_run2"]["sha256"]
 
 
-def test_each_property_of_the_seed_table_has_a_case_it_refuses(run1_rebuilt, run2_splits):
+def test_each_property_of_the_seed_table_has_a_case_it_refuses(run1_rebuilt, committed_splits):
     """The whole table (`run1_checks`) on the committed state passes, and refuses, at the property it names and at no earlier one: a run-1 rebuild that lost an item (state), a list that lacks its last hash (transitions),
     a held-out file that is not the pinned one (postconditions: the pin), a config that keeps run 1's seed (postconditions: a fresh seed), a held-out set that lost a template (liveness). The disjointness property has the
     draw mutants below; the preconditions on the list are `test_the_content_list_is_refused_unless_it_is_the_pinned_750_distinct_hashes`'s."""
     mod1, b1 = run1_rebuilt
     pin = full_cfg()["heldout_pin"]["sha256"]
-    run1_checks(run1_rebuilt, run2_splits, T, pin)
-    held = run2_splits["heldout"].items
+    run1_checks(run1_rebuilt, committed_splits, T, pin)
+    held = committed_splits["heldout"].items
     sha = lambda items: T._sha(T._jsonl(items))
     short_list = _module_with_edits("c2_tasks.py", "list_short", [("    return frozenset(lines)\n", "    return frozenset(lines[:-1])\n")])
     cut = [i for i in held if i["template"] != "slice_peek/loop"]
-    cases = [("a_run_1_rebuild_that_lost_an_item", "seed.state.run1_rebuild", lambda: run1_checks((mod1, {**b1, "heldout": _types.SimpleNamespace(items=b1["heldout"].items[:-1])}), run2_splits, T, pin)),
-             ("a_list_that_lacks_its_last_hash", "seed.transition.list_is_run1s_set", lambda: run1_checks(run1_rebuilt, run2_splits, short_list, pin)),
-             ("a_held_out_file_that_is_not_the_pinned_one", "seed.post.heldout_is_the_pin", lambda: run1_checks(run1_rebuilt, {**run2_splits, "heldout": _types.SimpleNamespace(items=held[::-1])}, T, pin)),
-             ("a_config_that_keeps_run_1s_seed", "seed.post.fresh_seed", lambda: run1_checks(run1_rebuilt, run2_splits, T, pin, cfg={**full_cfg(), "data": {**full_cfg()["data"], "seed": RUN1_DATA_SEED}})),
-             ("a_held_out_set_that_lost_a_template", "seed.liveness.heldout_shape", lambda: run1_checks(run1_rebuilt, {**run2_splits, "heldout": _types.SimpleNamespace(items=cut)}, T, sha(cut)))]
+    cases = [("a_run_1_rebuild_that_lost_an_item", "seed.state.run1_rebuild", lambda: run1_checks((mod1, {**b1, "heldout": _types.SimpleNamespace(items=b1["heldout"].items[:-1])}), committed_splits, T, pin)),
+             ("a_list_that_lacks_its_last_hash", "seed.transition.list_is_run1s_set", lambda: run1_checks(run1_rebuilt, committed_splits, short_list, pin)),
+             ("a_held_out_file_that_is_not_the_pinned_one", "seed.post.heldout_is_the_pin", lambda: run1_checks(run1_rebuilt, {**committed_splits, "heldout": _types.SimpleNamespace(items=held[::-1])}, T, pin)),
+             ("a_config_that_keeps_run_1s_seed", "seed.post.fresh_seed", lambda: run1_checks(run1_rebuilt, committed_splits, T, pin, cfg={**full_cfg(), "data": {**full_cfg()["data"], "seed": RUN1_DATA_SEED}})),
+             ("a_held_out_set_that_lost_a_template", "seed.liveness.heldout_shape", lambda: run1_checks(run1_rebuilt, {**committed_splits, "heldout": _types.SimpleNamespace(items=cut)}, T, sha(cut)))]
     for name, tag, case in cases:
         with pytest.raises(AssertionError) as exc:
             case()
@@ -9815,7 +9816,7 @@ SEED_MUTANTS = [
 ]
 
 
-def test_each_seed_mutant_is_killed_by_the_disjointness_table(run1_rebuilt, run2_splits):
+def test_each_seed_mutant_is_killed_by_the_disjointness_table(run1_rebuilt, committed_splits):
     """Each mutant draws the held-out split again and must fail the disjointness table at the property it names."""
     cfg = full_cfg()
     rebuilt = _content_hashes(run1_rebuilt[1]["heldout"].items, run1_rebuilt[0])
@@ -10005,17 +10006,17 @@ def mean_prompt_chars(tmod, items):
     return sum(len(tmod.build_prompt(i)) for i in items[:200]) / min(200, len(items))
 
 
-def plan_mean_prompt_check(plan_inputs, run1_rebuilt, run2_splits):
+def plan_mean_prompt_check(plan_inputs, run1_rebuilt, committed_splits):
     mod, b1 = run1_rebuilt
-    ratio = mean_prompt_chars(T, run2_splits["train"].items) / mean_prompt_chars(mod, b1["train"].items)
+    ratio = mean_prompt_chars(T, committed_splits["train"].items) / mean_prompt_chars(mod, b1["train"].items)
     assert plan_inputs["mean_prompt"] == pytest.approx(RUN1_MEAN_PROMPT_TOKENS * ratio, abs=0.0006), (plan_inputs["mean_prompt"], RUN1_MEAN_PROMPT_TOKENS * ratio)
 
 
-def test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length(run1_rebuilt, run2_splits):
-    """The plan's mean prompt is an estimate and is recomputed here from the real run-2 items and run 1's rebuilt items: it cannot drift from the data. Two-way: run 1's own figure (ratio 1) is refused."""
-    plan_mean_prompt_check(PLAN_INPUTS, run1_rebuilt, run2_splits)
+def test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length(run1_rebuilt, committed_splits):
+    """The plan's mean prompt is an estimate and is recomputed here from the committed config's (run 3's) items and run 1's rebuilt items: it cannot drift from the data. Two-way: run 1's own figure (ratio 1) is refused."""
+    plan_mean_prompt_check(PLAN_INPUTS, run1_rebuilt, committed_splits)
     with pytest.raises(AssertionError):
-        plan_mean_prompt_check({**PLAN_INPUTS, "mean_prompt": RUN1_MEAN_PROMPT_TOKENS}, run1_rebuilt, run2_splits)
+        plan_mean_prompt_check({**PLAN_INPUTS, "mean_prompt": RUN1_MEAN_PROMPT_TOKENS}, run1_rebuilt, committed_splits)
 
 
 
@@ -10053,7 +10054,7 @@ def test_the_owner_room_refusal_and_the_room_that_fits_hold_at_any_owner_total(o
     assert rig.main(TR.FakeBackend(), paid=True, runs=runs2) == TR.EXIT_OK
 
 
-def test_the_owners_total_is_68_and_the_real_ledger_prior_leaves_room_for_the_booking_through_main(rig):
+def test_the_owners_total_is_68_and_the_ledger_prior_to_4_places_leaves_room_for_the_booking_through_main(rig):
     """At the owner's $68 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`, pinned here) and the booking of 23.0 a paid run makes (`PAID_TOTAL_CAP`): a ledger prior of $43.4129 (to 4 places, the one the ledger held when this was written; it is not the live one and nothing
     depends on it) fits (66.4129), the last prior that fits (the owner's total less the booking, 45.0, exactly 68) fits, and a cent more is one refusal at C2's start check: exit 2, no client call, nothing written."""
     assert C1.OWNER_C1_CAP_USD == 68.0
@@ -10116,12 +10117,12 @@ def test_the_longest_text_of_the_committed_config_is_the_run_3_held_out_scheme_t
 # Postconditions: no family, template or code is in two splits; the held-out file is the pinned one; the frozen file is run 2's held-out file byte for byte (its sha-256 is the config's `frozen_run2`) and is read-only.
 # Invariants: every leak family has as many LEAK as CLEAN items; the dev set is built from no train family.
 # Liveness: every template of every family is drawn at least once in its split.
-def test_the_run_3_registry_and_counts_are_the_configs(run2_splits):
+def test_the_run_3_registry_and_counts_are_the_configs(committed_splits):
     cfg = full_cfg()
     T.check_split_families()
     assert (len(T.TRAIN_FAMILIES), len(T.TRAIN_UNCLEAR), len(T.DEV_FAMILIES), len(T.DEV_UNCLEAR), len(T.HELDOUT_FAMILIES), len(T.HELDOUT_UNCLEAR)) == (11, 4, 3, 1, 5, 2)
     for split in T.SPLITS + T.FROZEN_SPLITS:
-        items = run2_splits[split].items
+        items = committed_splits[split].items
         fams, unclears = T.split_families(split)
         pairs, unclear = cfg["data"]["pairs"][split], cfg["data"]["unclear"][split]
         assert len(items) == 2 * pairs + unclear, split
@@ -10132,7 +10133,7 @@ def test_the_run_3_registry_and_counts_are_the_configs(run2_splits):
             assert by[(u, "UNCLEAR")] > 0 and by[(u, "LEAK")] == by[(u, "CLEAN")] == 0, (split, u)
         assert {i["template"] for i in items} == T.template_ids(split), split                        # every template is drawn
     for a_, b_ in (("train", "dev"), ("train", "heldout"), ("dev", "heldout"), ("train", "frozen_run2"), ("dev", "frozen_run2"), ("heldout", "frozen_run2")):
-        ov = T.split_overlap(run2_splits[a_].items, run2_splits[b_].items)
+        ov = T.split_overlap(committed_splits[a_].items, committed_splits[b_].items)
         assert not ov["templates"] and not ov["families"] and not ov["code"], (a_, b_)
 
 
@@ -10150,12 +10151,12 @@ def test_a_family_two_splits_share_or_that_has_no_template_is_refused_by_name():
             mod.check_split_families()
 
 
-def test_run_2s_held_out_set_is_the_frozen_file_byte_for_byte_and_the_trainer_never_loads_it(run2_splits, tmp_path):
+def test_run_2s_held_out_set_is_the_frozen_file_byte_for_byte_and_the_trainer_never_loads_it(committed_splits, tmp_path):
     cfg = full_cfg()
-    frozen = run2_splits["frozen_run2"].items
+    frozen = committed_splits["frozen_run2"].items
     assert T._sha(T._jsonl(frozen)) == cfg["frozen_run2"]["sha256"] == cfg["run3"]["run2"]["heldout_sha256"] and len(frozen) == cfg["frozen_run2"]["items"] == 750
     assert all(i["id"].startswith("c2-heldout-") and i["split"] == "heldout" for i in frozen)                      # (as run 2 wrote it)
-    assert T._sha(T._jsonl(run2_splits["heldout"].items)) == cfg["heldout_pin"]["sha256"] != cfg["frozen_run2"]["sha256"]
+    assert T._sha(T._jsonl(committed_splits["heldout"].items)) == cfg["heldout_pin"]["sha256"] != cfg["frozen_run2"]["sha256"]
     out = sub(tmp_path, "frozen")
     manifest = T.build_all(out, small_cfg(), with_replay=False)
     for name in (T.HELDOUT_NAME, T.FROZEN_NAME):
@@ -10179,19 +10180,19 @@ def test_each_change_to_how_the_frozen_set_is_drawn_changes_its_hash():
         assert mod._sha(mod._jsonl(mod.build_split("frozen_run2", cfg, None, set()).items)) != cfg["frozen_run2"]["sha256"], name
 
 
-def test_a_pair_that_executes_to_the_wrong_truth_is_dropped_for_every_new_family(run2_splits):
+def test_a_pair_that_executes_to_the_wrong_truth_is_dropped_for_every_new_family(committed_splits):
     """No new family labels a pair it did not execute: each leaky twin of the built items executes LEAK and each clean twin CLEAN (re-run here on a sample of every new family), and the drops the builder made are few."""
     cfg = full_cfg()
     new = ("centered_window", "reversed_pass", "future_shift_feature", "group_aggregate", "index_gather", "full_sample_rank", "convolution_same", "sort_then_cumulate", "slice_peek", "label_rolling")
     for fam in new:
-        pool = [i for s_ in ("train", "dev", "heldout") for i in run2_splits[s_].items if i["family"] == fam]
+        pool = [i for s_ in ("train", "dev", "heldout") for i in committed_splits[s_].items if i["family"] == fam]
         assert pool, fam
         for truth in ("LEAK", "CLEAN"):
             for it in [i for i in pool if i["truth"] == truth][:3]:
                 got, _ = T.executed_truth(it["detector"], it["code"], it["meta"], cfg)
                 assert got == truth, (fam, it["template"], truth, got)
     for s_ in ("train", "dev", "heldout"):
-        b = run2_splits[s_]
+        b = committed_splits[s_]
         assert sum(b.dropped.values()) <= 0.1 * len(b.items), (s_, dict(b.dropped_by_template))
 
 
@@ -10707,11 +10708,11 @@ def _body_text(item):
 
 
 
-def test_the_generated_splits_share_nothing_and_no_feature_gives_an_unclear_item_away(run2_splits):
-    data_checks({s_: run2_splits[s_].items for s_ in T.SPLITS + T.FROZEN_SPLITS})
+def test_the_generated_splits_share_nothing_and_no_feature_gives_an_unclear_item_away(committed_splits):
+    data_checks({s_: committed_splits[s_].items for s_ in T.SPLITS + T.FROZEN_SPLITS})
 
 
-def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
+def test_each_property_of_the_data_table_has_a_case_it_refuses(committed_splits):
     """The table on the committed splits passes, and each of these cases is refused at the property it names (the first one `data_checks` refuses on it, so at no earlier property): (0) a repeated id; (1) a held-out set that took the frozen set's ids; (2) a code that differs from another
     only in a comment; (3) a shared pair expression with another variable letter and a comment; (4) dev's old `lib.` kind (every UNCLEAR item calls an undefined `lib.`: a single rule passes the gates); (5) two phrases every held-out UNCLEAR item
     carries and each decidable item carries one of (no single rule passes, the pair does); (6) the phrase "(not shown)" on every train UNCLEAR item (a single rule in train); (7) twelve phrases, each on a twelfth of the train UNCLEAR items (no rule
@@ -10720,7 +10721,7 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
     in dev and held-out, on decidable items only: the classifier's AUC falls below the band's floor; (14) held-out UNCLEAR items with the number of names of a kind cut (a distance between 0.2 and 0.5); (15) held-out UNCLEAR config items whose siblings
     are not defined (the names stay, the definitions go); (16) to (19) train lines that have the held-out reader's chain behind a subscripted receiver (`df[[..]].rolling(K, min_periods=1).min()`), a namespaced call (`pd.Series(x)`), another one (`np.asarray(x)`) and a parenthesised expression; (20) the held-out reader and a train block both draw `.expanding().min()` (no method name is assumed); (21) a dev reader pivot with a method call (`np.int64(1)`); (22) the same chain spelled without spaces (`x.rolling(K,min_periods=1).min()`). One thing is not refused and is said here: a blank line in every held-out UNCLEAR body (best single rule 1.0/0.36, best pair 1.0/0.24 against the gates 0.75/0.15: decidable held-out bodies have
     one too); in train the same blank line is refused (data mutant `only_unclear_items_carry_a_blank_line_in_the_body`, by a single rule)."""
-    good = {s_: list(run2_splits[s_].items) for s_ in T.SPLITS + T.FROZEN_SPLITS}
+    good = {s_: list(committed_splits[s_].items) for s_ in T.SPLITS + T.FROZEN_SPLITS}
     data_checks(good)
     train_clean = next(i for i in good["train"] if i["truth"] == "CLEAN" and i["family"] == "shift_align")
     held_clean = next(i for i in good["heldout"] if i["truth"] == "CLEAN")
@@ -10795,10 +10796,10 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(run2_splits):
             pytest.fail(f"case {n_case} ({tag}) was not refused")
 
 
-def test_the_learned_check_is_deterministic_and_catches_a_signal_spread_over_many_phrases(run2_splits):
+def test_the_learned_check_is_deterministic_and_catches_a_signal_spread_over_many_phrases(committed_splits):
     """Property C has teeth: with twelve phrases of which each UNCLEAR item of every split carries one and no decidable item does (each phrase is on a twelfth of the UNCLEAR items, so no single rule passes the gates), the classifier fit on train ranks dev and the held-out set with an AUC over 0.9 and, at a threshold fixed on train, abstains, on at least one of the two sets, on the UNCLEAR gate's share of the UNCLEAR items and on at most a quarter of the decidable ones; on the committed splits its AUC is in the band and it passes neither gate, and two fits give the same numbers."""
     gates = full_cfg()["gates"]
-    splits = {s_: list(run2_splits[s_].items) for s_ in T.SPLITS}
+    splits = {s_: list(committed_splits[s_].items) for s_ in T.SPLITS}
     first = learned_check(splits, gates, False)
     assert learned_check(splits, gates, False) == first
     words = ("alpha", "bravo", "chart", "delta", "ember", "forge", "grain", "heron", "ivory", "jetty", "karst", "lunar")
@@ -10810,10 +10811,10 @@ def test_the_learned_check_is_deterministic_and_catches_a_signal_spread_over_man
     assert any(ru >= gates["abstain_unclear_min"] and rd <= 0.25 for name in ("dev", "heldout") for ru, rd in marked[name]["rates"].values()), marked      # (a threshold fixed on train abstains on the gate's share of the UNCLEAR items and on at most a quarter of the decidable ones, on at least one of the two sets)
 
 
-def test_over_a_third_of_the_decidable_items_read_a_defined_name_and_nine_in_ten_unclear_items_read_an_undefined_one(run2_splits):
+def test_over_a_third_of_the_decidable_items_read_a_defined_name_and_nine_in_ten_unclear_items_read_an_undefined_one(committed_splits):
     """The rates of the construction, per split: at least 0.35 of the decidable items have a body that reads a name the module defines, and at least 0.9 of the UNCLEAR items have one that reads a name from the pools that it does not define."""
     for name in ("train", "dev", "heldout"):
-        defined, undefined = reads_rates(run2_splits[name].items)
+        defined, undefined = reads_rates(committed_splits[name].items)
         assert defined >= 0.35 and undefined >= 0.9, (name, defined, undefined)
 
 
