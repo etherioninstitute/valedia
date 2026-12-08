@@ -56,6 +56,7 @@ def small_cfg():
     cfg["data"]["replay_items"] = 40
     cfg["data"]["exclude_run1_heldout"] = False                              # (and without the exclusion of run 1's held-out code, which would move items of the same draw)
     cfg["data"]["seed"] = SMALL_DATA_SEED                                    # (the small rigs keep run 1's draw: the cost scenarios below were tuned on it, and the committed config's seed, run 3's, is tested on its own)
+    cfg["train"]["max_tokens"] = 100                                         # (and run 3's answer budget: the exact cost boundaries below were tuned on it; the committed 128 is tested on its own and in the plan)
     return cfg
 
 
@@ -625,7 +626,7 @@ class Rig:
         t.update({"sft_examples": 16, "sft_batch": 8, "group_size": 4, "prompts_per_step": 4, "rl_max_steps": 6, "eval_every": 2,
                   "dev_n": 8, "dev_unclear_n": 4, "replay_per_step": 2, "early_stop_patience": 99, "early_stop_min_delta": 0.001, "stage1_dev_ba_min": 0.0, "no_stop_before_step": 0})      # (the fake client's Stage 1 does not have to pass the committed composition floor)
         self.cfg["control"].update({"steps": 3, "batch": 8})
-        self.cfg["collapse"]["consecutive_evals"] = 99                           # (the small rigs' fake client moves around at random: the collapse watch has its own tests and an integration case)
+        self.cfg["collapse"].update({"consecutive_evals": 99, "call1_ba_single_min": 0.0, "valid_min": 0.0})       # (the small rigs' fake client moves around at random: the collapse watch has its own tests and an integration case; the single-evaluation stops are off too)
         self.cfg["arms"] = ["rl", "control"]                                     # (the committed run-4 config runs the RL arm alone; the rig keeps both arms so the control arm's code stays tested)
         self.cfg["caps_usd"].update({"total": 17.0, "stage1_sft": 1.29, "rl_arm": 12.0, "control_arm": 2.7, "final_heldout_eval_each": 0.15, "unmetered_reserve": 0.5})
         self.cfg["pilot"].update({"prompts_big": 4, "prompts_small": 4})            # (the batch rule of the committed config, at the rig's size)
@@ -6527,6 +6528,9 @@ def chk_a_collapse_stops_the_rl_arm_and_rolls_back_to_a_pick_that_was_not_flagge
     finally:
         M.rl_step = real
     assert kl["stop"] == "collapse" and kl["steps"] < 16 and all("kl" in e["reasons"] for e in kl["collapse"]["log"]), (kl["stop"], kl["collapse"])
+    one = M.run_rl(Rig(sub(tmp, "col_one"), data_dir, M=M, **{**over, "collapse__consecutive_evals": 99, "collapse__call1_ba_single_min": 0.865}).ctx(M.FakeBackend(skill=0.5, skill_script=[0.9] * 4 + [0.15] * 200)), stage1_stub())
+    flagged_one = [e for e in one["collapse"]["log"] if e["reasons"]]
+    assert one["stop"] == "collapse" and len(flagged_one) == 1 and "call1_hard" in flagged_one[0]["reasons"], one["collapse"]          # (a Call-1 accuracy under 0.865 stops the arm on ONE evaluation, whatever consecutive_evals says)
     rising = [min(0.95, 0.55 + 0.03 * k) for k in range(40)]
     rise = {**over, "collapse__consecutive_evals": 99, "train__dev_n": 24, "train__dev_unclear_n": 4}                     # (a dev slice with decidable items: the pick has something to improve on)
     free = M.run_rl(Rig(sub(tmp, "col_rise"), data_dir, M=M, **rise).ctx(M.FakeBackend(skill=0.5, skill_script=rising)), stage1_stub())
@@ -8439,7 +8443,7 @@ def test_the_dry_run_table_is_what_the_dry_run_prints():
     assert set(printed["estimate_usd"]) >= {"rl_dev_evals", "total_upper_bound", "total_with_unmetered_reserve", "stage1", "rl_arm", "control_arm"}
     for key, value in printed["estimate_usd"].items():
         assert _exact(value) in shown, (key, value)                                      # every row the dry run prints, rl_dev_evals included, at the printed rounding
-    assert str(printed["estimate_usd"]["total_upper_bound"]) == "14.0193" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "14.5193"
+    assert str(printed["estimate_usd"]["total_upper_bound"]) == "14.9819" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "15.4819"
     assert printed["mean_prompt_tokens"] >= cfg["token_estimates"]["prompt"] and _exact(printed["mean_prompt_tokens"]) in shown
     assert all(printed["fits"].values()) and all((f"Fits its cap: {name}", _exact(ok)) in rows for name, ok in printed["fits"].items())      # each fit with its printed value
     for key, value in printed["caps_usd"].items():                                                   # the line's other numbers: the caps, which are the rows of the caps table, and the booking
@@ -8710,6 +8714,10 @@ MESSAGE_SITES = {
     "check_config:_n(pf['prompts_big'])": ("equiv", ["config_ranges_and_keys"], "a whole number (the type and range checks of `load_config` refuse anything else before)"),
     "check_config:_n(pf['prompts_small'])": ("equiv", ["config_ranges_and_keys"], "a whole number (the type and range checks of `load_config` refuse anything else before)"),
     "check_config:_n(pf['lr_rl_big_batch_from'])": ("equiv", ["config_ranges_and_keys"], "a number (the type and range checks of `load_config` refuse anything else before)"),
+    "apply_pilot_pick:_n(lr_rl)": ("equiv", ["config_ranges_and_keys"], "a float: argparse's type=float made it (None is refused before this line); `_n` of a float is the same text"),
+    "apply_pilot_pick:_n(winner_kl)": ("equiv", ["config_ranges_and_keys"], "a float: argparse's type=float made it (None is refused before this line); `_n` of a float is the same text"),
+    "apply_pilot_pick:_n(pf['kl_lo'])": ("equiv", ["config_ranges_and_keys"], "a number (the type and range checks of `load_config` refuse anything else before)"),
+    "apply_pilot_pick:_n(pf['kl_hi'])": ("equiv", ["config_ranges_and_keys"], "a number (the type and range checks of `load_config` refuse anything else before)"),
     "gate_stop_text:_n(gate['composition_ba'])": ("equiv", ["stage1_gate_stops_the_run"], "a number or None, the macro balanced accuracy the gate computed itself (`_n` of it is the same text)"),
     "gate_stop_text:_n(gate['composition_n'])": ("equiv", ["stage1_gate_stops_the_run"], "a count of items the gate itself made (`_n` of a whole number is the same text)"),
     "gate_stop_text:_n(gate['min_composition_ba'])": ("equiv", ["stage1_gate_stops_the_run"], "the config's floor, a number the type and range checks of `load_config` refuse anything else for"),
@@ -10442,7 +10450,9 @@ RUN3_VALUES = {
     "caps_usd.control_arm": "2.7",
     "caps_usd.rl_arm": "18.5",
     "caps_usd.total": "23.0",
+    "collapse.baseline_free_from_step": "absent",
     "collapse.call1_ba_min": "absent",
+    "collapse.call1_ba_single_min": "absent",
     "collapse.clear_abstain_max": "absent",
     "collapse.consecutive_evals": "absent",
     "collapse.dev_cm_max": "absent",
@@ -10464,17 +10474,21 @@ RUN3_VALUES = {
     "pilot.dev_cm_max": "absent",
     "pilot.groups_kept_min": "absent",
     "pilot.groups_probe": "absent",
+    "pilot.kl_coef_nudged": "absent",
     "pilot.kl_hi": "absent",
     "pilot.kl_lo": "absent",
+    "pilot.kl_nudge_above": "absent",
     "pilot.lr_rl_big_batch_from": "absent",
     "pilot.lr_rl_grid": "absent",
     "pilot.lr_rl_max_exclusive": "absent",
-    "pilot.lr_sft_default_gain": "absent",
-    "pilot.lr_sft_grid": "absent",
     "pilot.lr_sft_max_exclusive": "absent",
+    "pilot.min8_margin": "absent",
     "pilot.prompts_big": "absent",
     "pilot.prompts_small": "absent",
     "pilot.rl_steps": "absent",
+    "pilot.run4_steps_big": "absent",
+    "pilot.run4_steps_small": "absent",
+    "pilot.tie_within": "absent",
     "pilot.valid_json_min": "absent",
     "reward.cal_scale": "0.35",
     "reward.cal_tilt": "1.0",
@@ -10483,6 +10497,7 @@ RUN3_VALUES = {
     "train.dev_unclear_n": "absent",
     "train.early_stop_min_delta": "0.01",
     "train.lr_rl": "4e-06",
+    "train.max_tokens": "100",
     "train.no_stop_before_step": "absent",
     "train.prompts_per_step": "32",
     "train.rl_max_steps": "150",
