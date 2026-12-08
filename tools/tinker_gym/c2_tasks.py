@@ -5,6 +5,9 @@ An item is a short Python snippet (a backtest step) plus a question; the ground 
 
     python c2_tasks.py --out-dir <dir>      # train.jsonl, dev.jsonl, heldout.LOCKED.jsonl, replay.jsonl, manifest.json
 
+The data seed of a run is taken from the commit that last changed this file (its sha, first 8 hex digits, then the next 8 as the pre-listed fallback); a draw that a data guard refuses is deleted
+unopened, and when both are refused this file gets a new commit (so a new sha), never an edit of a draw.
+
 How the truth is made (never by trusting the template's intended label):
   * LEAK and CLEAN come in counterfactual twins: one operator (or one constant, or one column name) of the snippet is
     flipped, everything else, comments included, is the same text. Both twins are EXECUTED on a small synthetic series
