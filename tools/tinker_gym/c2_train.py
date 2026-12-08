@@ -134,7 +134,7 @@ CONFIG_PATH = HERE / "c2_config.json"
 _SCHEMA_PATH = HERE / "c2_config.json"                 # the committed file the types are read from (never swapped, unlike CONFIG_PATH in tests)
 PLAN_PATH = HERE / "c2_plan.md"
 MICRO_DOLLAR = Decimal("0.000001")                       # the arm caps and the reserve must leave this much of the total over: float rounding (about 1e-12) can never matter
-PAID_TOTAL_CAP = 23.0                                   # a paid run books exactly this (run 3's booking: inside the room the owner's total leaves, and inside one run's ceiling), never another
+PAID_TOTAL_CAP = 17.0                                   # a paid run books exactly this (run 4's booking, down from run 3's 23: Carbon's ruling 2; inside the room the owner's total leaves, and inside one run's ceiling), never another
 CONFIG_IN_REPO = "tools/tinker_gym/c2_config.json"
 
 
@@ -232,6 +232,16 @@ _CONFIG_RANGES = {
     "forgetting_eval.c1_seed": (0, 2 ** 31, "a random seed; a whole number up to 2**31"), "forgetting_eval.c1_train_count": (2, 200000, _R_C1_TASKS), "forgetting_eval.c1_eval_count": (2, 200000, _R_C1_TASKS),
     "forgetting_eval.eval_n": (2, 100000, "items per family in each slice, taken by C1 as twin pairs: at least 2"), "heldout_pin.items": (0, 1000000, _R_COUNT),
     "preflight.c1_checkpoint_min_hours_left": (0, 8760, "hours of checkpoint life a run needs left"),
+    "collapse.kl_max": (0, 100, "a KL value (nats per token) from the policy to the Stage-1 reference"), "collapse.kl_rise": (0, 100, "a rise of the KL value over the window"),
+    "collapse.kl_rise_window": (1, 1000, "a number of RL steps"), "collapse.valid_min": (0, 1, _R_FRAC), "collapse.call1_ba_min": (0, 1, _R_FRAC),
+    "collapse.macro_drop": (0, 1, _R_FRAC), "collapse.clear_abstain_max": (0, 1, _R_FRAC), "collapse.dev_cm_max": (0, 1, _R_FRAC),
+    "collapse.consecutive_evals": (1, 100, "evaluations in a row"),
+    "pilot.lr_sft_grid": (0, 0.1, "a learning rate (each item of the list)"), "pilot.lr_rl_grid": (0, 0.1, "a learning rate (each item of the list)"),
+    "pilot.rl_steps": (1, 1000, _R_COUNT), "pilot.lr_sft_default_gain": (0, 1, _R_FRAC), "pilot.lr_rl_big_batch_from": (0, 0.1, "a learning rate"),
+    "pilot.prompts_big": (1, 10000, "prompts per RL step"), "pilot.prompts_small": (1, 10000, "prompts per RL step"), "pilot.call1_ba_min": (0, 1, _R_FRAC),
+    "pilot.valid_json_min": (0, 1, _R_FRAC), "pilot.groups_kept_min": (0, 10000, _R_COUNT), "pilot.groups_probe": (1, 10000, _R_COUNT),
+    "pilot.kl_lo": (0, 100, "a KL value"), "pilot.kl_hi": (0, 100, "a KL value"), "pilot.dev_cm_max": (0, 1, _R_FRAC),
+    "pilot.budget_usd": (0, 100, _R_USD), "pilot.lr_sft_max_exclusive": (0, 0.1, "a learning rate"), "pilot.lr_rl_max_exclusive": (0, 0.1, "a learning rate"),
 }
 _CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is the run-3 held-out scheme, 194 characters (a test counts it); its model id is 31 characters
 
@@ -315,6 +325,11 @@ def check_config(cfg: dict) -> None:
         raise ValueError("unmetered_reserve is below the guard's minimum")
     if caps["total"] > c1.HARD_CAP_USD:
         raise ValueError(f"caps_usd.total {_n(caps['total'])} is above the hard cap {c1.HARD_CAP_USD}")
+    arms = cfg.get("arms")
+    if not (isinstance(arms, list) and arms and len(set(arms)) == len(arms) and all(a in ("rl", "control") for a in arms) and "rl" in arms):
+        raise ValueError("config arms must be a list of distinct arms from rl, control, and hold rl")
+    if "control" not in arms and caps["control_arm"] != 0:
+        raise ValueError("caps_usd.control_arm must be 0 when the control arm is not in arms (run 4 dropped it)")
     arm_sum = caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"]
     exact = lambda x: Decimal(repr(float(x)))                         # the shortest decimal of each number: compared in exact decimal arithmetic, no tolerance
     if exact(caps["stage1_sft"]) + exact(caps["rl_arm"]) + exact(caps["control_arm"]) + exact(caps["unmetered_reserve"]) + MICRO_DOLLAR > exact(caps["total"]):
@@ -337,8 +352,13 @@ def check_config(cfg: dict) -> None:
         raise ValueError("kl_coef, lr_rl, lr_sft out of range")
     if t["loss_fn"] not in ("importance_sampling", "ppo", "cispo"):
         raise ValueError("loss_fn must be importance_sampling, ppo or cispo")
-    if t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"]:
+    if "control" in arms and t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"]:
         raise ValueError("the control arm must see at least as many train prompts as the RL arm")
+    pf = cfg["pilot"]
+    if t["prompts_per_step"] != (pf["prompts_big"] if t["lr_rl"] >= pf["lr_rl_big_batch_from"] else pf["prompts_small"]):
+        raise ValueError(f"prompts_per_step {_n(t['prompts_per_step'])} breaks the batch rule: {_n(pf['prompts_big'])} when lr_rl >= {_n(pf['lr_rl_big_batch_from'])}, else {_n(pf['prompts_small'])}")
+    if not (0 < t["lr_sft"] < pf["lr_sft_max_exclusive"] and 0 < t["lr_rl"] < pf["lr_rl_max_exclusive"]):
+        raise ValueError("lr_sft or lr_rl is at or above the pilot ceiling (lr_sft_max_exclusive, lr_rl_max_exclusive)")
     for k in ("c1_train_count", "c1_eval_count"):                          # (null: C1's own default count; a number: C1's generator takes clean and leaky twins, so an even one)
         n = cfg["forgetting_eval"][k]
         if n is not None and n % 2:
@@ -627,6 +647,80 @@ class DevSelector:
     def should_stop(self, step: int) -> bool:
         return self.bad >= self.patience and step >= self.floor
 
+    def skip(self) -> None:
+        """An evaluation that is never a pick (the collapse watch flagged it): it counts toward the patience and changes nothing else."""
+        self.bad += 1
+
+
+class CollapseWatch:
+    """The automatic collapse stop of the RL arm. Each dev evaluation (from step 1; step 0 is the Stage-1 baseline and sets the references) is flagged for every one of these that holds:
+    `kl`: the mean KL to the Stage-1 reference over the last `kl_rise_window` steps is above `kl_max`, or above the mean of the window before it by more than `kl_rise`;
+    `valid`: the valid-answer rate is below `valid_min` AND below the baseline's; `call1`: C1's Call-1 slice balanced accuracy is below `call1_ba_min` AND below the baseline's;
+    `macro`: the dev macro balanced accuracy is more than `macro_drop` below its best so far; `clear_abstain`: the abstention share on clear items is above `clear_abstain_max` AND above the baseline's;
+    `confident_miss`: the confident-miss rate is above `dev_cm_max` AND above the baseline's (the three absolute limits are never held against a Stage-1 start that already breaks them).
+    `consecutive_evals` flagged evaluations in a row trip the watch; a clean one resets the count."""
+
+    def __init__(self, c: dict):
+        self.c = c
+        self.kls: list[float] = []
+        self.base: dict | None = None
+        self.peak_macro: float | None = None
+        self.run = 0
+        self.tripped = False
+        self.log: list[dict] = []
+
+    def note_step(self, kl: float | None) -> None:
+        if isinstance(kl, (int, float)) and not isinstance(kl, bool) and math.isfinite(kl):
+            self.kls.append(float(kl))
+
+    def kl_reason(self) -> bool:
+        w = int(self.c["kl_rise_window"])
+        if not self.kls:
+            return False
+        now = _mean(self.kls[-w:])
+        if now > self.c["kl_max"]:
+            return True
+        prev = self.kls[-2 * w:-w]
+        return bool(prev) and now - _mean(prev) > self.c["kl_rise"]
+
+    def note_eval(self, step: int, m: dict, call1_ba: float | None) -> list[str]:
+        """The reasons this evaluation is flagged (empty: clean). The first call (step 0) only records the baseline."""
+        c = self.c
+        macro = dev_pick_key(m, {"confident_miss_max": 0, "ece_max": 0, "abstain_unclear_min": 0, "abstain_clear_max": 0})["macro_ba"]
+        cur = {"valid": m.get("valid_rate"), "call1": call1_ba, "clear_abstain": m.get("abstain_clear"), "confident_miss": m.get("confident_miss_rate")}
+        if self.base is None:
+            self.base, self.peak_macro = cur, macro
+            return []
+        why = []
+        if self.kl_reason():
+            why.append("kl")
+        b = self.base
+        num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+        if num(cur["valid"]) and cur["valid"] < c["valid_min"] and (not num(b["valid"]) or cur["valid"] < b["valid"]):
+            why.append("valid")
+        if num(cur["call1"]) and cur["call1"] < c["call1_ba_min"] and (not num(b["call1"]) or cur["call1"] < b["call1"]):
+            why.append("call1")
+        if self.peak_macro is not None and macro >= 0 and self.peak_macro - macro > c["macro_drop"]:
+            why.append("macro")
+        if num(cur["clear_abstain"]) and cur["clear_abstain"] > c["clear_abstain_max"] and (not num(b["clear_abstain"]) or cur["clear_abstain"] > b["clear_abstain"]):
+            why.append("clear_abstain")
+        if num(cur["confident_miss"]) and cur["confident_miss"] > c["dev_cm_max"] and (not num(b["confident_miss"]) or cur["confident_miss"] > b["confident_miss"]):
+            why.append("confident_miss")
+        if macro > (self.peak_macro if self.peak_macro is not None else -1.0):
+            self.peak_macro = macro
+        self.run = self.run + 1 if why else 0
+        if self.run >= c["consecutive_evals"]:
+            self.tripped = True
+        self.log.append({"step": step, "reasons": why})
+        return why
+
+
+def rollback_target(best: dict, best_feasible: int | None, stage1_start: dict) -> tuple[dict, str]:
+    """Where a collapse rolls back to: the pick (a flagged evaluation is never a pick) when it is fully feasible (all three conditions), else the Stage-1 start (step 0)."""
+    if best.get("step", 0) > 0 and best_feasible == 3:
+        return best, "best_feasible"
+    return stage1_start, "stage1"
+
 
 # ------------------------------------------------------------------------------------------------ metrics, gates
 
@@ -642,6 +736,16 @@ def ece(ps: list[float], ys: list[float], bins: int = 10) -> float | None:
         if idx:
             tot += len(idx) / n * abs(sum(ys[i] for i in idx) / len(idx) - sum(ps[i] for i in idx) / len(idx))
     return tot
+
+
+def within_pass_auc(rows: list[dict]) -> float | None:
+    """Among the answers whose verdict is PASS, the chance that a LEAK item's p_leak is above a CLEAN item's (ties half): how well the p_leak separates the leaks that slipped through from the clean items. None with fewer than one of each."""
+    pos = [r["p_leak"] for r in rows if r["verdict"] == "PASS" and r["truth"] == "LEAK" and r["p_leak"] is not None]
+    neg = [r["p_leak"] for r in rows if r["verdict"] == "PASS" and r["truth"] == "CLEAN" and r["p_leak"] is not None]
+    if not pos or not neg:
+        return None
+    wins = sum((1.0 if a > b else 0.5 if a == b else 0.0) for a in pos for b in neg)
+    return wins / (len(pos) * len(neg))
 
 
 def eval_metrics(rows: list[dict], miss_p_below: float) -> dict:
@@ -1293,7 +1397,7 @@ def sft_target(item: dict) -> str:
 def budget_answer(item: dict) -> str:
     """The longest answer `rw.answer_text` writes for `item`: its Stage-1 target with p_leak to three decimals, which `answer_text` rounds to (five characters, `0.123`: one more than any value of the target's grid or of the oracle's)."""
     target = json.loads(sft_target(item))
-    return rw.answer_text(target["verdict"], 0.123, target["evidence"])
+    return rw.answer_text(target["verdict"], 0.123, target["evidence"], target.get("trace", ""))
 
 
 def answer_budget_problem(cfg: dict, data: dict, codec) -> str | None:
@@ -1379,8 +1483,11 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
     stopper = DevSelector(t["early_stop_patience"], t["early_stop_min_delta"], t["no_stop_before_step"], ctx.cfg["gates"])
     ck = ctx.run_meter.checkpoint_usd
     final_reserve = final_eval_cost(ctx, meter)
-    dev_cost = _eval_cost(ctx, meter, dev)
-    best = {"step": 0, "sampler": stage1["sampler"], "state": stage1["state"], "dev": None}
+    dev_cost = _eval_cost(ctx, meter, dev) + ctx.state["call1_cost"]                  # a dev evaluation also runs C1's Call-1 slice (the collapse watch reads its balanced accuracy)
+    stage1_start = {"step": 0, "sampler": stage1["sampler"], "state": stage1["state"], "dev": None}
+    best = dict(stage1_start)
+    watch = CollapseWatch(ctx.cfg["collapse"])
+    rolled = None
     sampler_path, sampler, steps, stop, history = None, None, 0, None, []
     phase = "start"                                                     # where a cap hit happened: the step requirement, a save, a dev eval, a step
     try:
@@ -1408,10 +1515,18 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
             if at_eval:
                 phase = "dev_eval"
                 res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")
+                call1_ba = call1_heldout_ba(ctx, sampler_path, meter, final_reserve)
+                res["metrics"]["call1_ba"] = call1_ba
+                res["metrics"]["within_pass_auc"] = within_pass_auc(res["rows"])
                 phase = "state_save"
                 score = res["metrics"]["mean_reward"]
                 score = float("nan") if score is None else score
-                improved = stopper.update(res["metrics"], step)
+                flagged = watch.note_eval(step, res["metrics"], call1_ba)
+                if flagged:
+                    stopper.skip()
+                    improved = False
+                else:
+                    improved = stopper.update(res["metrics"], step)
                 if improved:
                     if step == 0:
                         best = {"step": 0, "sampler": sampler_path, "state": stage1["state"], "dev": score}
@@ -1421,8 +1536,13 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                                 "dev": score}
                 history.append({"step": step, "dev_mean_reward": None if score != score else score, "improved": improved,
                                 "spent_usd": meter.spent})
-                ctx.writer.write({"kind": "dev_eval", "step": step, "metrics": res["metrics"], "improved": improved,
+                ctx.writer.write({"kind": "dev_eval", "step": step, "metrics": res["metrics"], "improved": improved, "collapse_flags": flagged,
                                   "best_step": stopper.best_step, "spent_usd": meter.spent})
+                if watch.tripped:
+                    best, rolled = rollback_target(best, None if stopper.best is None else stopper.best["feasible"], stage1_start)
+                    stop = "collapse"
+                    ctx.writer.write({"kind": "collapse_stop", "step": step, "log": watch.log, "rolled_back_to": rolled, "best_step": best["step"]})
+                    break
                 if stopper.should_stop(step):
                     stop = "early_stop"
                     break
@@ -1430,13 +1550,14 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                 stop = "max_steps"
                 break
             phase = "rl_step"
-            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)
+            watch.note_step(rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve).get("kl_policy_ref"))
             steps += 1
     except c1.CostCapReached as exc:
         log.warning("RL arm: cost cap reached in %s: %s", phase, _exc_text(exc))
         stop = "cost_cap_reached"
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
-            "stopper_best_step": stopper.best_step, "pick": stopper.best, "cap_in": phase if stop == "cost_cap_reached" else None}
+            "stopper_best_step": stopper.best_step, "pick": stopper.best, "cap_in": phase if stop == "cost_cap_reached" else None,
+            "collapse": {"tripped": watch.tripped, "log": watch.log, "rolled_back_to": rolled}}
 
 
 def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj: dict, meter, step: int, reserve: float = 0.0) -> dict:
@@ -1806,8 +1927,9 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     s1.charge(ck, reserve1 - 2 * ck)
     for cost in gate_costs:                                     # the format check, the reference evaluation still held back
         s1.charge(cost, reserve - 2 * ck)
-    dev_cost = _eval_cost(ctx, meter, dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"]))
-    dev_costs = [meter.project(prefill=len(ctx.prompt(it)), sample=mt) for it in dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"])]
+    call1_cost = ctx.state["call1_cost"]                                     # every dev evaluation also runs C1's Call-1 slice (the collapse watch)
+    dev_cost = _eval_cost(ctx, meter, dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"])) + call1_cost
+    dev_costs = [meter.project(prefill=len(ctx.prompt(it)), sample=mt) for it in dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"])] + [call1_cost]
     rp = _Replay()
     for step in range(t["rl_max_steps"] + 1):
         at_eval = is_eval_step(t, step)
@@ -1832,16 +1954,18 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
             rp.charge(meter.project(prefill=proj["prefill"], sample=proj["sample"], train=proj["train"]), reserve)
     rl = rp.spent
     cr = _Replay()
-    for step in range(c["steps"]):
+    has_control = "control" in cfg["arms"]
+    for step in range(c["steps"] if has_control else 0):               # (run 4 dropped the control arm: it is not planned, held back for, or paid)
         toks = sum(len(ctx.prompt(it)) + len(codec.encode_answer(sft_target(it))) for it in _rl_prompts(ctx, step, c["batch"]))
         toks += sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, step, t["replay_per_step"]))
         cr.charge(meter.project(train=toks), reserve)
     control = cr.spent
-    cr.charge(ck, reserve - 2 * ck)
-    cr.charge(ck, reserve - 2 * ck)
+    if has_control:
+        cr.charge(ck, reserve - 2 * ck)
+        cr.charge(ck, reserve - 2 * ck)
     final_spend = reserve - 2 * ck - 0.01                      # the evaluations themselves (the reserve also holds the two saves and 0.01)
     out = {"stage1": s1.peak, "rl": rp.peak, "control": cr.peak, "final_eval": final_spend, "reserve": reserve}
-    out["total_with_unmetered_reserve"] = stage1 + rl + control + 3 * reserve + sum(gate_costs) + caps["unmetered_reserve"]
+    out["total_with_unmetered_reserve"] = stage1 + rl + control + (1 + len(cfg["arms"])) * reserve + sum(gate_costs) + caps["unmetered_reserve"]
     out["fits"] = {"stage1": out["stage1"] <= caps["stage1_sft"], "rl": out["rl"] <= caps["rl_arm"], "control": out["control"] <= caps["control_arm"],
                    "final_eval": final_spend <= caps["final_heldout_eval_each"], "total": out["total_with_unmetered_reserve"] <= caps["total"]}
     return out
@@ -1875,21 +1999,22 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
                             "reference_scoring": price(prefill=seqs * (mean_prompt + mt)),
                             "training": price(train=seqs * (mean_prompt + mt) + t["replay_per_step"] * rep_len), "checkpoint": ck}
     dev_n = min(t["dev_n"], len(data["dev"]))
-    dev_eval = price(prefill=dev_n * mean_prompt, sample=dev_n * mt)
+    call1_cost = price(prefill=call1["tokens"], sample=call1["n"]) if call1 else price(prefill=400 * rep_len, sample=400)
+    dev_eval = price(prefill=dev_n * mean_prompt, sample=dev_n * mt) + call1_cost           # (each dev evaluation also runs C1's Call-1 slice: the collapse watch)
     n_dev = len(dev_eval_steps(t))
     out["n_dev_evals"] = n_dev
     out["rl_dev_evals"] = n_dev * (dev_eval + ck)
     held = price(prefill=len(data["heldout"]) * mean_prompt, sample=len(data["heldout"]) * mt)
-    call1_cost = price(prefill=call1["tokens"], sample=call1["n"]) if call1 else price(prefill=400 * rep_len, sample=400)
     fam_n = sum(1 for i in data["dev"] if i["family"] == FAMILY_PAIR[1])
     fam = price(prefill=fam_n * mean_prompt, sample=fam_n * mt)
     out["final_eval_each"] = held + fam + call1_cost + 0.01
     out["rl_steps_total"] = t["rl_max_steps"] * per_step
     out["rl_dev_and_saves"] = out["rl_dev_evals"] + n_dev * ck       # each dev evaluation: its sampler save (in rl_dev_evals) and, at most, one state save
     out["rl_arm"] = out["rl_steps_total"] + out["rl_dev_and_saves"] + out["final_eval_each"]
-    out["control_steps_total"] = c["steps"] * price(train=c["batch"] * (mean_prompt + ans) + t["replay_per_step"] * rep_len)
-    out["control_saves"] = 2 * ck
-    out["control_arm"] = out["control_steps_total"] + out["control_saves"] + out["final_eval_each"]
+    has_control = "control" in cfg["arms"]
+    out["control_steps_total"] = c["steps"] * price(train=c["batch"] * (mean_prompt + ans) + t["replay_per_step"] * rep_len) if has_control else 0.0
+    out["control_saves"] = 2 * ck if has_control else 0.0
+    out["control_arm"] = (out["control_steps_total"] + out["control_saves"] + out["final_eval_each"]) if has_control else 0.0
     gate_n = min(t["stage1_gate_n"], len(data["dev"])) + min(t["dev_n"], len(data["dev"]))      # (the format check answers the first gate_n dev items, or all of a smaller dev set; the composition check the dev slice)
     out["stage1_gate"] = price(prefill=gate_n * mean_prompt, sample=gate_n * mt)
     out["stage1_with_reference_eval"] = out["stage1"] + out["stage1_gate"] + out["final_eval_each"]
@@ -1929,7 +2054,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--paid", action="store_true", help="a paid run: through C1's spend guard, real Tinker calls")
     ap.add_argument("--run-id", default=None)
     ap.add_argument("--c1-checkpoint", default=None, help="the C1 state path (tinker://...); needed for --paid")
-    ap.add_argument("--arms", default="rl,control", help="comma list of rl, control")
+    ap.add_argument("--arms", default=None, help="comma list of rl, control; default: the config's own arms (run 4: rl only, the control arm was dropped); must equal the config's arms")
     ap.add_argument("--config", default=str(CONFIG_PATH))
     ap.add_argument("--out-dir", default=None, help="dry run: where the run folder goes (default a temporary folder)")
     ap.add_argument("--skill", type=float, default=0.55, help="dry run only: the fake model's starting skill")
@@ -1943,7 +2068,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
     return {"run_id": run_id, "paid": bool(args.paid), "base_model": cfg["train"]["base_model"],   # base_model: what C1's folder gate reads
             "c1_checkpoint": c1_state, "config_sha256": rw.config_sha256(args.config), "heldout_pin": cfg["heldout_pin"],
             "code": {"git_head": (prov or {}).get("git_head"), "files": (prov or {}).get("files"), "sha256": (prov or {}).get("sha256")},
-            "arms": args.arms,
+            "arms": list(cfg["arms"]),
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "caps_usd": cfg["caps_usd"],
             "caps": {"cost_cap_usd": cfg["caps_usd"]["total"], "unmetered_reserve_usd": cfg["caps_usd"]["unmetered_reserve"]},      # C1's shape (close_evidence reads it), beside C2's own caps_usd
@@ -2008,9 +2133,11 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     except (ValueError, KeyError, OSError) as exc:
         _say(f"refused: {_exc_text(exc)}")
         return EXIT_REFUSED
-    arms = tuple(a for a in args.arms.split(",") if a)
+    arms = tuple(a for a in (",".join(cfg["arms"]) if args.arms is None else args.arms).split(",") if a)
     if not arms or set(arms) - {"rl", "control"} or len(set(arms)) != len(arms):
         problems.append("--arms is a comma list of rl, control, each at most once")
+    elif set(arms) != set(cfg["arms"]):
+        problems.append(f"--arms {','.join(arms)} differs from the config's arms {','.join(cfg['arms'])}: the caps, the plan and the hold-backs are built for the config's arms (change the committed config instead)")
     prov = None
     if args.paid and args.spend_ledger:
         problems.append("a paid run always uses the default spend ledger: --spend-ledger is refused")

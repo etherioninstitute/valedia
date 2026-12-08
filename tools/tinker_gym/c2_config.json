@@ -20,9 +20,9 @@
     "trace_max_chars": 64
   },
   "data": {
-    "seed": 77932271,
-    "fallback_seed": 2761193618,
-    "seed_source": "data.seed = int(sha[0:8], 16) and data.fallback_seed = int(sha[8:16], 16) of the last commit that changed tools/tinker_gym/c2_tasks.py: 04a526efa49478929aec9a54886085252bdcb380. The fallback is used only if a guard of the data table fails on the first seed; c2_tasks.py does not change after that commit.",
+    "seed": 2761193618,
+    "fallback_seed": 77932271,
+    "seed_source": "Seeds from the last commit changing c2_tasks.py (04a526e): sha[0:8]=77932271 was refused by a data guard (held-out deleted unopened); seed is sha[8:16]=2761193618; fallback_seed keeps the refused one.",
     "frozen_run2_seed": 20261204,
     "exclude_run1_heldout": true,
     "series_len_feature": 240,
@@ -48,11 +48,14 @@
     "decoy_every": 5,
     "replay_items": 600
   },
+  "arms": [
+    "rl"
+  ],
   "train": {
     "base_model": "thinkingmachines/Inkling-2-Mini",
     "seed": 7,
     "lr_sft": 3e-05,
-    "lr_rl": 4e-06,
+    "lr_rl": 3e-05,
     "adam_beta1": 0.9,
     "adam_beta2": 0.95,
     "adam_eps": 1e-08,
@@ -62,17 +65,17 @@
     "stage1_dev_ba_min": 0.6,
     "stage1_min_valid_rate": 0.95,
     "group_size": 6,
-    "prompts_per_step": 32,
-    "rl_max_steps": 150,
+    "prompts_per_step": 48,
+    "rl_max_steps": 80,
     "replay_per_step": 6,
     "kl_coef": 0.05,
     "loss_fn": "importance_sampling",
-    "max_tokens": 128,
+    "max_tokens": 100,
     "temperature": 1.0,
     "eval_every": 10,
     "dev_n": 240,
     "dev_unclear_n": 48,
-    "no_stop_before_step": 90,
+    "no_stop_before_step": 48,
     "early_stop_patience": 3,
     "early_stop_min_delta": 0.005,
     "heldout_temperature": 0.0,
@@ -88,10 +91,10 @@
     "batch": 24
   },
   "caps_usd": {
-    "total": 23.0,
+    "total": 17.0,
     "stage1_sft": 1.29,
-    "rl_arm": 18.5,
-    "control_arm": 2.7,
+    "rl_arm": 14.5,
+    "control_arm": 0.0,
     "final_heldout_eval_each": 0.15,
     "unmetered_reserve": 0.5,
     "max_checkpoints": 200
@@ -138,8 +141,8 @@
     "items": 750
   },
   "heldout_pin": {
-    "sha256": "22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe",
-    "items": 750
+    "sha256": "543647f3df1fc55bbfd2b2c95793e4a956fc818b1e152f50fb034aabf95c1a0e",
+    "items": 840
   },
   "preflight": {
     "c1_checkpoint_min_hours_left": 12
@@ -213,5 +216,40 @@
       "exit": "a run stopped by the Stage-1 gate ends with exit code 5 (4 or 1 if the close line's backup, pin or write fails); Stage 1 is paid, nothing more is spent",
       "surface": "named surface features, pairs of them and a logistic regression are tested against both abstention gates in dev and held-out and for UNCLEAR share in train; none passes or is mostly UNCLEAR"
     }
+  },
+  "collapse": {
+    "kl_max": 0.25,
+    "kl_rise": 0.08,
+    "kl_rise_window": 10,
+    "valid_min": 0.98,
+    "call1_ba_min": 0.875,
+    "macro_drop": 0.03,
+    "clear_abstain_max": 0.2,
+    "dev_cm_max": 0.06,
+    "consecutive_evals": 2
+  },
+  "pilot": {
+    "lr_sft_grid": [
+      3e-05,
+      9e-05
+    ],
+    "lr_rl_grid": [
+      1.5e-05,
+      3e-05
+    ],
+    "rl_steps": 10,
+    "lr_sft_default_gain": 0.015,
+    "lr_rl_big_batch_from": 2.5e-05,
+    "prompts_big": 48,
+    "prompts_small": 32,
+    "call1_ba_min": 0.885,
+    "valid_json_min": 0.99,
+    "groups_kept_min": 22,
+    "groups_probe": 32,
+    "kl_lo": 0.02,
+    "kl_hi": 0.08,
+    "dev_cm_max": 0.03,
+    "budget_usd": 5.5, "lr_sft_max_exclusive": 0.0002,
+    "lr_rl_max_exclusive": 5e-05
   }
 }

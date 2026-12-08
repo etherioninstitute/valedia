@@ -26,6 +26,7 @@ def _load(name):
 T = _load("c2_tasks")
 R = _load("c2_reward")
 TR = _load("c2_train")
+PI = _load("c2_pilot")
 SOLVER = _load("c2_trace")
 CFG = json.loads((GYM / "c2_config.json").read_text(encoding="utf-8"))
 
@@ -307,6 +308,274 @@ def test_the_pick_counts_the_conditions_the_gates_name():
     assert TR.dev_pick_key(_m(au=0.5), G)["feasible"] == 2
     assert TR.dev_pick_key(_m(cm=0.03), G)["feasible"] == 2              # (the gate is strictly below 3 per cent)
     assert TR.dev_pick_key(_m(cm=None), G)["feasible"] == 2
+
+
+# ----------------------------------------------------------------------------------------------------- the collapse watch
+
+W = CFG["collapse"]
+
+
+def _cm(valid=1.0, ac=0.05, cm=0.0, macro=0.8):
+    m = _m(cm=cm, ac=ac, macro=macro)
+    m["valid_rate"] = valid
+    return m
+
+
+def _watch(kls=()):
+    w = TR.CollapseWatch(W)
+    for k in kls:
+        w.note_step(k)
+    return w
+
+
+def test_the_first_evaluation_only_sets_the_baseline_and_flags_nothing():
+    w = _watch([9.9])                                                   # (a huge KL before the baseline is not flagged: step 0 has none)
+    assert w.note_eval(0, _cm(valid=0.5, ac=0.9, cm=0.5), 0.1) == [] and not w.tripped and w.log == []
+
+
+def test_a_clean_evaluation_after_the_baseline_flags_nothing():
+    w = _watch()
+    w.note_eval(0, _cm(), 0.92)
+    assert w.note_eval(10, _cm(macro=0.82), 0.92) == [] and w.run == 0
+
+
+def test_each_collapse_signal_is_flagged_on_its_own_threshold():
+    def flags(**kw):
+        w = _watch(kw.pop("kls", ()))
+        w.note_eval(0, _cm(), 0.92)
+        return w.note_eval(10, _cm(**{k: v for k, v in kw.items() if k != "call1"}), kw.get("call1", 0.92))
+    assert flags(valid=W["valid_min"] - 0.01) == ["valid"]
+    assert flags(valid=W["valid_min"]) == []                            # (at the limit is not below it)
+    assert flags(call1=W["call1_ba_min"] - 0.01) == ["call1"]
+    assert flags(call1=W["call1_ba_min"]) == []
+    assert flags(ac=W["clear_abstain_max"] + 0.01) == ["clear_abstain"]
+    assert flags(ac=W["clear_abstain_max"]) == []
+    assert flags(cm=W["dev_cm_max"] + 0.01) == ["confident_miss"]
+    assert flags(cm=W["dev_cm_max"]) == []
+    assert flags(macro=0.8 - W["macro_drop"] - 0.01) == ["macro"]
+    assert flags(macro=0.8 - W["macro_drop"] + 0.005) == []
+
+
+def test_an_absolute_limit_is_not_held_against_a_stage1_start_that_already_breaks_it():
+    w = _watch()
+    w.note_eval(0, _cm(valid=0.96, ac=0.25, cm=0.05), 0.87)             # a baseline over three limits
+    assert w.note_eval(10, _cm(valid=0.96, ac=0.25, cm=0.05), 0.87) == []        # the same is not a collapse
+    assert sorted(w.note_eval(20, _cm(valid=0.90, ac=0.30, cm=0.08), 0.80)) == ["call1", "clear_abstain", "confident_miss", "valid"]     # a worse one is
+
+
+def test_the_macro_drop_is_measured_from_the_best_so_far_not_from_the_start():
+    w = _watch()
+    w.note_eval(0, _cm(macro=0.70), 0.92)
+    w.note_eval(10, _cm(macro=0.85), 0.92)
+    assert w.note_eval(20, _cm(macro=0.85 - W["macro_drop"] - 0.01), 0.92) == ["macro"]
+
+
+def test_the_kl_signal_is_the_window_mean_above_the_max_or_above_the_window_before_by_the_rise():
+    w = _watch([W["kl_max"] + 0.1] * W["kl_rise_window"])
+    assert w.kl_reason()
+    n = W["kl_rise_window"]
+    low = _watch([0.01] * n + [0.01 + W["kl_rise"] + 0.01] * n)
+    assert low.kl_reason()
+    flat = _watch([0.01] * n + [0.01 + W["kl_rise"] - 0.01] * n)
+    assert not flat.kl_reason()
+    assert not _watch().kl_reason()
+    one_spike = _watch([0.0] * (n - 1) + [W["kl_max"] * n + 0.1])      # a mean over the window: one step over the max in a window of calm is judged by the mean
+    assert one_spike.kl_reason()
+    assert not _watch([0.0] * (n - 1) + [W["kl_max"] * n - 0.1]).kl_reason()
+    nan = _watch()
+    nan.note_step(float("nan")); nan.note_step(None); nan.note_step(True)
+    assert nan.kls == []
+
+
+def test_the_watch_trips_after_consecutive_flagged_evaluations_and_a_clean_one_resets_the_count():
+    assert W["consecutive_evals"] == 2
+    w = _watch()
+    w.note_eval(0, _cm(), 0.92)
+    w.note_eval(10, _cm(valid=0.5), 0.92)
+    assert not w.tripped and w.run == 1
+    w.note_eval(20, _cm(), 0.92)
+    assert not w.tripped and w.run == 0
+    w.note_eval(30, _cm(valid=0.5), 0.92)
+    assert not w.tripped
+    w.note_eval(40, _cm(valid=0.5), 0.92)
+    assert w.tripped and [e["step"] for e in w.log] == [10, 20, 30, 40]
+
+
+def test_missing_numbers_are_not_flagged():
+    w = _watch()
+    w.note_eval(0, _cm(), 0.92)
+    m = _cm()
+    m["valid_rate"], m["abstain_clear"], m["confident_miss_rate"] = None, None, None
+    assert w.note_eval(10, m, None) == []
+
+
+def test_a_collapse_rolls_back_to_the_pick_when_it_is_fully_feasible_else_to_the_stage1_start():
+    start = {"step": 0, "sampler": "s0", "state": "t0"}
+    pick = {"step": 40, "sampler": "s40", "state": "t40"}
+    assert TR.rollback_target(pick, 3, start) == (pick, "best_feasible")
+    assert TR.rollback_target(pick, 2, start) == (start, "stage1")
+    assert TR.rollback_target(pick, None, start) == (start, "stage1")
+    assert TR.rollback_target(start, 3, start) == (start, "stage1")
+
+
+def test_a_flagged_evaluation_is_never_a_pick_and_counts_toward_the_patience():
+    sel = TR.DevSelector(3, 0.005, 0, G)
+    sel.update(_m(macro=0.8), 0)
+    sel.skip()
+    assert sel.bad == 1 and sel.best_step == 0
+
+
+# ----------------------------------------------------------------------------------------------------- the config of run 4
+
+def _cfg(**over):
+    import copy
+    cfg = copy.deepcopy(CFG)
+    for path, v in over.items():
+        node = cfg
+        *head, last = path.split("__")
+        for k in head:
+            node = node[k]
+        node[last] = v
+    return cfg
+
+
+def test_the_committed_config_is_run_4s_one_arm_17_dollar_plan():
+    TR.check_config(_cfg())
+    assert CFG["arms"] == ["rl"] and CFG["caps_usd"]["total"] == TR.PAID_TOTAL_CAP == 17.0
+    assert CFG["caps_usd"]["control_arm"] == 0.0 and CFG["train"]["max_tokens"] == 100
+    assert CFG["train"]["rl_max_steps"] == 80 and CFG["train"]["group_size"] == 6 and CFG["train"]["kl_coef"] == 0.05
+    assert CFG["train"]["prompts_per_step"] == 48 and CFG["train"]["lr_rl"] >= CFG["pilot"]["lr_rl_big_batch_from"]
+
+
+def test_the_batch_rule_is_48_prompts_from_the_lr_threshold_and_32_below_it():
+    TR.check_config(_cfg(train__lr_rl=2.5e-5))
+    with pytest.raises(ValueError, match="batch rule"):
+        TR.check_config(_cfg(train__lr_rl=2.4e-5))
+    TR.check_config(_cfg(train__lr_rl=1.5e-5, train__prompts_per_step=32))
+    with pytest.raises(ValueError, match="batch rule"):
+        TR.check_config(_cfg(train__lr_rl=3e-5, train__prompts_per_step=32))
+    with pytest.raises(ValueError, match="batch rule"):
+        TR.check_config(_cfg(train__prompts_per_step=40))
+
+
+def test_the_learning_rates_stay_under_the_pilot_ceilings():
+    with pytest.raises(ValueError, match="ceiling"):
+        TR.check_config(_cfg(train__lr_sft=2e-4))
+    with pytest.raises(ValueError, match="ceiling"):
+        TR.check_config(_cfg(train__lr_rl=5e-5))
+    TR.check_config(_cfg(train__lr_sft=1.9e-4))
+
+
+def test_the_arms_of_the_config_are_checked_and_a_dropped_control_arm_holds_no_money():
+    with pytest.raises(ValueError, match="arms"):
+        TR.check_config(_cfg(arms=[]))
+    with pytest.raises(ValueError, match="arms"):
+        TR.check_config(_cfg(arms=["control"]))
+    with pytest.raises(ValueError, match="arms"):
+        TR.check_config(_cfg(arms=["rl", "rl"]))
+    with pytest.raises(ValueError, match="control_arm"):
+        TR.check_config(_cfg(caps_usd__control_arm=0.5, caps_usd__rl_arm=14.0))
+    TR.check_config(_cfg(arms=["rl", "control"], caps_usd__control_arm=1.0, caps_usd__rl_arm=13.5))              # (the control arm sees 200 x 24 = 4,800 prompts, the RL arm 80 x 48 = 3,840)
+    with pytest.raises(ValueError, match="control arm must see"):
+        TR.check_config(_cfg(arms=["rl", "control"], caps_usd__control_arm=1.0, caps_usd__rl_arm=13.5, control__steps=100))
+
+
+def test_every_collapse_and_pilot_number_has_a_range():
+    leaves = {p for p, _ in TR._numeric_leaves(CFG)}
+    missing = sorted(p for p in leaves if (p.startswith("collapse.") or p.startswith("pilot.")) and p not in TR._CONFIG_RANGES)
+    assert not missing, missing
+    bad = _cfg(collapse__kl_max=-1.0)
+    assert TR.config_range_problems(bad)
+
+
+def test_the_budget_answer_counts_the_trace_and_is_never_shorter_than_the_target():
+    item = _item()
+    text = TR.budget_answer(item)
+    assert json.loads(text)["trace"] == json.loads(TR.sft_target(item))["trace"] and json.loads(text)["trace"] != ""
+    assert len(text) >= len(TR.sft_target(item))
+
+
+def test_the_arms_default_is_the_configs_own():
+    assert TR.build_parser().parse_args(["--data-dir", "x"]).arms is None
+
+
+# ----------------------------------------------------------------------------------------------------- the micro-pilot
+
+PF = CFG["pilot"]
+
+
+def _q(primary=0.8, auc=0.7):
+    """metrics whose `quality` is (primary, auc): the three untargeted families score `primary`, the worst family too."""
+    fams = {f: {"balanced_accuracy": primary} for f in TR.UNTARGETED_DEV}
+    return {"by_family": fams, "within_pass_auc": auc}
+
+
+def _sft(call1=0.9, valid=1.0, kept=26, **q):
+    return {"call1_ba": call1, "valid_json": valid, "groups_kept": kept, "metrics": _q(**q)}
+
+
+def test_the_within_pass_auc_ranks_the_leaks_that_slipped_through_above_the_clean_items():
+    row = lambda truth, v, p: {"truth": truth, "verdict": v, "p_leak": p}
+    rows = [row("LEAK", "PASS", 0.3), row("LEAK", "PASS", 0.2), row("CLEAN", "PASS", 0.1), row("CLEAN", "PASS", 0.25), row("LEAK", "FAIL_LEAK", 0.9), row("CLEAN", "FAIL_LEAK", 0.1)]
+    assert PI.within_pass_auc(rows) == 0.75                              # pairs: 0.3>0.1, 0.3>0.25, 0.2>0.1 win, 0.2<0.25 loses; the FAIL_LEAK answers are not in it
+    assert PI.within_pass_auc([row("LEAK", "PASS", 0.3)]) is None
+    assert PI.within_pass_auc([row("LEAK", "PASS", 0.2), row("CLEAN", "PASS", 0.2)]) == 0.5
+    assert PI.within_pass_auc([row("LEAK", "PASS", None), row("CLEAN", "PASS", 0.1)]) is None
+
+
+def test_the_batch_rule_of_the_pilot_follows_the_rate():
+    assert PI.batch_for(CFG, 2.5e-5) == 48 and PI.batch_for(CFG, 1.5e-5) == 32 and PI.batch_for(CFG, 3e-5) == 48
+
+
+def test_the_quality_of_a_pilot_is_the_untargeted_macro_and_the_worst_family_averaged():
+    m = {"by_family": {"gradient_central": {"balanced_accuracy": 0.9}, "cumulative_share": {"balanced_accuracy": 0.8}, "qcut_bucket": {"balanced_accuracy": 0.7}, "other": {"balanced_accuracy": 0.5}}, "within_pass_auc": None}
+    q = PI.quality(m)
+    assert q["primary"] == pytest.approx((0.8 + 0.5) / 2) and q["auc"] == 0.5
+    assert PI.quality({"by_family": {}})["primary"] == -1.0
+
+
+def test_the_sft_filters_refuse_on_call1_valid_json_and_groups_kept():
+    assert PI.sft_filters(_sft(), PF) == []
+    assert PI.sft_filters(_sft(call1=PF["call1_ba_min"] - 0.001), PF) == ["call1"]
+    assert PI.sft_filters(_sft(valid=PF["valid_json_min"] - 0.001), PF) == ["valid_json"]
+    assert PI.sft_filters(_sft(kept=PF["groups_kept_min"] - 1), PF) == ["groups_kept"]
+    assert PI.sft_filters(_sft(call1=PF["call1_ba_min"], valid=PF["valid_json_min"], kept=PF["groups_kept_min"]), PF) == []      # (at the limit stays)
+    assert PI.sft_filters({"call1_ba": None, "valid_json": None, "groups_kept": None}, PF) == ["call1", "valid_json", "groups_kept"]
+
+
+def test_the_default_sft_rate_stands_unless_another_passing_one_beats_it_by_the_gain():
+    lo, hi = PF["lr_sft_grid"]
+    gain = PF["lr_sft_default_gain"]
+    assert PI.sft_pick({lo: _sft(primary=0.80), hi: _sft(primary=0.80 + gain - 0.001)}, lo, PF)["lr_sft"] == lo
+    assert PI.sft_pick({lo: _sft(primary=0.80), hi: _sft(primary=0.80 + gain + 0.001)}, lo, PF)["lr_sft"] == hi
+    assert PI.sft_pick({lo: _sft(primary=0.80), hi: _sft(primary=0.80 + gain + 0.001, kept=1)}, lo, PF)["lr_sft"] == lo        # a better one that fails a filter is out
+    assert PI.sft_pick({lo: _sft(primary=0.80, valid=0.5), hi: _sft(primary=0.60)}, lo, PF)["lr_sft"] == hi                   # the default fails: the best passing one
+    none = PI.sft_pick({lo: _sft(call1=0.1), hi: _sft(valid=0.1)}, lo, PF)
+    assert none["lr_sft"] is None and none["out"] == {lo: ["call1"], hi: ["valid_json"]}
+
+
+def test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_the_best():
+    lo, hi = PF["lr_rl_grid"]
+    def r(kl=0.04, cm=0.0, call1=0.9, valid=1.0, **q):
+        m = _q(**q)
+        m["confident_miss_rate"] = cm
+        return {"call1_ba": call1, "valid_json": valid, "kl": kl, "metrics": m}
+    assert PI.rl_filters(r(), PF) == []
+    assert PI.rl_filters(r(kl=PF["kl_lo"] - 0.001), PF) == ["kl"] and PI.rl_filters(r(kl=PF["kl_hi"] + 0.001), PF) == ["kl"]
+    assert PI.rl_filters(r(kl=PF["kl_lo"]), PF) == [] and PI.rl_filters(r(kl=PF["kl_hi"]), PF) == []
+    assert PI.rl_filters(r(cm=PF["dev_cm_max"] + 0.001), PF) == ["confident_miss"] and PI.rl_filters(r(cm=PF["dev_cm_max"]), PF) == []
+    assert PI.rl_filters(r(call1=0.5, valid=0.5), PF) == ["call1", "valid_json"]
+    assert PI.rl_pick({lo: r(primary=0.8), hi: r(primary=0.82)}, PF)["lr_rl"] == hi
+    assert PI.rl_pick({lo: r(primary=0.8, auc=0.6), hi: r(primary=0.8, auc=0.7)}, PF)["lr_rl"] == hi
+    assert PI.rl_pick({lo: r(primary=0.8, auc=0.7), hi: r(primary=0.8, auc=0.7)}, PF)["lr_rl"] == lo                         # a full tie: the lower rate
+    assert PI.rl_pick({lo: r(primary=0.8), hi: r(primary=0.9, kl=0.5)}, PF)["lr_rl"] == lo
+    assert PI.rl_pick({lo: r(kl=0.5), hi: r(kl=0.5)}, PF)["lr_rl"] is None
+
+
+def test_a_paid_pilot_is_refused_and_the_pilot_config_numbers_are_the_rulings():
+    assert PI.main(["--data-dir", "x", "--paid"]) == PI.EXIT_REFUSED
+    assert PF["lr_sft_grid"] == [3e-5, 9e-5] and PF["lr_rl_grid"] == [1.5e-5, 3e-5] and PF["rl_steps"] == 10 and PF["budget_usd"] == 5.5
+    assert PF["groups_probe"] == 32 and PF["groups_kept_min"] == 22
 
 
 # ----------------------------------------------------------------------------------------------------- the owner's cap
