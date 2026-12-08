@@ -16,7 +16,7 @@ Run it from ~/valedia-data/tinker_gym (see README.md), always with TINKER_TELEME
 Rails: it refuses to start unless TINKER_TELEMETRY is "0", the working folder is outside any git repository, and
 TINKER_CREDENTIAL_CMD / TINKER_BASE_URL / TINKER_API_KEY are unset (train.preflight). It never reads or prints a
 credential or an environment value (the SDK finds its own stored one under HOME). Every paid number is capped:
-`--cost-cap-usd` (default 10, a run's cap above 25 refused at parse time; the owner's total over all runs, C1 and C2 together, is 68) is checked BEFORE each call against that call's projected
+`--cost-cap-usd` (default 10, a run's cap above 25 refused at parse time; the owner's total over all runs, C1 and C2 together, is 89) is checked BEFORE each call against that call's projected
 cost. Held-out classes never reach a train item, and no twin pair straddles train and eval (refused before any run
 folder is made). tinker and tinker_cookbook are imported only inside the functions that need them.
 
@@ -84,7 +84,7 @@ EXPORT_TTL_S = 3600
 RESULT_TIMEOUT_S = 900.0
 NLL_FLOOR = 1e-12                        # a probability below this counts as this in the mean NLL (finite JSON)
 EVAL_CUSHION_USD = 1e-5                  # added to the reserve for the final eval: float drift must not trip the cap
-OWNER_C1_CAP_USD = 68.0                 # the owner's total for C1 and C2 together: what the ledger counts as spent (a closed run at what it cost, every open reservation at its whole cap) + this run's cap may not pass it (not HARD_CAP_USD above, which is the ceiling of ONE run's cap)
+OWNER_C1_CAP_USD = 89.0                 # the owner's total for C1 and C2 together: what the ledger counts as spent (a closed run at what it cost, every open reservation at its whole cap) + this run's cap may not pass it (not HARD_CAP_USD above, which is the ceiling of ONE run's cap)
 DEFAULT_CHECKPOINT_USD = 0.02           # PLACEHOLDER per checkpoint: see the README (no published price)
 DEFAULT_MAX_CHECKPOINTS, HARD_MAX_CHECKPOINTS = 30, 60
 SAVES_PER_EVAL_POINT = 2                # save_state + save_weights_for_sampler
