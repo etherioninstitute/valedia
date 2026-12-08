@@ -2070,7 +2070,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "code": {"git_head": (prov or {}).get("git_head"), "files": (prov or {}).get("files"), "sha256": (prov or {}).get("sha256")},
             "arms": list(cfg["arms"]),
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
-            "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "caps_usd": cfg["caps_usd"],
+            "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "run4": cfg["run4"], "collapse": cfg["collapse"], "caps_usd": cfg["caps_usd"],
             "caps": {"cost_cap_usd": cfg["caps_usd"]["total"], "unmetered_reserve_usd": cfg["caps_usd"]["unmetered_reserve"]},      # C1's shape (close_evidence reads it), beside C2's own caps_usd
             "estimate": est, "reward": cfg["reward"], "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 

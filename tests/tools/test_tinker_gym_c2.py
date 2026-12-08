@@ -623,6 +623,9 @@ class Rig:
         t.update({"sft_examples": 16, "sft_batch": 8, "group_size": 4, "prompts_per_step": 4, "rl_max_steps": 6, "eval_every": 2,
                   "dev_n": 8, "replay_per_step": 2, "early_stop_patience": 99, "early_stop_min_delta": 0.001})
         self.cfg["control"].update({"steps": 3, "batch": 8})
+        self.cfg["arms"] = ["rl", "control"]                                     # (the committed run-4 config runs the RL arm alone; the rig keeps both arms so the control arm's code stays tested)
+        self.cfg["caps_usd"].update({"total": 17.0, "stage1_sft": 1.29, "rl_arm": 12.0, "control_arm": 2.7, "final_heldout_eval_each": 0.15, "unmetered_reserve": 0.5})
+        self.cfg["pilot"].update({"prompts_big": 4, "prompts_small": 4})            # (the batch rule of the committed config, at the rig's size)
         self.cfg["forgetting_eval"] = {"c1_seed": 0, "c1_train_count": 100, "c1_eval_count": 100, "eval_n": 20}
         manifest = json.loads((Path(data_dir) / "manifest.json").read_text())
         self.cfg["heldout_pin"] = {"sha256": manifest["files"][T.HELDOUT_NAME]["sha256"], "items": manifest["files"][T.HELDOUT_NAME]["items"]}
@@ -10626,6 +10629,58 @@ def fit_logistic(X, y, l2=1.0, steps=500):
     return w, b
 
 
+_NGRAM_LR_MAX = 0.65            # run 4: a per-token 1- to 3-gram logistic regression fit on the train items must not reach this balanced accuracy on the decidable items of dev and held-out TOGETHER (the pooled value): the visible families are readable by design, the others must not be
+_NG_TOKEN = re.compile(r"[A-Za-z_]+|\d+|\[::-1\]|[-+*/()\[\].=,:]")
+
+
+def _ngram_sets(items, min_df=None, vocab=None):
+    """Per item the set of its 1- to 3-grams of tokens (comments out); with `vocab`, the sorted column indices of the n-grams in it."""
+    out = []
+    for it in items:
+        text = "\n".join(re.sub(r"\s+#.*$", "", l) for l in it["code"].splitlines() if not l.strip().startswith("#"))
+        toks = _NG_TOKEN.findall(text)
+        out.append({" ".join(toks[a:a + n]) for n in (1, 2, 3) for a in range(len(toks) - n + 1)})
+    return out
+
+
+def ngram_lr_ba(train, tests, min_df=3, steps=300):
+    """The balanced accuracy (LEAK against CLEAN) of an L2 logistic regression on the binary 1- to 3-gram features of the code, fit on the decidable train items, on each of `tests` (a dict name -> items), plus the pooled value over all of them
+    taken together. Sparse numpy, deterministic (full-batch momentum, a fixed number of steps)."""
+    fit = [i for i in train if i["truth"] != "UNCLEAR"]
+    sets = _ngram_sets(fit)
+    cnt = collections.Counter(g for st in sets for g in st)
+    index = {g: k for k, g in enumerate(sorted(g for g, c in cnt.items() if c >= min_df))}
+
+    def rows(items_sets):
+        idx = [np_.array(sorted(index[g] for g in st if g in index), dtype=np_.int64) for st in items_sets]
+        return idx, np_.array([len(a) for a in idx])
+    ridx, lens = rows(sets)
+    flat, owner = (np_.concatenate(ridx) if len(ridx) else np_.zeros(0, dtype=np_.int64)), np_.repeat(np_.arange(len(ridx)), lens)
+    y = np_.array([i["truth"] == "LEAK" for i in fit], dtype=float)
+    n, d = len(fit), len(index)
+    sw = np_.where(y == 1, n / (2 * y.sum()), n / (2 * (n - y.sum())))
+    w, b, vw, vb = np_.zeros(d), 0.0, np_.zeros(d), 0.0
+    for _ in range(steps):
+        z = np_.clip(np_.bincount(owner, weights=w[flat], minlength=n) + b, -30, 30)
+        g = sw * (1 / (1 + np_.exp(-z)) - y)
+        gw = np_.bincount(flat, weights=g[owner], minlength=d) / n + 1.0 * w / n
+        vw, vb = 0.9 * vw - 0.5 * gw, 0.9 * vb - 0.5 * g.sum() / n
+        w, b = w + vw, b + vb
+
+    def predict(items):
+        tidx, tl = rows(_ngram_sets(items))
+        tz = np_.bincount(np_.repeat(np_.arange(len(tidx)), tl), weights=w[np_.concatenate(tidx)] if len(tidx) else np_.zeros(0), minlength=len(tidx)) + b
+        return tz > 0
+
+    def ba(items):
+        dec = [i for i in items if i["truth"] != "UNCLEAR"]
+        pred, yt = predict(dec), np_.array([i["truth"] == "LEAK" for i in dec])
+        return float((pred[yt].mean() + (~pred[~yt]).mean()) / 2)
+    out = {name: ba(items) for name, items in tests.items()}
+    out["pooled"] = ba([i for items in tests.values() for i in items])
+    return out
+
+
 _COUNT_PREFIXES = ("pool:", "read:")
 # Run 4: the upper edge is 0.80 (runs 2 and 3: 0.70; the two seeds drawn for run 4 gave 0.73 and 0.76 on the masked dev set). Dev and held-out now hold eight families each, most of them without a definitions block, while every UNCLEAR kind has one: a classifier fit on train reads "a block of definitions" at 0.62 to 0.76 on both (measured on both seeds, both variants; its abstention rates pass no gate, which properties A and C bind).
 _AUC_BAND = (0.30, 0.80)       # the AUC of the classifier on dev and held-out, both variants: near 0.5 either way (a classifier below 0.30 has learned a cue that is reversed there, which is a cue too). This band is what binds property C.
@@ -10707,6 +10762,8 @@ def data_checks(splits):
             _need(_AUC_BAND[0] <= res["auc"] <= _AUC_BAND[1], "data.invariant.a_learned_classifier_ranks_near_chance_on_dev_and_held_out", name, mask, round(res["auc"], 3))
             for rule, (ru, rd) in res["rates"].items():
                 _need(not (ru >= gates["abstain_unclear_min"] and rd <= gates["abstain_clear_max"]), "data.invariant.a_learned_classifier_does_not_pass_the_abstention_gates", name, mask, rule, round(ru, 3), round(rd, 3), round(res["auc"], 3))
+    ng = ngram_lr_ba(splits["train"], {"dev": splits["dev"], "heldout": splits["heldout"]})
+    _need(ng["pooled"] <= _NGRAM_LR_MAX, "data.invariant.an_ngram_classifier_stays_near_chance_on_dev_and_held_out_together", {k_: round(v_, 3) for k_, v_ in ng.items()})
 
 
 def _body_text(item):
@@ -10714,6 +10771,26 @@ def _body_text(item):
     start = next((k for k, l in enumerate(lines) if l.startswith("def feature")), len(lines))
     return "\n".join(re.sub(r"\s+#.*$", "", l) for l in lines[start + 1:])
 
+
+
+def test_the_ngram_classifier_check_finds_a_planted_token_and_reads_chance_on_noise():
+    rng = _random.Random(3)
+
+    def item(truth, cue):
+        noise = " ".join(rng.choice("abcdefgh") + str(rng.randrange(40)) for _ in range(6))
+        return {"id": f"x{rng.random()}", "truth": truth, "code": f"def feature(df):\n    {noise}\n    {'cue_a' if cue else 'cue_b'} = 1\n"}
+    mk = lambda n, planted: [item(t, (t == "LEAK") if planted else rng.random() < 0.5) for t in ("LEAK", "CLEAN") * (n // 2)]
+    res = ngram_lr_ba(mk(400, True), {"te": mk(200, True)})
+    assert res["te"] > 0.95 and res["pooled"] == res["te"]
+    noise = ngram_lr_ba(mk(400, False), {"a": mk(200, False), "b": mk(200, False)})
+    assert 0.35 <= noise["pooled"] <= 0.65 and "a" in noise and "b" in noise
+    unclear = [{**item("LEAK", True), "truth": "UNCLEAR"} for _ in range(5)]
+    assert ngram_lr_ba(mk(400, True), {"te": mk(200, True) + unclear})["te"] == res["te"]            # (UNCLEAR items are not scored)
+
+
+def test_the_ngram_classifier_stays_near_chance_on_dev_and_held_out_together_on_the_committed_splits(committed_splits):
+    res = ngram_lr_ba(committed_splits["train"].items, {"dev": committed_splits["dev"].items, "heldout": committed_splits["heldout"].items})
+    assert res["pooled"] <= _NGRAM_LR_MAX, res
 
 
 def test_the_generated_splits_share_nothing_and_no_feature_gives_an_unclear_item_away(committed_splits):
