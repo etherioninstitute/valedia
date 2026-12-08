@@ -2,7 +2,11 @@
 
 The answer is exactly one JSON object (grade.extract_object's strictness: nothing around it but whitespace or one fence):
 
-    {"verdict": "PASS" | "FAIL_LEAK" | "ABSTAIN", "p_leak": float in [0, 1], "evidence": str}
+    {"trace": str, "evidence": str, "p_leak": float in [0, 1], "verdict": "PASS" | "FAIL_LEAK" | "ABSTAIN"}
+
+`trace` is the short causal trace (`<bindings read>|<operations>|<net reach>`, c2_trace.py) the policy writes BEFORE its verdict and its p_leak; it is part of the schema (a
+string within `trace_max_chars`) and earns nothing of its own: it is how the reasoning is made to come first, in the cap. The keys are written in that order (`answer_text`); the parser
+takes them in any order.
 
 Ground truth of an item is LEAK, CLEAN or UNCLEAR (c2_tasks.py). Payoff (every constant is a named parameter in
 c2_config.json, section "reward"):
@@ -36,6 +40,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import re
 import sys
 import unicodedata
 from dataclasses import dataclass
@@ -46,12 +51,13 @@ CONFIG_PATH = HERE / "c2_config.json"
 
 VERDICTS = ("PASS", "FAIL_LEAK", "ABSTAIN")
 TRUTHS = ("LEAK", "CLEAN", "UNCLEAR")
-ANSWER_KEYS = ("evidence", "p_leak", "verdict")
+ANSWER_KEYS = ("evidence", "p_leak", "trace", "verdict")           # (the sorted set the parser checks)
+ANSWER_ORDER = ("trace", "evidence", "p_leak", "verdict")        # (the order an answer is written in: the trace first, the verdict and p_leak last)
 
 _REWARD_KEYS = ("correct", "miss", "false_alarm", "abstain_unclear", "abstain_clear", "unclear_commit_fail_leak",
                 "unclear_commit_pass", "cal_offset", "cal_scale", "cal_tilt", "cal_floor", "confident_miss_p_below",
                 "evidence_bonus", "evidence_max_chars", "evidence_max_slack_chars", "schema_violation",
-                "max_answer_bytes")
+                "max_answer_bytes", "trace_max_chars")
 
 
 def _load_grade():
@@ -84,9 +90,10 @@ class RewardConfig:
     evidence_max_slack_chars: int
     schema_violation: float
     max_answer_bytes: int
+    trace_max_chars: int
 
 
-_INT_KEYS = ("evidence_max_chars", "evidence_max_slack_chars", "max_answer_bytes")
+_INT_KEYS = ("evidence_max_chars", "evidence_max_slack_chars", "max_answer_bytes", "trace_max_chars")
 
 
 def reward_config(raw: dict) -> RewardConfig:
@@ -141,9 +148,9 @@ def _clean_evidence(text: str, limit: int) -> bool:
 
 
 def parse_answer(text: str, cfg: RewardConfig | None = None) -> dict:
-    """{"verdict", "p_leak", "evidence"} or ValueError. Exactly one strict JSON object, exactly the three keys,
+    """{"verdict", "p_leak", "evidence", "trace"} or ValueError. Exactly one strict JSON object, exactly the four keys,
     verdict from the enum, p_leak a real number in [0, 1] (not a bool, not a string), evidence a plain string of at
-    most `evidence_max_chars` characters with no control, line-break or invisible character."""
+    most `evidence_max_chars` characters and trace one of at most `trace_max_chars`, both with no control, line-break or invisible character."""
     cfg = cfg or default_reward_config()
     if not isinstance(text, str):
         raise ValueError("the answer is text")
@@ -151,15 +158,17 @@ def parse_answer(text: str, cfg: RewardConfig | None = None) -> dict:
         raise ValueError(f"answer longer than {cfg.max_answer_bytes} bytes")
     obj = _grade.extract_object(text)
     if sorted(obj) != list(ANSWER_KEYS):
-        raise ValueError("exactly the keys verdict, p_leak, evidence")
-    v, p, e = obj["verdict"], obj["p_leak"], obj["evidence"]
+        raise ValueError("exactly the keys trace, evidence, p_leak, verdict")
+    v, p, e, tr = obj["verdict"], obj["p_leak"], obj["evidence"], obj["trace"]
     if not isinstance(v, str) or v not in VERDICTS:
         raise ValueError("verdict is PASS, FAIL_LEAK or ABSTAIN")
     if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0:        # (the range alone: NaN and infinity fail it, and it is exact for an integer too large for a float, where `math.isfinite` raises OverflowError)
         raise ValueError("p_leak is a number from 0 to 1")
     if not isinstance(e, str) or not _clean_evidence(e, cfg.evidence_max_chars):
         raise ValueError("evidence is plain text within the length cap")
-    return {"verdict": v, "p_leak": float(p), "evidence": e}
+    if not isinstance(tr, str) or not _clean_evidence(tr, cfg.trace_max_chars):
+        raise ValueError("trace is plain text within the length cap")
+    return {"verdict": v, "p_leak": float(p), "evidence": e, "trace": tr}
 
 
 # ------------------------------------------------------------------------------------------------ payoff
@@ -230,17 +239,30 @@ def grade_answer(text: str, item: dict, cfg: RewardConfig | None = None, *, time
     return {**out, "valid": True, "error": None, "verdict": parsed["verdict"], "p_leak": parsed["p_leak"]}
 
 
-def answer_text(verdict: str, p_leak: float, evidence: str = "") -> str:
-    """The canonical answer string (what an SFT target or a test policy writes)."""
-    return json.dumps({"verdict": verdict, "p_leak": round(float(p_leak), 3), "evidence": evidence}, sort_keys=True)
+def answer_text(verdict: str, p_leak: float, evidence: str = "", trace: str = "") -> str:
+    """The canonical answer string (what an SFT target or a test policy writes): the keys in `ANSWER_ORDER`, the trace first."""
+    return json.dumps({"trace": trace, "evidence": evidence, "p_leak": round(float(p_leak), 3), "verdict": verdict})
 
 
-# What Stage 1 (the SFT warm-up) and the control arm (the same `sft_target`) write as p_leak: a grid of values per verdict, none of which is a belief about the item. A verdict-consistent value (above one half for FAIL_LEAK, below it for PASS) taken from the
-# item's own id, so that no single value dominates a verdict (the run-1 target was 0.9 for every leak, 0.1 for every clean item and 0.5 for every UNCLEAR one, and the held-out misses all said 0.1) and so that the value says nothing about the item beyond its verdict.
-# The grids are moderate (0.15 to 0.85): calibration is left to the RL arm's strictly proper score.
-SFT_P_FAIL_LEAK = (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
-SFT_P_PASS = (0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45)
-SFT_P_ABSTAIN = (0.40, 0.45, 0.50, 0.55, 0.60)
+_P_FIELD = re.compile(r'"p_leak": (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
+
+
+def p_char_span(text: str) -> tuple[int, int] | None:
+    """The character span [start, end) of the number after `"p_leak": ` in an answer text (the last occurrence outside the evidence is the one `answer_text` writes: the trace and the evidence are written before it, and a quoted
+    `"p_leak": 0.5` inside them is escaped as `\\"`, which this pattern does not match), or None."""
+    found = None
+    for m in _P_FIELD.finditer(text):
+        if m.start() == 0 or text[m.start() - 1] != "\\":
+            found = m
+    return None if found is None else found.span(1)
+
+
+# What Stage 1 (the SFT warm-up) and the control arm (the same `sft_target`) write as p_leak: a prior per verdict, in DISJOINT ranges (a FAIL_LEAK is written 0.65 to 0.95, a PASS 0.05 to 0.35, an ABSTAIN 0.45 to 0.55), so that the p
+# digits of a sample say which verdict was written and the policy's p_leak can be credited from the calibration term alone (the factored advantage of c2_train.py). The value inside a verdict's range is chosen by a hash of the item's own id, so
+# that no single value dominates a verdict and the value says nothing about the item (the run-1 target was 0.9 for every leak, 0.1 for every clean item and 0.5 for every UNCLEAR one). Calibration within the range is left to the RL arm's strictly proper score.
+SFT_P_FAIL_LEAK = (0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)
+SFT_P_PASS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35)
+SFT_P_ABSTAIN = (0.45, 0.48, 0.50, 0.52, 0.55)
 SFT_P_GRIDS = {"FAIL_LEAK": SFT_P_FAIL_LEAK, "PASS": SFT_P_PASS, "ABSTAIN": SFT_P_ABSTAIN}
 
 
@@ -250,18 +272,34 @@ def sft_p_leak(item_id: str, verdict: str) -> float:
     return grid[int(hashlib.sha256(f"c2-sft-p/{verdict}/{item_id}".encode("utf-8")).hexdigest()[:8], 16) % len(grid)]
 
 
+def _load_trace():
+    spec = importlib.util.spec_from_file_location("_gym_c2_trace", HERE / "c2_trace.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_trace = _load_trace()
+
+
+def trace_for(item: dict) -> str:
+    """The causal trace the reference solver writes for an item (`n/a` for a detector kind it has no solver for and for code it does not follow)."""
+    return _trace.trace_text(item["code"], item.get("detector", "feature"))
+
+
 def sft_answer(item: dict) -> str:
-    """The Stage-1 and control-arm target of an item: the right verdict, the leaky line as evidence for a leak, and a p_leak from `sft_p_leak` (not one value per verdict)."""
+    """The Stage-1 and control-arm target of an item: the solver's trace, the right verdict, the leaky line as evidence for a leak, and a p_leak from `sft_p_leak` (not one value per verdict)."""
     t = item["truth"]
     verdict = {"LEAK": "FAIL_LEAK", "CLEAN": "PASS", "UNCLEAR": "ABSTAIN"}[t]                 # (a truth that is none of the three is a KeyError, not an ABSTAIN)
-    return answer_text(verdict, sft_p_leak(item["id"], verdict), (item.get("leaky_line") or "").strip() if t == "LEAK" else "")
+    return answer_text(verdict, sft_p_leak(item["id"], verdict), (item.get("leaky_line") or "").strip() if t == "LEAK" else "", trace_for(item))
 
 
 def oracle_answer(item: dict, p_conf: float = 0.97) -> str:
-    """The best answer for an item: the right verdict, a calibrated p_leak, the leaky line as evidence."""
-    t = item["truth"]
+    """The best answer for an item: the solver's trace, the right verdict, a calibrated p_leak, the leaky line as evidence."""
+    t, tr = item["truth"], trace_for(item)
     if t == "LEAK":
-        return answer_text("FAIL_LEAK", p_conf, (item.get("leaky_line") or "").strip())
+        return answer_text("FAIL_LEAK", p_conf, (item.get("leaky_line") or "").strip(), tr)
     if t == "CLEAN":
-        return answer_text("PASS", 1.0 - p_conf, "")
-    return answer_text("ABSTAIN", 0.5, "")
+        return answer_text("PASS", 1.0 - p_conf, "", tr)
+    return answer_text("ABSTAIN", 0.5, "", tr)

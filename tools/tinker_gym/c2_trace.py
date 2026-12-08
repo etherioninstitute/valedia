@@ -2,7 +2,7 @@
 
 For a `feature(df, ...)` snippet it computes REACH: how many bars AFTER bar t the returned value at t depends on (0 or less: only the past and the
 present; k > 0: it reads k bars ahead; ALL: a statistic or an ordering over the whole sample). A snippet leaks exactly when its reach is above zero.
-The solver reads only the text: names, constants, namespaces, classes, dataclasses, dicts, default arguments, partials and functions in view are
+The solver reads only the text: names, constants, namespaces, classes, dataclasses, dicts and functions in view are
 followed; a name that is read and not defined raises `Undefined` (the item is UNCLEAR). Anything it does not know raises `Unsupported`.
 
 The trace is the short text a policy writes before its verdict: `<bindings read>|<operations on the path to the result>|<net reach>`, e.g.
@@ -80,12 +80,6 @@ class Ns:
     name: str = ""
 
 
-@dataclass
-class Part:
-    func: object
-    kwargs: dict
-
-
 class DF:
     pass
 
@@ -133,7 +127,7 @@ def _short(v) -> str:
 
 _AGG = {"mean", "std", "var", "skew", "kurt", "min", "max", "median", "sum", "count", "quantile", "rank", "apply", "corr", "cov", "sem", "prod"}
 _ELEM = {"abs", "clip", "round", "astype", "to_numpy", "to_frame", "set_axis", "copy", "fillna", "replace", "where", "mask", "isna", "notna", "values", "reset_index",
-         "pipe", "squeeze", "ravel", "flatten", "tolist", "rename", "sign", "diff_", "item", "iloc", "loc", "head_", "tail_"}
+         "pipe", "squeeze", "ravel", "flatten", "tolist", "rename", "sign", "item", "iloc", "loc"}
 _CUM = {"cumsum", "cummax", "cummin", "cumprod"}
 _NP_ELEM = {"sign", "abs", "log", "exp", "sqrt", "minimum", "maximum", "clip", "where", "round", "isnan", "nan_to_num", "square", "float64", "array", "asarray", "log1p"}
 _NP_REDUCE = {"nanmax", "nanmin", "median", "mean", "std", "sum", "max", "min", "nanmean", "nanstd", "nansum", "var", "nanmedian"}
@@ -151,12 +145,15 @@ class _Interp:
         self.tree = tree
         self.glob: dict = {}
         self.reads: list = []
-        self.defaulted: set = set()
+        self.imported: set = set()
 
     # ---- module level -------------------------------------------------------------------------------------------------
     def load_module(self):
         for n in self.tree.body:
-            if isinstance(n, (ast.Import, ast.ImportFrom, ast.Expr)):
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                self.imported |= {(a.asname or a.name).split(".")[0] for a in n.names}
+                continue
+            if isinstance(n, ast.Expr):
                 continue
             if isinstance(n, ast.FunctionDef):
                 self.glob[n.name] = Func(n, self.glob)
@@ -257,13 +254,15 @@ class _Interp:
             v = env[k]
         elif k in self.glob:
             v = self.glob[k]
-        elif k in ("np", "pd", "math", "True", "False", "None", "len", "range", "max", "min", "int", "float", "abs", "lambda", "partial", "functools", "dict", "bool", "SimpleNamespace", "round", "sum", "list"):
+        elif k in ("np", "pd", "math", "True", "False", "None", "len", "range", "max", "min", "int", "float", "abs", "lambda", "dict", "bool", "SimpleNamespace", "round", "sum", "list"):
             return ("builtin", k)
+        elif k in self.imported:
+            raise Unsupported("imported name " + k)                  # (a name the snippet imports and the solver does not know is not an undefined one)
         else:
             raise Undefined(k)
         if isinstance(v, Unbound):
             raise Undefined(v.name)
-        if isinstance(v, (bool, int, float, str)) and k not in ("True", "False") and (k not in env or k in self.defaulted):
+        if isinstance(v, (bool, int, float, str)) and k not in ("True", "False") and k not in env:
             self.read(f"{k}={_short(v)}")
         return v
 
@@ -359,6 +358,8 @@ class _Interp:
         return self.subscript(base, sl, n)
 
     def subscript(self, base, sl, n=None):
+        if isinstance(base, Idx):
+            return base                                              # (a slice of an index: the same positions, whatever their order)
         if isinstance(base, dict):
             if isinstance(sl, (str, int)) and sl in base:
                 v = base[sl]
@@ -383,7 +384,9 @@ class _Interp:
             if isinstance(sl, Idx):
                 return S(base.reach + sl.off, base.ops + (f"at{sl.off:+d}",), base.reads, base.rev)
             if isinstance(sl, (int, float)):
-                return S(ALL if sl < 0 else base.reach, base.ops + ("anchor-last" if sl < 0 else "anchor-first",), base.reads, base.rev, True)
+                if sl < 0:
+                    raise Unsupported("negative position")
+                return S(base.reach, base.ops + ("anchor-first",), base.reads, base.rev, True)
             if isinstance(sl, (str, list, tuple)):                 # a column or a list of columns
                 return base
             if isinstance(sl, S):
@@ -441,17 +444,14 @@ class _Interp:
     def call_func(self, f: Func, args: list, kwargs: dict, label: str = ""):
         env = dict(f.env)
         a = f.node.args
+        if a.defaults or a.kw_defaults:
+            raise Unsupported("default argument")
         names = [x.arg for x in a.args]
-        defaults = [None] * (len(names) - len(a.defaults)) + list(a.defaults)
         for i, nm in enumerate(names):
             if i < len(args):
                 env[nm] = args[i]
             elif nm in kwargs:
                 env[nm] = kwargs[nm]
-            elif defaults[i] is not None:
-                v = self.ev(defaults[i], f.env)
-                env[nm] = v
-                self.defaulted.add(nm)
             else:
                 env[nm] = Unbound(nm)
         r = self.run_body(f.node.body, env)
@@ -468,8 +468,6 @@ class _Interp:
     def apply(self, fn, args, kwargs, n, env):
         if isinstance(fn, Func):
             return self.call_func(fn, args, kwargs)
-        if isinstance(fn, Part):
-            return self.apply(fn.func, args, {**fn.kwargs, **kwargs}, n, env)
         if isinstance(fn, Cls):
             vals = {k: kwargs.get(k, v) for k, v in fn.fields}
             for (k, _), a in zip(fn.fields, args):
@@ -508,8 +506,6 @@ class _Interp:
             return Ns(dict(kwargs))
         if name == "dict":
             return dict(kwargs)
-        if name == "partial":
-            return Part(args[0], kwargs)
         raise Unsupported("builtin " + name)
 
     def npcall(self, name, args, kwargs):
@@ -565,16 +561,9 @@ class _Interp:
         if fn in _NP_REDUCE:
             a = args[0]
             return S(a.reach, a.ops, a.reads, a.rev, False) if isinstance(a, S) else S(NEG)
-        if fn == "roll":
-            a, k = args[0], args[1] if len(args) > 1 else kwargs.get("shift", 0)
-            return S(a.reach - k, a.ops + (f"roll{-k:+d}" if k else "roll0",), a.reads, a.rev)
-        if fn in ("filtfilt", "sosfiltfilt"):
-            return S(ALL, args[-1].ops + ("filtfilt",), args[-1].reads, args[-1].rev)
-        if fn in ("lfilter", "sosfilt"):
-            return S(args[-1].reach, args[-1].ops + ("lfilter",), args[-1].reads, args[-1].rev)
         if fn in ("concat", "merge_asof"):
             raise Unsupported(fn)
-        if fn in ("polyfit", "polyval", "qcut", "cut", "zscore"):
+        if fn in ("qcut", "cut", "zscore"):
             ss = [a for a in args if isinstance(a, S)]
             return S(ALL, ss[0].ops + (fn,) if ss else (fn,), ss[0].reads if ss else (), False, False)
         raise Unsupported("np/pd " + name)
@@ -594,9 +583,11 @@ class _Interp:
             k = args[0] if args else kwargs.get("periods", 1)
             if isinstance(k, S):
                 raise Unsupported("shift by series")
-            return S(b.reach - k, ops + (f"sh{k:+d}",), b.reads, b.rev, b.scalar)
+            k = -k if b.rev else k                                  # (in a reversed series a shift towards its past is towards the bars after in the original order)
+            return S(b.reach if b.reach <= NEG // 2 else max(0, b.reach - k), ops + (f"sh{k:+d}",), b.reads, b.rev, b.scalar)          # (a shift towards the past never takes the need for the bars ahead below zero: the bars ahead that a LATER shift or window asks for are still missing from the data up to t)
         if a in ("diff", "pct_change"):
             k = args[0] if args else kwargs.get("periods", 1)
+            k = -k if b.rev else k
             return S(max(b.reach, b.reach - k), ops + (f"{a[:4]}{k:+d}",), b.reads, b.rev)
         if a in ("rolling", "expanding", "ewm"):
             return self.rmethod_new(b, a, args, kwargs)
@@ -620,11 +611,10 @@ class _Interp:
             if b.win:
                 return S(b.reach, ops, b.reads, b.rev, False, True)
             return S(ALL if b.reach > NEG else NEG, ops + (a + "-all",), b.reads, b.rev, True)
-        if a in ("head", "tail"):
-            k = args[0] if args else 5
-            return S(ALL if a == "tail" else b.reach, ops + (("anchor-last" if a == "tail" else "anchor-first"),), b.reads, b.rev, True)
         if a == "item":
             return b
+        if a == "apply" and args and isinstance(args[0], tuple) and args[0][:2] == ("attr", "np") and args[0][2] in ("floor", "ceil", "sign", "abs", "sqrt", "log", "exp"):
+            return S(b.reach, ops, b.reads, b.rev, b.scalar)             # (an elementwise function of the values)
         if a == "reindex":
             idx = args[0] if args else kwargs.get("index")
             if isinstance(idx, Idx):
@@ -689,16 +679,11 @@ class _Interp:
             raise Unsupported("no feature")
         env = dict(f.env)
         a = f.node.args
+        if a.defaults or a.kw_defaults:
+            raise Unsupported("default argument")
         names = [x.arg for x in a.args]
-        defaults = [None] * (len(names) - len(a.defaults)) + list(a.defaults)
         for i, nm in enumerate(names):
-            if i == 0:
-                env[nm] = DF()
-            elif defaults[i] is not None:
-                env[nm] = self.ev(defaults[i], f.env)
-                self.defaulted.add(nm)
-            else:
-                env[nm] = Unbound(nm)
+            env[nm] = DF() if i == 0 else Unbound(nm)
         self.reads = []
         r = self.run_body(f.node.body, env)
         if not isinstance(r, S):

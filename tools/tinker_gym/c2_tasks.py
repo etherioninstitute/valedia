@@ -82,21 +82,23 @@ FROZEN_SPLITS = ("frozen_run2",)                 # run 2's held-out set, kept by
 
 # leak families, fixed by name: no family is in two splits (train, dev, held-out and the frozen run-2 set are four disjoint groups)
 TRAIN_FAMILIES = ("shift_align", "full_sample_scale", "bfill", "event_knowledge", "fill_close_open",
-                  "centered_window", "reversed_pass", "future_shift_feature", "group_aggregate", "index_gather", "visible_helper")
-DEV_FAMILIES = ("full_sample_rank", "convolution_same", "visible_setting")
-HELDOUT_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling", "visible_config", "visible_callable")
+                  "centered_window", "reversed_pass", "future_shift_feature", "group_aggregate", "index_gather", "visible_helper",
+                  "full_sample_rank", "convolution_same", "visible_setting",
+                  "shift_chain_cancel", "dataflow_shift", "reverse_in_function", "visible_dataclass", "visible_classattr", "visible_dictentry")
+DEV_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling", "visible_config", "visible_callable", "gradient_central", "cumulative_share", "qcut_bucket")
+HELDOUT_FAMILIES = ("zero_phase_filter", "roll_wrap", "anchor_last", "window_then_shift", "lagged_helper_net", "mask_then_agg", "visible_default_arg", "visible_partial")
 FROZEN_RUN2_FAMILIES = ("overlap_no_purge", "survivorship", "tape_lag")
-TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_helper_scale")
-DEV_UNCLEAR = ("unclear_setting",)
-HELDOUT_UNCLEAR = ("unclear_config_object", "unclear_callable_argument")
+TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_helper_scale", "unclear_setting", "unclear_binding")
+DEV_UNCLEAR = ("unclear_config_object", "unclear_callable_argument")
+HELDOUT_UNCLEAR = ("unclear_default_arg", "unclear_partial", "unclear_horizon", "unclear_window")
 FROZEN_RUN2_UNCLEAR = ("unclear_label_horizon", "unclear_fill_rule")
 
 
 # How a split's items are shared out over its families and UNCLEAR kinds when not equally (the frozen run-2 set always is): the events family has three times a family's share of the pairs and the two events UNCLEAR kinds a twelfth of a helper kind's,
 # so that no word of the events notes (macro, ts, events ...) is mostly in UNCLEAR items; the "visible" families (decidable items that read a name defined in view, built like the UNCLEAR items of their split) are about half of the
 # decidable items of train, dev and held-out, so that reading a name is not a mark of an UNCLEAR item.
-FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 20, "visible_setting": 4, "visible_config": 2, "visible_callable": 2}
-UNCLEAR_WEIGHTS = {"unclear_timestamp": 1, "unclear_series_lag": 1, "unclear_helper_smooth": 12, "unclear_helper_scale": 12}
+FAMILY_WEIGHTS = {**{f: 4 for f in TRAIN_FAMILIES}, "event_knowledge": 12, "visible_helper": 15, "visible_setting": 3, "visible_dataclass": 2, "visible_classattr": 2, "visible_dictentry": 2}
+UNCLEAR_WEIGHTS = {"unclear_timestamp": 1, "unclear_series_lag": 1, "unclear_helper_smooth": 5, "unclear_helper_scale": 5, "unclear_setting": 3, "unclear_binding": 5}
 
 
 def split_families(split: str) -> tuple[tuple, tuple]:
@@ -217,13 +219,21 @@ class ExecError(RuntimeError):
 
 
 def _compile(code: str, entry: str, extra: dict | None = None) -> Callable:
-    ns: dict = {"__name__": "c2_snippet"}
+    mod = types.ModuleType("c2_snippet")                  # (a module of its own, listed while the snippet runs: a dataclass looks its module up by name)
+    ns = mod.__dict__
     ns.update(extra or {})
+    prev = sys.modules.get("c2_snippet")
+    sys.modules["c2_snippet"] = mod
     try:
         exec(compile(code, "<c2 snippet>", "exec"), ns)
         return ns[entry]
     except Exception as exc:  # noqa: BLE001 - any failure of a generated snippet is an ExecError
         raise ExecError(f"{type(exc).__name__}: {exc}") from exc
+    finally:
+        if prev is None:
+            sys.modules.pop("c2_snippet", None)
+        else:
+            sys.modules["c2_snippet"] = prev
 
 
 def _as_frame(obj) -> pd.DataFrame:
@@ -261,7 +271,9 @@ def run_detector(kind: str, code: str, meta: dict, cfg: dict) -> Verdict:
                 given.append(("cfg_name", types.SimpleNamespace(**meta["cfg"])))
             elif "callable" in meta:
                 given.append(("callable_name", lambda s, _l=_Lib(meta["callable"]): _l.smooth(s, 5)))
-            more = []
+            more = list(meta.get("args", []))                                                         # (or the value the caller passes for a parameter the snippet reads)
+            for bind in meta.get("binds", []):                                                        # (or a class, an instance or a dictionary the snippet reads and does not define)
+                extra[bind["name"]] = dict(bind["attrs"]) if bind["as"] == "dict" else types.SimpleNamespace(**bind["attrs"])
             for key, value in given:
                 if key in meta:
                     extra[meta[key]] = value
@@ -1225,6 +1237,366 @@ def _decorate(code: str, spec: tuple, definition: str = "") -> str:
     return code
 
 
+# --- run 4: the families new to this run ---------------------------------------------------------------------------------------------------------------------------------------
+# TRAIN (6): shift_chain_cancel, dataflow_shift, reverse_in_function (the net of several operations decides), visible_dataclass / visible_classattr / visible_dictentry (a name read through a binding in view, with
+# UNCLEAR items built the same way). DEV (3): gradient_central, cumulative_share, qcut_bucket. HELD-OUT (8): three that bring a new library or idiom (zero_phase_filter, roll_wrap, anchor_last), three that compose two
+# mechanisms (window_then_shift, lagged_helper_net, mask_then_agg), two that bind the value through the signature or a partial (visible_default_arg, visible_partial). Every pair is checked by execution, as for every family.
+_HELD_NAMES = ("filtfilt", "lfilter", "sosfilt", "sosfiltfilt", "butter", "scipy", "np.roll", "partial", "functools", "polyfit", "lag(", "tail(", "head(", "iloc[-1]", "to_numpy()[-1]", "values[-1]")
+
+
+def _feat_x(pairs, extras, cols=_F_COLS, decoys=_F_DECOYS, widths=("3", "5", "8", "13"), shifts=("1", "2", "3")):
+    """`_feat` with more placeholders: `extras` maps a placeholder name to the values it may take ({Q} ...)."""
+    def make(rng, _unused=None) -> Draw:
+        col = rng.choice(cols)
+        leak_e, clean_e = rng.choice(pairs)
+        w, k = rng.choice(widths), rng.choice(shifts)
+        leak_e, clean_e = (e.replace("{W}", w).replace("{D}", k) for e in (leak_e, clean_e))
+        for key, vals in extras.items():
+            v = rng.choice(vals)
+            leak_e, clean_e = (e.replace("{" + key + "}", v) for e in (leak_e, clean_e))
+        body = f"{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+        return _two(_indent_decoy(body), "out = " + leak_e, "out = " + clean_e, {}, rng, decoys, 0.3)
+    return make
+
+
+def _sh(n: int) -> str:
+    return f".shift({n})"
+
+
+# --- shift_chain_cancel (train): the shifts of a chain are applied in order, and a shift towards the future needs the bars ahead BEFORE a later shift can bring the value back ------------------------------------------------
+
+def _demand(shifts) -> int:
+    """How many bars ahead of t a chain of shifts (applied in this order) needs: 0 when the value at t is computed from bars up to t at every step, k > 0 when a step needs bar t + k. `x.shift(-2).shift(2)` needs 0 and `x.shift(2).shift(-2)` needs 2: the
+    same net, a different order."""
+    r = 0
+    for k in shifts:
+        r = max(0, r - k)
+    return r
+
+
+def _scc(rng, _unused=None) -> Draw:
+    col = rng.choice(_F_COLS)
+    form = rng.choice(("swap", "swap", "net", "triple", "mid"))
+    d, j, c = rng.randint(1, 4), rng.randint(1, 2), rng.randint(0, 2)
+    if form == "swap":                                        # the same two shifts in the other order: the future first (clean) or last (a leak)
+        leak_e, clean_e = f"x{_sh(d)}{_sh(-d)}", f"x{_sh(-d)}{_sh(d)}"
+    elif form == "net":                                       # the future first, then a shift back that is short of it (a leak) or enough (clean)
+        leak_e, clean_e = f"x{_sh(-d)}{_sh(d - j)}", f"x{_sh(-d)}{_sh(d + c)}"
+    elif form == "triple":                                    # three shifts of a sum that is not negative: the order tells
+        e = rng.randint(1, 3)
+        base = [-(d + e), d, e + c]
+        perms = [rng.sample(base, 3) for _ in range(40)]
+        bad = [p_ for p_ in perms if _demand(p_) > 0]
+        good = [p_ for p_ in perms if _demand(p_) == 0]
+        if not bad or not good:
+            bad, good = [[d, -(d + e), e + c]], [[-(d + e), d, e + c]]
+        leak_e, clean_e = "x" + "".join(_sh(k) for k in bad[0]), "x" + "".join(_sh(k) for k in good[0])
+    else:                                                     # a window between the two shifts
+        w = rng.choice(("3", "5", "8"))
+        leak_e, clean_e = f"x{_sh(d)}.rolling({w}).mean(){_sh(-d)}", f"x{_sh(-d)}.rolling({w}).mean(){_sh(d + c)}"
+    body = f"{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+    return _two(_indent_decoy(body), "out = " + leak_e, "out = " + clean_e, {}, rng, _F_DECOYS, 0.3)
+
+
+# --- dataflow_shift (train): a shifted value passes through names; a later shift may or may not make up for it ----------------------------------------------------------
+
+_DF_NAMES = (("a", "b"), ("lead", "aligned"), ("raw", "adj"), ("s1", "s2"), ("first", "second"), ("u", "v"))
+
+
+def _dfs(rng, _unused=None) -> Draw:
+    col = rng.choice(_F_COLS)
+    n1, n2 = rng.choice(_DF_NAMES)
+    d, c = rng.randint(1, 4), rng.randint(0, 2)
+    first = rng.choice((d, -d))
+    if first > 0:                                 # lagged by d first: any shift towards the future after it needs bars ahead (even one that cancels it), a shift that is not one does not
+        leak_s, clean_s = -rng.randint(1, d + 1), c
+    else:                                         # moved d into the future first: a later lag of less than d leaves bars ahead needed, one of d or more does not
+        leak_s, clean_s = rng.randrange(0, d), d + c
+    tail = rng.choice(("{n2}", "{n2}.rolling({w}).mean()", "{n2}.diff()", "{n2} * 2.0", "{n2}.ewm(span={w}).mean()")).replace("{n2}", n2).replace("{w}", rng.choice(("3", "5", "8")))
+    body = (f"{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    {n1} = x{_sh(first)}\n    @P@\n    out = {tail}\n    return out.to_frame('out')")
+    return _two(_indent_decoy(body), f"{n2} = {n1}{_sh(leak_s)}", f"{n2} = {n1}{_sh(clean_s)}", {}, rng, _F_DECOYS, 0.3)
+
+
+# --- reverse_in_function (train): the order is reversed by a helper and put back: what a shift or a window does in between is mirrored ----------------------------------------------
+
+_RF_NAMES = ("_flip", "_rev", "reverse", "flipped", "_mirror")
+_RF_BODIES = ("return s.iloc[::-1]", "return s[::-1]", "return pd.Series(s.to_numpy()[::-1], index=s.index[::-1])")
+_RF_PAIRS = [("{F}({F}(x).shift({D}))", "{F}({F}(x).shift(-{D}))"), ("{F}({F}(x).rolling({W}).mean())", "{F}({F}(x.rolling({W}).mean()))"),
+             ("{F}({F}(x).diff())", "{F}({F}(x.diff()))"), ("{F}({F}(x).cumsum())", "{F}({F}(x.cumsum()))"), ("{F}({F}(x).expanding().max())", "{F}({F}(x.expanding().max()))"),
+             ("{F}({F}(x).shift({D}).fillna(0.0))", "{F}({F}(x).shift(-{D}).fillna(0.0))")]
+
+
+def _rif(rng, _unused=None) -> Draw:
+    col = rng.choice(_F_COLS)
+    f = rng.choice(_RF_NAMES)
+    leak_e, clean_e = rng.choice(_RF_PAIRS)
+    w, k = rng.choice(("3", "5", "8")), rng.choice(("1", "2", "3"))
+    leak_e, clean_e = (e.replace("{F}", f).replace("{W}", w).replace("{D}", k) for e in (leak_e, clean_e))
+    body = (f"{_note(rng)}\ndef {f}(s):\n    {rng.choice(_RF_BODIES)}\n\n\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')")
+    return _two(_indent_decoy(body), "out = " + leak_e, "out = " + clean_e, {}, rng, _F_DECOYS, 0.3)
+
+
+# --- the binding readers of run 4: a value read through a dataclass instance, a class attribute, a dictionary entry --------------------------------------------------------------
+
+_BIND_FORMS = ("dataclass", "classattr", "dictentry")
+_BIND_ATTRS = ("lag", "shift", "offset", "step", "center")
+_BIND_NAMES = {"dataclass": ("spec", "plan", "knobs", "rule"), "classattr": ("Params", "Knobs", "Rules", "Spec"), "dictentry": ("PARAMS", "KNOBS", "RULES", "SPEC")}
+
+
+def _bind_value(attr: str, v) -> str:
+    """The text of a value in a definition: a flag for `center`, the number otherwise."""
+    return ("True" if str(v) in ("1", "True") else "False") if attr == "center" else str(v)
+
+
+def _reader_binding(rng, k, forms=_BIND_FORMS) -> Reader:
+    form = forms[k % len(forms)]
+    col, w, name = rng.choice(("close", "volume", "ret")), rng.choice(("3", "5", "8")), rng.choice(_OUT_NAMES)
+    names = _BIND_NAMES[form]
+    nm = names[(k // len(forms)) % len(names)]
+    a = _BIND_ATTRS[(k // (len(forms) * len(names))) % len(_BIND_ATTRS)]
+    siblings = (k // (len(forms) * len(names) * len(_BIND_ATTRS))) % 3
+    key = a.upper() if form == "classattr" else a
+    ref = {"dataclass": f"{nm}.{a}", "classattr": f"{nm}.{key}", "dictentry": f"{nm}['{a}']"}[form]
+    if a == "center":
+        expr, comp, values = f"x.rolling({w}, center={ref}).mean()", [False, True], {"causal": "False", "forward": "True"}
+    else:
+        expr, comp, values = f"x.shift({ref})", [1, -1], {"causal": "1", "forward": "-1"}
+    code = _u_body(rng, _u_note(rng, nm), col, name, expr)
+    sibs, note = rng.sample([n for n in names if n != nm], siblings), rng.choice(_NAME_NOTES)
+    rest = {n_: rng.choice(("2", "3", "5")) for n_ in _BIND_ATTRS if n_ != a}
+    sib_value = {n_: rng.choice(("1", "0")) for n_ in sibs}
+    position = rng.randrange(siblings + 1)
+
+    def one(n_, value):
+        attrs = {**rest, a: value}
+        if form == "dataclass":
+            fields = "\n".join(f"    {k_}: {'bool' if k_ == 'center' else 'int'} = {_bind_value(k_, attrs[k_])}" for k_ in sorted(attrs))
+            cls = n_.capitalize() + "Config"
+            return f"@dataclass\nclass {cls}:\n{fields}\n\n\n{n_} = {cls}()"
+        if form == "classattr":
+            return f"class {n_}:\n" + "\n".join(f"    {k_.upper()} = {_bind_value(k_, attrs[k_])}" for k_ in sorted(attrs))
+        return f"{n_} = {{" + ", ".join(f"'{k_}': {_bind_value(k_, attrs[k_])}" for k_ in sorted(attrs)) + "}"
+
+    def define(defined: bool, variant: str = "causal"):
+        entries = [(n_, one(n_, sib_value[n_])) for n_ in sibs]
+        if defined:
+            entries.insert(position, (nm, one(nm, values[variant])))
+        if not entries:
+            return "", None
+        head = "from dataclasses import dataclass\n\n\n" if form == "dataclass" else ""
+        v = _bind_value(a, values[variant])
+        line = {"dataclass": f"{a}: {'bool' if a == 'center' else 'int'} = {v}", "classattr": f"{key} = {v}", "dictentry": one(nm, values[variant])}[form]
+        return note.format(n=entries[0][0]) + "\n" + head + "\n\n\n".join(t for _n, t in entries), (line if defined else None)
+    return Reader(code, (nm, a), [{"binds": [{"name": nm, "as": "dict" if form == "dictentry" else "ns", "attrs": {key: c}}]} for c in comp],
+                  f"what {ref} holds is not given", define, tuple(sibs))
+
+
+_u_binding = _unclear_reader(_reader_binding, _reader_binding)
+_vis_dataclass = _visible_pair(lambda rng, k: _reader_binding(rng, k, ("dataclass",)))
+_vis_classattr = _visible_pair(lambda rng, k: _reader_binding(rng, k, ("classattr",)))
+_vis_dictentry = _visible_pair(lambda rng, k: _reader_binding(rng, k, ("dictentry",)))
+for _m, _b in ((_vis_dataclass, _reader_binding), (_vis_classattr, _reader_binding), (_vis_dictentry, _reader_binding)):
+    _m.base = _b
+
+
+# --- dev families of run 4: a central difference, a share of the whole sample, buckets from the whole sample ------------------------------------------------------------------
+
+_GC_PAIRS = [("pd.Series(np.gradient(x.to_numpy()), index=x.index)", "pd.Series(np.diff(x.to_numpy(), prepend=np.nan), index=x.index)"),
+             ("pd.Series(np.gradient(x.to_numpy(), edge_order=2), index=x.index)", "pd.Series(np.diff(x.to_numpy(), prepend=np.nan), index=x.index)"),
+             ("pd.Series(np.gradient(x.rolling({W}).mean().to_numpy()), index=x.index)", "x.rolling({W}).mean().diff()"),
+             ("pd.Series(np.gradient(np.gradient(x.to_numpy())), index=x.index)", "pd.Series(np.diff(np.diff(x.to_numpy(), prepend=np.nan), prepend=np.nan), index=x.index)")]
+_CSH_PAIRS = [("x / x.sum()", "x / x.expanding().sum()"), ("x / x.abs().sum()", "x / x.abs().expanding().sum()"), ("x.cumsum() / x.sum()", "x.cumsum() / x.expanding().sum().shift(1)"),
+              ("x.rolling({W}).sum() / x.sum()", "x.rolling({W}).sum() / x.expanding().sum()")]
+_QB_PAIRS = [("pd.qcut(x, {Q}, labels=False, duplicates='drop')", "x.rolling({W}).rank(pct=True).mul({Q}).apply(np.floor)"),
+             ("pd.cut(x, {Q}, labels=False)", "((x - x.expanding().min()) / (x.expanding().max() - x.expanding().min() + 1e-12) * {Q}).apply(np.floor)"),
+             ("pd.qcut(x.rank(method='first'), {Q}, labels=False)", "x.expanding().rank(pct=True).mul({Q}).apply(np.floor)")]
+
+
+# --- held-out families of run 4 (never in train or dev; their mechanisms are named nowhere else) ----------------------------------------------------------------------------
+
+def _zpf(rng, k=None) -> Draw:
+    shape = rng.choice(("ba", "kernel", "sos"))
+    col = rng.choice(("close", "volume", "ret"))
+    cut = rng.choice(("0.1", "0.2", "0.3"))
+    if shape == "ba":
+        imp, setup, lk, cl = "from scipy.signal import butter, filtfilt, lfilter", f"b, a = butter({rng.choice(('2', '3'))}, {cut})", "filtfilt(b, a, x)", "lfilter(b, a, x)"
+    elif shape == "kernel":
+        w = rng.choice(("3", "5", "8"))
+        imp, setup, lk, cl = "from scipy.signal import butter, filtfilt, lfilter", f"k = np.ones({w}) / {w}", "filtfilt(k, [1.0], x)", "lfilter(k, [1.0], x)"
+    else:
+        imp, setup, lk, cl = "from scipy.signal import butter, sosfilt, sosfiltfilt", f"sos = butter(2, {cut}, output='sos')", "sosfiltfilt(sos, x)", "sosfilt(sos, x)"
+    body = (f"{imp}\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}'].fillna(0.0).to_numpy()\n    {setup}\n@D@\n    @P@\n    return pd.Series(y, index=df.index).to_frame('y')")
+    return _two(_indent_decoy(body), "y = " + lk, "y = " + cl, {}, rng, _F_DECOYS, 0.3)
+
+
+def _rw(rng, k=None) -> Draw:
+    col = rng.choice(("close", "volume", "ret"))
+    d = rng.choice(("1", "2", "3"))
+    w = rng.choice(("3", "5"))
+    pairs = [(f"pd.Series(np.roll(x.to_numpy(), -{d}), index=x.index).mask(x.index >= len(x) - {d})", f"pd.Series(np.roll(x.to_numpy(), {d}), index=x.index).mask(x.index < {d})"),
+             (f"pd.Series(np.roll(x.to_numpy(), -{d}, axis=0), index=x.index).mask(x.index >= len(x) - {d})", f"pd.Series(np.roll(x.to_numpy(), {d}, axis=0), index=x.index).mask(x.index < {d})"),
+             (f"pd.Series(np.roll(x.to_numpy(), -{d}), index=x.index).mask(x.index >= len(x) - {d}).rolling({w}, min_periods=1).mean()",
+              f"pd.Series(np.roll(x.to_numpy(), {d}), index=x.index).mask(x.index < {d}).rolling({w}, min_periods=1).mean()")]
+    lk, cl = rng.choice(pairs)
+    body = f"{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+    return _two(_indent_decoy(body), "out = " + lk, "out = " + cl, {}, rng, _F_DECOYS, 0.3)
+
+
+_AL_PAIRS = [("x / x.tail(1).iloc[0]", "x / x.head(1).iloc[0]"), ("x - x.iloc[-1]", "x - x.iloc[0]"), ("x / x.to_numpy()[-1]", "x / x.to_numpy()[0]"), ("x / x.tail(1).item()", "x / x.head(1).item()"),
+             ("x.sub(x.iloc[-1])", "x.sub(x.iloc[0])"), ("x.div(x.tail(1).values[0])", "x.div(x.head(1).values[0])"), ("(x - x.iloc[-1]) / x.iloc[-1]", "(x - x.iloc[0]) / x.iloc[0]"),
+             ("x.rolling({W}).mean() / x.iloc[-1]", "x.rolling({W}).mean() / x.iloc[0]")]
+
+
+def _wts(rng, k=None) -> Draw:
+    col = rng.choice(("close", "volume", "ret"))
+    w = rng.choice((3, 5, 7))
+    half = (w - 1) // 2
+    stat = rng.choice(("mean", "std", "median", "max", "sum"))
+    el, ec = rng.randrange(0, half), rng.randrange(half, half + 2)
+    mp = rng.choice(("", ", min_periods=1"))
+    base = f"x.rolling({w}, center=True{mp}).{stat}()"
+    body = f"{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+    return _two(_indent_decoy(body), "out = " + base + _sh(el), "out = " + base + _sh(ec), {}, rng, _F_DECOYS, 0.3)
+
+
+def _lhn(rng, k=None) -> Draw:
+    col = rng.choice(("close", "volume", "ret"))
+    d, j, c = rng.randint(1, 4), rng.randint(1, 2), rng.randint(0, 2)
+    impl = rng.choice(("return s.shift(k)", "return s.shift(periods=k)", "return s.shift(k).copy()"))
+    form = rng.choice(("nest", "nest_r", "roll", "triple"))
+    if form == "nest":
+        lk, cl = f"lag(lag(x, -{d}), {d - j})", f"lag(lag(x, -{d}), {d + c})"
+    elif form == "nest_r":                                    # the shifts' sum is not negative either way: the order tells
+        lk, cl = f"lag(lag(x, {d + c}), -{d})", f"lag(lag(x, -{d}), {d + c})"
+    elif form == "roll":
+        w = rng.choice(("3", "5"))
+        lk, cl = f"lag(lag(x, -{d}).rolling({w}).mean(), {d - j})", f"lag(lag(x, -{d}).rolling({w}).mean(), {d + c})"
+    else:
+        lk, cl = f"lag(lag(lag(x, 1), -{d + 1}), {d - j})", f"lag(lag(lag(x, 1), -{d + 1}), {d + 1 + c})"
+    body = (f"{_note(rng)}\ndef lag(s, k):\n    {impl}\n\n\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')")
+    return _two(_indent_decoy(body), "out = " + lk, "out = " + cl, {}, rng, _F_DECOYS, 0.3)
+
+
+_MA_PAIRS = [("x.where(x.shift(-{D}) > 0).expanding().mean()", "x.where(x.shift({D}) > 0).expanding().mean()"),
+             ("x.where(x.shift(-{D}) > x).rolling({W}, min_periods=1).mean()", "x.where(x.shift({D}) > x).rolling({W}, min_periods=1).mean()"),
+             ("x.mask(x.diff(-{D}) < 0).ffill()", "x.mask(x.diff({D}) < 0).ffill()"), ("x.where(x.shift(-{D}).notna()).cumsum()", "x.where(x.shift({D}).notna()).cumsum()"),
+             ("x.where(x.pct_change(-{D}).abs() < 0.05).expanding().max()", "x.where(x.pct_change({D}).abs() < 0.05).expanding().max()"),
+             ("x.mask(x.rolling({W}, center=True).mean() > x).expanding().sum()", "x.mask(x.rolling({W}).mean() > x).expanding().sum()")]
+
+
+def _vda(rng, k=None) -> Draw:
+    col = rng.choice(("close", "volume", "ret"))
+    name = rng.choice(("shift", "lag", "periods", "offset", "center"))
+    w = rng.choice(("3", "5", "8"))
+    if name == "center":
+        lk, cl, expr = "True", "False", f"x.rolling({w}, center=center).mean()"
+    else:
+        lk, cl = "-1", "1"
+        expr = rng.choice((f"x.shift({name})", f"x.shift({name}).rolling({w}).mean()", f"x.diff({name})", f"x.shift({name}).fillna(0.0)"))
+    body = f"{_note(rng)}\n@P@:\n    x = df['{col}']\n@D@\n    out = {expr}\n    return out.to_frame('out')"
+    return _two(_indent_decoy(body), f"def feature(df, {name}={lk})", f"def feature(df, {name}={cl})", {}, rng, _F_DECOYS, 0.3)
+
+
+_PARTIAL_NAMES = ("step", "moved", "adjust", "apply_it")
+
+
+_PARTIAL_CONSTS = ("SKIP", "DELAY", "N_BARS", "HOLD")
+
+
+def _partial_text(rng, shape: str, w: str, style: str, fn: str, arg_text: str) -> tuple:
+    """(import line, helper definition, the line that makes the partial) of the partial items; `arg_text` is what is bound (a literal or a constant's name)."""
+    helper = "def _moved(s, k):\n    return s.shift(k)" if shape == "shift" else f"def _moved(s, k):\n    return s.rolling({w}, center=k).mean()"
+    if style == "pos":
+        helper = helper.replace("(s, k)", "(k, s)")
+    imp = "import functools" if style == "module" else "from functools import partial"
+    call = {"kw": f"partial(_moved, k={arg_text})", "pos": f"partial(_moved, {arg_text})", "module": f"functools.partial(_moved, k={arg_text})"}[style]
+    return imp, helper, f"{fn} = {call}"
+
+
+def _vpa(rng, k=None) -> Draw:
+    col = rng.choice(("close", "volume", "ret"))
+    fn = rng.choice(_PARTIAL_NAMES)
+    w = rng.choice(("3", "5", "8"))
+    style, shape, via = rng.choice(("kw", "pos", "module")), rng.choice(("shift", "center")), rng.choice(("literal", "const"))
+    lk, cl = ("-1", "1") if shape == "shift" else ("True", "False")
+    const = rng.choice(_PARTIAL_CONSTS)
+    sib = rng.choice([n for n in _PARTIAL_CONSTS if n != const]) if rng.random() < 0.5 else ""
+    sib_line = f"{sib} = {rng.choice(('2', '3', '5'))}\n\n\n" if sib else ""
+    imp, helper, line = _partial_text(rng, shape, w, style, fn, "@Q@" if via == "literal" else const)
+    if via == "literal":
+        body = f"{imp}\n\n\n{sib_line}{helper}\n\n\n@P@\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {fn}(x)\n    return out.to_frame('out')"
+        return _two(_indent_decoy(body), line.replace("@Q@", lk), line.replace("@Q@", cl), {}, rng, _F_DECOYS, 0.3)
+    body = f"{imp}\n\n\n{sib_line}@P@\n\n\n{helper}\n\n\n{line}\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {fn}(x)\n    return out.to_frame('out')"
+    return _two(_indent_decoy(body), f"{const} = {lk}", f"{const} = {cl}", {}, rng, _F_DECOYS, 0.3)
+
+
+# --- held-out UNCLEAR kinds of run 4: an argument the caller supplies, a partial's missing value, a horizon and a window that the snippet does not give ---------------------------------
+
+def _u_default_arg(rng, k=0) -> UDraw:
+    col = rng.choice(("close", "volume", "ret"))
+    name = ("shift", "lag", "periods", "offset", "center")[k % 5]
+    w = rng.choice(("3", "5", "8"))
+    if name == "center":
+        expr, comp = f"x.rolling({w}, center=center).mean()", [False, True]
+    else:
+        expr, comp = rng.choice((f"x.shift({name})", f"x.shift({name}).rolling({w}).mean()", f"x.diff({name})", f"x.shift({name}).fillna(0.0)")), [1, -1]
+    code = _fill(_indent_decoy(f"{_note(rng)}\ndef feature(df, {name}):\n    x = df['{col}']\n@D@\n    out = {expr}\n    return out.to_frame('out')"), "", rng.choice(_F_DECOYS) if rng.random() < 0.3 else "")
+    return UDraw(code, [{"args": [c]} for c in comp], f"the value of {name} the caller passes is not given")
+
+
+def _u_partial(rng, k=0) -> UDraw:
+    col = rng.choice(("close", "volume", "ret"))
+    fn = _PARTIAL_NAMES[k % len(_PARTIAL_NAMES)]
+    const = _PARTIAL_CONSTS[(k // len(_PARTIAL_NAMES)) % len(_PARTIAL_CONSTS)]
+    style, shape = ("kw", "pos", "module")[(k // (len(_PARTIAL_NAMES) * len(_PARTIAL_CONSTS))) % 3], rng.choice(("shift", "center"))
+    w = rng.choice(("3", "5", "8"))
+    comp = [1, -1] if shape == "shift" else [False, True]
+    imp, helper, line = _partial_text(rng, shape, w, style, fn, const)
+    sib = rng.choice([n for n in _PARTIAL_CONSTS if n != const]) if rng.random() < 0.5 else ""
+    sib_line = f"{sib} = {rng.choice(('2', '3', '5'))}\n\n\n" if sib else ""
+    code = _fill(_indent_decoy(f"{imp}\n\n\n{sib_line}{helper}\n\n\n{line}\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {fn}(x)\n    return out.to_frame('out')"),
+                 "", rng.choice(_F_DECOYS) if rng.random() < 0.3 else "")
+    return UDraw(code, [{"consts": {const: c}} for c in comp], f"what {const} holds is not given", (const,), avoid=(sib,) if sib else ())
+
+
+_HZ_NAMES = ("HORIZON", "PERIODS", "AHEAD")
+
+
+def _u_horizon(rng, k=0) -> UDraw:
+    col = rng.choice(("close", "volume", "ret"))
+    nm = _HZ_NAMES[k % len(_HZ_NAMES)]
+    shape = (k // len(_HZ_NAMES)) % 3
+    if shape == 0:
+        expr, comp = f"x.shift(-{nm})", [0, rng.randint(1, 5)]
+    elif shape == 1:
+        expr, comp = f"x.diff({nm})", [rng.randint(1, 5), -rng.randint(1, 5)]
+    else:
+        expr, comp = f"x.pct_change({nm})", [rng.randint(1, 5), -rng.randint(1, 5)]
+    if shape and comp[1] != -comp[0]:
+        comp[1] = -comp[0]
+    sib = rng.choice([n for n in ("BARS_PER_DAY", "N_ASSETS", "WARMUP") if n != nm])
+    code = _fill(_indent_decoy(f"{sib} = {rng.choice(('2', '3', '5'))}\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {expr}\n    return out.to_frame('out')"), "", rng.choice(_F_DECOYS) if rng.random() < 0.3 else "")
+    return UDraw(code, [{"consts": {nm: c}} for c in comp], f"what {nm} holds is not given", (nm,))
+
+
+_WIN_NAMES = ("SPAN", "REACH", "BAND")
+
+
+def _u_window(rng, k=0) -> UDraw:
+    col = rng.choice(("close", "volume", "ret"))
+    nm = _WIN_NAMES[k % len(_WIN_NAMES)]
+    back, ahead = rng.randint(2, 6), rng.randint(1, 3)
+    stat = rng.choice(("mean", "max", "sum", "median"))
+    sib = rng.choice([n for n in ("BARS_PER_DAY", "N_ASSETS", "WARMUP") if n != nm])
+    code = _fill(_indent_decoy(f"{sib} = {rng.choice(('2', '3', '5'))}\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n    back, ahead = {nm}\n@D@\n    out = x.rolling(back + 1).{stat}().shift(-ahead)\n    return out.to_frame('out')"),
+                 "", rng.choice(_F_DECOYS) if rng.random() < 0.3 else "")
+    return UDraw(code, [{"consts": {nm: [back, 0]}}, {"consts": {nm: [back, ahead]}}], f"what {nm} holds is not given", (nm,))
+
+
+for _f in (_u_default_arg, _u_partial, _u_horizon, _u_window):
+    _f.indexed = True
+
+
 TEMPLATES: dict[str, list[Template]] = {
     "shift_align": [Template("shift_align/series", "shift_align", "strat", _sa_series),
                     Template("shift_align/inline", "shift_align", "strat", _sa_inline),
@@ -1265,6 +1637,23 @@ TEMPLATES: dict[str, list[Template]] = {
     "visible_setting": [Template("visible_setting/read", "visible_setting", "feature", _vis_setting)],
     "visible_config": [Template("visible_config/read", "visible_config", "feature", _vis_config)],
     "visible_callable": [Template("visible_callable/read", "visible_callable", "feature", _vis_callable)],
+    "shift_chain_cancel": [Template("shift_chain_cancel/chain", "shift_chain_cancel", "feature", _scc)],
+    "dataflow_shift": [Template("dataflow_shift/names", "dataflow_shift", "feature", _dfs)],
+    "reverse_in_function": [Template("reverse_in_function/helper", "reverse_in_function", "feature", _rif)],
+    "visible_dataclass": [Template("visible_dataclass/read", "visible_dataclass", "feature", _vis_dataclass)],
+    "visible_classattr": [Template("visible_classattr/read", "visible_classattr", "feature", _vis_classattr)],
+    "visible_dictentry": [Template("visible_dictentry/read", "visible_dictentry", "feature", _vis_dictentry)],
+    "gradient_central": [Template("gradient_central/gradient", "gradient_central", "feature", _feat(_GC_PAIRS, cols=("close", "volume")))],
+    "cumulative_share": [Template("cumulative_share/share", "cumulative_share", "feature", _feat(_CSH_PAIRS, cols=("close", "volume")))],
+    "qcut_bucket": [Template("qcut_bucket/bucket", "qcut_bucket", "feature", _feat_x(_QB_PAIRS, {"Q": ("3", "4", "5")}, cols=("close", "volume")))],
+    "zero_phase_filter": [Template("zero_phase_filter/filter", "zero_phase_filter", "feature", _zpf)],
+    "roll_wrap": [Template("roll_wrap/roll", "roll_wrap", "feature", _rw)],
+    "anchor_last": [Template("anchor_last/anchor", "anchor_last", "feature", _feat(_AL_PAIRS, cols=("close", "volume")))],
+    "window_then_shift": [Template("window_then_shift/centered", "window_then_shift", "feature", _wts)],
+    "lagged_helper_net": [Template("lagged_helper_net/helper", "lagged_helper_net", "feature", _lhn)],
+    "mask_then_agg": [Template("mask_then_agg/mask", "mask_then_agg", "feature", _feat(_MA_PAIRS))],
+    "visible_default_arg": [Template("visible_default_arg/read", "visible_default_arg", "feature", _vda)],
+    "visible_partial": [Template("visible_partial/read", "visible_partial", "feature", _vpa)],
     "full_sample_rank": [Template("full_sample_rank/pandas", "full_sample_rank", "feature", _feat(_FR_PAIRS)),
                          Template("full_sample_rank/numpy", "full_sample_rank", "feature", _feat(_FR_NP))],
     "convolution_same": [Template("convolution_same/window", "convolution_same", "feature", _feat(_CS_NP, widths=("3", "5", "7"))),
@@ -1284,6 +1673,11 @@ UNCLEAR_TEMPLATES: dict[str, Template] = {
     "unclear_helper_smooth": Template("unclear_helper_smooth/lib", "unclear_helper_smooth", "feature", _u_helper_smooth, True),
     "unclear_helper_scale": Template("unclear_helper_scale/lib", "unclear_helper_scale", "feature", _u_helper_scale, True),
     "unclear_setting": Template("unclear_setting/constant", "unclear_setting", "feature", _u_setting, True),
+    "unclear_binding": Template("unclear_binding/binding", "unclear_binding", "feature", _u_binding, True),
+    "unclear_default_arg": Template("unclear_default_arg/argument", "unclear_default_arg", "feature", _u_default_arg, True),
+    "unclear_partial": Template("unclear_partial/partial", "unclear_partial", "feature", _u_partial, True),
+    "unclear_horizon": Template("unclear_horizon/constant", "unclear_horizon", "feature", _u_horizon, True),
+    "unclear_window": Template("unclear_window/tuple", "unclear_window", "feature", _u_window, True),
     "unclear_config_object": Template("unclear_config_object/cfg", "unclear_config_object", "feature", _u_config_object, True),
     "unclear_callable_argument": Template("unclear_callable_argument/function", "unclear_callable_argument", "feature", _u_callable_argument, True),
     "unclear_timestamp": Template("unclear_timestamp/ts", "unclear_timestamp", "events", _u_timestamp, True),

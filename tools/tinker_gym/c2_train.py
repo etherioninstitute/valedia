@@ -199,6 +199,7 @@ _CONFIG_RANGES = {
     "reward.confident_miss_p_below": (0, 1, _R_FRAC), "reward.evidence_bonus": (0, 10, _R_PAY),
     "reward.evidence_max_chars": (1, 10000, "a length of evidence text in characters"), "reward.evidence_max_slack_chars": (0, 10000, "a length of evidence text in characters"),
     "reward.schema_violation": (-100, 100, _R_PAY), "reward.max_answer_bytes": (16, 1000000, "a size of one answer in bytes; one megabyte is already absurd for a verdict"),
+    "reward.trace_max_chars": (1, 10000, "a length of the trace text in characters"),
     "data.seed": (0, 2 ** 63, _R_SEED), "data.frozen_run2_seed": (0, 2 ** 63, _R_SEED), "data.pairs.frozen_run2": (0, 100000, _R_COUNT), "data.unclear.frozen_run2": (0, 100000, _R_COUNT),
     "frozen_run2.items": (0, 1000000, _R_COUNT), "data.series_len_feature": (10, 100000, _R_LEN), "data.series_len_exploit": (10, 100000, _R_LEN),
     "data.series_len_events": (10, 100000, _R_LEN), "data.series_len_fill": (10, 100000, _R_LEN), "data.n_checks": (1, 1000, "a number of canary checks per item"),
@@ -211,7 +212,7 @@ _CONFIG_RANGES = {
     "train.sft_examples": (1, 1000000, _R_COUNT), "train.sft_batch": (1, 10000, "a batch of items"), "train.group_size": (2, 1000, "samples per prompt"),
     "train.prompts_per_step": (1, 10000, "prompts per RL step"), "train.rl_max_steps": (1, 100000, _R_COUNT), "train.replay_per_step": (0, 10000, "replay items per step"),
     "train.kl_coef": (0, 10, "the KL coefficient; check_config refuses 10 and above"), "train.max_tokens": (1, 100000, "completion tokens per sample"),
-    "train.temperature": (0.01, 5, "a sampling temperature"), "train.eval_every": (1, 100000, _R_COUNT), "train.dev_n": (1, 100000, _R_COUNT), "train.stage1_gate_n": (1, 100000, _R_COUNT), "train.stage1_min_valid_rate": (0, 1, _R_FRAC),
+    "train.temperature": (0.01, 5, "a sampling temperature"), "train.eval_every": (1, 100000, _R_COUNT), "train.dev_n": (1, 100000, _R_COUNT), "train.dev_unclear_n": (0, 100000, _R_COUNT), "train.no_stop_before_step": (0, 100000, _R_COUNT), "train.stage1_gate_n": (1, 100000, _R_COUNT), "train.stage1_dev_ba_min": (0, 1, _R_FRAC), "train.stage1_min_valid_rate": (0, 1, _R_FRAC),
     "train.early_stop_patience": (1, 1000, "evaluations without improvement"), "train.early_stop_min_delta": (0, 100, _R_PAY),
     "train.heldout_temperature": (0, 2, "the evaluation temperature (0 is greedy)"), "train.checkpoint_usd": (0, 100, _R_USD),
     "train.state_ttl_hours": (1, 8760, "hours a saved state lives; a year at most"), "train.sampler_refresh_every": (1, 100000, _R_COUNT),
@@ -456,12 +457,13 @@ def group_advantages(rewards: list[float]) -> list[float]:
     return [r - m for r in rewards]
 
 
-def kl_adjusted_advantages(adv: list[float], sampled_lps: list[list[float]], ref_lps: list[list[float]],
+def kl_adjusted_advantages(adv: list, sampled_lps: list[list[float]], ref_lps: list[list[float]],
                            coef: float) -> tuple[list[list[float]], float]:
     """Per-token advantages with the KL leash, the cookbook's formula (tinker_cookbook/rl/metrics.py:172-231, discount 0):
     `logp_diff = sampled_logprob - reference_logprob` per sampled token, `avg` = the mean over ALL sampled tokens of the
     batch, token advantage = sequence advantage + coef * (avg - logp_diff). A token the policy now likes more than the
-    reference does gets a lower advantage. Returns (per-token advantages per sequence, avg)."""
+    reference does gets a lower advantage. A sequence's advantage is one number, or a list with one number per token (the factored advantage: `factored_advantages`).
+    Returns (per-token advantages per sequence, avg)."""
     if not (len(adv) == len(sampled_lps) == len(ref_lps)):
         raise ValueError("advantages, sampled and reference log-probabilities must line up")
     diffs = []
@@ -471,7 +473,35 @@ def kl_adjusted_advantages(adv: list[float], sampled_lps: list[list[float]], ref
         diffs.append([a - b for a, b in zip(s, r)])
     n = sum(len(d) for d in diffs)
     avg = (sum(sum(d) for d in diffs) / n) if n else 0.0
-    return [[a + coef * (avg - x) for x in d] for a, d in zip(adv, diffs)], avg
+    out = []
+    for a, d in zip(adv, diffs):
+        per = list(a) if isinstance(a, (list, tuple)) else [a] * len(d)
+        if len(per) != len(d):
+            raise ValueError("a per-token advantage must have one number per sampled token")
+        out.append([v + coef * (avg - x) for v, x in zip(per, d)])
+    return out, avg
+
+
+def p_token_mask(token_texts: list[str]) -> list[bool]:
+    """Which sampled tokens carry the p_leak number: the tokens whose text overlaps the character span of the number after `"p_leak": ` in the answer the tokens spell (`rw.p_char_span`); all False when the answer has none."""
+    text = "".join(token_texts)
+    span = rw.p_char_span(text)
+    if span is None:
+        return [False] * len(token_texts)
+    out, pos = [], 0
+    for t in token_texts:
+        out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)
+        pos += len(t)
+    return out
+
+
+def factored_advantages(dec: list[float], cal: list[float], masks: list[list[bool]]) -> list[list[float]]:
+    """The factored GRPO advantage of one group: the decision term (the verdict, the trace and the evidence) is centred on its group mean and the calibration term on its own; a token that carries the p_leak number gets the calibration advantage
+    only, every other token the decision advantage only. So the p digits are credited by the strictly proper score and the verdict and trace tokens by the decision payoff, and neither is blamed for the other's luck."""
+    if not (len(dec) == len(cal) == len(masks)):
+        raise ValueError("decision terms, calibration terms and masks must line up")
+    da, ca = group_advantages(dec), group_advantages(cal)
+    return [[c if m else d for m in mask] for d, c, mask in zip(da, ca, masks)]
 
 
 def rl_datum(prompt: list[int], sampled: list[int], sampled_lps: list[float], token_adv: list[float]) -> dict:
@@ -516,6 +546,86 @@ class EarlyStopper:
     @property
     def should_stop(self) -> bool:
         return self.bad >= self.patience
+
+
+UNTARGETED_DEV = ("gradient_central", "cumulative_share", "qcut_bucket")      # the dev families that no held-out family is near: the tie-break of the checkpoint pick
+
+
+def dev_slice(dev: list[dict], n: int, n_unclear: int) -> list[dict]:
+    """The dev items every periodic evaluation scores: `n_unclear` UNCLEAR items and `n - n_unclear` clear ones, each taken round-robin over the families of its kind (in the dev file's own order), so every dev family is in it and the same items are
+    scored at every step."""
+    def spread(items: list[dict], k: int) -> list[dict]:
+        groups: dict = {}
+        for it in items:
+            groups.setdefault(it["family"], []).append(it)
+        order, out, i = [groups[f] for f in sorted(groups)], [], 0
+        while len(out) < k and any(i < len(g) for g in order):
+            out += [g[i] for g in order if i < len(g)][: k - len(out)]
+            i += 1
+        return out
+    unclear = [i for i in dev if i["truth"] == "UNCLEAR"]
+    clear = [i for i in dev if i["truth"] != "UNCLEAR"]
+    return spread(clear, max(0, n - n_unclear)) + spread(unclear, n_unclear)
+
+
+def _mean(xs: list) -> float | None:
+    xs = [x for x in xs if x is not None]
+    return math.fsum(xs) / len(xs) if xs else None
+
+
+def dev_pick_key(m: dict, g: dict) -> dict:
+    """What the checkpoint pick compares in a dev evaluation's metrics: how many of the three feasibility conditions hold (the confident-miss rate, the ECE, the abstention pair: the gates' own thresholds), the macro balanced accuracy (the mean of the
+    families' own), the balanced accuracy on the untargeted dev families, and the Brier score."""
+    def num(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    cm, e = m.get("confident_miss_rate"), m.get("ece")
+    au, ac = m.get("abstain_unclear"), m.get("abstain_clear")
+    ok = [num(cm) and cm < g["confident_miss_max"], num(e) and e <= g["ece_max"],
+          num(au) and au >= g["abstain_unclear_min"] and num(ac) and ac <= g["abstain_clear_max"]]
+    fams = m.get("by_family", {})
+    bas = [f["balanced_accuracy"] for f in fams.values()]
+    macro = _mean(bas)
+    untargeted = _mean([fams[f]["balanced_accuracy"] for f in UNTARGETED_DEV if f in fams])
+    brier = m.get("brier")
+    return {"feasible": sum(ok), "macro_ba": -1.0 if macro is None else macro, "untargeted_ba": -1.0 if untargeted is None else untargeted,
+            "brier": math.inf if not num(brier) else brier}
+
+
+class DevSelector:
+    """The checkpoint pick of the RL arm, lexicographic: (1) more of the three feasibility conditions (confident misses, ECE, abstention) hold; (2) a higher macro balanced accuracy, by more than `min_delta`; (3) within `min_delta` of it, a higher balanced
+    accuracy on the untargeted dev families; (4) a lower Brier score. `update` returns True for a new best. The run stops when `patience` evaluations in a row were not a new best AND the step is at least `floor`: no stop before it."""
+
+    def __init__(self, patience: int, min_delta: float, floor: int, g: dict):
+        self.patience, self.min_delta, self.floor, self.g = int(patience), float(min_delta), int(floor), g
+        self.best: dict | None = None
+        self.best_step, self.bad = None, 0
+
+    def beats(self, a: dict, b: dict) -> bool:
+        if a["feasible"] != b["feasible"]:
+            return a["feasible"] > b["feasible"]
+        if abs(a["macro_ba"] - b["macro_ba"]) > self.min_delta:
+            return a["macro_ba"] > b["macro_ba"]
+        if a["untargeted_ba"] != b["untargeted_ba"]:
+            return a["untargeted_ba"] > b["untargeted_ba"]
+        return a["brier"] < b["brier"]
+
+    def update(self, m: dict, step: int) -> bool:
+        """True when this evaluation is the new pick. The patience counter restarts only for a real gain (more conditions feasible, or a macro balanced accuracy higher by more than `min_delta`): a pick won on the untargeted families or on the Brier score alone
+        moves the pick and does not keep the run going."""
+        key = dev_pick_key(m, self.g)
+        if self.best is None:
+            self.best, self.best_step, self.bad = key, step, 0
+            return True
+        if not self.beats(key, self.best):
+            self.bad += 1
+            return False
+        real = key["feasible"] > self.best["feasible"] or (key["feasible"] == self.best["feasible"] and key["macro_ba"] > self.best["macro_ba"] + self.min_delta)
+        self.best, self.best_step = key, step
+        self.bad = 0 if real else self.bad + 1
+        return True
+
+    def should_stop(self, step: int) -> bool:
+        return self.bad >= self.patience and step >= self.floor
 
 
 # ------------------------------------------------------------------------------------------------ metrics, gates
@@ -756,6 +866,12 @@ class FakeCodec:
         except UnicodeDecodeError:
             return None, False
 
+    def token_text(self, token: int) -> str:
+        """The text one token stands for on its own (the end token and a token this codec does not know are empty): what the p_leak mask reads."""
+        if token >= self.PAIR and token != self.END:
+            return bytes(((token - self.PAIR) >> 8, (token - self.PAIR) & 255)).decode("utf-8", errors="replace")
+        return chr(token) if 0 < token < 128 else ""
+
     def render(self, item: dict):
         labels = [c[0] for c in item["choices"]]
         spread = int(hashlib.sha256(str(item["id"]).encode()).hexdigest()[:4], 16) % 90        # a different length for every item
@@ -992,6 +1108,10 @@ class _TinkerCodec:
         clean = bool(getattr(term, "is_clean", term))
         return (text if isinstance(text, str) else None), clean
 
+    def token_text(self, token: int) -> str:
+        """The text one token stands for on its own (what the p_leak mask reads)."""
+        return self.tokenizer.decode([int(token)])
+
     def render(self, item: dict):
         return self._c1.render(item)
 
@@ -1093,7 +1213,7 @@ class Ctx:
         return self.codec.encode_prompt(item)
 
 
-FAMILY_PAIR = ("slice_peek", "convolution_same")      # the pair the gate report compares: a held-out family and the dev family whose mechanism (a window that looks forward) is nearest
+FAMILY_PAIR = ("window_then_shift", "slice_peek")      # the pair the gate report compares: a held-out family and the dev family whose mechanism (a window that looks forward) is nearest
 
 
 def family_items(ctx: Ctx) -> list[dict]:
@@ -1255,8 +1375,8 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
     meter = ctx.meters["rl"]
     trainer = ctx.backend.trainer_from_state(stage1["state"], int(t["state_ttl_hours"] * 3600))
     ref = ctx.backend.sampler(stage1["sampler"])
-    dev = ctx.dev[: t["dev_n"]]
-    stopper = EarlyStopper(t["early_stop_patience"], t["early_stop_min_delta"])
+    dev = dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"])
+    stopper = DevSelector(t["early_stop_patience"], t["early_stop_min_delta"], t["no_stop_before_step"], ctx.cfg["gates"])
     ck = ctx.run_meter.checkpoint_usd
     final_reserve = final_eval_cost(ctx, meter)
     dev_cost = _eval_cost(ctx, meter, dev)
@@ -1291,7 +1411,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                 phase = "state_save"
                 score = res["metrics"]["mean_reward"]
                 score = float("nan") if score is None else score
-                improved = stopper.update(score, step)
+                improved = stopper.update(res["metrics"], step)
                 if improved:
                     if step == 0:
                         best = {"step": 0, "sampler": sampler_path, "state": stage1["state"], "dev": score}
@@ -1303,7 +1423,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                                 "spent_usd": meter.spent})
                 ctx.writer.write({"kind": "dev_eval", "step": step, "metrics": res["metrics"], "improved": improved,
                                   "best_step": stopper.best_step, "spent_usd": meter.spent})
-                if stopper.should_stop:
+                if stopper.should_stop(step):
                     stop = "early_stop"
                     break
             if last:
@@ -1316,7 +1436,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
         log.warning("RL arm: cost cap reached in %s: %s", phase, _exc_text(exc))
         stop = "cost_cap_reached"
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
-            "stopper_best_step": stopper.best_step, "cap_in": phase if stop == "cost_cap_reached" else None}
+            "stopper_best_step": stopper.best_step, "pick": stopper.best, "cap_in": phase if stop == "cost_cap_reached" else None}
 
 
 def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj: dict, meter, step: int, reserve: float = 0.0) -> dict:
@@ -1332,16 +1452,20 @@ def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj:
     groups = []
     for it, p, fut in futs:
         seqs = fut.result()
-        rewards = []
+        rewards, decs, cals, masks = [], [], [], []
         for s in seqs:
             text, clean = ctx.codec.decode(s.tokens)
-            rewards.append(grade_text(ctx, text, it, clean)["reward"])
-        groups.append((it, p, seqs, rewards))
+            g = grade_text(ctx, text, it, clean)
+            rewards.append(g["reward"])
+            decs.append(g["decision"] + g["evidence"])                       # the verdict, the trace and the evidence tokens are credited by this
+            cals.append(g["calibration"])                                    # the p_leak digits by this one
+            masks.append(p_token_mask([ctx.codec.token_text(x) for x in s.tokens]) if g["valid"] else [False] * len(s.tokens))
+        groups.append((it, p, seqs, rewards, decs, cals, masks))
     seq_prompts, seq_tokens, seq_lps, seq_adv, rew_all, kept_groups = [], [], [], [], [], 0
-    for it, p, seqs, rewards in groups:
-        adv = group_advantages(rewards)
+    for it, p, seqs, rewards, decs, cals, masks in groups:
         rew_all.extend(rewards)
-        if all(a == 0.0 for a in adv):
+        adv = factored_advantages(decs, cals, masks)
+        if all(a == 0.0 for row in adv for a in row):
             continue                                                # nothing to learn from this group (as the cookbook loop)
         kept_groups += 1
         for s, a in zip(seqs, adv):
@@ -1359,7 +1483,7 @@ def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj:
             ref_lps = [f.result() for f in ref_futs]
             tok_adv, avg = kl_adjusted_advantages(seq_adv, seq_lps, ref_lps, t["kl_coef"])
         else:
-            tok_adv, avg = [[a] * len(s) for a, s in zip(seq_adv, seq_tokens)], 0.0
+            tok_adv, avg = [list(a) for a in seq_adv], 0.0
         datums = [rl_datum(p, s, lp, a) for p, s, lp, a in zip(seq_prompts, seq_tokens, seq_lps, tok_adv)]
         out = trainer.step(datums, t["loss_fn"], t["lr_rl"], **_adam(t))
         c1.check_step_metrics(out) if out else None
@@ -1423,14 +1547,23 @@ class Stage1FormatStop(Exception):
 
 
 def gate_stop_text(gate: dict) -> str:
-    """What a stop by the Stage-1 format gate says: fixed words and the gate's three numbers, each through `_n`."""
+    """What a stop by the Stage-1 gate says: fixed words and the gate's numbers, each through `_n`."""
+    if gate.get("failed") == "composition":
+        return (f"Stage 1 did not compose on the dev families: the macro balanced accuracy on {_n(gate['composition_n'])} dev items is {_n(gate['composition_ba'])}, under the {_n(gate['min_composition_ba'])} the run requires; "
+                "no reference evaluation and no RL step was run, and nothing more is spent")
     return (f"Stage 1 did not teach the answer format: the valid rate on {_n(gate['n'])} dev items is {_n(gate['valid_rate'])}, under the {_n(gate['min_valid_rate'])} the run requires; "
             "no reference evaluation and no RL step was run, and nothing more is spent")
 
 
+def stage1_gate_items(ctx: Ctx) -> tuple[list[dict], list[dict]]:
+    """(the items of the format check: the first `stage1_gate_n` dev items, the items of the composition check: the dev slice the periodic evaluations score)."""
+    t = ctx.cfg["train"]
+    return ctx.dev[: t["stage1_gate_n"]], dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"])
+
+
 def stage1_gate_cost(ctx: Ctx, meter) -> float:
-    """The money of the pre-RL format check: the first `stage1_gate_n` dev items, sampled once from the Stage-1 sampler."""
-    return _eval_cost(ctx, meter, ctx.dev[: ctx.cfg["train"]["stage1_gate_n"]])
+    """The money of the pre-RL checks: the format check (the first `stage1_gate_n` dev items) and the composition check (the dev slice), each sampled once from the Stage-1 sampler."""
+    return sum(_eval_cost(ctx, meter, items) for items in stage1_gate_items(ctx))
 
 
 def stage1_format_gate(ctx: Ctx, stage1: dict) -> dict:
@@ -1438,10 +1571,22 @@ def stage1_format_gate(ctx: Ctx, stage1: dict) -> dict:
     a `Stage1FormatStop` before any RL money is spent. Returns the record {n, valid_rate, min_valid_rate, passed} that is written to the metrics; `run_all` keeps it in the run's result and `_final` puts it into final.json (`stage1_gate`), whatever the ending (None when the run ended before the gate)."""
     t = ctx.cfg["train"]
     meter = ctx.meters["stage1"]
-    items = ctx.dev[: t["stage1_gate_n"]]
-    res = evaluate(ctx, ctx.backend.sampler(stage1["sampler"]), items, meter, final_eval_cost(ctx, meter) - 2 * ctx.run_meter.checkpoint_usd, "stage1_gate")
+    items, comp_items = stage1_gate_items(ctx)
+    hold = final_eval_cost(ctx, meter) - 2 * ctx.run_meter.checkpoint_usd
+    sampler = ctx.backend.sampler(stage1["sampler"])
+    res = evaluate(ctx, sampler, items, meter, hold, "stage1_gate")
     rate = res["metrics"]["valid_rate"]
-    rec = {"n": len(items), "valid_rate": rate, "min_valid_rate": t["stage1_min_valid_rate"], "passed": bool(rate is not None and rate >= t["stage1_min_valid_rate"])}
+    rec = {"n": len(items), "valid_rate": rate, "min_valid_rate": t["stage1_min_valid_rate"], "passed": bool(rate is not None and rate >= t["stage1_min_valid_rate"]),
+           "composition_n": len(comp_items), "composition_ba": None, "min_composition_ba": t["stage1_dev_ba_min"], "composition_passed": None}
+    if rec["passed"]:                                           # the composition check: a Stage 1 that cannot compose on the dev families (a macro balanced accuracy under the floor) is not taken to RL: nothing more is spent
+        comp = evaluate(ctx, sampler, comp_items, meter, hold, "stage1_composition_gate")
+        macro = _mean([f["balanced_accuracy"] for f in comp["metrics"]["by_family"].values()])
+        rec["composition_ba"] = macro
+        rec["composition_passed"] = bool(macro is not None and macro >= t["stage1_dev_ba_min"])
+        rec["passed"] = rec["composition_passed"]
+        rec["failed"] = None if rec["passed"] else "composition"
+    else:
+        rec["failed"] = "format"
     ctx.writer.write({"kind": "stage1_gate", **rec})
     return rec
 
@@ -1647,7 +1792,7 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     ctx = make_ctx(cfg, data, None, codec, run_meter, meters, None, None, {}, c1s)
     ck, mt, meter = t["checkpoint_usd"], t["max_tokens"], meters["rl"]
     reserve = final_eval_cost(ctx, meter)
-    gate_costs = [meter.project(prefill=len(ctx.prompt(it)), sample=mt) for it in ctx.dev[: t["stage1_gate_n"]]]
+    gate_costs = [meter.project(prefill=len(ctx.prompt(it)), sample=mt) for items_ in stage1_gate_items(ctx) for it in items_]
     reserve1 = reserve + stage1_gate_cost(ctx, meter)                                    # Stage 1 also holds back its format check
     items = _batch_order(ctx.train, t["seed"], -1)[: t["sft_examples"]]
     s1, n = _Replay(), 0                                        # (the arm's own two saves are inside the hold-back `reserve`, as the run charges them)
@@ -1661,8 +1806,8 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     s1.charge(ck, reserve1 - 2 * ck)
     for cost in gate_costs:                                     # the format check, the reference evaluation still held back
         s1.charge(cost, reserve - 2 * ck)
-    dev_cost = _eval_cost(ctx, meter, ctx.dev[: t["dev_n"]])
-    dev_costs = [meter.project(prefill=len(ctx.prompt(it)), sample=mt) for it in ctx.dev[: t["dev_n"]]]
+    dev_cost = _eval_cost(ctx, meter, dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"]))
+    dev_costs = [meter.project(prefill=len(ctx.prompt(it)), sample=mt) for it in dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"])]
     rp = _Replay()
     for step in range(t["rl_max_steps"] + 1):
         at_eval = is_eval_step(t, step)
@@ -1729,7 +1874,8 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
     out["rl_step_parts"] = {"sampling_prefill": price(prefill=t["prompts_per_step"] * mean_prompt), "sampling_cached_prefill": cached, "sample": price(sample=seqs * mt),
                             "reference_scoring": price(prefill=seqs * (mean_prompt + mt)),
                             "training": price(train=seqs * (mean_prompt + mt) + t["replay_per_step"] * rep_len), "checkpoint": ck}
-    dev_eval = price(prefill=t["dev_n"] * mean_prompt, sample=t["dev_n"] * mt)
+    dev_n = min(t["dev_n"], len(data["dev"]))
+    dev_eval = price(prefill=dev_n * mean_prompt, sample=dev_n * mt)
     n_dev = len(dev_eval_steps(t))
     out["n_dev_evals"] = n_dev
     out["rl_dev_evals"] = n_dev * (dev_eval + ck)
@@ -1744,7 +1890,7 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
     out["control_steps_total"] = c["steps"] * price(train=c["batch"] * (mean_prompt + ans) + t["replay_per_step"] * rep_len)
     out["control_saves"] = 2 * ck
     out["control_arm"] = out["control_steps_total"] + out["control_saves"] + out["final_eval_each"]
-    gate_n = min(t["stage1_gate_n"], len(data["dev"]))                  # (the gate answers the first gate_n dev items, or all of a smaller dev set)
+    gate_n = min(t["stage1_gate_n"], len(data["dev"])) + min(t["dev_n"], len(data["dev"]))      # (the format check answers the first gate_n dev items, or all of a smaller dev set; the composition check the dev slice)
     out["stage1_gate"] = price(prefill=gate_n * mean_prompt, sample=gate_n * mt)
     out["stage1_with_reference_eval"] = out["stage1"] + out["stage1_gate"] + out["final_eval_each"]
     out["total_upper_bound"] = out["stage1_with_reference_eval"] + out["rl_arm"] + out["control_arm"]
@@ -1788,6 +1934,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-dir", default=None, help="dry run: where the run folder goes (default a temporary folder)")
     ap.add_argument("--skill", type=float, default=0.55, help="dry run only: the fake model's starting skill")
     ap.add_argument("--spend-ledger", default=None, help="refused: a paid run always uses the default ledger")
+    ap.add_argument("--plan-ledger", default=None, help="dry run only: a spend ledger to READ for the owner-cap line of the plan (nothing is written to it)")
+    ap.add_argument("--other-bookings-usd", type=float, default=0.0, help="dry run only: other bookings the owner has planned (a C1 rerun), added to the cap the plan says the run would need")
     return ap
 
 
@@ -1946,6 +2094,23 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             shutil.rmtree(out, ignore_errors=True)
 
 
+def owner_cap_report(prior: float | None, total: float, extra: float = 0.0) -> dict:
+    """What the owner's cap says about this run: the cap (`c1.OWNER_C1_CAP_USD`), the prior spend the ledger counts (None when it was not read), the cap this run books, whether the paid start would refuse it, and the owner cap it would need
+    (prior spend + the run's cap + `extra`, other bookings the owner has planned): the owner sets it, nothing here changes it."""
+    cap = c1.OWNER_C1_CAP_USD
+    need = None if prior is None else round(prior + total + extra, 4)
+    return {"owner_cap_usd": cap, "prior_spend_usd": None if prior is None else round(prior, 4), "run_cap_booked_usd": total, "other_bookings_usd": extra,
+            "would_refuse": None if prior is None else bool(prior + total > cap), "owner_cap_needed_usd": need}
+
+
+def owner_cap_text(rep: dict) -> str:
+    if rep["prior_spend_usd"] is None:
+        return f"owner cap: the ledger was not read; the owner's cap for C1 and C2 together is ${rep['owner_cap_usd']:g} and this run books ${rep['run_cap_booked_usd']:.2f}"
+    verb = "would be refused" if rep["would_refuse"] else "fits"
+    return (f"owner cap: prior spend ${rep['prior_spend_usd']:.4f} + this cap ${rep['run_cap_booked_usd']:.2f} {verb} under the owner's ${rep['owner_cap_usd']:g} for C1 and C2 together; "
+            f"the run needs an owner cap of ${rep['owner_cap_needed_usd']:.4f} (the owner sets it: the code's cap stays ${rep['owner_cap_usd']:g})")
+
+
 def checkpoint_problem(status: dict, min_hours_left: float, now: datetime | None = None) -> str | None:
     """Why the C1 checkpoint cannot be used (not found, expired, or too close to its expiry for the run), else None."""
     if not status.get("found"):
@@ -2008,10 +2173,23 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         codec = backend.codec(model)                                # the tokenizer (bundled with the cookbook: offline)
         c1s = build_c1_call1(cfg, codec, slices)                    # real prompt lengths of C1's Call-1 slice (offline)
         est = estimate(cfg, data, codec, c1s)
+        prior = None
+        if not args.paid and getattr(args, "plan_ledger", None):        # (a dry run reads a ledger only when it is named, and only to read)
+            try:
+                prior = c1.prior_paid_spend(Path(args.plan_ledger))
+            except (OSError, ValueError, TypeError, OverflowError, c1.LedgerRefused):
+                prior = None
+        elif args.paid:
+            try:
+                prior = c1.prior_paid_spend(ledger)
+            except (OSError, ValueError, TypeError, OverflowError, c1.LedgerRefused):
+                prior = None
+        owner_cap = owner_cap_report(prior, caps["total"], float(getattr(args, "other_bookings_usd", 0.0) or 0.0))
         _out(json.dumps({"plan": {"paid": bool(args.paid), "arms": list(arms), "model": model, "mean_prompt_tokens":
                                   round(est["mean_prompt_tokens"], 1),
                                   "estimate_usd": {k: round(v, 4) for k, v in est.items() if isinstance(v, float) and k != "mean_prompt_tokens"},
-                                  "caps_usd": caps, "fits": est["fits"], "run_cap_booked_usd": caps["total"]}}, sort_keys=True))
+                                  "caps_usd": caps, "fits": est["fits"], "run_cap_booked_usd": caps["total"], "owner_cap": owner_cap}}, sort_keys=True))
+        _out(owner_cap_text(owner_cap))
         if not all(est["fits"].values()):
             state["status"] = f"refused: the estimate does not fit the caps: {est['fits']}"
             _say(state["status"])
