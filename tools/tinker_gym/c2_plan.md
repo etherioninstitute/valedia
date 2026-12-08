@@ -99,6 +99,10 @@ Run three's held-out set was seen in the analysis, so this run has a new locked 
 | data.unclear.heldout | 150 -> 120 |
 | heldout_pin.items | 750 -> 840 |
 | heldout_pin.sha256 | 22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe -> e1014beb2bb87bd18041f7b395b8d6b16f9800993aad3b99e47e08615e37be32 |
+| pilot.big_caps.rl_arm | absent -> 2.81 |
+| pilot.big_caps.stage1_sft | absent -> 0.0 |
+| pilot.big_caps.total | absent -> 3.07 |
+| pilot.big_caps.unmetered_reserve | absent -> 0.25 |
 | pilot.budget_usd | absent -> 6.85 |
 | pilot.call1_ba_min | absent -> 0.885 |
 | pilot.dev_cm_max | absent -> 0.03 |
@@ -118,6 +122,14 @@ Run three's held-out set was seen in the analysis, so this run has a new locked 
 | pilot.rl_steps | absent -> 15 |
 | pilot.run4_steps_big | absent -> 80 |
 | pilot.run4_steps_small | absent -> 120 |
+| pilot.seed_caps.rl_arm | absent -> 0.0 |
+| pilot.seed_caps.stage1_sft | absent -> 1.09 |
+| pilot.seed_caps.total | absent -> 1.35 |
+| pilot.seed_caps.unmetered_reserve | absent -> 0.25 |
+| pilot.small_caps.rl_arm | absent -> 2.09 |
+| pilot.small_caps.stage1_sft | absent -> 0.0 |
+| pilot.small_caps.total | absent -> 2.35 |
+| pilot.small_caps.unmetered_reserve | absent -> 0.25 |
 | pilot.tie_within | absent -> 0.005 |
 | pilot.valid_json_min | absent -> 0.99 |
 | reward.cal_scale | 0.35 -> 0.6 |

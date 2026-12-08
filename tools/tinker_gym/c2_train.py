@@ -243,6 +243,7 @@ _CONFIG_RANGES = {
     "pilot.kl_lo": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.kl_hi": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.dev_cm_max": (0, 1, _R_FRAC),
     "pilot.budget_usd": (0, 100, _R_USD), "pilot.lr_sft_max_exclusive": (0, 0.1, "a learning rate"), "pilot.lr_rl_max_exclusive": (0, 0.1, "a learning rate"),
     "pilot.kl_nudge_above": (0, 100, "a KL value: the winner's mean KL above which run 4 takes kl_coef_nudged"), "pilot.kl_coef_nudged": (0, 10, "a KL coefficient"),
+    **{f"pilot.{k}_caps.{c}": (0, 25, _R_USD) for k in ("seed", "small", "big") for c in ("total", "stage1_sft", "rl_arm", "unmetered_reserve")},
     "pilot.tie_within": (0, 1, _R_FRAC), "pilot.min8_margin": (0, 1, _R_FRAC), "pilot.run4_steps_big": (1, 1000, "RL steps of run 4"), "pilot.run4_steps_small": (1, 1000, "RL steps of run 4"),
 }
 _CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is run 4's seed rule, 196 characters (a test counts it); its model id is 31 characters
@@ -361,6 +362,8 @@ def check_config(cfg: dict) -> None:
         raise ValueError(f"prompts_per_step {_n(t['prompts_per_step'])} breaks the batch rule: {_n(pf['prompts_big'])} when lr_rl >= {_n(pf['lr_rl_big_batch_from'])}, else {_n(pf['prompts_small'])}")
     if not (0 < t["lr_sft"] < pf["lr_sft_max_exclusive"] and 0 < t["lr_rl"] < pf["lr_rl_max_exclusive"]):
         raise ValueError("lr_sft or lr_rl is at or above the pilot ceiling (lr_sft_max_exclusive, lr_rl_max_exclusive)")
+    if sum(exact(pf[f"{k}_caps"]["total"]) for k in ("seed", "small", "big")) > exact(pf["budget_usd"]):      # (the three bookings before run 4 hold the closed ledger under its stop after the pilots)
+        raise ValueError("the seed's and the two pilots' caps (pilot.seed_caps, small_caps, big_caps totals) exceed pilot.budget_usd")
     for k in ("c1_train_count", "c1_eval_count"):                          # (null: C1's own default count; a number: C1's generator takes clean and leaky twins, so an even one)
         n = cfg["forgetting_eval"][k]
         if n is not None and n % 2:
@@ -394,6 +397,75 @@ def apply_pilot_pick(cfg: dict, lr_rl: float | None, winner_kl: float | None) ->
     out["train"].update(run4_shape(cfg, lr_rl), kl_coef=run4_kl_coef(winner_kl, cfg))
     check_config(out)
     return out
+
+
+MODES = ("run4", "seed", "pilot")
+
+
+def apply_mode(cfg: dict, mode: str, lr_rl: float | None = None, rl_steps: int | None = None, pick: bool = False) -> dict:
+    """The config one run of the paid sequence uses (Carbon, run-4 ruling R5; the coordinator's decision 1: each pilot is an ordinary run with its own booking). `run4`: `cfg` itself. `seed`: the pilots' Stage-1 seed, Stage 1 and its
+    checks only, booked at `pilot.seed_caps`. `pilot`: an RL pilot from a seed's Stage 1, at `lr_rl` (one of `pilot.lr_rl_grid`) in the batch rule's shape, `rl_steps` steps (default `pilot.rl_steps`) with no stop before the last,
+    booked at `pilot.big_caps` or `pilot.small_caps` by its batch. The control arm stays off. A ValueError (one refusal) for anything else; `check_config` holds the result."""
+    if mode not in MODES:
+        raise ValueError("--mode must be one of run4, seed, pilot")
+    if mode == "run4":
+        if lr_rl is not None or rl_steps is not None:
+            raise ValueError("--lr-rl and --rl-steps are for --mode pilot (run 4 takes --pilot-winner and --pilot-kl)")
+        return cfg
+    if pick:
+        raise ValueError("--pilot-winner and --pilot-kl are for run 4, not for --mode seed or pilot")
+    pf = cfg["pilot"]
+    out = json.loads(json.dumps(cfg))
+    if mode == "seed":
+        if lr_rl is not None or rl_steps is not None:
+            raise ValueError("--lr-rl and --rl-steps are for --mode pilot: the seed is Stage 1 alone")
+        caps = pf["seed_caps"]
+    else:
+        if lr_rl is None or lr_rl not in pf["lr_rl_grid"]:
+            raise ValueError("--mode pilot needs --lr-rl, one of pilot.lr_rl_grid")
+        n = pf["rl_steps"] if rl_steps is None else rl_steps
+        if not (isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= cfg["train"]["rl_max_steps"]):
+            raise ValueError("--rl-steps must be a whole number from 1 to train.rl_max_steps")
+        big = lr_rl >= pf["lr_rl_big_batch_from"]
+        out["train"].update(lr_rl=lr_rl, prompts_per_step=pf["prompts_big"] if big else pf["prompts_small"], rl_max_steps=n, no_stop_before_step=n)
+        caps = pf["big_caps" if big else "small_caps"]
+    out["arms"] = ["rl"]
+    out["caps_usd"].update(total=caps["total"], stage1_sft=caps["stage1_sft"], rl_arm=caps["rl_arm"], control_arm=0.0, unmetered_reserve=caps["unmetered_reserve"])
+    check_config(out)
+    return out
+
+
+def mode_arg_problems(args) -> list[str]:
+    """The refusals of the mode flags beside `apply_mode`'s: a paid pilot names the seed's Stage-1 state and sampler (tinker://, from the seed's final.json); a seed or run 4 takes neither."""
+    out, given = [], [x for x in (args.stage1_state, args.stage1_sampler) if x is not None]
+    if args.mode != "pilot" and given:
+        out.append("--stage1-state and --stage1-sampler are for --mode pilot")
+    if args.paid and args.mode == "pilot" and not all(isinstance(x, str) and x.startswith("tinker://") for x in (args.stage1_state, args.stage1_sampler)):
+        out.append("--mode pilot --paid needs --stage1-state and --stage1-sampler tinker://... (the seed's final.json)")
+    return out
+
+
+def mode_fits(cfg: dict, est: dict, mode: str, worst: bool = False) -> dict:
+    """What must fit the caps in a seed or pilot run (the estimate's `fits` holds for run 4): seed, Stage 1 with its checks and the reference money it holds back plus the seed's own dev slice, Call-1 slice and groups probe
+    (`seed_extra_cost`) inside `stage1_sft`; pilot, the RL arm (steps, dev evaluations, saves and the final-evaluation money it holds back) inside `rl_arm`; each with the unmetered reserve inside the total. `worst`: the same keys of
+    `worst_case_costs`."""
+    caps = cfg["caps_usd"]
+    if worst:
+        keep = ("stage1", "final_eval") if mode == "seed" else ("rl", "final_eval")
+        return {k: est["fits"][k] for k in keep}
+    if mode == "seed":
+        need = est["stage1_with_reference_eval"] + est["seed_extra"]
+        return {"stage1": need <= caps["stage1_sft"], "total": need + caps["unmetered_reserve"] <= caps["total"]}
+    return {"rl": est["rl_arm"] <= caps["rl_arm"], "total": est["rl_arm"] + caps["unmetered_reserve"] <= caps["total"]}
+
+
+def seed_extra_cost(cfg: dict, est: dict, call1: dict | None) -> float:
+    """The seed's checks after the composition check, upper bound: one more dev slice, C1's Call-1 slice, and the groups probe (`groups_probe` prompts x `group_size` samples, each to max_tokens)."""
+    t, pf, p = cfg["train"], cfg["pilot"], cfg["price_usd_per_mtok"]
+    mp, mt = est["mean_prompt_tokens"], t["max_tokens"]
+    k = pf["groups_probe"] * t["group_size"]
+    c1c = (call1["tokens"] * p["prefill"] + call1["n"] * p["sample"]) / 1e6 if call1 else 0.0
+    return ((t["dev_n"] + k) * mp * p["prefill"] + (t["dev_n"] + k) * mt * p["sample"]) / 1e6 + c1c
 
 
 def git_show(rel: str) -> bytes | None:
@@ -1532,6 +1604,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
     watch = CollapseWatch(ctx.cfg["collapse"])
     rolled = None
     sampler_path, sampler, steps, stop, history = None, None, 0, None, []
+    last_dev = None                                                     # the last dev evaluation's metrics (a pilot is judged on them)
     phase = "start"                                                     # where a cap hit happened: the step requirement, a save, a dev eval, a step
     try:
         for step in range(t["rl_max_steps"] + 1):
@@ -1561,6 +1634,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                 call1_ba = call1_heldout_ba(ctx, sampler_path, meter, final_reserve)
                 res["metrics"]["call1_ba"] = call1_ba
                 res["metrics"]["within_pass_auc"] = within_pass_auc(res["rows"])
+                last_dev = res["metrics"]
                 phase = "state_save"
                 score = res["metrics"]["mean_reward"]
                 score = float("nan") if score is None else score
@@ -1600,7 +1674,8 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
         stop = "cost_cap_reached"
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
             "stopper_best_step": stopper.best_step, "pick": pick_record(stopper.best), "cap_in": phase if stop == "cost_cap_reached" else None,
-            "collapse": {"tripped": watch.tripped, "log": watch.log, "rolled_back_to": rolled}}
+            "collapse": {"tripped": watch.tripped, "log": watch.log, "rolled_back_to": rolled},
+            "last_dev": last_dev, "kl_last_window": _mean(watch.kls[-int(ctx.cfg["collapse"]["kl_rise_window"]):])}
 
 
 def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj: dict, meter, step: int, reserve: float = 0.0) -> dict:
@@ -1777,6 +1852,80 @@ def final_eval(ctx: Ctx, name: str, sampler_path: str, meter, reference: dict | 
     return out
 
 
+def groups_kept_probe(ctx: Ctx, sampler, meter, n: int, reserve: float) -> int:
+    """How many of `n` train prompts, each answered `group_size` times at the training temperature, form a group that carries a gradient (the factored advantage is not all zero). Each prompt's group is charged on `meter`
+    (its prompt once per sample, every sample to max_tokens) before it is sent."""
+    t = ctx.cfg["train"]
+    items = _batch_order(ctx.train, t["seed"], -2)[:n]
+    stop = getattr(ctx.codec, "stop", None)
+    kw = {"stop": stop} if stop is not None else {}
+    futs = []
+    for it in items:
+        p = ctx.prompt(it)
+        meter.charge("groups_probe", prefill=len(p) * t["group_size"], sample=t["group_size"] * t["max_tokens"], reserve_usd=reserve)
+        futs.append((it, sampler.submit(p, t["group_size"], t["max_tokens"], t["temperature"], item=it, **kw)))
+    kept = 0
+    for it, fut in futs:
+        decs, cals, masks = [], [], []
+        for smp in fut.result():
+            text, clean = ctx.codec.decode(smp.tokens)
+            g = grade_text(ctx, text, it, clean)
+            decs.append(g["decision"] + g["evidence"])
+            cals.append(g["calibration"])
+            masks.append(p_token_mask([ctx.codec.token_text(x) for x in smp.tokens]) if g["valid"] else [False] * len(smp.tokens))
+        if any(a != 0.0 for row in factored_advantages(decs, cals, masks) for a in row):
+            kept += 1
+    return kept
+
+
+def run_seed(ctx: Ctx, c1_state: str, result: dict) -> dict:
+    """`--mode seed`: Stage 1 at train.lr_sft, its format and composition checks (a miss is the usual Stage-1 stop, exit 5), then the numbers the pilots' seed is judged on (c2_pilot `seed_filters`): the dev slice with its within-PASS
+    AUC, C1's Call-1 slice and the groups probe. No reference evaluation: the held-out set is never opened."""
+    where = "stage1"                                                    # (its own names: the spend mutants of `run_all` anchor on that function's text alone)
+    try:
+        seed1 = run_stage1(ctx, c1_state)
+        result["stage1"] = seed1
+        where = "stage1_gate"
+        gate = stage1_format_gate(ctx, seed1)
+        result["stage1_gate"] = gate
+        if gate["passed"] is not True:
+            raise Stage1FormatStop(gate_stop_text(gate))
+        where = "seed_checks"
+        meter, t = ctx.meters["stage1"], ctx.cfg["train"]
+        sampler = ctx.backend.sampler(seed1["sampler"])
+        res = evaluate(ctx, sampler, dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"]), meter, 0.0, "seed_dev")
+        m = res["metrics"]
+        m["within_pass_auc"] = within_pass_auc(res["rows"])
+        call1 = call1_heldout_ba(ctx, seed1["sampler"], meter, 0.0)
+        kept = groups_kept_probe(ctx, sampler, meter, ctx.cfg["pilot"]["groups_probe"], 0.0)
+        result["seed"] = {"lr_sft": t["lr_sft"], "call1_ba": call1, "valid_json": gate["valid_rate"], "composition_ba": gate.get("composition_ba"), "groups_kept": kept,
+                          "metrics": m, "stage1_state": seed1["state"], "stage1_sampler": seed1["sampler"]}
+    except (Stage1FormatStop, c1.CostCapReached):
+        result["stopped_at"] = where
+        raise
+    return result
+
+
+def run_pilot(ctx: Ctx, result: dict) -> dict:
+    """`--mode pilot`: the RL arm from the seed's Stage 1 (`ctx.state["stage1_from"]`), in the pilot's shape, then what the pick reads (c2_pilot `rl_filters`): the last dev evaluation (its Call-1 slice and valid rate) and the 10-step mean
+    KL at the last step. No reference and no final evaluation: the held-out set is never opened."""
+    s1 = dict(ctx.state["stage1_from"])
+    result["stage1"] = s1
+    try:
+        r = run_rl(ctx, s1)
+        result["arms"]["rl"] = {**r, "final": None}
+        if r["stop"] == "cost_cap_reached":
+            result["stopped_in"] = r.get("cap_in")
+            raise c1.CostCapReached("the pilot hit its cap: the run ends")
+        t, last = ctx.cfg["train"], r["last_dev"] or {}
+        result["pilot"] = {"lr_rl": t["lr_rl"], "batch": t["prompts_per_step"], "steps": r["steps"], "stop": r["stop"], "call1_ba": last.get("call1_ba"), "valid_json": last.get("valid_rate"),
+                           "kl": r["kl_last_window"], "metrics": last, "collapse": r["collapse"]}
+    except c1.CostCapReached:
+        result["stopped_at"] = "rl"
+        raise
+    return result
+
+
 def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None = None) -> dict:
     """stage 1 -> reference eval -> RL arm and/or control arm -> one final eval each. `result` is filled as each stage finishes (so a
     caller that sees an exception still has everything that was done). ANY cap hit, in a stage, an arm or an evaluation (dev, final or
@@ -1784,6 +1933,11 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
     recorded in result["stopped_at"] and CostCapReached is raised: no later stage runs, no later client call is made."""
     result = {} if result is None else result
     result.setdefault("arms", {})
+    mode = ctx.state.get("mode", "run4")
+    if mode == "seed":
+        return run_seed(ctx, c1_state, result)
+    if mode == "pilot":
+        return run_pilot(ctx, result)
     stage = "stage1"
     try:
         s1 = run_stage1(ctx, c1_state)
@@ -2106,6 +2260,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--other-bookings-usd", type=float, default=0.0, help="dry run only: other bookings the owner has planned (a C1 rerun), added to the cap the plan says the run would need")
     ap.add_argument("--pilot-winner", type=float, default=None, help="the RL pilots' winning rate (one of pilot.lr_rl_grid): sets run 4's rate, batch and steps; with --pilot-kl")
     ap.add_argument("--pilot-kl", type=float, default=None, help="the winner's 10-step mean KL at its last pilot step: sets run 4's kl_coef; with --pilot-winner")
+    ap.add_argument("--mode", default="run4", choices=MODES, help="run4 (default); seed: the pilots' Stage-1 seed alone (pilot.seed_caps); pilot: an RL pilot from a seed's Stage 1 (pilot.small_caps / big_caps). Neither opens the held-out set")
+    ap.add_argument("--lr-rl", type=float, default=None, help="--mode pilot: the pilot's rate, one of pilot.lr_rl_grid (the batch rule gives its batch)")
+    ap.add_argument("--rl-steps", type=int, default=None, help="--mode pilot: its RL steps (default pilot.rl_steps), no stop before the last")
+    ap.add_argument("--stage1-state", default=None, help="--mode pilot: the seed's Stage-1 state (tinker://...; the seed's final.json seed.stage1_state); needed with --paid")
+    ap.add_argument("--stage1-sampler", default=None, help="--mode pilot: the seed's Stage-1 sampler (tinker://...; final.json seed.stage1_sampler); needed with --paid")
     return ap
 
 
@@ -2114,6 +2273,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "c1_checkpoint": c1_state, "config_sha256": rw.config_sha256(args.config), "heldout_pin": cfg["heldout_pin"],
             "code": {"git_head": (prov or {}).get("git_head"), "files": (prov or {}).get("files"), "sha256": (prov or {}).get("sha256")},
             "arms": list(cfg["arms"]),
+            "mode": getattr(args, "mode", "run4"), "stage1_from": None if getattr(args, "mode", "run4") != "pilot" else {"state": getattr(args, "stage1_state", None), "sampler": getattr(args, "stage1_sampler", None)},
             "pilot_pick": None if getattr(args, "pilot_winner", None) is None else {"winner_lr_rl": args.pilot_winner, "winner_kl": args.pilot_kl, **{k: cfg["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "kl_coef")}},
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "run4": cfg["run4"], "collapse": cfg["collapse"], "caps_usd": cfg["caps_usd"],
@@ -2197,6 +2357,16 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         problems += paid_config_problems(args.config, cfg)
         prov = code_provenance()
         problems += prov["problems"]
+    try:                                                         # a seed or a pilot: its own shape and booking, from the committed config's own numbers (after the committed file itself was checked)
+        cfg = apply_mode(cfg, args.mode, args.lr_rl, args.rl_steps, pick=args.pilot_winner is not None or args.pilot_kl is not None)
+    except (ValueError, KeyError) as exc:
+        problems.append(_exc_text(exc, 240))
+    else:
+        if args.mode != "run4":                                  # (a seed or a pilot runs the RL arm alone, whatever arms the committed config names)
+            if args.arms is not None and set(arms) != set(cfg["arms"]):
+                problems.append("--arms: a seed or a pilot runs the rl arm alone")
+            arms = tuple(cfg["arms"])
+    problems += mode_arg_problems(args)
     if not c1.is_paid(cfg["train"]["base_model"]):
         problems.append("the base model is not a paid model id the guard knows")
     try:
@@ -2312,7 +2482,9 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     model = t["base_model"]
     run_meter, meters = build_meters(cfg)
     writer = None
-    state: dict[str, Any] = {"run_id": run_id, "paid": bool(args.paid), "status": "started", "arms": list(arms)}
+    state: dict[str, Any] = {"run_id": run_id, "paid": bool(args.paid), "status": "started", "arms": list(arms), "mode": getattr(args, "mode", "run4")}
+    if state["mode"] == "pilot":
+        state["stage1_from"] = {"state": getattr(args, "stage1_state", None) or "fake://stage1-state", "sampler": getattr(args, "stage1_sampler", None) or "fake://stage1-sampler"}
     args.c2_state = state                                           # (`_run_guarded` reads `ledger_partial` from it)
     code, token, reserved, started = EXIT_ERROR, None, False, datetime.now(timezone.utc).isoformat(timespec="seconds")
     result: dict = {}
@@ -2348,6 +2520,9 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         codec = backend.codec(model)                                # the tokenizer (bundled with the cookbook: offline)
         c1s = build_c1_call1(cfg, codec, slices)                    # real prompt lengths of C1's Call-1 slice (offline)
         est = estimate(cfg, data, codec, c1s)
+        if state["mode"] != "run4":                                  # a seed or a pilot: what its own caps must hold (`mode_fits`)
+            est["seed_extra"] = seed_extra_cost(cfg, est, c1s)
+            est["fits"] = mode_fits(cfg, est, state["mode"])
         prior = None
         if not args.paid and getattr(args, "plan_ledger", None):        # (a dry run reads a ledger only when it is named, and only to read)
             try:
@@ -2371,6 +2546,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             code = EXIT_REFUSED
             raise _Stop()
         worst = worst_case_costs(cfg, data, codec, c1s)             # the data's own size, item by item: refused before anything is booked
+        if state["mode"] != "run4":
+            worst["fits"] = mode_fits(cfg, worst, state["mode"], worst=True)
         if not all(worst["fits"].values()):
             state["status"] = f"refused: the data's own size would pass a cap: {worst['fits']}"
             _say(state["status"])
@@ -2532,6 +2709,7 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
         final["result"] = {k: {kk: vv for kk, vv in v.items() if kk != "final"} for k, v in arms.items()}
         final["final_evals"] = {k: v["final"] for k, v in done.items()}
         final["stopped_at"], final["stopped_in"] = result.get("stopped_at"), result.get("stopped_in")
+        final["seed"], final["pilot"] = result.get("seed"), result.get("pilot")              # (--mode seed / pilot: what c2_pilot.py reads; None in run 4)
         prefix = "DRY RUN (fake client): no gate means anything. " if not args.paid else ""
         if code == EXIT_GATE_STOP:
             final["verdict"] = (f"{prefix}STOPPED by the Stage-1 format gate: its answer format was not learned (valid rate "
@@ -2541,6 +2719,8 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
             stage = _n(result["stopped_at"]) if result.get("stopped_at") else "an unknown stage"          # (stage and arm names are the run's own words; escaped anyway: this line is printed)
             final["verdict"] = (f"{prefix}COST CAP in {stage}: finished {', '.join(_n(f) for f in finished) or 'nothing'}; "
                                 f"no gate verdict counts [stopped at a cost cap]")
+        elif state.get("mode") in ("seed", "pilot"):
+            final["verdict"] = prefix + ("SEED done: c2_pilot.py judges it" if state["mode"] == "seed" else "PILOT done: c2_pilot.py judges it") + " (no gate verdict: the held-out set was not opened)"
         else:
             passed = {k: v["final"].get("all_pass") for k, v in done.items()}
             rl, ctl = passed.get("rl"), passed.get("control")

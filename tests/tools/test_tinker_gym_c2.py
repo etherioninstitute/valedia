@@ -824,6 +824,38 @@ def test_a_paid_run_is_refused_when_the_guard_refuses(rig):
     assert backend2.opened and backend2.started_from[0] == "tinker://fake/weights/c1"
 
 
+def test_the_seed_and_the_pilots_are_paid_runs_each_with_its_own_booking_and_close(rig):
+    """The coordinator's decision 1: the Stage-1 seed and the two RL pilots are ordinary paid c2_train.py runs (here on the fake client and a temporary ledger): each books its own cap (pilot.seed_caps, small_caps, big_caps), closes it
+    with its spend plus the reserve before the next one opens, runs the RL arm alone, and never opens the held-out set."""
+    runs = rig.tmp / "seq" / "runs"
+    write_ledger(runs, 4.0)
+    led = C1.default_ledger(runs)
+    pf = rig.cfg["pilot"]
+    s1 = ["--stage1-state", "tinker://fake/state/s1", "--stage1-sampler", "tinker://fake/sampler/s1"]
+    steps = (("c2-seed", ["--mode", "seed"], pf["seed_caps"]), ("c2-pilot-small", ["--mode", "pilot", "--lr-rl", "1.5e-05", "--rl-steps", "4", *s1], pf["small_caps"]),
+             ("c2-pilot-big", ["--mode", "pilot", "--lr-rl", "3e-05", "--rl-steps", "4", *s1], pf["big_caps"]))
+    total = C1.prior_paid_spend(led, closed_only=True)
+    for run_id, extra, caps in steps:
+        assert C1.prior_paid_spend(led, closed_only=True) == pytest.approx(C1.prior_paid_spend(led)) == pytest.approx(total)     # nothing open before the next booking
+        backend = TR.FakeBackend()
+        assert rig.main(backend, *extra, paid=True, runs=runs, run_id=run_id) == TR.EXIT_OK
+        lines = [json.loads(x) for x in led.read_text().splitlines()]
+        assert [l["event"] for l in lines[-2:]] == ["reserve", "close"] and [l["run_id"] for l in lines[-2:]] == [run_id, run_id]
+        assert lines[-2]["reserved_usd"] == caps["total"] and lines[-1]["token"] == lines[-2]["token"]
+        assert 0 < lines[-1]["metered_spent_usd"] <= caps["total"] - caps["unmetered_reserve"]
+        assert lines[-1]["recorded_usd"] == pytest.approx(lines[-1]["metered_spent_usd"] + caps["unmetered_reserve"])
+        total += lines[-1]["recorded_usd"]
+        assert C1.prior_paid_spend(led, closed_only=True) == pytest.approx(C1.prior_paid_spend(led)) == pytest.approx(total)
+        f = json.loads((runs / run_id / "final.json").read_text())
+        mode = extra[1]
+        assert f["mode"] == mode and f["exit_code"] == 0 and isinstance(f[mode], dict) and f["arms"] == ["rl"] and f["reference"] is None and f["final_evals"] == {}
+        assert "SEED done" in f["verdict"] if mode == "seed" else "PILOT done" in f["verdict"]
+        if mode == "pilot":
+            assert f["stage1_from"] == {"state": "tinker://fake/state/s1", "sampler": "tinker://fake/sampler/s1"} and f["pilot"]["steps"] == 4 and f["pilot"]["stop"] == "max_steps"
+    assert rig.main(TR.FakeBackend(), "--mode", "pilot", "--lr-rl", "1.5e-05", paid=True, runs=runs, run_id="c2-pilot-nos1") == TR.EXIT_REFUSED      # a paid pilot names the seed's Stage 1
+    assert C1.prior_paid_spend(led) == pytest.approx(total)
+
+
 def test_the_ledger_total_after_a_paid_run_counts_this_run(rig):
     runs = rig.tmp / "count" / "runs"
     write_ledger(runs, 4.0)
@@ -8714,6 +8746,7 @@ MESSAGE_SITES = {
     "check_config:_n(pf['prompts_big'])": ("equiv", ["config_ranges_and_keys"], "a whole number (the type and range checks of `load_config` refuse anything else before)"),
     "check_config:_n(pf['prompts_small'])": ("equiv", ["config_ranges_and_keys"], "a whole number (the type and range checks of `load_config` refuse anything else before)"),
     "check_config:_n(pf['lr_rl_big_batch_from'])": ("equiv", ["config_ranges_and_keys"], "a number (the type and range checks of `load_config` refuse anything else before)"),
+    "main:_exc_text(exc, 240)": ("equiv", ["config_ranges_and_keys"], "the ValueError texts of `apply_mode` are fixed words (no value in them), so the escape changes nothing a check can see"),
     "apply_pilot_pick:_n(lr_rl)": ("equiv", ["config_ranges_and_keys"], "a float: argparse's type=float made it (None is refused before this line); `_n` of a float is the same text"),
     "apply_pilot_pick:_n(winner_kl)": ("equiv", ["config_ranges_and_keys"], "a float: argparse's type=float made it (None is refused before this line); `_n` of a float is the same text"),
     "apply_pilot_pick:_n(pf['kl_lo'])": ("equiv", ["config_ranges_and_keys"], "a number (the type and range checks of `load_config` refuse anything else before)"),
@@ -8961,6 +8994,7 @@ _C2_SAFE_CALLS = {
     "config_type_problems": "returns messages built from the committed file's own key names, type names and `_n` of any other key",
     "config_range_problems": "returns messages built from the committed file's own key names (a path: only committed keys get this far) and the reasons of this file's range table",
     "paid_config_problems": "returns messages built from constants, numbers and `_n` of every path",
+    "mode_arg_problems": "returns fixed words only (no value of an argument in them)",
     "checkpoint_problem": "returns text built from constants, numbers and `_n` of everything the service sent",
     "_leaf_problem": "returns fixed words (a number, a string, a list ...)",
     "ledger_missing_reason": "C1's function: returns text built from escaped parts",
@@ -10469,6 +10503,10 @@ RUN3_VALUES = {
     "data.unclear.heldout": "150",
     "heldout_pin.items": "750",
     "heldout_pin.sha256": "22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe",
+    "pilot.big_caps.rl_arm": "absent",
+    "pilot.big_caps.stage1_sft": "absent",
+    "pilot.big_caps.total": "absent",
+    "pilot.big_caps.unmetered_reserve": "absent",
     "pilot.budget_usd": "absent",
     "pilot.call1_ba_min": "absent",
     "pilot.dev_cm_max": "absent",
@@ -10488,6 +10526,14 @@ RUN3_VALUES = {
     "pilot.rl_steps": "absent",
     "pilot.run4_steps_big": "absent",
     "pilot.run4_steps_small": "absent",
+    "pilot.seed_caps.rl_arm": "absent",
+    "pilot.seed_caps.stage1_sft": "absent",
+    "pilot.seed_caps.total": "absent",
+    "pilot.seed_caps.unmetered_reserve": "absent",
+    "pilot.small_caps.rl_arm": "absent",
+    "pilot.small_caps.stage1_sft": "absent",
+    "pilot.small_caps.total": "absent",
+    "pilot.small_caps.unmetered_reserve": "absent",
     "pilot.tie_within": "absent",
     "pilot.valid_json_min": "absent",
     "reward.cal_scale": "0.35",

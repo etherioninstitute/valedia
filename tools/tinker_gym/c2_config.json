@@ -254,7 +254,25 @@
     "tie_within": 0.005,
     "min8_margin": 0.03,
     "run4_steps_big": 80,
-    "run4_steps_small": 120
+    "run4_steps_small": 120,
+    "seed_caps": {
+      "total": 1.35,
+      "stage1_sft": 1.09,
+      "rl_arm": 0.0,
+      "unmetered_reserve": 0.25
+    },
+    "small_caps": {
+      "total": 2.35,
+      "stage1_sft": 0.0,
+      "rl_arm": 2.09,
+      "unmetered_reserve": 0.25
+    },
+    "big_caps": {
+      "total": 3.07,
+      "stage1_sft": 0.0,
+      "rl_arm": 2.81,
+      "unmetered_reserve": 0.25
+    }
   },
   "run4": {
     "run_id": "c2-20261207a",
@@ -288,6 +306,10 @@
       "data.unclear.heldout": "150 -> 120",
       "heldout_pin.items": "750 -> 840",
       "heldout_pin.sha256": "22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe -> e1014beb2bb87bd18041f7b395b8d6b16f9800993aad3b99e47e08615e37be32",
+      "pilot.big_caps.rl_arm": "absent -> 2.81",
+      "pilot.big_caps.stage1_sft": "absent -> 0.0",
+      "pilot.big_caps.total": "absent -> 3.07",
+      "pilot.big_caps.unmetered_reserve": "absent -> 0.25",
       "pilot.budget_usd": "absent -> 6.85",
       "pilot.call1_ba_min": "absent -> 0.885",
       "pilot.dev_cm_max": "absent -> 0.03",
@@ -307,6 +329,14 @@
       "pilot.rl_steps": "absent -> 15",
       "pilot.run4_steps_big": "absent -> 80",
       "pilot.run4_steps_small": "absent -> 120",
+      "pilot.seed_caps.rl_arm": "absent -> 0.0",
+      "pilot.seed_caps.stage1_sft": "absent -> 1.09",
+      "pilot.seed_caps.total": "absent -> 1.35",
+      "pilot.seed_caps.unmetered_reserve": "absent -> 0.25",
+      "pilot.small_caps.rl_arm": "absent -> 2.09",
+      "pilot.small_caps.stage1_sft": "absent -> 0.0",
+      "pilot.small_caps.total": "absent -> 2.35",
+      "pilot.small_caps.unmetered_reserve": "absent -> 0.25",
       "pilot.tie_within": "absent -> 0.005",
       "pilot.valid_json_min": "absent -> 0.99",
       "reward.cal_scale": "0.35 -> 0.6",
@@ -326,7 +356,8 @@
       "control_arm": "dropped from the run (Carbon, ruling 2): it cut the booked cap from 23 to 17 inside the owner's 89; the Stage-1 reference and frozen_run2 replace it as the baselines",
       "max_tokens": "100 -> 128 (Carbon, run-4 ruling R4): the answers carry a trace, measured 113 tokens at most, 69 of 5000 over 100, none over 128",
       "pilots": "ruling R1/R5: no SFT sweep (lr_sft 3e-05); one Stage-1 seed, two 15-step RL pilots; the winner sets run 4's shape (80 x 48 or 120 x 32) and kl_coef (0.08 if KL in (0.035, 0.060])",
-      "rl_arm_cap": "14.5 -> 15.2 inside the same $17 booking (ruling R5): 120 steps of 6 x 32 at max_tokens 128 estimate $15.09 for the RL arm; 1.29 + 15.2 + 0.5 = 16.99"
+      "rl_arm_cap": "14.5 -> 15.2 inside the same $17 booking (ruling R5): 120 steps of 6 x 32 at max_tokens 128 estimate $15.09 for the RL arm; 1.29 + 15.2 + 0.5 = 16.99",
+      "pilot_runs": "each pilot (and the Stage-1 seed) is an ordinary c2_train.py run (--mode seed | pilot) with its own run id, booking and cap (pilot.*_caps); c2_pilot.py only reads them"
     },
     "schemes": {
       "stage1_format_gate": "after Stage 1 the first 60 dev items are sampled once (a valid rate under 0.95 stops the run); the dev slice must then reach a macro balanced accuracy of 0.60, else no RL step is paid",
