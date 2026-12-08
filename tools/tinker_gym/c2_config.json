@@ -20,9 +20,9 @@
     "trace_max_chars": 64
   },
   "data": {
-    "seed": 908957887,
-    "fallback_seed": 770567013,
-    "seed_source": "Seeds from the last commit changing c2_tasks.py (362d98b): seed = int(sha[0:8], 16) = 908957887; fallback_seed = int(sha[8:16], 16) = 770567013, used only if a data guard refuses the first draw.",
+    "seed": 3425696418,
+    "fallback_seed": 2057051644,
+    "seed_source": "Seeds from the last commit changing c2_tasks.py (cc2ffaa): seed = int(sha[0:8], 16) = 3425696418; fallback_seed = int(sha[8:16], 16) = 2057051644, used only if a data guard refuses the first draw.",
     "frozen_run2_seed": 20261204,
     "exclude_run1_heldout": true,
     "series_len_feature": 240,
@@ -141,7 +141,7 @@
     "items": 750
   },
   "heldout_pin": {
-    "sha256": "8167ca060928486dd854c0304e76ce0392deb83dbd84447bebafdfa779608b14",
+    "sha256": "0e83779943011c50db4efa4133b74b5dc3341b0e7aa50b24229993edfc7b21c8",
     "items": 840
   },
   "preflight": {
@@ -278,11 +278,11 @@
       "data.fallback_seed": "absent -> 77932271",
       "data.pairs.dev": "120 -> 320",
       "data.pairs.heldout": "300 -> 360",
-      "data.seed": "20261205 -> 2761193618",
+      "data.seed": "20261205 -> 3425696418",
       "data.unclear.dev": "60 -> 120",
       "data.unclear.heldout": "150 -> 120",
       "heldout_pin.items": "750 -> 840",
-      "heldout_pin.sha256": "22306bf307fa -> 543647f3df1f",
+      "heldout_pin.sha256": "22306bf307fa -> 0e8377994301",
       "pilot.budget_usd": "absent -> 5.5",
       "pilot.call1_ba_min": "absent -> 0.885",
       "pilot.dev_cm_max": "absent -> 0.03",
