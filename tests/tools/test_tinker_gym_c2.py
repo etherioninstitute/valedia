@@ -10486,20 +10486,19 @@ def _chain(expression):
 
 
 def pivot_calls_in_train_code(splits):
-    """{"heldout": chains} when a method chain a held-out reader family draws (`_chain` of a pivot line of its `visible_*` families that contains a method call: `return v.rolling(3, min_periods=1).min()`, as `pivot_expression` writes it: stripped, comment dropped,
-    masked, without `return ` or `<name> = `) is IN a line of the code of any train item written the same way and with its spaces taken out, a decoration block, a decoy line or a definition included. A chain is looked for anywhere in the train expression, so no
-    receiver hides it: a subscripted one (`df[[..]]`), a namespaced call (`pd.Series(x)`), a parenthesised one; and the spacing does not matter (`rolling(W,min_periods=1)`). No method name is assumed: any call counts. NOT covered: another keyword order, a chain
-    split over several lines, a dotless call. Dev is not compared (its reader pivots draw definitions such as `LAG = 1`); `dev_reader_pivots_with_a_call` says so loudly if that changes."""
+    """{"dev": chains, "heldout": chains} (a key only when it has a hit) for the method chains a dev or held-out reader family draws (`_chain` of a pivot line of its `visible_*` families that contains a method call: `return v.rolling(3, min_periods=1).min()`, as `pivot_expression` writes it: stripped, comment dropped,
+    masked, without `return ` or `<name> = `) that are IN a line of the code of any train item written the same way and with its spaces taken out, a decoration block, a decoy line or a definition included. A chain is looked for anywhere in the train expression, so no
+    receiver hides it: a subscripted one (`df[[..]]`), a namespaced call (`pd.Series(x)`), a parenthesised one; and the spacing does not matter (`rolling(W,min_periods=1)`). No method name is assumed: any call counts. NOT covered: another keyword order, a chain split over several lines, a dotless call.
+    Run 4 compares dev as well as the held-out set: dev holds the spent held-out readers of run 3 (`visible_config`, `visible_callable`), whose pivots are chains."""
     train_lines = {re.sub(r"\s+", "", T.pivot_expression(re.sub(r"\s+#.*$", "", l))) for i in splits["train"] for l in i["code"].splitlines() if l.strip() and not l.strip().startswith("#")}
-    readers = [i for i in splits["heldout"] if i["family"].startswith("visible_")]
-    chains = {_chain(T.pivot_expression(p_)) for p_ in T.pivot_lines(readers) if re.search(r"\.\w+\(", p_)}
-    hit = sorted(c_ for c_ in chains if any(c_ in t_ for t_ in train_lines))
-    return {"heldout": hit} if hit else {}
-
-
-def dev_reader_pivots_with_a_call(splits):
-    """The pivot lines of dev's `visible_*` families that contain a method call (none today: the dev reader family draws settings, `LAG = 1`). If a generator change gives one, `data_checks` refuses it here, in words, until the comparison with train code is extended to dev."""
-    return sorted(p_ for p_ in T.pivot_lines([i for i in splits["dev"] if i["family"].startswith("visible_")]) if re.search(r"\.\w+\(", p_))
+    out = {}
+    for name in ("dev", "heldout"):
+        readers = [i for i in splits[name] if i["family"].startswith("visible_")]
+        chains = {_chain(T.pivot_expression(p_)) for p_ in T.pivot_lines(readers) if re.search(r"\.\w+\(", p_)}
+        hit = sorted(c_ for c_ in chains if any(c_ in t_ for t_ in train_lines))
+        if hit:
+            out[name] = hit
+    return out
 
 
 def name_count_gaps(items, what="names", min_support=30):
@@ -10661,8 +10660,6 @@ def data_checks(splits):
         for b_ in range(a_ + 1, len(names)):
             ov = T.split_overlap(splits[names[a_]], splits[names[b_]])
             _need(not any(ov.values()), "data.post.nothing_is_shared_by_two_splits", names[a_], names[b_], {k: len(v) for k, v in ov.items() if v})
-    dev_calls = dev_reader_pivots_with_a_call(splits)
-    _need(not dev_calls, "data.post.dev_reader_pivots_have_no_method_call", "a dev reader pivot has a method call: extend `pivot_calls_in_train_code` to dev", dev_calls[:2])
     shared_lines = pivot_calls_in_train_code(splits)
     _need(not shared_lines, "data.post.no_reader_pivot_call_is_a_line_of_train_code", {k: v[:2] for k, v in shared_lines.items()})
     for name in ("train", "dev", "heldout"):
@@ -10782,9 +10779,11 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(committed_splits)
     def other_method(i):                                                   # (20) the held-out reader draws `.expanding().min()` and so does a train block: the check does not assume `.rolling`
         return re.sub(r"rolling\((\d+), min_periods=1\)\.(?:min|mean)\(\)", "expanding().min()", i["code"]) if "return v" in i["code"] else i["code"]
     cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=other_method(i)) for i in good["train"]], "heldout": [dict(i, code=other_method(i)) for i in good["heldout"]]}))
-    def dev_with_call(i):                                                  # (21) a dev reader pivot with a method call
-        return re.sub(r"(?m)^(\w+) = (-?\d+)$", r"\1 = np.int64(\2)", i["code"]) if i["family"] == "visible_setting" else i["code"]
-    cases.append(("data.post.dev_reader_pivots_have_no_method_call", {**good, "dev": [dict(i, code=dev_with_call(i)) for i in good["dev"]]}))
+    dev_chain = next(c_ for c_ in sorted({_chain(T.pivot_expression(p_)) for p_ in T.pivot_lines([i for i in good["dev"] if i["family"].startswith("visible_")]) if re.search(r"\.\w+\(", p_)}))
+    with_dev_chain = lambda i: re.sub(r"(?m)^(    )(\w+ = x)\.rolling\((\d+), min_periods=1\)\.max\(\)$", lambda m_: m_.group(1) + m_.group(2) + dev_chain, i["code"], count=1)          # (21) a train line that holds a dev reader's chain
+    train_dev_chain = [dict(i, code=with_dev_chain(i)) for i in good["train"]]
+    assert set(pivot_calls_in_train_code({**good, "train": train_dev_chain})) == {"dev"}, dev_chain
+    cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": train_dev_chain}))
     nospace = lambda i: re.sub(r"x\.rolling\((\d+), min_periods=1\)\.max\(\)", r"x.rolling(\1,min_periods=1).min()", i["code"])
     cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=nospace(i)) for i in good["train"]]}))                           # (22) the same chain spelled without spaces
     for n_case, (tag, splits) in enumerate(cases):

@@ -119,15 +119,16 @@ def test_the_solver_agrees_with_execution_on_the_new_train_and_dev_families(fam)
 
 
 def test_the_solver_does_not_follow_the_held_out_mechanisms_and_says_n_a_or_unknown_for_them():
-    """The reference trace is written by code that has no support for a mechanism the held-out set tests: its answer there is `n/a` or a name it does not know, never a verdict."""
+    """The reference trace is written by code that has no support for a mechanism the held-out set tests: on the leaky snippet of a family that tests a new mechanism its answer is `n/a` (never a verdict); the clean twin may read as CLEAN (the first-row anchor is a train mechanism) but never as LEAK."""
+    composed = ("window_then_shift", "lagged_helper_net", "mask_then_agg")                    # (the three that compose operations the solver follows singly: no new mechanism in them)
     for fam in T.HELDOUT_FAMILIES:
-        d = _draw(fam, 3)[0]
-        for code in (d.leaky, d.clean):
-            try:
-                SOLVER.verdict_of(code)
-            except ValueError:
-                continue
-            assert fam in ("window_then_shift", "lagged_helper_net", "mask_then_agg"), fam           # (the three that compose operations the solver follows singly: no new mechanism in them)
+        for d in _draw(fam, 3):
+            for code, truth in ((d.leaky, "LEAK"), (d.clean, "CLEAN")):
+                try:
+                    got = SOLVER.verdict_of(code)
+                except ValueError:
+                    continue
+                assert fam in composed or (truth == "CLEAN" and got == "CLEAN"), (fam, truth, got)
 
 
 # ----------------------------------------------------------------------------------------------------- the Stage-1 priors
@@ -254,9 +255,9 @@ def test_the_dev_slice_holds_every_family_and_the_requested_number_of_unclear_it
 
 
 def _m(cm=0.0, ece=0.03, au=0.9, ac=0.05, macro=0.8, untargeted=0.8, brier=0.15):
-    fams = {f: {"balanced_accuracy": macro, "n": 10} for f in T.DEV_FAMILIES}
-    for f in TR.UNTARGETED_DEV:
-        fams[f]["balanced_accuracy"] = untargeted
+    n_u = len(TR.UNTARGETED_DEV)
+    targeted = (len(T.DEV_FAMILIES) * macro - n_u * untargeted) / (len(T.DEV_FAMILIES) - n_u)             # (the macro over all eight families is `macro`, whatever the three untargeted ones score)
+    fams = {f: {"balanced_accuracy": untargeted if f in TR.UNTARGETED_DEV else targeted, "n": 10} for f in T.DEV_FAMILIES}
     return {"confident_miss_rate": cm, "ece": ece, "abstain_unclear": au, "abstain_clear": ac, "brier": brier, "by_family": fams, "mean_reward": 0.5}
 
 

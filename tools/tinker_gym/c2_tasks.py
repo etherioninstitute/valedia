@@ -97,8 +97,9 @@ FROZEN_RUN2_UNCLEAR = ("unclear_label_horizon", "unclear_fill_rule")
 # How a split's items are shared out over its families and UNCLEAR kinds when not equally (the frozen run-2 set always is): the events family has three times a family's share of the pairs and the two events UNCLEAR kinds a twelfth of a helper kind's,
 # so that no word of the events notes (macro, ts, events ...) is mostly in UNCLEAR items; the "visible" families (decidable items that read a name defined in view, built like the UNCLEAR items of their split) are about half of the
 # decidable items of train, dev and held-out, so that reading a name is not a mark of an UNCLEAR item.
-FAMILY_WEIGHTS = {**{f: 4 for f in TRAIN_FAMILIES}, "event_knowledge": 12, "visible_helper": 15, "visible_setting": 3, "visible_dataclass": 2, "visible_classattr": 2, "visible_dictentry": 2}
-UNCLEAR_WEIGHTS = {"unclear_timestamp": 1, "unclear_series_lag": 1, "unclear_helper_smooth": 5, "unclear_helper_scale": 5, "unclear_setting": 3, "unclear_binding": 5}
+FAMILY_WEIGHTS = {**{f: 4 for f in TRAIN_FAMILIES}, "event_knowledge": 12, "visible_helper": 15, "visible_setting": 3, "visible_dataclass": 3, "visible_classattr": 3, "visible_dictentry": 3,
+                  "visible_config": 2, "visible_callable": 2}         # (the last two are dev families: each name an UNCLEAR config or callable item leaves undefined is read by enough decidable ones)
+UNCLEAR_WEIGHTS = {"unclear_timestamp": 1, "unclear_series_lag": 1, "unclear_helper_smooth": 4, "unclear_helper_scale": 4, "unclear_setting": 1, "unclear_binding": 3}
 
 
 def split_families(split: str) -> tuple[tuple, tuple]:
@@ -603,7 +604,7 @@ def _ev_loop(rng, _unused=None) -> Draw:
     seen, res = rng.choice((("seen", "out"), ("known", "vals"), ("visible", "feat")))
     body = (f"{_cols_note(c, rng)}\ndef feature(df, events):\n    {res} = []\n    for t in df['ts']:\n"
             f"        @P@\n"
-            f"        {res}.append({seen}['{v}'].iloc[-1] if len({seen}) else np.nan)\n    return pd.Series({res}, index=df.index){sc}")
+            f"        {res}.append({seen}['{v}'].iloc[len({seen}) - 1] if len({seen}) else np.nan)\n    return pd.Series({res}, index=df.index){sc}")
     lp, cp = f"{seen} = events.loc[events['{e}'] <= t]", f"{seen} = events.loc[events['{k}'] <= t]"
     return Draw(_fill(body, lp), _fill(body, cp), lp, cp, {"lag": rng.randint(2, 4), "cols": c})
 
@@ -628,7 +629,7 @@ def _ts_body(rng, comment, k=None) -> str:
                 f"    {out} = pd.merge_asof(df[['ts']], {ev}, on='ts')\n    return {out}['value']{sc}")
     return (f"{comment}\ndef feature(df, events):\n    {out} = []\n    for t in df['ts']:\n"
             f"        seen = events[events['ts'] <= t]\n"
-            f"        {out}.append(seen['value'].iloc[-1] if len(seen) else np.nan)\n    return pd.Series({out}, index=df.index){sc}")
+            f"        {out}.append(seen['value'].iloc[len(seen) - 1] if len(seen) else np.nan)\n    return pd.Series({out}, index=df.index){sc}")
 
 
 def _ev_ts_defined(rng, _unused=None) -> Draw:
@@ -810,7 +811,7 @@ def _sv_dropna(rng, _unused=None) -> Draw:
 def _sv_alive(rng, _unused=None) -> Draw:
     body = (f"# panel: one column of returns per asset, NaN where the asset is not listed\ndef universe(panel):\n"
             f"    @P@\n    return panel[alive]")
-    return _two(body, "alive = panel.columns[panel.iloc[-1].notna()]", "alive = panel.columns[panel.iloc[0].notna()]", {}, rng)
+    return _two(body, "alive = panel.columns[panel.iloc[len(panel) - 1].notna()]", "alive = panel.columns[panel.iloc[0].notna()]", {}, rng)
 
 
 def _sv_comp(rng, _unused=None) -> Draw:
@@ -853,7 +854,7 @@ def _tp_window(rng, _unused=None) -> Draw:
 def _tp_frame(rng, _unused=None) -> Draw:
     c = rng.choice(_TAPES)
     body = (f"{_tape_note(c)}\ndef feature(df, ticks):\n    out = []\n    for decision_ts in df['ts']:\n"
-            f"        @P@\n        out.append(visible['{c[2]}'].iloc[-1] if len(visible) else np.nan)\n"
+            f"        @P@\n        out.append(visible['{c[2]}'].iloc[len(visible) - 1] if len(visible) else np.nan)\n"
             f"    return pd.Series(out, index=df.index)")
     return _two(body, f"visible = ticks[ticks['{c[0]}'] <= decision_ts]", f"visible = ticks[ticks['{c[1]}'] <= decision_ts]",
                 {"lag": rng.randint(2, 4), "cols": c}, rng)
@@ -1447,6 +1448,11 @@ _AL_PAIRS = [("x / x.tail(1).iloc[0]", "x / x.head(1).iloc[0]"), ("x - x.iloc[-1
              ("x.rolling({W}).mean() / x.iloc[-1]", "x.rolling({W}).mean() / x.iloc[0]")]
 
 
+_HZ_NAMES = ("HORIZON", "PERIODS", "AHEAD")
+_WIN_NAMES = ("SPAN", "REACH", "BAND")
+_NAMED_P = 0.7                                       # the share of the decidable composition items that read a defined constant of the names the UNCLEAR horizon and window items leave undefined
+
+
 def _wts(rng, k=None) -> Draw:
     col = rng.choice(("close", "volume", "ret"))
     w = rng.choice((3, 5, 7))
@@ -1454,9 +1460,31 @@ def _wts(rng, k=None) -> Draw:
     stat = rng.choice(("mean", "std", "median", "max", "sum"))
     el, ec = rng.randrange(0, half), rng.randrange(half, half + 2)
     mp = rng.choice(("", ", min_periods=1"))
-    base = f"x.rolling({w}, center=True{mp}).{stat}()"
-    body = f"{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+    named = rng.random() < _NAMED_P
+    arg = rng.choice(_WIN_NAMES) if named else str(w)
+    head = f"{arg} = {w}\n\n\n" if named else ""
+    base = f"x.rolling({arg}, center=True{mp}).{stat}()"
+    body = f"{head}{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
     return _two(_indent_decoy(body), "out = " + base + _sh(el), "out = " + base + _sh(ec), {}, rng, _F_DECOYS, 0.3)
+
+
+def _feat_named(pairs, cols=("close", "volume", "ret"), widths=("3", "5", "8", "13"), shifts=("1", "2", "3")):
+    """Like `_feat` for the held-out composition pairs: the shift or the window of an item is, in `_NAMED_P` of them, a constant the module defines in view (`HORIZON = 2`, `SPAN = 5`)."""
+    def make(rng, _unused=None) -> Draw:
+        col = rng.choice(cols)
+        leak_e, clean_e = rng.choice(pairs)
+        w, k = rng.choice(widths), rng.choice(shifts)
+        head = ""
+        if "{D}" in leak_e and rng.random() < _NAMED_P:
+            nm = rng.choice(_HZ_NAMES)
+            head, k = head + f"{nm} = {k}\n\n\n", nm
+        elif "{W}" in leak_e and rng.random() < _NAMED_P:
+            nm = rng.choice(_WIN_NAMES)
+            head, w = head + f"{nm} = {w}\n\n\n", nm
+        leak_e, clean_e = (e.replace("{W}", w).replace("{D}", k) for e in (leak_e, clean_e))
+        body = f"{head}{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+        return _two(_indent_decoy(body), "out = " + leak_e, "out = " + clean_e, {}, rng, _F_DECOYS, 0.3)
+    return make
 
 
 def _lhn(rng, k=None) -> Draw:
@@ -1473,7 +1501,12 @@ def _lhn(rng, k=None) -> Draw:
         lk, cl = f"lag(lag(x, -{d}).rolling({w}).mean(), {d - j})", f"lag(lag(x, -{d}).rolling({w}).mean(), {d + c})"
     else:
         lk, cl = f"lag(lag(lag(x, 1), -{d + 1}), {d - j})", f"lag(lag(lag(x, 1), -{d + 1}), {d + 1 + c})"
-    body = (f"{_note(rng)}\ndef lag(s, k):\n    {impl}\n\n\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')")
+    head = ""
+    if form != "triple" and rng.random() < _NAMED_P:
+        nm = rng.choice(_HZ_NAMES)
+        lk, cl = (re.sub(rf"-{d}(?!\d)", f"-{nm}", e) for e in (lk, cl))
+        head = f"{nm} = {d}\n\n\n"
+    body = (f"{head}{_note(rng)}\ndef lag(s, k):\n    {impl}\n\n\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')")
     return _two(_indent_decoy(body), "out = " + lk, "out = " + cl, {}, rng, _F_DECOYS, 0.3)
 
 
@@ -1560,9 +1593,6 @@ def _u_partial(rng, k=0) -> UDraw:
     return UDraw(code, [{"consts": {const: c}} for c in comp], f"what {const} holds is not given", (const,), avoid=(sib,) if sib else ())
 
 
-_HZ_NAMES = ("HORIZON", "PERIODS", "AHEAD")
-
-
 def _u_horizon(rng, k=0) -> UDraw:
     col = rng.choice(("close", "volume", "ret"))
     nm = _HZ_NAMES[k % len(_HZ_NAMES)]
@@ -1578,9 +1608,6 @@ def _u_horizon(rng, k=0) -> UDraw:
     sib = rng.choice([n for n in ("BARS_PER_DAY", "N_ASSETS", "WARMUP") if n != nm])
     code = _fill(_indent_decoy(f"{sib} = {rng.choice(('2', '3', '5'))}\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {expr}\n    return out.to_frame('out')"), "", rng.choice(_F_DECOYS) if rng.random() < 0.3 else "")
     return UDraw(code, [{"consts": {nm: c}} for c in comp], f"what {nm} holds is not given", (nm,))
-
-
-_WIN_NAMES = ("SPAN", "REACH", "BAND")
 
 
 def _u_window(rng, k=0) -> UDraw:
@@ -1652,7 +1679,7 @@ TEMPLATES: dict[str, list[Template]] = {
     "anchor_last": [Template("anchor_last/anchor", "anchor_last", "feature", _feat(_AL_PAIRS, cols=("close", "volume")))],
     "window_then_shift": [Template("window_then_shift/centered", "window_then_shift", "feature", _wts)],
     "lagged_helper_net": [Template("lagged_helper_net/helper", "lagged_helper_net", "feature", _lhn)],
-    "mask_then_agg": [Template("mask_then_agg/mask", "mask_then_agg", "feature", _feat(_MA_PAIRS))],
+    "mask_then_agg": [Template("mask_then_agg/mask", "mask_then_agg", "feature", _feat_named(_MA_PAIRS))],
     "visible_default_arg": [Template("visible_default_arg/read", "visible_default_arg", "feature", _vda)],
     "visible_partial": [Template("visible_partial/read", "visible_partial", "feature", _vpa)],
     "full_sample_rank": [Template("full_sample_rank/pandas", "full_sample_rank", "feature", _feat(_FR_PAIRS)),
