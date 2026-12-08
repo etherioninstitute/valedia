@@ -950,7 +950,7 @@ def test_the_pilot_run_starts_from_the_seed_and_records_its_last_evaluation_and_
     with _Patch(TR, **fns):
         res = TR.run_all(ctx, "tinker://c1", ("rl",))
     assert seen == [{"state": "tinker://s1", "sampler": "tinker://p1"}] and res["stage1"] == {"state": "tinker://s1", "sampler": "tinker://p1"}
-    assert res["pilot"] == {"lr_rl": 1.5e-5, "batch": 32, "steps": 15, "stop": "max_steps", "call1_ba": 0.9, "valid_json": 0.996, "kl": 0.033, "metrics": last, "collapse": {"tripped": False}}
+    assert res["pilot"] == {"lr_rl": 1.5e-5, "batch": 32, "group_size": CFG["train"]["group_size"], "planned_steps": CFG["train"]["rl_max_steps"], "steps": 15, "stop": "max_steps", "call1_ba": 0.9, "valid_json": 0.996, "kl": 0.033, "metrics": last, "collapse": {"tripped": False}}
     assert res["arms"]["rl"]["final"] is None
     rl.update(stop="cost_cap_reached", cap_in="rl_step")
     res = {}
@@ -973,7 +973,8 @@ def _seed_rec(**kw):
 
 def _pilots(kl_lo=0.04, kl_hi=0.04, p_lo=0.8, p_hi=0.9):
     lo, hi = PF["lr_rl_grid"]
-    return [_final_rec("pilot", {**_rl(kl=kl_lo, primary=p_lo), "lr_rl": lo, "stop": "max_steps"}), _final_rec("pilot", {**_rl(kl=kl_hi, primary=p_hi), "lr_rl": hi, "stop": "max_steps"})]
+    shape = {"planned_steps": 15, "steps": 15, "group_size": 6, "stop": "max_steps"}
+    return [_final_rec("pilot", {**_rl(kl=kl_lo, primary=p_lo), **shape, "lr_rl": lo, "batch": 32}), _final_rec("pilot", {**_rl(kl=kl_hi, primary=p_hi), **shape, "lr_rl": hi, "batch": 48})]
 
 
 def test_the_pick_reads_the_seed_and_pilot_runs_and_gives_run_4_its_flags():
@@ -1001,6 +1002,27 @@ def test_the_pick_refuses_runs_that_did_not_end_cleanly_in_their_own_mode():
             PI.pick_from_runs(CFG, s, p)
     with pytest.raises(ValueError, match="seed run"):
         PI.seed_from_run(CFG, dict(seed, exit_code=5))
+
+
+def test_the_pick_refuses_a_pilot_that_is_not_the_rulings_shape():
+    """Each pilot must be planned for exactly 15 steps, run the batch rule's 6 x 32 at 1.5e-05 and 6 x 48 at 3e-05, and take all 15 steps (fewer only when its collapse watch stopped it, and then it cannot win)."""
+    seed = _final_rec("seed", _seed_rec())
+    assert (PF["rl_steps"], CFG["train"]["group_size"], PI.batch_for(CFG, 1.5e-5), PI.batch_for(CFG, 3e-5)) == (15, 6, 32, 48)
+    def with_lo(**kw):
+        ps = _pilots()
+        ps[0] = dict(ps[0], pilot={**ps[0]["pilot"], **kw})
+        return ps
+    for kw, text in (({"planned_steps": 14}, "planned"), ({"planned_steps": 16}, "planned"), ({"batch": 48}, "batch"), ({"group_size": 4}, "batch"), ({"steps": 14}, "exactly"), ({"steps": 16}, "exactly"),
+                     ({"steps": 14, "stop": "early_stop"}, "exactly"), ({"steps": True}, "exactly"), ({"steps": 15.0}, "exactly"), ({"steps": 16, "stop": "collapse"}, "exactly"), ({"steps": -1, "stop": "collapse"}, "exactly")):
+        with pytest.raises(ValueError, match=text):
+            PI.pick_from_runs(CFG, seed, with_lo(**kw))
+    hi_wrong = _pilots()
+    hi_wrong[1] = dict(hi_wrong[1], pilot={**hi_wrong[1]["pilot"], "batch": 32})
+    with pytest.raises(ValueError, match="batch"):
+        PI.pick_from_runs(CFG, seed, hi_wrong)
+    got = PI.pick_from_runs(CFG, seed, with_lo(steps=9, stop="collapse"))          # (a collapse stop: fewer steps, read, and filtered out)
+    assert got["rl_pick"]["out"][1.5e-5] == ["stopped"] and got["args"][1] == "3e-05"
+    assert PI.pick_from_runs(CFG, seed, with_lo(steps=0, stop="collapse"))["rl_pick"]["out"][1.5e-5] == ["stopped"]
 
 
 def test_the_pick_command_exits_0_with_the_flags_3_on_a_stop_and_2_when_it_cannot_read():
@@ -1170,6 +1192,7 @@ K_PROBE = [("test_the_groups_probe_charges_each_group_before_it_is_sent_and_coun
 K_RSEED = [("test_the_seed_run_records_what_the_pick_reads_and_never_opens_the_held_out_set",)]
 K_RPILOT = [("test_the_pilot_run_starts_from_the_seed_and_records_its_last_evaluation_and_window_kl",)]
 K_PICKRUNS = [("test_the_pick_reads_the_seed_and_pilot_runs_and_gives_run_4_its_flags",), ("test_the_pick_refuses_runs_that_did_not_end_cleanly_in_their_own_mode",)]
+K_SHAPEP = [("test_the_pick_refuses_a_pilot_that_is_not_the_rulings_shape",)]
 K_PICKCMD = [("test_the_pick_command_exits_0_with_the_flags_3_on_a_stop_and_2_when_it_cannot_read",)]
 MUT4 = {
     "p_mask_counts_the_token_after_the_number": ("c2_train", "out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)", "out.append(pos <= span[1] and pos + len(t) > span[0] and len(t) > 0)", K_MASK),
@@ -1325,6 +1348,13 @@ MUT4 = {
     "the_pick_ignores_a_seed_stop": ("c2_pilot", '    if first["stop"]:\n        return {**first', '    if False:\n        return {**first', K_PICKRUNS),
     "the_pick_ignores_the_seeds_worst_family": ("c2_pilot", 'rl_pick(rows, pf, min_family_ba(seed["seed"].get("metrics", {})))', 'rl_pick(rows, pf, 1.0)', K_PICKRUNS),
     "the_pick_hands_run_4_the_rate_as_kl": ("c2_pilot", '"--pilot-kl", repr(pick["kl"])', '"--pilot-kl", repr(pick["lr_rl"])', K_PICKRUNS),
+    "the_pick_skips_the_pilot_shape": ("c2_pilot", 'why = pilot_shape_problem(cfg, f["pilot"])', 'why = None', K_SHAPEP),
+    "the_pilot_plan_is_not_checked": ("c2_pilot", 'if p.get("planned_steps") != n:', 'if False:', K_SHAPEP),
+    "the_pilot_batch_is_not_checked": ("c2_pilot", 'if p.get("batch") != batch_for(cfg, p["lr_rl"]) or p.get("group_size")', 'if p.get("group_size")', K_SHAPEP),
+    "the_pilot_group_size_is_not_checked": ("c2_pilot", ' or p.get("group_size") != cfg["train"]["group_size"]:', ':', K_SHAPEP),
+    "the_pilot_may_take_fewer_steps": ("c2_pilot", 'steps == n or (p.get("stop") == "collapse" and 0 <= steps < n)', '0 <= steps <= n', K_SHAPEP),
+    "a_collapsed_pilot_is_refused": ("c2_pilot", 'steps == n or (p.get("stop") == "collapse" and 0 <= steps < n)', 'steps == n', K_SHAPEP),
+    "the_pilot_steps_may_be_a_bool": ("c2_pilot", 'if isinstance(steps, bool) or not isinstance(steps, int) or not', 'if not', K_SHAPEP),
     "the_pick_command_exits_0_on_a_stop": ("c2_pilot", '        return EXIT_STOP', '        return EXIT_OK', K_PICKCMD),
     "the_pick_command_takes_seed_only_with_pilots": ("c2_pilot", 'if args.seed_only == bool(args.pilot_run):', 'if False:', K_PICKCMD),
     "the_pick_reads_a_final_that_is_no_object": ("c2_pilot", '    if not isinstance(data, dict):\n        raise', '    if False:\n        raise', K_PICKCMD),

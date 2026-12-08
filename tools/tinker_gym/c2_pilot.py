@@ -137,6 +137,20 @@ def read_final(run_dir: Path) -> dict:
     return data
 
 
+def pilot_shape_problem(cfg: dict, p: dict) -> str | None:
+    """Why a pilot's record is not the ruling's shape (None: it is): planned for exactly pilot.rl_steps steps, the batch rule's prompts per step for its rate (32 at 1.5e-05, 48 at 3e-05), train.group_size samples a prompt, and exactly
+    pilot.rl_steps steps taken, unless its collapse watch stopped it earlier (then fewer, and `rl_filters` fails it)."""
+    n = cfg["pilot"]["rl_steps"]
+    if p.get("planned_steps") != n:
+        return "a pilot was not planned for exactly pilot.rl_steps steps"
+    if p.get("batch") != batch_for(cfg, p["lr_rl"]) or p.get("group_size") != cfg["train"]["group_size"]:
+        return "a pilot's batch is not the batch rule's prompts per step x train.group_size for its rate"
+    steps = p.get("steps")
+    if isinstance(steps, bool) or not isinstance(steps, int) or not (steps == n or (p.get("stop") == "collapse" and 0 <= steps < n)):
+        return "a pilot did not take exactly pilot.rl_steps steps (and was not stopped early by its collapse watch)"
+    return None
+
+
 def seed_from_run(cfg: dict, seed: dict) -> dict:
     """The seed alone (before any pilot is booked): a refusal (ValueError) when it did not end cleanly in --mode seed; else {"stop": None or the reason, "seed_stops", "args": []}."""
     if seed.get("mode") != "seed" or seed.get("exit_code") != 0 or not isinstance(seed.get("seed"), dict):
@@ -159,6 +173,9 @@ def pick_from_runs(cfg: dict, seed: dict, pilots: list[dict]) -> dict:
         lr = f["pilot"].get("lr_rl")
         if lr not in pf["lr_rl_grid"] or lr in rows:
             raise ValueError("the pilots must be one run at each rate of pilot.lr_rl_grid")
+        why = pilot_shape_problem(cfg, f["pilot"])
+        if why:
+            raise ValueError(why)
         rows[lr] = f["pilot"]
     if sorted(rows) != sorted(pf["lr_rl_grid"]):
         raise ValueError("the pilots must be one run at each rate of pilot.lr_rl_grid")
