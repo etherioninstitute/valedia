@@ -435,6 +435,16 @@ def apply_mode(cfg: dict, mode: str, lr_rl: float | None = None, rl_steps: int |
     return out
 
 
+OPEN_BOOKING_TEXT = "the spend ledger holds an open booking (a reservation with no close line): a paid run books only when every earlier booking is closed"
+
+
+def open_booking_problem(ledger: Path) -> str | None:
+    """A refusal when the ledger counts more with its open reservations than with closed runs alone (C1's own `prior_paid_spend`, both ways): one booking at a time, in every mode. None when every booking is closed."""
+    if c1.prior_paid_spend(ledger) - c1.prior_paid_spend(ledger, closed_only=True) > 1e-9:
+        return OPEN_BOOKING_TEXT
+    return None
+
+
 def mode_arg_problems(args) -> list[str]:
     """The refusals of the mode flags beside `apply_mode`'s: a paid pilot names the seed's Stage-1 state and sampler (tinker://, from the seed's final.json); a seed or run 4 takes neither."""
     out, given = [], [x for x in (args.stage1_state, args.stage1_sampler) if x is not None]
@@ -1880,7 +1890,7 @@ def groups_kept_probe(ctx: Ctx, sampler, meter, n: int, reserve: float) -> int:
 
 def run_seed(ctx: Ctx, c1_state: str, result: dict) -> dict:
     """`--mode seed`: Stage 1 at train.lr_sft, its format and composition checks (a miss is the usual Stage-1 stop, exit 5), then the numbers the pilots' seed is judged on (c2_pilot `seed_filters`): the dev slice with its within-PASS
-    AUC, C1's Call-1 slice and the groups probe. No reference evaluation: the held-out set is never opened."""
+    AUC, C1's Call-1 slice and the groups probe. No reference evaluation: the held-out items are never loaded (`load_data` only hashes the file)."""
     where = "stage1"                                                    # (its own names: the spend mutants of `run_all` anchor on that function's text alone)
     try:
         seed1 = run_stage1(ctx, c1_state)
@@ -1908,7 +1918,7 @@ def run_seed(ctx: Ctx, c1_state: str, result: dict) -> dict:
 
 def run_pilot(ctx: Ctx, result: dict) -> dict:
     """`--mode pilot`: the RL arm from the seed's Stage 1 (`ctx.state["stage1_from"]`), in the pilot's shape, then what the pick reads (c2_pilot `rl_filters`): the last dev evaluation (its Call-1 slice and valid rate) and the 10-step mean
-    KL at the last step. No reference and no final evaluation: the held-out set is never opened."""
+    KL at the last step. No reference and no final evaluation: the held-out items are never loaded (`load_data` only hashes the file)."""
     s1 = dict(ctx.state["stage1_from"])
     result["stage1"] = s1
     try:
@@ -1918,7 +1928,7 @@ def run_pilot(ctx: Ctx, result: dict) -> dict:
             result["stopped_in"] = r.get("cap_in")
             raise c1.CostCapReached("the pilot hit its cap: the run ends")
         t, last = ctx.cfg["train"], r["last_dev"] or {}
-        result["pilot"] = {"lr_rl": t["lr_rl"], "batch": t["prompts_per_step"], "steps": r["steps"], "stop": r["stop"], "call1_ba": last.get("call1_ba"), "valid_json": last.get("valid_rate"),
+        result["pilot"] = {"lr_rl": t["lr_rl"], "batch": t["prompts_per_step"], "group_size": t["group_size"], "planned_steps": t["rl_max_steps"], "steps": r["steps"], "stop": r["stop"], "call1_ba": last.get("call1_ba"), "valid_json": last.get("valid_rate"),
                            "kl": r["kl_last_window"], "metrics": last, "collapse": r["collapse"]}
     except c1.CostCapReached:
         result["stopped_at"] = "rl"
@@ -2035,7 +2045,9 @@ def _replay_item_problem(item: dict) -> str | None:
     return None
 
 
-def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
+def load_data(data_dir: Path, pinned_sha: str | None = None, heldout_items: bool = True) -> dict:
+    """The run's data. `heldout_items` False (a seed or a pilot: no final evaluation): the held-out file is hashed (its manifest hash, its read-only mode and the pin) and never parsed; `heldout` is an empty list, so no held-out prompt or
+    answer reaches the codec, the estimate or the model. Its family and template separation from train and dev is the run-4 load's (the same pinned bytes)."""
     T = tasks()
     T.verify_heldout(data_dir)                                      # hash and read-only, before anything is read for use
     if pinned_sha is not None:
@@ -2045,11 +2057,11 @@ def load_data(data_dir: Path, pinned_sha: str | None = None) -> dict:
     manifest = T.loads_json((data_dir / "manifest.json").read_text(encoding="utf-8"))
     T.check_manifest(manifest, ("train.jsonl", "dev.jsonl", "replay.jsonl", T.HELDOUT_NAME))
     out = {"manifest": manifest, "train": T.load_jsonl(data_dir / "train.jsonl"), "dev": T.load_jsonl(data_dir / "dev.jsonl"),
-           "heldout": T.load_jsonl(data_dir / T.HELDOUT_NAME), "replay": T.load_jsonl(data_dir / "replay.jsonl")}
+           "heldout": T.load_jsonl(data_dir / T.HELDOUT_NAME) if heldout_items else [], "replay": T.load_jsonl(data_dir / "replay.jsonl")}
     for name in ("train", "dev", "replay"):
         if hashlib.sha256((data_dir / (f"{name}.jsonl")).read_bytes()).hexdigest() != manifest["files"][f"{name}.jsonl"]["sha256"]:
             raise ValueError(f"{name}.jsonl does not match the manifest")
-    for name in ("train", "dev", "heldout", "replay"):
+    for name in ("train", "dev", "heldout", "replay") if heldout_items else ("train", "dev", "replay"):
         if not out[name]:
             raise ValueError(f"{name} has no items")
     ids = [i["id"] for name in ("train", "dev", "heldout") for i in out[name] if isinstance(i, dict) and isinstance(i.get("id"), str)]
@@ -2260,7 +2272,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--other-bookings-usd", type=float, default=0.0, help="dry run only: other bookings the owner has planned (a C1 rerun), added to the cap the plan says the run would need")
     ap.add_argument("--pilot-winner", type=float, default=None, help="the RL pilots' winning rate (one of pilot.lr_rl_grid): sets run 4's rate, batch and steps; with --pilot-kl")
     ap.add_argument("--pilot-kl", type=float, default=None, help="the winner's 10-step mean KL at its last pilot step: sets run 4's kl_coef; with --pilot-winner")
-    ap.add_argument("--mode", default="run4", choices=MODES, help="run4 (default); seed: the pilots' Stage-1 seed alone (pilot.seed_caps); pilot: an RL pilot from a seed's Stage 1 (pilot.small_caps / big_caps). Neither opens the held-out set")
+    ap.add_argument("--mode", default="run4", choices=MODES, help="run4 (default); seed: the pilots' Stage-1 seed alone (pilot.seed_caps); pilot: an RL pilot from a seed's Stage 1 (pilot.small_caps / big_caps). Neither loads the held-out items: the file is only hashed")
     ap.add_argument("--lr-rl", type=float, default=None, help="--mode pilot: the pilot's rate, one of pilot.lr_rl_grid (the batch rule gives its batch)")
     ap.add_argument("--rl-steps", type=int, default=None, help="--mode pilot: its RL steps (default pilot.rl_steps), no stop before the last")
     ap.add_argument("--stage1-state", default=None, help="--mode pilot: the seed's Stage-1 state (tinker://...; the seed's final.json seed.stage1_state); needed with --paid")
@@ -2370,7 +2382,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     if not c1.is_paid(cfg["train"]["base_model"]):
         problems.append("the base model is not a paid model id the guard knows")
     try:
-        data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"])
+        data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=args.mode == "run4")
     except (ValueError, OSError, KeyError) as exc:
         _say(f"refused: {_exc_text(exc)}")
         return EXIT_REFUSED
@@ -2391,6 +2403,10 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:
                     problems.append(f"prior spend ${prior:.4f} + this cap ${cfg['caps_usd']['total']:.2f} is over the owner's "
                                     f"${c1.OWNER_C1_CAP_USD:g} for C1 and C2 together. " + c1._OWNER_DECIDES)
+                else:                                            # (one refusal line: an open booking that fills the owner's room is already refused above)
+                    why = open_booking_problem(ledger)
+                    if why:
+                        problems.append(why)
         except (OSError, ValueError, TypeError, OverflowError, c1.LedgerRefused) as exc:
             problems.append(f"the spend ledger cannot be used: {_exc_text(exc)}")
         if args.run_id and ledger_ok:                            # (a ledger problem is already one refusal line: the folder is not touched and the ledger not read again)
@@ -2566,6 +2582,12 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 _say(state["status"])
                 code = EXIT_REFUSED
                 raise _Stop()
+            why = open_booking_problem(ledger)                       # once more, just before the reservation: another run may have booked since the start checks (a ledger that cannot be read here is the run's error: nothing is booked)
+            if why:
+                state["status"] = _safe_line(f"refused: {why}")
+                _say(state["status"])
+                code = EXIT_REFUSED
+                raise _Stop()
             try:                                                    # the reservation: before the session opens, before any training call and before the run folder (the checkpoint's expiry listing came first)
                 token = c1.reserve_spend(ledger, run_id, model, caps["total"])
                 reserved = True
@@ -2720,7 +2742,7 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
             final["verdict"] = (f"{prefix}COST CAP in {stage}: finished {', '.join(_n(f) for f in finished) or 'nothing'}; "
                                 f"no gate verdict counts [stopped at a cost cap]")
         elif state.get("mode") in ("seed", "pilot"):
-            final["verdict"] = prefix + ("SEED done: c2_pilot.py judges it" if state["mode"] == "seed" else "PILOT done: c2_pilot.py judges it") + " (no gate verdict: the held-out set was not opened)"
+            final["verdict"] = prefix + ("SEED done: c2_pilot.py judges it" if state["mode"] == "seed" else "PILOT done: c2_pilot.py judges it") + " (no gate verdict: the held-out items were not loaded, only the file's hash was checked)"
         else:
             passed = {k: v["final"].get("all_pass") for k, v in done.items()}
             rl, ctl = passed.get("rl"), passed.get("control")

@@ -2050,6 +2050,9 @@ def chk_an_unhealthy_ledger_is_refused_before_any_client_call(M, tmp, data_dir):
         assert code == M.EXIT_REFUSED, (name, code, err.getvalue()[:300])
         lines = [l for l in err.getvalue().splitlines() if l.strip()]
         assert len(lines) == 1 and lines[0].startswith("refused: ") and all(c.isprintable() for c in lines[0]), (name, err.getvalue()[:300])
+        if name == "an open reservation that fills the owner's room":                 # (the owner's cap refuses it, counting the open reservation at its cap; the one-booking-at-a-time rule does not add a second line)
+            plain = lines[0].replace("\\x20", " ")
+            assert "over the owner's" in plain and "open booking" not in plain, (name, lines[0][:300])
         assert backend.call_log == [] and backend.codec_calls == 0 and backend.opened is False and backend.checkpoint_calls == [] and out.getvalue() == "", name
         assert _snapshot(runs.parent) == before, name
 
@@ -7064,7 +7067,7 @@ MUTANTS = [
     ("M12_replay_tokens_dropped_from_the_step_projection",
      [("                rep_tokens = sum(ctx.codec.replay_datum(i)[1] for i in rep)\n", "                rep_tokens = 0\n")],
      ["step_charge_is_the_projection"]),
-    ("M13_heldout_pin_ignored", [('data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"])', "data = load_data(Path(args.data_dir))")],
+    ("M13_heldout_pin_ignored", [('data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=args.mode == "run4")', 'data = load_data(Path(args.data_dir), heldout_items=args.mode == "run4")')],
      ["heldout_pin_enforced"]),
     ("M14_session_closed_with_a_free_form_status",
      [("backend.close(session_status(code, interrupted))", 'backend.close("completed" if code == 0 else "failed")')],
@@ -7917,6 +7920,99 @@ MUTANTS.extend([
 ])
 
 
+def chk_a_seed_or_a_pilot_never_loads_the_held_out_items(M, tmp, data_dir):
+    """A seed and a pilot have no final evaluation: `load_data` hashes the held-out file (its manifest hash, mode and the pin still hold) and never parses it, so no held-out prompt or answer reaches the codec. Run 4 does load them (two-way)."""
+    try:                                                                         # (the rigs read their data with the full reader first, as a run-4 rig does)
+        seed, pilot, run4 = Rig(sub(tmp, "hs"), data_dir, M=M), Rig(sub(tmp, "hp"), data_dir, M=M), Rig(sub(tmp, "h4"), data_dir, M=M)
+    except ValueError as exc:
+        raise AssertionError(f"the full load refused the data: {exc}") from None
+    T_ = M.tasks()
+    real = T_.load_jsonl
+    loaded = []
+
+    def sentinel(path, *a, **k):
+        if Path(path).name == T_.HELDOUT_NAME:
+            loaded.append(str(path))
+            raise AssertionError("the held-out items were loaded")
+        return real(path, *a, **k)
+    T_.load_jsonl = sentinel
+    try:
+        assert seed.main(M.FakeBackend(), "--mode", "seed") == M.EXIT_OK
+        assert pilot.main(M.FakeBackend(), "--mode", "pilot", "--lr-rl", "1.5e-05", "--rl-steps", "4") == M.EXIT_OK
+        for r in (seed, pilot):
+            assert "held-out items were not loaded" in json.loads((r.tmp / "out" / "final.json").read_text(encoding="utf-8"))["verdict"]
+        d = M.load_data(data_dir, seed.cfg["heldout_pin"]["sha256"], heldout_items=False)
+        assert d["heldout"] == [] and d["train"] and d["dev"]
+        try:
+            M.load_data(data_dir, "0" * 64, heldout_items=False)
+            raise AssertionError("a wrong pin was accepted without the held-out items")
+        except ValueError:
+            pass
+        assert loaded == []
+        try:
+            run4.main(M.FakeBackend())
+        except AssertionError:
+            pass
+        assert len(loaded) == 1                                                  # run 4 loads them, through the same reader
+    finally:
+        T_.load_jsonl = real
+
+
+def chk_a_paid_run_refuses_while_another_booking_is_open(M, tmp, data_dir):
+    """One booking at a time, in every mode: a paid run refuses before it books when the ledger holds a reservation with no close, at the start checks (beside any other refusal) and again just before the reservation; once the
+    other booking is closed the same run books (two-way)."""
+    import contextlib
+    import io
+    rig = Rig(sub(tmp, "ob"), data_dir, M=M)
+    runs = rig.tmp / "runs"
+    write_ledger(runs, 4.0)
+    led = C1.default_ledger(runs)
+    tok = C1.reserve_spend(led, "c2-open", C1.PAID_MODEL, 1.0)
+    n = len(led.read_text().splitlines())
+    s1 = ["--stage1-state", "tinker://fake/state/s1", "--stage1-sampler", "tinker://fake/sampler/s1"]
+    for k, extra in enumerate(([], ["--mode", "seed"], ["--mode", "pilot", "--lr-rl", "1.5e-05", "--rl-steps", "4", *s1])):
+        b, err = M.FakeBackend(), io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = rig.main(b, *extra, "--spend-ledger", "x", paid=True, runs=runs, run_id=f"c2-ob{k}")
+        assert code == M.EXIT_REFUSED and not b.opened and M._safe_line(M.OPEN_BOOKING_TEXT) in err.getvalue(), err.getvalue()[-400:]
+    assert len(led.read_text().splitlines()) == n                                # nothing booked
+    C1.append_ledger(led, {"event": "close", "run_id": "c2-open", "model": C1.PAID_MODEL, "token": tok, "metered_spent_usd": 0.5, "unmetered_reserve_usd": 0.5, "recorded_usd": 1.0, "status": "closed", "exit_code": 0})
+    C1.backup_ledger(led)
+    real = M.code_provenance
+    calls = []
+
+    def late_booking():                                                          # another run books between the start checks and this run's reservation (the paid path asks for the provenance four times: the last is just before it books)
+        calls.append(1)
+        if len(calls) == 4:
+            late.append(C1.reserve_spend(led, "c2-late", C1.PAID_MODEL, 1.0))
+        return real()
+    late = []
+    M.code_provenance = late_booking
+    try:
+        b = M.FakeBackend()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = rig.main(b, paid=True, runs=runs, run_id="c2-ob-late")
+    finally:
+        M.code_provenance = real
+    assert len(calls) == 4 and late and code == M.EXIT_REFUSED and not b.opened
+    assert [json.loads(x)["run_id"] for x in led.read_text().splitlines()][-1] == "c2-late"           # this run booked nothing
+    C1.append_ledger(led, {"event": "close", "run_id": "c2-late", "model": C1.PAID_MODEL, "token": late[0], "metered_spent_usd": 0.5, "unmetered_reserve_usd": 0.5, "recorded_usd": 1.0, "status": "closed", "exit_code": 0})
+    C1.backup_ledger(led)
+    assert rig.main(M.FakeBackend(), paid=True, runs=runs, run_id="c2-ob-after") == M.EXIT_OK
+
+
+SPEND_CHECKS.update({"seed_pilot_never_load_heldout": chk_a_seed_or_a_pilot_never_loads_the_held_out_items, "one_open_booking_at_a_time": chk_a_paid_run_refuses_while_another_booking_is_open})
+MUTANTS.extend([
+    ("HO1_a_seed_or_pilot_loads_the_held_out_items", [('"heldout": T.load_jsonl(data_dir / T.HELDOUT_NAME) if heldout_items else [],', '"heldout": T.load_jsonl(data_dir / T.HELDOUT_NAME),')], ["seed_pilot_never_load_heldout"]),
+    ("HO2_main_asks_for_the_held_out_items_in_every_mode", [('heldout_items=args.mode == "run4")', 'heldout_items=True)')], ["seed_pilot_never_load_heldout"]),
+    ("HO3_run_4_does_not_load_the_held_out_items", [('if heldout_items else [],', 'if False else [],')], ["seed_pilot_never_load_heldout"]),
+    ("HO4_the_pin_is_skipped_without_the_items", [('    if pinned_sha is not None:\n        got = hashlib', '    if pinned_sha is not None and heldout_items:\n        got = hashlib')], ["seed_pilot_never_load_heldout"]),
+    ("OB1_the_start_checks_allow_an_open_booking", [('                    why = open_booking_problem(ledger)\n                    if why:\n                        problems.append(why)\n', '                    pass\n')], ["one_open_booking_at_a_time"]),
+    ("OB2_no_open_booking_check_before_the_reservation", [('            why = open_booking_problem(ledger)                       # once more', '            why = None                                               # once more')], ["one_open_booking_at_a_time"]),
+    ("OB3_an_open_booking_counts_as_closed", [('    if c1.prior_paid_spend(ledger) - c1.prior_paid_spend(ledger, closed_only=True) > 1e-9:', '    if c1.prior_paid_spend(ledger) - c1.prior_paid_spend(ledger) > 1e-9:')], ["one_open_booking_at_a_time"]),
+])
+
+
 @pytest.mark.parametrize("name", sorted(SPEND_CHECKS))
 def test_spend_checks_pass_on_the_real_trainer(name, tmp_path, built):
     SPEND_CHECKS[name](TR, tmp_path, built[0])
@@ -8758,6 +8854,7 @@ MESSAGE_SITES = {
     "gate_stop_text:_n(gate['n'])": ("equiv", ["stage1_gate_stops_the_run"], "a count of items the gate itself made (`_n` of a whole number is the same text)"),
     "gate_stop_text:_n(gate['min_valid_rate'])": ("equiv", ["stage1_gate_stops_the_run"], "the config's floor, a number the type and range checks of `load_config` refuse anything else for"),
     "_run:_safe_line(f'refused: {why}')#1": ("equiv", ["answers_fit_max_tokens"], "`_say` applies `_safe_line` to the whole line again, and the message is `answer_budget_problem`'s (fixed words, whole numbers and the item id through `_n`)"),
+    "_run:_safe_line(f'refused: {why}')#2": ("equiv", ["one_open_booking_at_a_time"], "`_say` applies `_safe_line` to the whole line again, and the message is `open_booking_problem`'s one fixed sentence (OPEN_BOOKING_TEXT)"),
     "_final:_n((result.get('stage1_gate') or {}).get('valid_rate'))": ("equiv", ["gate_stop_ends_with_its_own_code"], "a number or None, the valid rate the gate computed itself (`_n` of it is the same text)"),
     "answer_budget_problem:_n(worst[1])": ("kill", ["answers_fit_max_tokens"], ""),
     "answer_budget_problem:_n(worst[0])": ("equiv", ["answers_fit_max_tokens"], "a count of tokens the codec made (`_n` of a whole number is the same text)"),
@@ -8995,6 +9092,7 @@ _C2_SAFE_CALLS = {
     "config_range_problems": "returns messages built from the committed file's own key names (a path: only committed keys get this far) and the reasons of this file's range table",
     "paid_config_problems": "returns messages built from constants, numbers and `_n` of every path",
     "mode_arg_problems": "returns fixed words only (no value of an argument in them)",
+    "open_booking_problem": "returns one fixed sentence (OPEN_BOOKING_TEXT) or None",
     "checkpoint_problem": "returns text built from constants, numbers and `_n` of everything the service sent",
     "_leaf_problem": "returns fixed words (a number, a string, a list ...)",
     "ledger_missing_reason": "C1's function: returns text built from escaped parts",
