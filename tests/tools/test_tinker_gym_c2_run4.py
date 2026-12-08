@@ -692,6 +692,7 @@ def test_the_rl_pick_filters_on_kl_confident_misses_call1_json_and_the_worst_fam
     assert PI.rl_filters(r(call1=PF["call1_ba_min"] - 0.001), PF, S1MIN) == ["call1"] and PI.rl_filters(r(valid=PF["valid_json_min"] - 0.001), PF, S1MIN) == ["valid_json"]
     assert PI.rl_filters(r(worst=S1MIN - 0.031), PF, S1MIN) == ["min8"] and PI.rl_filters(r(worst=S1MIN - 0.029), PF, S1MIN) == []
     assert PI.rl_filters(r(worst=0.5), PF, None) == ["min8"] and PI.rl_filters(r(worst=float("nan")), PF, S1MIN) == ["min8"]
+    assert PI.rl_filters(dict(r(), stop="collapse"), PF, S1MIN) == ["stopped"] and PI.rl_filters(dict(r(), stop="max_steps"), PF, S1MIN) == []     # (a pilot stopped by its collapse watch never wins)
     ex = dict(PF, min8_margin=0.125)                                     # (a margin float arithmetic holds exactly: at the floor stays)
     assert PI.rl_filters(r(worst=0.5), ex, 0.625) == [] and PI.rl_filters(r(worst=0.5 - 2 ** -20), ex, 0.625) == ["min8"]
 
@@ -749,39 +750,297 @@ def test_the_trainer_applies_the_pilot_pick_only_as_a_declared_shape_and_never_e
     assert a.pilot_winner == lo and a.pilot_kl == 0.05 and TR.build_parser().parse_args(["--data-dir", "x"]).pilot_winner is None
 
 
-def test_the_pilot_runs_no_rl_pilot_after_a_seed_stop():
-    """`run_all`: one Stage-1 seed at train.lr_sft; a seed stop runs no RL pilot and plans no run 4; a seed that passes runs the two RL pilots from it, picks, and plans run 4 from the pick."""
-    calls, comp = [], [0.5]
-    def fake_seed(cfg, data, backend, codec, c1s, out, lr):
-        calls.append(("seed", lr))
-        return {"call1_ba": 0.9, "valid_json": 1.0, "groups_kept": 26, "composition_ba": comp[0], "metrics": _q(), "stage1": {"sampler": "s1"}}
-    def fake_rl(cfg, data, backend, codec, c1s, out, stage1, lr):
-        calls.append(("rl", lr))
-        return _rl(primary=0.9 if lr == 3e-5 else 0.8, kl=0.05)
-    real = PI.run_sft_pilot, PI.run_rl_pilot
-    PI.run_sft_pilot, PI.run_rl_pilot = fake_seed, fake_rl
-    try:
-        res = PI.run_all(CFG, None, None, None, None, None)
-        assert res["seed_stops"] == ["composition"] and res["rl"] == {} and res["rl_pick"] is None and res["run4"] is None and calls == [("seed", 3e-5)]
-        calls.clear()
-        comp[0] = 0.7
-        res = PI.run_all(CFG, None, None, None, None, None)
-        assert calls == [("seed", 3e-5), ("rl", 1.5e-5), ("rl", 3e-5)] and res["seed_stops"] == [] and res["rl_pick"]["lr_rl"] == 3e-5
-        assert res["run4"] == {"lr_rl": 3e-5, "prompts_per_step": 48, "rl_max_steps": 80, "kl_coef": 0.08} and "stage1" not in res["seed"]
-    finally:
-        PI.run_sft_pilot, PI.run_rl_pilot = real
-
-
-def test_a_paid_pilot_is_refused_and_the_pilot_config_numbers_are_the_rulings():
-    import contextlib
-    import io
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-        assert PI.main(["--data-dir", "x", "--paid"]) == PI.EXIT_REFUSED
-    assert "waits for the owner's yes" in err.getvalue()
+def test_the_pilot_config_numbers_are_the_rulings_and_its_bookings_are_its_own():
     assert "lr_sft_grid" not in PF and "lr_sft_default_gain" not in PF                                   # (no SFT sweep: lr_sft stays 3e-05)
     assert PF["lr_rl_grid"] == [1.5e-5, 3e-5] and PF["rl_steps"] == 15 and PF["budget_usd"] == 6.85
     assert PF["groups_probe"] == 32 and PF["groups_kept_min"] == 22 and (PF["run4_steps_big"], PF["run4_steps_small"]) == (80, 120)
+    assert [PF[f"{k}_caps"]["total"] for k in ("seed", "small", "big")] == [1.35, 2.35, 3.07]
+    assert PF["seed_caps"]["rl_arm"] == 0.0 and PF["small_caps"]["stage1_sft"] == PF["big_caps"]["stage1_sft"] == 0.0
+    assert all(PF[f"{k}_caps"]["unmetered_reserve"] == TR.c1.MIN_PAID_UNMETERED_RESERVE_USD for k in ("seed", "small", "big"))
+
+
+def _ns(**kw):
+    return types.SimpleNamespace(**kw)
+
+
+class _Patch:
+    """Replaces functions of a module for one block (the module may be a mutant: its own globals are replaced)."""
+    def __init__(self, mod, **fns):
+        self.mod, self.fns, self.old = mod, fns, {}
+
+    def __enter__(self):
+        for k, v in self.fns.items():
+            self.old[k] = getattr(self.mod, k)
+            setattr(self.mod, k, v)
+        return self
+
+    def __exit__(self, *exc):
+        for k, v in self.old.items():
+            setattr(self.mod, k, v)
+        return False
+
+
+def test_a_seed_and_a_pilot_are_ordinary_runs_in_their_own_shape_and_booking():
+    """The coordinator's decision 1: the seed and each pilot are c2_train.py runs with their own caps. Seed: Stage 1 alone at pilot.seed_caps. Pilot: the rate's batch, `rl_steps` steps (default 15) with no stop before the last, and the
+    small or big caps by the batch. The control arm is off in both; run 4 is the committed config itself; the committed config is never edited."""
+    import copy
+    cfg = copy.deepcopy(CFG)
+    assert TR.apply_mode(cfg, "run4") is cfg
+    seed = TR.apply_mode(cfg, "seed")
+    assert cfg == CFG and seed["train"] == CFG["train"] and seed["arms"] == ["rl"]
+    assert {k: seed["caps_usd"][k] for k in ("total", "stage1_sft", "rl_arm", "control_arm", "unmetered_reserve")} == {**PF["seed_caps"], "control_arm": 0.0}
+    lo, hi = PF["lr_rl_grid"]
+    for lr, size, batch in ((lo, "small", 32), (hi, "big", 48)):
+        p = TR.apply_mode(cfg, "pilot", lr)
+        assert cfg == CFG and p["arms"] == ["rl"]
+        assert {k: p["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "no_stop_before_step")} == {"lr_rl": lr, "prompts_per_step": batch, "rl_max_steps": 15, "no_stop_before_step": 15}
+        assert {k: p["caps_usd"][k] for k in ("total", "stage1_sft", "rl_arm", "control_arm", "unmetered_reserve")} == {**PF[f"{size}_caps"], "control_arm": 0.0}
+        assert {k: v for k, v in p["train"].items() if k not in ("lr_rl", "prompts_per_step", "rl_max_steps", "no_stop_before_step")} == {k: v for k, v in CFG["train"].items() if k not in ("lr_rl", "prompts_per_step", "rl_max_steps", "no_stop_before_step")}
+    five = TR.apply_mode(cfg, "pilot", lo, 5)
+    assert five["train"]["rl_max_steps"] == five["train"]["no_stop_before_step"] == 5
+    assert TR.apply_mode(cfg, "pilot", lo, CFG["train"]["rl_max_steps"])["train"]["rl_max_steps"] == CFG["train"]["rl_max_steps"]
+    assert TR.apply_mode(cfg, "pilot", lo, 1)["train"]["rl_max_steps"] == 1
+    at = copy.deepcopy(CFG)
+    at["pilot"]["lr_rl_grid"] = [lo, PF["lr_rl_big_batch_from"]]                                # (a rate at the threshold takes the big batch and the big caps)
+    edge = TR.apply_mode(at, "pilot", PF["lr_rl_big_batch_from"])
+    assert edge["train"]["prompts_per_step"] == 48 and edge["caps_usd"]["total"] == PF["big_caps"]["total"]
+
+
+def test_the_mode_flags_are_refused_outside_their_mode():
+    import copy
+    lo = PF["lr_rl_grid"][0]
+    bad = (("x", {}, "--mode must be one of"), ("run4", {"lr_rl": lo}, "for --mode pilot"), ("run4", {"rl_steps": 5}, "for --mode pilot"), ("seed", {"lr_rl": lo}, "Stage 1 alone"), ("seed", {"rl_steps": 5}, "Stage 1 alone"),
+           ("seed", {"pick": True}, "for run 4"), ("pilot", {"lr_rl": lo, "pick": True}, "for run 4"), ("pilot", {}, "needs --lr-rl"), ("pilot", {"lr_rl": 2e-5}, "needs --lr-rl"),
+           ("pilot", {"lr_rl": lo, "rl_steps": 0}, "whole number"), ("pilot", {"lr_rl": lo, "rl_steps": CFG["train"]["rl_max_steps"] + 1}, "whole number"), ("pilot", {"lr_rl": lo, "rl_steps": True}, "whole number"),
+           ("pilot", {"lr_rl": lo, "rl_steps": 2.0}, "whole number"))
+    for mode, kw, text in bad:
+        with pytest.raises(ValueError, match=text):
+            TR.apply_mode(copy.deepcopy(CFG), mode, **kw)
+    a = lambda *x: TR.build_parser().parse_args(["--data-dir", "d", *x])
+    got = a("--mode", "pilot", "--lr-rl", "1.5e-05", "--rl-steps", "15", "--stage1-state", "tinker://s", "--stage1-sampler", "tinker://p")
+    assert (got.mode, got.lr_rl, got.rl_steps, got.stage1_state, got.stage1_sampler) == ("pilot", lo, 15, "tinker://s", "tinker://p")
+    assert (a().mode, a().lr_rl, a().rl_steps, a().stage1_state) == ("run4", None, None, None)
+    probs = lambda *x, paid=False: TR.mode_arg_problems(_ns(**{**vars(a(*x)), "paid": paid}))
+    assert probs("--mode", "pilot", "--lr-rl", "1.5e-05") == [] and probs("--mode", "seed") == []
+    assert probs("--mode", "seed", "--stage1-state", "tinker://s") == ["--stage1-state and --stage1-sampler are for --mode pilot"]
+    assert probs("--stage1-sampler", "tinker://p") == ["--stage1-state and --stage1-sampler are for --mode pilot"]
+    assert probs("--mode", "pilot", "--lr-rl", "1.5e-05", "--stage1-state", "tinker://s", "--stage1-sampler", "tinker://p", paid=True) == []
+    for x in (("--stage1-state", "tinker://s"), ("--stage1-state", "fake://s", "--stage1-sampler", "tinker://p"), ("--stage1-state", "tinker://s", "--stage1-sampler", "/p"), ()):
+        assert probs("--mode", "pilot", "--lr-rl", "1.5e-05", *x, paid=True) == ["--mode pilot --paid needs --stage1-state and --stage1-sampler tinker://... (the seed's final.json)"]
+
+
+def test_what_must_fit_a_seed_or_a_pilot_inside_its_own_caps():
+    """A seed: Stage 1 with what it holds back plus the seed's own checks inside stage1_sft, and with the reserve inside the total. A pilot: the RL arm inside rl_arm, and with the reserve inside the total. At the cap fits."""
+    import copy
+    seed = TR.apply_mode(copy.deepcopy(CFG), "seed")
+    seed["caps_usd"].update(stage1_sft=1.0, unmetered_reserve=0.25, total=1.25)            # (numbers binary arithmetic holds exactly: at the cap fits)
+    est = {"stage1_with_reference_eval": 0.75, "seed_extra": 0.25, "rl_arm": 99.0, "fits": {"stage1": True, "final_eval": False, "rl": False, "total": False}}
+    assert TR.mode_fits(seed, est, "seed") == {"stage1": True, "total": True}
+    assert TR.mode_fits(seed, dict(est, seed_extra=0.25 + 2 ** -10), "seed") == {"stage1": False, "total": False}
+    tight = copy.deepcopy(seed)
+    tight["caps_usd"]["total"] = 1.25 - 2 ** -10
+    assert TR.mode_fits(tight, est, "seed") == {"stage1": True, "total": False}
+    pil = TR.apply_mode(copy.deepcopy(CFG), "pilot", PF["lr_rl_grid"][0])
+    pil["caps_usd"].update(rl_arm=2.0, unmetered_reserve=0.25, total=2.25)
+    est_p = dict(est, rl_arm=2.0)
+    assert TR.mode_fits(pil, est_p, "pilot") == {"rl": True, "total": True}
+    assert TR.mode_fits(pil, dict(est_p, rl_arm=2.0 + 2 ** -10), "pilot") == {"rl": False, "total": False}
+    tight = copy.deepcopy(pil)
+    tight["caps_usd"]["total"] = 2.25 - 2 ** -10
+    assert TR.mode_fits(tight, est_p, "pilot") == {"rl": True, "total": False}
+    loose = copy.deepcopy(pil)
+    loose["caps_usd"]["total"] = 9.0                                                   # (the arm cap binds on its own)
+    assert TR.mode_fits(loose, dict(est_p, rl_arm=2.5), "pilot") == {"rl": False, "total": True}
+    assert TR.mode_fits(seed, est, "seed", worst=True) == {"stage1": True, "final_eval": False} and TR.mode_fits(pil, est, "pilot", worst=True) == {"rl": False, "final_eval": False}
+    cfg = copy.deepcopy(CFG)
+    cfg["train"].update(dev_n=10, group_size=4, max_tokens=100)
+    cfg["pilot"]["groups_probe"] = 5
+    cfg["price_usd_per_mtok"].update(prefill=1.0, sample=3.0)
+    got = TR.seed_extra_cost(cfg, {"mean_prompt_tokens": 200}, {"tokens": 1000, "n": 50})
+    assert got == pytest.approx(((10 + 20) * 200 * 1.0 + (10 + 20) * 100 * 3.0) / 1e6 + (1000 * 1.0 + 50 * 3.0) / 1e6)
+    assert TR.seed_extra_cost(cfg, {"mean_prompt_tokens": 200}, None) == pytest.approx(((10 + 20) * 200 * 1.0 + (10 + 20) * 100 * 3.0) / 1e6)
+
+
+def test_the_three_bookings_before_run_4_stay_inside_the_pilot_budget():
+    """The seed's and the two pilots' caps sum to at most pilot.budget_usd: with the live ledger (58.6489) and C1's rerun at its whole $6.50, every booking closed at its cap leaves the closed ledger at most $72.00 (the script's stop after the
+    pilots), and run 4's $17 then fits the owner's $89."""
+    import copy
+    total = sum(PF[f"{k}_caps"]["total"] for k in ("seed", "small", "big"))
+    assert total <= PF["budget_usd"] and 58.6489 + 6.5 + PF["budget_usd"] <= 72.0 + 1e-9 and 58.6489 + 6.5 + total + TR.PAID_TOTAL_CAP <= TR.c1.OWNER_C1_CAP_USD
+    TR.check_config(copy.deepcopy(CFG))
+    at = copy.deepcopy(CFG)
+    at["pilot"]["budget_usd"] = 6.77                                       # (exactly the sum: fits)
+    TR.check_config(at)
+    for k in ("seed", "small", "big"):
+        over = copy.deepcopy(at)
+        over["pilot"][f"{k}_caps"]["total"] = round(over["pilot"][f"{k}_caps"]["total"] + 0.01, 2)
+        with pytest.raises(ValueError, match="exceed pilot.budget_usd"):
+            TR.check_config(over)
+
+
+def test_the_groups_probe_charges_each_group_before_it_is_sent_and_counts_the_groups_with_a_gradient():
+    log = []
+    items = [{"id": i, "plen": 10 + i, "same": i % 2 == 0} for i in range(6)]
+    t = {"seed": 1, "group_size": 3, "max_tokens": 7, "temperature": 0.9}
+
+    class Fut:
+        def __init__(self, it):
+            self.it = it
+
+        def result(self):
+            log.append(("result", self.it["id"]))
+            return [_ns(tokens=[0 if self.it["same"] else k, 5]) for k in range(t["group_size"])]
+
+    sampler = _ns(submit=lambda p, n, mt, temp, item=None, **kw: (log.append(("submit", item["id"], len(p), n, mt, temp, kw)), Fut(item))[1])
+    meter = _ns(charge=lambda kind, **kw: log.append(("charge", kind, kw)))
+    codec = _ns(stop=None, decode=lambda toks: (str(toks[0]), True), token_text=lambda x: str(x))
+    ctx = _ns(cfg={"train": t}, train=items, codec=codec, prompt=lambda it: [1] * it["plen"])
+    grade = lambda ctx, text, it, clean: {"decision": float(text), "evidence": 0.0, "calibration": 0.0, "valid": True}
+    with _Patch(TR, grade_text=grade, p_token_mask=lambda texts: [False] * len(texts)):
+        kept = TR.groups_kept_probe(ctx, sampler, meter, 4, 0.25)
+    order = TR._batch_order(items, 1, -2)[:4]
+    assert kept == sum(1 for it in order if not it["same"])
+    sends = [e for e in log if e[0] in ("charge", "submit")]
+    assert len(sends) == 8
+    for k, it in enumerate(order):
+        ch, sub = sends[2 * k], sends[2 * k + 1]
+        assert ch == ("charge", "groups_probe", {"prefill": it["plen"] * 3, "sample": 3 * 7, "reserve_usd": 0.25})
+        assert sub == ("submit", it["id"], it["plen"], 3, 7, 0.9, {})
+
+
+def _seed_ctx(state=None):
+    meters = {"stage1": _ns(name="stage1"), "rl": _ns(name="rl")}
+    cfg = json.loads(json.dumps(CFG))
+    return _ns(cfg=cfg, meters=meters, backend=_ns(sampler=lambda path: ("sampler", path)), dev=["d"], state=state or {"mode": "seed"}, writer=_ns(write=lambda rec: None))
+
+
+def test_the_seed_run_records_what_the_pick_reads_and_never_opens_the_held_out_set():
+    calls = []
+    s1 = {"state": "tinker://s1", "sampler": "tinker://p1"}
+    gate = {"passed": True, "valid_rate": 0.995, "composition_ba": 0.71}
+    def ev(ctx, sampler, items, meter, reserve, call):
+        calls.append(("evaluate", sampler, meter.name, reserve, call))
+        return {"metrics": {"macro": 0.7}, "rows": ["r"]}
+    fns = dict(run_stage1=lambda ctx, c1s: (calls.append(("stage1", c1s)), s1)[1], stage1_format_gate=lambda ctx, s: gate, evaluate=ev, dev_slice=lambda dev, n, u: ("slice", n, u),
+               within_pass_auc=lambda rows: 0.66, call1_heldout_ba=lambda ctx, path, meter, reserve: (calls.append(("call1", path, meter.name, reserve)), 0.9)[1],
+               groups_kept_probe=lambda ctx, sampler, meter, n, reserve: (calls.append(("probe", sampler, meter.name, n, reserve)), 25)[1],
+               final_eval=lambda *a, **k: calls.append(("final_eval",)), run_rl=lambda *a, **k: calls.append(("run_rl",)))
+    with _Patch(TR, **fns):
+        res = TR.run_all(_seed_ctx(), "tinker://c1", ("rl",))
+    assert res["seed"] == {"lr_sft": CFG["train"]["lr_sft"], "call1_ba": 0.9, "valid_json": 0.995, "composition_ba": 0.71, "groups_kept": 25, "metrics": {"macro": 0.7, "within_pass_auc": 0.66},
+                           "stage1_state": "tinker://s1", "stage1_sampler": "tinker://p1"}
+    assert calls == [("stage1", "tinker://c1"), ("evaluate", ("sampler", "tinker://p1"), "stage1", 0.0, "seed_dev"), ("call1", "tinker://p1", "stage1", 0.0),
+                     ("probe", ("sampler", "tinker://p1"), "stage1", PF["groups_probe"], 0.0)]                  # (no reference or final evaluation, no RL step)
+    gate["passed"] = False
+    calls.clear()
+    res = {}
+    with _Patch(TR, gate_stop_text=lambda g: "no format", **fns):
+        with pytest.raises(TR.Stage1FormatStop):
+            TR.run_all(_seed_ctx(), "tinker://c1", ("rl",), res)
+    assert res["stopped_at"] == "stage1_gate" and "seed" not in res and calls == [("stage1", "tinker://c1")]
+
+
+def test_the_pilot_run_starts_from_the_seed_and_records_its_last_evaluation_and_window_kl():
+    seen = []
+    last = {"call1_ba": 0.9, "valid_rate": 0.996, "confident_miss_rate": 0.01}
+    rl = {"steps": 15, "stop": "max_steps", "best": {}, "last_dev": last, "kl_last_window": 0.033, "collapse": {"tripped": False}, "cap_in": None}
+    ctx = _seed_ctx({"mode": "pilot", "stage1_from": {"state": "tinker://s1", "sampler": "tinker://p1"}})
+    ctx.cfg["train"].update(lr_rl=1.5e-5, prompts_per_step=32)
+    fns = dict(run_rl=lambda c, s1: (seen.append(dict(s1)), dict(rl))[1], run_stage1=lambda *a: seen.append("stage1"), final_eval=lambda *a, **k: seen.append("final_eval"))
+    with _Patch(TR, **fns):
+        res = TR.run_all(ctx, "tinker://c1", ("rl",))
+    assert seen == [{"state": "tinker://s1", "sampler": "tinker://p1"}] and res["stage1"] == {"state": "tinker://s1", "sampler": "tinker://p1"}
+    assert res["pilot"] == {"lr_rl": 1.5e-5, "batch": 32, "steps": 15, "stop": "max_steps", "call1_ba": 0.9, "valid_json": 0.996, "kl": 0.033, "metrics": last, "collapse": {"tripped": False}}
+    assert res["arms"]["rl"]["final"] is None
+    rl.update(stop="cost_cap_reached", cap_in="rl_step")
+    res = {}
+    with _Patch(TR, **fns):
+        with pytest.raises(TR.c1.CostCapReached):
+            TR.run_all(ctx, "tinker://c1", ("rl",), res)
+    assert res["stopped_at"] == "rl" and res["stopped_in"] == "rl_step" and "pilot" not in res
+
+
+def _final_rec(mode, rec, code=0, state=None):
+    out = {"mode": mode, "exit_code": code, mode: rec}
+    if mode == "pilot":
+        out["stage1_from"] = {"state": state or "tinker://s1", "sampler": "tinker://p1"}
+    return out
+
+
+def _seed_rec(**kw):
+    return {**_seed(**kw), "metrics": {"by_family": {"label_rolling": {"balanced_accuracy": S1MIN}}}, "stage1_state": "tinker://s1", "stage1_sampler": "tinker://p1"}
+
+
+def _pilots(kl_lo=0.04, kl_hi=0.04, p_lo=0.8, p_hi=0.9):
+    lo, hi = PF["lr_rl_grid"]
+    return [_final_rec("pilot", {**_rl(kl=kl_lo, primary=p_lo), "lr_rl": lo, "stop": "max_steps"}), _final_rec("pilot", {**_rl(kl=kl_hi, primary=p_hi), "lr_rl": hi, "stop": "max_steps"})]
+
+
+def test_the_pick_reads_the_seed_and_pilot_runs_and_gives_run_4_its_flags():
+    """c2_pilot is read-only: from the runs' final.json it stops on a seed miss, stops when no pilot passes, else hands run 4 the winner and its KL."""
+    got = PI.pick_from_runs(CFG, _final_rec("seed", _seed_rec()), _pilots())
+    assert got["stop"] is None and got["args"] == ["--pilot-winner", "3e-05", "--pilot-kl", "0.04"] and got["run4"] == {"lr_rl": 3e-5, "prompts_per_step": 48, "rl_max_steps": 80, "kl_coef": 0.08}
+    got = PI.pick_from_runs(CFG, _final_rec("seed", _seed_rec()), _pilots(kl_lo=0.02, p_lo=0.95))
+    assert got["args"] == ["--pilot-winner", "1.5e-05", "--pilot-kl", "0.02"] and got["run4"]["kl_coef"] == 0.05
+    got = PI.pick_from_runs(CFG, _final_rec("seed", _seed_rec(comp=0.5)), _pilots())
+    assert got["stop"] and got["seed_stops"] == ["composition"] and got["args"] is None and got["rl_pick"] is None
+    got = PI.pick_from_runs(CFG, _final_rec("seed", _seed_rec()), _pilots(kl_lo=0.07, kl_hi=0.005))
+    assert got["stop"] == "neither RL pilot passes the filters" and got["args"] is None and got["rl_pick"]["out"] == {1.5e-5: ["kl"], 3e-5: ["kl"]}
+    assert PI.seed_from_run(CFG, _final_rec("seed", _seed_rec()))["stop"] is None
+    assert PI.seed_from_run(CFG, _final_rec("seed", _seed_rec(kept=10)))["seed_stops"] == ["groups_kept"]
+
+
+def test_the_pick_refuses_runs_that_did_not_end_cleanly_in_their_own_mode():
+    seed, ps = _final_rec("seed", _seed_rec()), _pilots()
+    bad = ((dict(seed, exit_code=5), ps, "seed run"), (dict(seed, mode="run4"), ps, "seed run"), (dict(seed, seed=None), ps, "seed run"),
+           (seed, [dict(ps[0], exit_code=3), ps[1]], "pilot run"), (seed, [dict(ps[0], mode="seed"), ps[1]], "pilot run"), (seed, [dict(ps[0], pilot=None), ps[1]], "pilot run"),
+           (seed, [dict(ps[0], stage1_from={"state": "tinker://other"}), ps[1]], "Stage-1 state"), (seed, [ps[0]], "one run at each rate"), (seed, [ps[0], ps[0]], "one run at each rate"),
+           (seed, [ps[0], ps[1], ps[1]], "one run at each rate"), (seed, [dict(ps[0], pilot=dict(ps[0]["pilot"], lr_rl=2e-5)), ps[1]], "one run at each rate"))
+    for s, p, text in bad:
+        with pytest.raises(ValueError, match=text):
+            PI.pick_from_runs(CFG, s, p)
+    with pytest.raises(ValueError, match="seed run"):
+        PI.seed_from_run(CFG, dict(seed, exit_code=5))
+
+
+def test_the_pick_command_exits_0_with_the_flags_3_on_a_stop_and_2_when_it_cannot_read():
+    import contextlib
+    import io
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        _pick_command_case(Path(tmp), contextlib, io)
+
+
+def _pick_command_case(tmp_path, contextlib, io):
+    def put(name, rec):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "final.json").write_text(json.dumps(rec))
+        return str(d)
+    seed, ps = put("seed", _final_rec("seed", _seed_rec())), _pilots()
+    a, b = put("a", ps[0]), put("b", ps[1])
+    def run(*argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = PI.main(list(argv))
+        return code, out.getvalue().strip().splitlines(), err.getvalue()
+    code, out, _ = run("--seed-run", seed, "--pilot-run", a, "--pilot-run", b)
+    assert code == PI.EXIT_OK == 0 and out[-1] == "--pilot-winner 3e-05 --pilot-kl 0.04"
+    code, out, _ = run("--seed-run", seed, "--seed-only")
+    assert code == 0 and len(out) == 1 and json.loads(out[0])["stop"] is None
+    miss = put("miss", _final_rec("seed", _seed_rec(call1=0.5)))
+    code, out, err = run("--seed-run", miss, "--seed-only")
+    assert code == PI.EXIT_STOP == 3 and "STOP" in err
+    code, out, err = run("--seed-run", miss, "--pilot-run", a, "--pilot-run", b)
+    assert code == 3 and not any(x.startswith("--pilot-winner") for x in out)
+    bad = put("bad", _pilots(kl_lo=0.5, kl_hi=0.5)[0])
+    bad2 = put("bad2", _pilots(kl_lo=0.5, kl_hi=0.5)[1])
+    assert run("--seed-run", seed, "--pilot-run", bad, "--pilot-run", bad2)[0] == 3
+    for argv in (("--seed-run", str(tmp_path / "none"), "--seed-only"), ("--seed-run", seed), ("--seed-run", seed, "--seed-only", "--pilot-run", a), ("--seed-run", seed, "--pilot-run", a, "--pilot-run", str(tmp_path / "none"))):
+        code, out, err = run(*argv)
+        assert code == PI.EXIT_REFUSED == 2 and "refused" in err and out == []
+    (tmp_path / "seed" / "final.json").write_text("[1]")
+    assert run("--seed-run", seed, "--seed-only")[0] == 2
 
 
 # ----------------------------------------------------------------------------------------------------- the owner's cap
@@ -903,6 +1162,15 @@ K_PARSE = [("test_the_parser_refuses_an_answer_without_a_trace_or_with_an_overlo
 K_PICKREC = [("test_the_pick_record_writes_an_infinite_brier_as_null_and_leaves_the_key_alone",)]
 K_AUC = [("test_the_within_pass_auc_ranks_the_leaks_that_slipped_through_above_the_clean_items",)]
 K_PRIORS = [("test_the_stage1_priors_are_disjoint_ranges_and_say_the_verdict",)]
+K_MODE = [("test_a_seed_and_a_pilot_are_ordinary_runs_in_their_own_shape_and_booking",)]
+K_MODEREF = [("test_the_mode_flags_are_refused_outside_their_mode",)]
+K_FITS = [("test_what_must_fit_a_seed_or_a_pilot_inside_its_own_caps",)]
+K_BUDGET = [("test_the_three_bookings_before_run_4_stay_inside_the_pilot_budget",)]
+K_PROBE = [("test_the_groups_probe_charges_each_group_before_it_is_sent_and_counts_the_groups_with_a_gradient",)]
+K_RSEED = [("test_the_seed_run_records_what_the_pick_reads_and_never_opens_the_held_out_set",)]
+K_RPILOT = [("test_the_pilot_run_starts_from_the_seed_and_records_its_last_evaluation_and_window_kl",)]
+K_PICKRUNS = [("test_the_pick_reads_the_seed_and_pilot_runs_and_gives_run_4_its_flags",), ("test_the_pick_refuses_runs_that_did_not_end_cleanly_in_their_own_mode",)]
+K_PICKCMD = [("test_the_pick_command_exits_0_with_the_flags_3_on_a_stop_and_2_when_it_cannot_read",)]
 MUT4 = {
     "p_mask_counts_the_token_after_the_number": ("c2_train", "out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)", "out.append(pos <= span[1] and pos + len(t) > span[0] and len(t) > 0)", K_MASK),
     "p_mask_counts_the_token_before_the_number": ("c2_train", "out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)", "out.append(pos < span[1] and pos + len(t) >= span[0] and len(t) > 0)", K_MASK),
@@ -977,7 +1245,6 @@ MUT4 = {
     "seed_composition_filter_is_gone": ("c2_pilot", 'r["composition_ba"] >= t["stage1_dev_ba_min"]', "True", K_SEED),
     "seed_composition_at_the_limit_is_out": ("c2_pilot", 'r["composition_ba"] >= t["stage1_dev_ba_min"]', 'r["composition_ba"] > t["stage1_dev_ba_min"]', K_SEED),
     "seed_valid_json_filter_is_gone": ("c2_pilot", 'out.append("call1")\n    if not (_num(r.get("valid_json")) and r["valid_json"] >= pf["valid_json_min"]):\n        out.append("valid_json")\n    if not (_num(r.get("groups_kept"))', 'out.append("call1")\n    if False:\n        out.append("valid_json")\n    if not (_num(r.get("groups_kept"))', K_SEED),
-    "the_pilots_skip_the_seed_stops": ("c2_pilot", "    if not stops:\n", "    if True:\n", [("test_the_pilot_runs_no_rl_pilot_after_a_seed_stop",)]),
     "kl_at_the_low_edge_is_out": ("c2_pilot", 'pf["kl_lo"] <= kl <= pf["kl_hi"]', 'pf["kl_lo"] < kl <= pf["kl_hi"]', K_RLF),
     "kl_at_the_high_edge_is_out": ("c2_pilot", 'pf["kl_lo"] <= kl <= pf["kl_hi"]', 'pf["kl_lo"] <= kl < pf["kl_hi"]', K_RLF),
     "confident_misses_at_the_limit_stay": ("c2_pilot", 'cm < pf["dev_cm_max"]', 'cm <= pf["dev_cm_max"]', K_RLF),
@@ -1000,7 +1267,7 @@ MUT4 = {
     "the_kl_nudge_has_no_upper_edge": ("c2_train", 'pf["kl_nudge_above"] < winner_kl <= pf["kl_hi"]', 'pf["kl_nudge_above"] < winner_kl', K_SHAPE),
     "the_kl_nudge_never_fires": ("c2_train", 'return pf["kl_coef_nudged"] if pf["kl_nudge_above"]', 'return cfg["train"]["kl_coef"] if pf["kl_nudge_above"]', K_SHAPE),
     "run_4_steps_are_swapped": ("c2_train", '"rl_max_steps": pf["run4_steps_big"] if big else pf["run4_steps_small"]', '"rl_max_steps": pf["run4_steps_small"] if big else pf["run4_steps_big"]', K_SHAPE),
-    "run_4_batch_at_the_threshold_is_small": ("c2_train", 'big = lr_rl >= pf["lr_rl_big_batch_from"]', 'big = lr_rl > pf["lr_rl_big_batch_from"]', K_SHAPE + K_APPLY),
+    "run_4_batch_at_the_threshold_is_small": ("c2_train", '    big = lr_rl >= pf["lr_rl_big_batch_from"]\n    return {"lr_rl"', '    big = lr_rl > pf["lr_rl_big_batch_from"]\n    return {"lr_rl"', K_SHAPE + K_APPLY),
     "run_4_plan_ignores_the_kl": ("c2_pilot", '"kl_coef": tr.run4_kl_coef(pick["kl"], cfg)', '"kl_coef": cfg["train"]["kl_coef"]', K_SHAPE),
     "the_pick_may_name_any_rate": ("c2_train", "    if lr_rl not in pf[\"lr_rl_grid\"]:\n", "    if False:\n", K_APPLY),
     "the_pick_may_carry_any_kl": ("c2_train", 'math.isfinite(winner_kl) and pf["kl_lo"] <= winner_kl <= pf["kl_hi"]', 'math.isfinite(winner_kl)', K_APPLY),
@@ -1010,7 +1277,57 @@ MUT4 = {
     "rl_call1_at_the_limit_is_out": ("c2_pilot", 'no Stage-1 figure: the filter fails)."""\n    out = []\n    if not (_num(r.get("call1_ba")) and r["call1_ba"] >= pf["call1_ba_min"]):', 'no Stage-1 figure: the filter fails)."""\n    out = []\n    if not (_num(r.get("call1_ba")) and r["call1_ba"] > pf["call1_ba_min"]):', K_RLF),
     "the_pick_record_keeps_an_infinity": ("c2_train", "None if isinstance(v, float) and not math.isfinite(v) else v", "v", K_PICKREC),
     "the_pick_record_drops_a_finite_number": ("c2_train", "None if isinstance(v, float) and not math.isfinite(v) else v", "None if isinstance(v, float) else v", K_PICKREC),
-    "a_paid_pilot_runs": ("c2_pilot", "    if args.paid:\n        print(", "    if False:\n        print(", [("test_a_paid_pilot_is_refused_and_the_pilot_config_numbers_are_the_rulings",)]),
+    # the seed and pilot modes of c2_train.py, and the read-only pick of c2_pilot.py (the coordinator's decision 1)
+    "the_seed_books_a_pilots_caps": ("c2_train", 'caps = pf["seed_caps"]', 'caps = pf["small_caps"]', K_MODE),
+    "the_pilot_caps_are_swapped": ("c2_train", 'caps = pf["big_caps" if big else "small_caps"]', 'caps = pf["small_caps" if big else "big_caps"]', K_MODE),
+    "a_pilot_may_stop_early": ("c2_train", ', rl_max_steps=n, no_stop_before_step=n)', ', rl_max_steps=n)', K_MODE),
+    "the_pilot_steps_ignore_the_flag": ("c2_train", 'n = pf["rl_steps"] if rl_steps is None else rl_steps', 'n = pf["rl_steps"]', K_MODE),
+    "the_pilot_steps_refuse_the_maximum": ("c2_train", '1 <= n <= cfg["train"]["rl_max_steps"]', '1 <= n < cfg["train"]["rl_max_steps"]', K_MODE),
+    "the_pilot_steps_take_zero": ("c2_train", '1 <= n <= cfg["train"]["rl_max_steps"]', '0 <= n <= cfg["train"]["rl_max_steps"]', K_MODEREF),
+    "the_pilot_steps_take_a_bool": ("c2_train", 'not isinstance(n, bool) and 1 <= n', '1 <= n', K_MODEREF),
+    "a_pilot_takes_any_rate": ("c2_train", 'if lr_rl is None or lr_rl not in pf["lr_rl_grid"]:', 'if lr_rl is None:', K_MODEREF),
+    "the_pilot_batch_at_the_threshold_is_small": ("c2_train", '        big = lr_rl >= pf["lr_rl_big_batch_from"]\n        out["train"]', '        big = lr_rl > pf["lr_rl_big_batch_from"]\n        out["train"]', K_MODE),
+    "a_seed_or_pilot_takes_the_pick": ("c2_train", '    if pick:\n        raise', '    if False:\n        raise', K_MODEREF),
+    "run_4_takes_pilot_flags": ("c2_train", 'if mode == "run4":\n        if lr_rl is not None or rl_steps is not None:', 'if mode == "run4":\n        if False:', K_MODEREF),
+    "the_seed_takes_pilot_flags": ("c2_train", 'if mode == "seed":\n        if lr_rl is not None or rl_steps is not None:', 'if mode == "seed":\n        if False:', K_MODEREF),
+    "the_mode_edits_the_committed_config": ("c2_train", 'out = json.loads(json.dumps(cfg))\n    if mode == "seed"', 'out = cfg\n    if mode == "seed"', K_MODE),
+    "stage1_flags_pass_outside_a_pilot": ("c2_train", 'if args.mode != "pilot" and given:', 'if False and given:', K_MODEREF),
+    "a_paid_pilot_needs_one_tinker_path": ("c2_train", 'and not all(isinstance(x, str) and x.startswith("tinker://")', 'and not any(isinstance(x, str) and x.startswith("tinker://")', K_MODEREF),
+    "an_unpaid_pilot_needs_tinker_paths": ("c2_train", 'if args.paid and args.mode == "pilot" and not all(', 'if args.mode == "pilot" and not all(', K_MODEREF),
+    "the_seed_fit_drops_its_checks": ("c2_train", 'need = est["stage1_with_reference_eval"] + est["seed_extra"]', 'need = est["stage1_with_reference_eval"]', K_FITS),
+    "the_seed_at_its_cap_does_not_fit": ("c2_train", '"stage1": need <= caps["stage1_sft"]', '"stage1": need < caps["stage1_sft"]', K_FITS),
+    "the_seed_total_drops_the_reserve": ("c2_train", '"total": need + caps["unmetered_reserve"] <= caps["total"]', '"total": need <= caps["total"]', K_FITS),
+    "the_pilot_arm_fits_the_total": ("c2_train", '{"rl": est["rl_arm"] <= caps["rl_arm"]', '{"rl": est["rl_arm"] <= caps["total"]', K_FITS),
+    "the_pilot_total_drops_the_reserve": ("c2_train", '"total": est["rl_arm"] + caps["unmetered_reserve"] <= caps["total"]}', '"total": est["rl_arm"] <= caps["total"]}', K_FITS),
+    "the_worst_seed_fit_reads_the_rl_arm": ("c2_train", 'keep = ("stage1", "final_eval") if mode == "seed"', 'keep = ("rl", "final_eval") if mode == "seed"', K_FITS),
+    "the_seed_extra_counts_one_sample_a_prompt": ("c2_train", 'k = pf["groups_probe"] * t["group_size"]', 'k = pf["groups_probe"]', K_FITS),
+    "the_seed_extra_drops_call1": ("c2_train", 'p["sample"]) / 1e6 + c1c', 'p["sample"]) / 1e6', K_FITS),
+    "the_pilot_budget_at_the_sum_is_refused": ("c2_train", 'for k in ("seed", "small", "big")) > exact(pf["budget_usd"])', 'for k in ("seed", "small", "big")) >= exact(pf["budget_usd"])', K_BUDGET),
+    "the_pilot_budget_drops_the_big_pilot": ("c2_train", 'for k in ("seed", "small", "big")) > exact(pf["budget_usd"])', 'for k in ("seed", "small")) > exact(pf["budget_usd"])', K_BUDGET),
+    "the_probe_charges_one_prompt_a_group": ("c2_train", 'meter.charge("groups_probe", prefill=len(p) * t["group_size"]', 'meter.charge("groups_probe", prefill=len(p)', K_PROBE),
+    "the_probe_charges_one_sample_a_group": ("c2_train", 'sample=t["group_size"] * t["max_tokens"], reserve_usd=reserve)', 'sample=t["max_tokens"], reserve_usd=reserve)', K_PROBE),
+    "the_probe_keeps_only_all_nonzero_groups": ("c2_train", 'if any(a != 0.0 for row in factored_advantages', 'if all(a != 0.0 for row in factored_advantages', K_PROBE),
+    "the_seed_valid_rate_is_made_up": ("c2_train", '"valid_json": gate["valid_rate"]', '"valid_json": 1.0', K_RSEED),
+    "the_seed_has_no_auc": ("c2_train", 'm["within_pass_auc"] = within_pass_auc(res["rows"])\n        call1', 'call1', K_RSEED),
+    "the_seed_skips_its_format_gate": ("c2_train", '        if gate["passed"] is not True:\n            raise Stage1FormatStop', '        if False:\n            raise Stage1FormatStop', K_RSEED),
+    "the_seed_runs_as_run_4": ("c2_train", '    if mode == "seed":\n        return run_seed', '    if False:\n        return run_seed', K_RSEED),
+    "the_pilot_runs_as_run_4": ("c2_train", '    if mode == "pilot":\n        return run_pilot', '    if False:\n        return run_pilot', K_RPILOT),
+    "the_pilot_hands_on_no_kl": ("c2_train", '"kl": r["kl_last_window"]', '"kl": None', K_RPILOT),
+    "the_pilot_reads_the_wrong_valid_key": ("c2_train", '"valid_json": last.get("valid_rate")', '"valid_json": last.get("valid_json")', K_RPILOT),
+    "the_pilot_cap_hit_goes_on": ("c2_train", 'raise c1.CostCapReached("the pilot hit its cap: the run ends")', 'pass', K_RPILOT),
+    "a_stopped_pilot_may_win": ("c2_pilot", 'if r.get("stop", "max_steps") != "max_steps":', 'if False:', K_RLF),
+    "the_pick_takes_a_stopped_seed": ("c2_pilot", 'seed.get("exit_code") != 0', 'seed.get("exit_code") not in (0, 5)', K_PICKRUNS),
+    "the_pick_takes_a_seed_of_another_mode": ("c2_pilot", 'if seed.get("mode") != "seed" or seed', 'if seed', K_PICKRUNS),
+    "the_pick_takes_a_pilot_of_another_mode": ("c2_pilot", 'if f.get("mode") != "pilot" or f.get("exit_code") != 0', 'if f.get("exit_code") != 0', K_PICKRUNS),
+    "the_pick_takes_a_pilot_from_another_seed": ("c2_pilot", 'if (f.get("stage1_from") or {}).get("state") != seed["seed"].get("stage1_state"):', 'if False:', K_PICKRUNS),
+    "the_pick_takes_a_rate_twice": ("c2_pilot", 'if lr not in pf["lr_rl_grid"] or lr in rows:', 'if lr not in pf["lr_rl_grid"]:', K_PICKRUNS),
+    "the_pick_takes_one_pilot": ("c2_pilot", 'if sorted(rows) != sorted(pf["lr_rl_grid"]):', 'if not rows:', K_PICKRUNS),
+    "the_pick_ignores_a_seed_stop": ("c2_pilot", '    if first["stop"]:\n        return {**first', '    if False:\n        return {**first', K_PICKRUNS),
+    "the_pick_ignores_the_seeds_worst_family": ("c2_pilot", 'rl_pick(rows, pf, min_family_ba(seed["seed"].get("metrics", {})))', 'rl_pick(rows, pf, 1.0)', K_PICKRUNS),
+    "the_pick_hands_run_4_the_rate_as_kl": ("c2_pilot", '"--pilot-kl", repr(pick["kl"])', '"--pilot-kl", repr(pick["lr_rl"])', K_PICKRUNS),
+    "the_pick_command_exits_0_on_a_stop": ("c2_pilot", '        return EXIT_STOP', '        return EXIT_OK', K_PICKCMD),
+    "the_pick_command_takes_seed_only_with_pilots": ("c2_pilot", 'if args.seed_only == bool(args.pilot_run):', 'if False:', K_PICKCMD),
+    "the_pick_reads_a_final_that_is_no_object": ("c2_pilot", '    if not isinstance(data, dict):\n        raise', '    if False:\n        raise', K_PICKCMD),
 }
 
 

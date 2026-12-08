@@ -1,22 +1,17 @@
-"""The C2 run-4 micro-pilot (Carbon, run-4 ruling R1/R2/R5): one Stage-1 seed and two short RL pilots that pick `lr_rl` and run 4's shape and KL coefficient before the run-4 money is booked. This build is CODE AND DRY RUN ONLY: `--paid` is refused,
-a paid pilot waits for the owner's yes.
+"""The C2 run-4 pilot pick (Carbon, run-4 ruling R1/R2/R5; the coordinator's decision 1). READ-ONLY: it calls no client and books nothing. The Stage-1 seed and the two RL pilots are ordinary c2_train.py runs
+(`--mode seed`, `--mode pilot`), each with its own run id, booking and cap; this file reads their final.json, applies the seed's stop rules (`seed_filters`), the RL filters (`rl_filters`) and the pick (`rl_pick`), and prints the
+`--pilot-winner` / `--pilot-kl` that run 4 takes (`run4_plan` is the shape and KL coefficient they give it).
 
-    Stage-1 seed  Stage 1 at `train.lr_sft` (no SFT sweep), scored on the composition check, the dev slice, C1's Call-1 slice and a $-small probe of how many groups of 6 samples (32 train prompts, T = 1.0) carry a gradient;
-                  any of `seed_filters` stops the pilots.
-    RL pilots     from the seed, `pilot.rl_steps` RL steps at each `pilot.lr_rl_grid` rate (batch 6 x 48 from `pilot.lr_rl_big_batch_from`, else 6 x 32), dev slice and Call-1 slice at the last step.
-    The held-out set is never opened here: a pilot reads the train and dev splits and C1's own evaluation slice, nothing else.
-
-The pick is a pure function of the numbers a pilot returns (`rl_pick`), tested on its own: hard filters first, then the untargeted-family score with near-ties to the within-PASS p_leak AUC; `run4_plan` turns it into run 4's shape.
+    seed     composition dev BA, Call-1, valid JSON, groups kept (any miss stops the pilots and run 4).
+    pilots   Call-1, valid JSON, CM < 0.03, the 10-step mean KL at the last step in [kl_lo, kl_hi], the min over all dev families >= the seed's - min8_margin, run to its last step (no collapse stop); then the untargeted-family score, near-ties to the within-PASS AUC.
 """
 from __future__ import annotations
 
 import argparse
-import copy
 import importlib.util
 import json
 import math
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -97,6 +92,8 @@ def rl_filters(r: dict, pf: dict, stage1_min8: float | None) -> list[str]:
     kl = r.get("kl")
     if not (_num(kl) and pf["kl_lo"] <= kl <= pf["kl_hi"]):
         out.append("kl")
+    if r.get("stop", "max_steps") != "max_steps":
+        out.append("stopped")
     m8 = min_family_ba(r.get("metrics", {}))
     if not (_num(stage1_min8) and m8 is not None and m8 >= stage1_min8 - pf["min8_margin"]):
         out.append("min8")
@@ -124,161 +121,83 @@ def run4_plan(cfg: dict, pick: dict) -> dict | None:
     return {**tr.run4_shape(cfg, pick["lr_rl"]), "kl_coef": tr.run4_kl_coef(pick["kl"], cfg)}
 
 
-# ------------------------------------------------------------------------------------------------ the plan (cost)
+# ------------------------------------------------------------------------------------------------ reading the runs
 
-def pilot_cfg(cfg: dict, **train) -> dict:
-    out = copy.deepcopy(cfg)
-    out["train"].update(train)
-    return out
+EXIT_STOP = 3
 
 
-def plan(cfg: dict, data: dict, codec, c1s: dict) -> dict:
-    """The money of the whole pilot from the real prompt lengths: every number an upper bound (every sample runs to `max_tokens`), the same formulas as `estimate`.
-    {"sft": the Stage-1 seed, "rl": {lr_rl: per RL pilot}, "total", "budget", "fits", "per_pilot_cap": the cap each pilot would be booked at (1.15 x its estimate, to the cent),
-    "run4": {lr_rl: run 4's estimate in the shape that rate would give it (`run4_shape`): steps, prompts, upper bound, with the reserve, whether it fits the caps}}."""
-    pf, t = cfg["pilot"], cfg["train"]
-    p = cfg["price_usd_per_mtok"]
-    price = lambda prefill=0, sample=0, train=0: (prefill * p["prefill"] + sample * p["sample"] + train * p["train"]) / 1e6
-    est = tr.estimate(cfg, data, codec, c1s)
-    mean_prompt = est["mean_prompt_tokens"]
-    call1 = price(prefill=c1s["tokens"], sample=c1s["n"])
-    probe = price(prefill=pf["groups_probe"] * t["group_size"] * mean_prompt, sample=pf["groups_probe"] * t["group_size"] * t["max_tokens"])
-    sft = est["stage1"] + est["stage1_gate"] + call1 + probe + 2 * t["checkpoint_usd"]
-    rl = {}
-    for lr in pf["lr_rl_grid"]:
-        e = tr.estimate(pilot_cfg(cfg, lr_rl=lr, prompts_per_step=batch_for(cfg, lr), rl_max_steps=pf["rl_steps"]), data, codec, c1s)
-        rl[lr] = e["rl_steps_total"] + e["rl_dev_and_saves"]               # (no held-out evaluation: a pilot never opens it)
-    total = sft + sum(rl.values())                                         # one Stage-1 seed (no SFT sweep) and the RL pilots
-    cap = lambda x: math.ceil(x * 1.15 * 100) / 100
-    run4 = {}
-    for lr in pf["lr_rl_grid"]:
-        e = tr.estimate(pilot_cfg(cfg, **tr.run4_shape(cfg, lr)), data, codec, c1s)
-        run4[lr] = {**tr.run4_shape(cfg, lr), "upper_bound": e["total_upper_bound"], "with_reserve": e["total_with_unmetered_reserve"], "fits": e["fits"]}
-    return {"sft": sft, "rl": rl, "total": total, "budget": pf["budget_usd"], "fits": total <= pf["budget_usd"], "run4": run4,
-            "per_pilot_cap": {"sft": cap(sft), "rl": {lr: cap(v) for lr, v in rl.items()}}, "sft_parts": {"stage1": est["stage1"], "gate": est["stage1_gate"], "call1": call1, "probe": probe}}
+def read_final(run_dir: Path) -> dict:
+    """A run's final.json (a ValueError when it is missing or not a JSON object)."""
+    try:
+        data = json.loads((Path(run_dir) / "final.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"no readable final.json in the run folder ({type(exc).__name__})") from None
+    if not isinstance(data, dict):
+        raise ValueError("final.json is not a JSON object")
+    return data
 
 
-# ------------------------------------------------------------------------------------------------ the pilots
-
-class _ListWriter:
-    def __init__(self):
-        self.records: list[dict] = []
-
-    def write(self, rec: dict) -> None:
-        self.records.append(rec)
+def seed_from_run(cfg: dict, seed: dict) -> dict:
+    """The seed alone (before any pilot is booked): a refusal (ValueError) when it did not end cleanly in --mode seed; else {"stop": None or the reason, "seed_stops", "args": []}."""
+    if seed.get("mode") != "seed" or seed.get("exit_code") != 0 or not isinstance(seed.get("seed"), dict):
+        raise ValueError("the seed run did not end cleanly in --mode seed (exit 0 with a seed record)")
+    stops = seed_filters(seed["seed"], cfg["pilot"], cfg["train"])
+    return {"stop": "the Stage-1 seed misses: " + ", ".join(stops) if stops else None, "seed_stops": stops, "args": []}
 
 
-def groups_kept_probe(ctx, sampler, n: int) -> int:
-    """How many of `n` train prompts, each answered `group_size` times at the training temperature, form a group that carries a gradient (the factored advantage is not all zero)."""
-    t = ctx.cfg["train"]
-    items = tr._batch_order(ctx.train, t["seed"], -2)[:n]
-    stop = getattr(ctx.codec, "stop", None)
-    kw = {"stop": stop} if stop is not None else {}
-    futs = [(it, sampler.submit(ctx.prompt(it), t["group_size"], t["max_tokens"], t["temperature"], item=it, **kw)) for it in items]
-    kept = 0
-    for it, fut in futs:
-        decs, cals, masks = [], [], []
-        for s in fut.result():
-            text, clean = ctx.codec.decode(s.tokens)
-            g = tr.grade_text(ctx, text, it, clean)
-            decs.append(g["decision"] + g["evidence"])
-            cals.append(g["calibration"])
-            masks.append(tr.p_token_mask([ctx.codec.token_text(x) for x in s.tokens]) if g["valid"] else [False] * len(s.tokens))
-        if any(a != 0.0 for row in tr.factored_advantages(decs, cals, masks) for a in row):
-            kept += 1
-    return kept
-
-
-def _ctx(cfg, data, backend, codec, c1s, out: Path, name: str):
-    run_meter, meters = tr.build_meters(cfg)
-    writer = _ListWriter()
-    run_meter.sink = writer.write
-    d = out / name
-    d.mkdir(parents=True, exist_ok=True)
-    ctx = tr.make_ctx(cfg, data, backend, codec, run_meter, meters, writer, d, {}, c1s)
-    return ctx, writer
-
-
-def run_sft_pilot(cfg, data, backend, codec, c1s, out: Path, lr_sft: float, c1_state: str = "fake://c1-state") -> dict:
-    """One SFT pilot: Stage 1 at `lr_sft`, the format and composition checks, the dev slice, the Call-1 slice and the groups probe. Dev only: the held-out set is not touched."""
-    pc = pilot_cfg(cfg, lr_sft=lr_sft)
-    ctx, writer = _ctx(pc, data, backend, codec, c1s, out, f"sft_{lr_sft:g}")
-    s1 = tr.run_stage1(ctx, c1_state)
-    gate = tr.stage1_format_gate(ctx, s1)
-    sampler = backend.sampler(s1["sampler"])
-    meter = ctx.meters["stage1"]
-    dev = tr.dev_slice(ctx.dev, pc["train"]["dev_n"], pc["train"]["dev_unclear_n"])
-    res = tr.evaluate(ctx, sampler, dev, meter, 0.0, "pilot_dev")
-    m = res["metrics"]
-    m["within_pass_auc"] = within_pass_auc(res["rows"])
-    call1 = tr.call1_heldout_ba(ctx, s1["sampler"], meter, 0.0)
-    kept = groups_kept_probe(ctx, sampler, pc["pilot"]["groups_probe"])
-    return {"lr_sft": lr_sft, "call1_ba": call1, "valid_json": gate["valid_rate"], "composition_ba": gate.get("composition_ba"), "groups_kept": kept, "gate": gate, "metrics": m, "stage1": s1, "spent_usd": ctx.run_meter.spent}
-
-
-def run_rl_pilot(cfg, data, backend, codec, c1s, out: Path, stage1: dict, lr_rl: float) -> dict:
-    """One RL pilot from `stage1`: `pilot.rl_steps` steps at `lr_rl` in the batch the rule gives, the dev slice and the Call-1 slice at the last step (the periodic evaluations of `run_rl` read the same ones)."""
+def pick_from_runs(cfg: dict, seed: dict, pilots: list[dict]) -> dict:
+    """The pick from the seed's and the pilots' final.json. A run that did not end cleanly in its own mode is a refusal (ValueError); a seed that misses a stop rule, or pilots none of which passes, is a stop.
+    Returns {"stop": None or the reason, "seed_stops", "rl_pick", "run4", "args"} (`args` the run-4 flags, None on a stop)."""
     pf = cfg["pilot"]
-    pc = pilot_cfg(cfg, lr_rl=lr_rl, prompts_per_step=batch_for(cfg, lr_rl), rl_max_steps=pf["rl_steps"], no_stop_before_step=pf["rl_steps"])
-    ctx, writer = _ctx(pc, data, backend, codec, c1s, out, f"rl_{lr_rl:g}")
-    result = tr.run_rl(ctx, stage1)
-    devs = [r for r in writer.records if r.get("kind") == "dev_eval"]
-    steps = [r for r in writer.records if r.get("kind") == "rl_step" and _num(r.get("kl_policy_ref"))]
-    last = devs[-1]["metrics"] if devs else {}
-    w = int(pc["collapse"]["kl_rise_window"])
-    kl = math.fsum(r["kl_policy_ref"] for r in steps[-w:]) / len(steps[-w:]) if steps else None
-    return {"lr_rl": lr_rl, "batch": pc["train"]["prompts_per_step"], "call1_ba": last.get("call1_ba"), "valid_json": last.get("valid_rate"), "kl": kl, "metrics": last,
-            "stop": result["stop"], "steps": result["steps"], "collapse": result["collapse"], "spent_usd": ctx.run_meter.spent}
-
-
-def run_all(cfg, data, backend, codec, c1s, out: Path) -> dict:
-    """The whole pilot against `backend` (the dry run's fake client here): the Stage-1 seed at train.lr_sft and its stop rules, the two RL pilots from it, the RL pick and run 4's plan."""
-    pf = cfg["pilot"]
-    seed = run_sft_pilot(cfg, data, backend, codec, c1s, out, cfg["train"]["lr_sft"])
-    stops = seed_filters(seed, pf, cfg["train"])
-    rl, rpick = {}, None
-    if not stops:
-        rl = {lr: run_rl_pilot(cfg, data, backend, codec, c1s, out, seed["stage1"], lr) for lr in pf["lr_rl_grid"]}
-        rpick = rl_pick(rl, pf, min_family_ba(seed["metrics"]))
-    return {"seed": {k: v for k, v in seed.items() if k != "stage1"}, "seed_stops": stops, "rl": rl, "rl_pick": rpick, "run4": run4_plan(cfg, rpick)}
+    first = seed_from_run(cfg, seed)
+    rows = {}
+    for f in pilots:
+        if f.get("mode") != "pilot" or f.get("exit_code") != 0 or not isinstance(f.get("pilot"), dict):
+            raise ValueError("a pilot run did not end cleanly in --mode pilot (exit 0 with a pilot record)")
+        if (f.get("stage1_from") or {}).get("state") != seed["seed"].get("stage1_state"):
+            raise ValueError("a pilot did not start from this seed's Stage-1 state")
+        lr = f["pilot"].get("lr_rl")
+        if lr not in pf["lr_rl_grid"] or lr in rows:
+            raise ValueError("the pilots must be one run at each rate of pilot.lr_rl_grid")
+        rows[lr] = f["pilot"]
+    if sorted(rows) != sorted(pf["lr_rl_grid"]):
+        raise ValueError("the pilots must be one run at each rate of pilot.lr_rl_grid")
+    if first["stop"]:
+        return {**first, "rl_pick": None, "run4": None, "args": None}
+    pick = rl_pick(rows, pf, min_family_ba(seed["seed"].get("metrics", {})))
+    if pick["lr_rl"] is None:
+        return {"stop": "neither RL pilot passes the filters", "seed_stops": [], "rl_pick": pick, "run4": None, "args": None}
+    return {"stop": None, "seed_stops": [], "rl_pick": pick, "run4": run4_plan(cfg, pick), "args": ["--pilot-winner", repr(pick["lr_rl"]), "--pilot-kl", repr(pick["kl"])]}
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="C2 run-4 micro-pilot: dry run only (a paid pilot waits for the owner's yes)")
-    ap.add_argument("--data-dir", required=True)
+    ap = argparse.ArgumentParser(description="C2 run-4 pilot pick: reads the seed's and the pilots' final.json (read-only) and prints run 4's --pilot-winner / --pilot-kl")
     ap.add_argument("--config", default=str(tr.CONFIG_PATH))
-    ap.add_argument("--paid", action="store_true", help="refused: a paid pilot waits for the owner's yes in chat")
-    ap.add_argument("--out-dir", default=None)
-    ap.add_argument("--run-id", default=None, help="a paid pilot's run id (a paid pilot is refused in this build)")
-    ap.add_argument("--c1-checkpoint", default=None, help="a paid pilot's C1 state path, tinker://... (a paid pilot is refused in this build)")
-    ap.add_argument("--skill", type=float, default=0.55)
+    ap.add_argument("--seed-run", required=True, help="the seed run's folder (c2_train.py --mode seed)")
+    ap.add_argument("--pilot-run", action="append", default=[], help="a pilot run's folder (c2_train.py --mode pilot); once per pilot")
+    ap.add_argument("--seed-only", action="store_true", help="judge the seed alone (before any pilot is booked): exit 0 when it passes its stop rules, 3 when it misses one")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Exit 0 with the run-4 flags as the last line (--seed-only: the seed passes); 3 on a stop (the seed misses, or no pilot passes); 2 when the runs cannot be read or did not end cleanly."""
     args = build_parser().parse_args(argv)
-    if args.paid:
-        print("refused: a paid pilot waits for the owner's yes in chat; this build plans and dry-runs only", file=sys.stderr)
-        return EXIT_REFUSED
     try:
         cfg = tr.load_config(args.config)
-        tr.check_config(cfg)
-        data = tr.load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"])
+        if args.seed_only == bool(args.pilot_run):
+            raise ValueError("give --seed-only or the pilots' --pilot-run folders, not both and not neither")
+        seed = read_final(Path(args.seed_run))
+        res = seed_from_run(cfg, seed) if args.seed_only else pick_from_runs(cfg, seed, [read_final(Path(p)) for p in args.pilot_run])
     except (ValueError, KeyError, OSError) as exc:
         print(f"refused: {tr._exc_text(exc)}", file=sys.stderr)
         return EXIT_REFUSED
-    backend = tr.FakeBackend(skill=args.skill)
-    codec = backend.codec(cfg["train"]["base_model"])
-    c1s = tr.build_c1_call1(cfg, codec, tr.build_c1_slices(cfg))
-    pl = plan(cfg, data, codec, c1s)
-    print(json.dumps({"plan": pl}, sort_keys=True, default=str))
-    out = Path(args.out_dir) if args.out_dir else Path(tempfile.mkdtemp(prefix="c2-pilot-dry-"))
-    backend.open()
-    res = run_all(cfg, data, backend, codec, c1s, out)
-    pick = {"seed_stops": res["seed_stops"], "rl_pick": res["rl_pick"], "run4": res["run4"]}
-    (out / "pick.json").write_text(json.dumps(pick, sort_keys=True, default=str) + "\n", encoding="utf-8")      # what RUN4_PAID.sh reads for run 4's --pilot-winner and --pilot-kl
-    print(json.dumps({"dry_run": pick}, sort_keys=True, default=str))
-    return EXIT_OK if pl["fits"] else EXIT_REFUSED
+    print(json.dumps({k: v for k, v in res.items() if k != "args"}, sort_keys=True, default=str))
+    if res["stop"]:
+        print(f"STOP: {res['stop']}", file=sys.stderr)
+        return EXIT_STOP
+    if res["args"]:
+        print(" ".join(res["args"]))
+    return EXIT_OK
 
 
 if __name__ == "__main__":
