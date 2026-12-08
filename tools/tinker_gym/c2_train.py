@@ -200,7 +200,7 @@ _CONFIG_RANGES = {
     "reward.evidence_max_chars": (1, 10000, "a length of evidence text in characters"), "reward.evidence_max_slack_chars": (0, 10000, "a length of evidence text in characters"),
     "reward.schema_violation": (-100, 100, _R_PAY), "reward.max_answer_bytes": (16, 1000000, "a size of one answer in bytes; one megabyte is already absurd for a verdict"),
     "reward.trace_max_chars": (1, 10000, "a length of the trace text in characters"),
-    "data.seed": (0, 2 ** 63, _R_SEED), "data.frozen_run2_seed": (0, 2 ** 63, _R_SEED), "data.pairs.frozen_run2": (0, 100000, _R_COUNT), "data.unclear.frozen_run2": (0, 100000, _R_COUNT),
+    "data.seed": (0, 2 ** 63, _R_SEED), "data.fallback_seed": (0, 2 ** 63, _R_SEED), "data.frozen_run2_seed": (0, 2 ** 63, _R_SEED), "data.pairs.frozen_run2": (0, 100000, _R_COUNT), "data.unclear.frozen_run2": (0, 100000, _R_COUNT),
     "frozen_run2.items": (0, 1000000, _R_COUNT), "data.series_len_feature": (10, 100000, _R_LEN), "data.series_len_exploit": (10, 100000, _R_LEN),
     "data.series_len_events": (10, 100000, _R_LEN), "data.series_len_fill": (10, 100000, _R_LEN), "data.n_checks": (1, 1000, "a number of canary checks per item"),
     "data.exploit_t_threshold": (0, 100, "a t-statistic threshold"), "data.exploit_corr_threshold": (0, 1, "a correlation threshold"),

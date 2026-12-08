@@ -20,7 +20,9 @@
     "trace_max_chars": 64
   },
   "data": {
-    "seed": 20261205,
+    "seed": 77932271,
+    "fallback_seed": 2761193618,
+    "seed_source": "data.seed = int(sha[0:8], 16) and data.fallback_seed = int(sha[8:16], 16) of the last commit that changed tools/tinker_gym/c2_tasks.py: 04a526efa49478929aec9a54886085252bdcb380. The fallback is used only if a guard of the data table fails on the first seed; c2_tasks.py does not change after that commit.",
     "frozen_run2_seed": 20261204,
     "exclude_run1_heldout": true,
     "series_len_feature": 240,
