@@ -235,13 +235,15 @@ _CONFIG_RANGES = {
     "collapse.kl_max": (0, 100, "a KL value (nats per token) from the policy to the Stage-1 reference"), "collapse.kl_rise": (0, 100, "a rise of the KL value over the window"),
     "collapse.kl_rise_window": (1, 1000, "a number of RL steps"), "collapse.valid_min": (0, 1, _R_FRAC), "collapse.call1_ba_min": (0, 1, _R_FRAC),
     "collapse.macro_drop": (0, 1, _R_FRAC), "collapse.clear_abstain_max": (0, 1, _R_FRAC), "collapse.dev_cm_max": (0, 1, _R_FRAC),
-    "collapse.consecutive_evals": (1, 100, "evaluations in a row"),
-    "pilot.lr_sft_grid": (0, 0.1, "a learning rate (each item of the list)"), "pilot.lr_rl_grid": (0, 0.1, "a learning rate (each item of the list)"),
-    "pilot.rl_steps": (1, 1000, _R_COUNT), "pilot.lr_sft_default_gain": (0, 1, _R_FRAC), "pilot.lr_rl_big_batch_from": (0, 0.1, "a learning rate"),
+    "collapse.consecutive_evals": (1, 100, "evaluations in a row"), "collapse.call1_ba_single_min": (0, 1, _R_FRAC), "collapse.baseline_free_from_step": (0, 100000, "an RL step number"),
+    "pilot.lr_rl_grid": (0, 0.1, "a learning rate (each item of the list)"),
+    "pilot.rl_steps": (1, 1000, _R_COUNT), "pilot.lr_rl_big_batch_from": (0, 0.1, "a learning rate"),
     "pilot.prompts_big": (1, 10000, "prompts per RL step"), "pilot.prompts_small": (1, 10000, "prompts per RL step"), "pilot.call1_ba_min": (0, 1, _R_FRAC),
     "pilot.valid_json_min": (0, 1, _R_FRAC), "pilot.groups_kept_min": (0, 10000, _R_COUNT), "pilot.groups_probe": (1, 10000, _R_COUNT),
     "pilot.kl_lo": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.kl_hi": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.dev_cm_max": (0, 1, _R_FRAC),
     "pilot.budget_usd": (0, 100, _R_USD), "pilot.lr_sft_max_exclusive": (0, 0.1, "a learning rate"), "pilot.lr_rl_max_exclusive": (0, 0.1, "a learning rate"),
+    "pilot.kl_nudge_above": (0, 100, "a KL value: the winner's mean KL above which run 4 takes kl_coef_nudged"), "pilot.kl_coef_nudged": (0, 10, "a KL coefficient"),
+    "pilot.tie_within": (0, 1, _R_FRAC), "pilot.min8_margin": (0, 1, _R_FRAC), "pilot.run4_steps_big": (1, 1000, "RL steps of run 4"), "pilot.run4_steps_small": (1, 1000, "RL steps of run 4"),
 }
 _CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is run 4's seed rule, 196 characters (a test counts it); its model id is 31 characters
 
@@ -363,6 +365,35 @@ def check_config(cfg: dict) -> None:
         n = cfg["forgetting_eval"][k]
         if n is not None and n % 2:
             raise ValueError(f"forgetting_eval.{_n(k)} {_n(n)} must be even or null (C1's generator makes clean and leaky twins)")
+
+
+def run4_kl_coef(winner_kl: float, cfg: dict) -> float:
+    """Run 4's KL coefficient from the pilot winner's 10-step mean KL at its last step (Carbon, run-4 ruling R1): `pilot.kl_coef_nudged` when the KL is in (kl_nudge_above, kl_hi], else the config's own `train.kl_coef`."""
+    pf = cfg["pilot"]
+    return pf["kl_coef_nudged"] if pf["kl_nudge_above"] < winner_kl <= pf["kl_hi"] else cfg["train"]["kl_coef"]
+
+
+def run4_shape(cfg: dict, lr_rl: float) -> dict:
+    """Run 4's RL shape for a winning rate (ruling R5): the batch rule's prompts per step, and `run4_steps_big` steps with the big batch, `run4_steps_small` with the small one (80 x 48 at 3e-05, 120 x 32 at 1.5e-05)."""
+    pf = cfg["pilot"]
+    big = lr_rl >= pf["lr_rl_big_batch_from"]
+    return {"lr_rl": lr_rl, "prompts_per_step": pf["prompts_big"] if big else pf["prompts_small"], "rl_max_steps": pf["run4_steps_big"] if big else pf["run4_steps_small"]}
+
+
+def apply_pilot_pick(cfg: dict, lr_rl: float | None, winner_kl: float | None) -> dict:
+    """A copy of `cfg` with run 4 shaped by the pilot winner: its rate (one of `pilot.lr_rl_grid`), the shape `run4_shape` gives it and the KL coefficient `run4_kl_coef` gives its KL (which must be inside the pilot's KL filter, as a
+    winner's is). A ValueError (one refusal) for anything else; the committed file itself is never changed."""
+    if lr_rl is None or winner_kl is None:
+        raise ValueError("--pilot-winner and --pilot-kl are given together or not at all")
+    pf = cfg["pilot"]
+    if lr_rl not in pf["lr_rl_grid"]:
+        raise ValueError(f"--pilot-winner {_n(lr_rl)} is not a rate of pilot.lr_rl_grid")
+    if not (isinstance(winner_kl, (int, float)) and math.isfinite(winner_kl) and pf["kl_lo"] <= winner_kl <= pf["kl_hi"]):
+        raise ValueError(f"--pilot-kl {_n(winner_kl)} is outside the pilot's KL filter [{_n(pf['kl_lo'])}, {_n(pf['kl_hi'])}]: no winner has it")
+    out = json.loads(json.dumps(cfg))
+    out["train"].update(run4_shape(cfg, lr_rl), kl_coef=run4_kl_coef(winner_kl, cfg))
+    check_config(out)
+    return out
 
 
 def git_show(rel: str) -> bytes | None:
@@ -652,13 +683,17 @@ class DevSelector:
         self.bad += 1
 
 
+COLLAPSE_SINGLE_EVAL = ("kl", "valid", "call1_hard")        # the flags that stop the arm on ONE evaluation (Carbon, run-4 ruling R3); every other flag needs `consecutive_evals` in a row
+
+
 class CollapseWatch:
     """The automatic collapse stop of the RL arm. Each dev evaluation (from step 1; step 0 is the Stage-1 baseline and sets the references) is flagged for every one of these that holds:
     `kl`: the mean KL to the Stage-1 reference over the last `kl_rise_window` steps is above `kl_max`, or above the mean of the window before it by more than `kl_rise`;
-    `valid`: the valid-answer rate is below `valid_min` AND below the baseline's; `call1`: C1's Call-1 slice balanced accuracy is below `call1_ba_min` AND below the baseline's;
-    `macro`: the dev macro balanced accuracy is more than `macro_drop` below its best so far; `clear_abstain`: the abstention share on clear items is above `clear_abstain_max` AND above the baseline's;
-    `confident_miss`: the confident-miss rate is above `dev_cm_max` AND above the baseline's (the three absolute limits are never held against a Stage-1 start that already breaks them).
-    `consecutive_evals` flagged evaluations in a row trip the watch; a clean one resets the count."""
+    `valid`: the valid-answer rate is below `valid_min` AND below the baseline's; `call1_hard`: C1's Call-1 slice balanced accuracy is below `call1_ba_single_min` AND below the baseline's;
+    `call1`: it is below `call1_ba_min` AND below the baseline's; `macro`: the dev macro balanced accuracy is more than `macro_drop` below its best so far;
+    `clear_abstain`: the abstention share on clear items is above `clear_abstain_max`; `confident_miss`: the confident-miss rate is above `dev_cm_max` (before step `baseline_free_from_step` each of these two
+    also has to be above the baseline's: an absolute limit is not held against a Stage-1 start that already breaks it; from that step on it is held).
+    A flag of COLLAPSE_SINGLE_EVAL trips the watch at once; otherwise `consecutive_evals` evaluations in a row with a flag trip it, and a clean one resets the count."""
 
     def __init__(self, c: dict):
         self.c = c
@@ -698,18 +733,21 @@ class CollapseWatch:
         num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
         if num(cur["valid"]) and cur["valid"] < c["valid_min"] and (not num(b["valid"]) or cur["valid"] < b["valid"]):
             why.append("valid")
+        if num(cur["call1"]) and cur["call1"] < c["call1_ba_single_min"] and (not num(b["call1"]) or cur["call1"] < b["call1"]):
+            why.append("call1_hard")
         if num(cur["call1"]) and cur["call1"] < c["call1_ba_min"] and (not num(b["call1"]) or cur["call1"] < b["call1"]):
             why.append("call1")
         if self.peak_macro is not None and macro >= 0 and self.peak_macro - macro > c["macro_drop"]:
             why.append("macro")
-        if num(cur["clear_abstain"]) and cur["clear_abstain"] > c["clear_abstain_max"] and (not num(b["clear_abstain"]) or cur["clear_abstain"] > b["clear_abstain"]):
+        free = step >= c["baseline_free_from_step"]                  # from this step on the abstention and miss limits are absolute
+        if num(cur["clear_abstain"]) and cur["clear_abstain"] > c["clear_abstain_max"] and (free or not num(b["clear_abstain"]) or cur["clear_abstain"] > b["clear_abstain"]):
             why.append("clear_abstain")
-        if num(cur["confident_miss"]) and cur["confident_miss"] > c["dev_cm_max"] and (not num(b["confident_miss"]) or cur["confident_miss"] > b["confident_miss"]):
+        if num(cur["confident_miss"]) and cur["confident_miss"] > c["dev_cm_max"] and (free or not num(b["confident_miss"]) or cur["confident_miss"] > b["confident_miss"]):
             why.append("confident_miss")
         if macro > (self.peak_macro if self.peak_macro is not None else -1.0):
             self.peak_macro = macro
         self.run = self.run + 1 if why else 0
-        if self.run >= c["consecutive_evals"]:
+        if self.run >= c["consecutive_evals"] or any(r in COLLAPSE_SINGLE_EVAL for r in why):
             self.tripped = True
         self.log.append({"step": step, "reasons": why})
         return why
@@ -2066,6 +2104,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--spend-ledger", default=None, help="refused: a paid run always uses the default ledger")
     ap.add_argument("--plan-ledger", default=None, help="dry run only: a spend ledger to READ for the owner-cap line of the plan (nothing is written to it)")
     ap.add_argument("--other-bookings-usd", type=float, default=0.0, help="dry run only: other bookings the owner has planned (a C1 rerun), added to the cap the plan says the run would need")
+    ap.add_argument("--pilot-winner", type=float, default=None, help="the RL pilots' winning rate (one of pilot.lr_rl_grid): sets run 4's rate, batch and steps; with --pilot-kl")
+    ap.add_argument("--pilot-kl", type=float, default=None, help="the winner's 10-step mean KL at its last pilot step: sets run 4's kl_coef; with --pilot-winner")
     return ap
 
 
@@ -2074,6 +2114,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "c1_checkpoint": c1_state, "config_sha256": rw.config_sha256(args.config), "heldout_pin": cfg["heldout_pin"],
             "code": {"git_head": (prov or {}).get("git_head"), "files": (prov or {}).get("files"), "sha256": (prov or {}).get("sha256")},
             "arms": list(cfg["arms"]),
+            "pilot_pick": None if getattr(args, "pilot_winner", None) is None else {"winner_lr_rl": args.pilot_winner, "winner_kl": args.pilot_kl, **{k: cfg["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "kl_coef")}},
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "run4": cfg["run4"], "collapse": cfg["collapse"], "caps_usd": cfg["caps_usd"],
             "caps": {"cost_cap_usd": cfg["caps_usd"]["total"], "unmetered_reserve_usd": cfg["caps_usd"]["unmetered_reserve"]},      # C1's shape (close_evidence reads it), beside C2's own caps_usd
@@ -2135,6 +2176,8 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         problems = [f"the working folder cannot be checked for a git repository ({_exc_text(exc)}): run from a folder that exists and that, with all its parents, can be searched"]
     try:
         cfg = load_config(args.config)
+        if args.pilot_winner is not None or args.pilot_kl is not None:
+            cfg = apply_pilot_pick(cfg, args.pilot_winner, args.pilot_kl)
     except (ValueError, KeyError, OSError) as exc:
         _say(f"refused: {_exc_text(exc)}")
         return EXIT_REFUSED

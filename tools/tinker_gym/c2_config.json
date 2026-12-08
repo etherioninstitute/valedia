@@ -70,7 +70,7 @@
     "replay_per_step": 6,
     "kl_coef": 0.05,
     "loss_fn": "importance_sampling",
-    "max_tokens": 100,
+    "max_tokens": 128,
     "temperature": 1.0,
     "eval_every": 10,
     "dev_n": 240,
@@ -93,7 +93,7 @@
   "caps_usd": {
     "total": 17.0,
     "stage1_sft": 1.29,
-    "rl_arm": 14.5,
+    "rl_arm": 15.2,
     "control_arm": 0.0,
     "final_heldout_eval_each": 0.15,
     "unmetered_reserve": 0.5,
@@ -226,19 +226,16 @@
     "macro_drop": 0.03,
     "clear_abstain_max": 0.2,
     "dev_cm_max": 0.06,
-    "consecutive_evals": 2
+    "consecutive_evals": 2,
+    "call1_ba_single_min": 0.865,
+    "baseline_free_from_step": 20
   },
   "pilot": {
-    "lr_sft_grid": [
-      3e-05,
-      9e-05
-    ],
     "lr_rl_grid": [
       1.5e-05,
       3e-05
     ],
-    "rl_steps": 10,
-    "lr_sft_default_gain": 0.015,
+    "rl_steps": 15,
     "lr_rl_big_batch_from": 2.5e-05,
     "prompts_big": 48,
     "prompts_small": 32,
@@ -246,12 +243,18 @@
     "valid_json_min": 0.99,
     "groups_kept_min": 22,
     "groups_probe": 32,
-    "kl_lo": 0.02,
-    "kl_hi": 0.08,
+    "kl_lo": 0.01,
+    "kl_hi": 0.06,
     "dev_cm_max": 0.03,
-    "budget_usd": 5.5,
+    "budget_usd": 6.85,
     "lr_sft_max_exclusive": 0.0002,
-    "lr_rl_max_exclusive": 5e-05
+    "lr_rl_max_exclusive": 5e-05,
+    "kl_nudge_above": 0.035,
+    "kl_coef_nudged": 0.08,
+    "tie_within": 0.005,
+    "min8_margin": 0.03,
+    "run4_steps_big": 80,
+    "run4_steps_small": 120
   },
   "run4": {
     "run_id": "c2-20261207a",
@@ -264,9 +267,11 @@
     "changes": {
       "arms": "absent -> [\"rl\"]",
       "caps_usd.control_arm": "2.7 -> 0.0",
-      "caps_usd.rl_arm": "18.5 -> 14.5",
+      "caps_usd.rl_arm": "18.5 -> 15.2",
       "caps_usd.total": "23.0 -> 17.0",
+      "collapse.baseline_free_from_step": "absent -> 20",
       "collapse.call1_ba_min": "absent -> 0.875",
+      "collapse.call1_ba_single_min": "absent -> 0.865",
       "collapse.clear_abstain_max": "absent -> 0.2",
       "collapse.consecutive_evals": "absent -> 2",
       "collapse.dev_cm_max": "absent -> 0.06",
@@ -283,22 +288,26 @@
       "data.unclear.heldout": "150 -> 120",
       "heldout_pin.items": "750 -> 840",
       "heldout_pin.sha256": "22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe -> e1014beb2bb87bd18041f7b395b8d6b16f9800993aad3b99e47e08615e37be32",
-      "pilot.budget_usd": "absent -> 5.5",
+      "pilot.budget_usd": "absent -> 6.85",
       "pilot.call1_ba_min": "absent -> 0.885",
       "pilot.dev_cm_max": "absent -> 0.03",
       "pilot.groups_kept_min": "absent -> 22",
       "pilot.groups_probe": "absent -> 32",
-      "pilot.kl_hi": "absent -> 0.08",
-      "pilot.kl_lo": "absent -> 0.02",
+      "pilot.kl_coef_nudged": "absent -> 0.08",
+      "pilot.kl_hi": "absent -> 0.06",
+      "pilot.kl_lo": "absent -> 0.01",
+      "pilot.kl_nudge_above": "absent -> 0.035",
       "pilot.lr_rl_big_batch_from": "absent -> 2.5e-05",
       "pilot.lr_rl_grid": "absent -> [1.5e-05, 3e-05]",
       "pilot.lr_rl_max_exclusive": "absent -> 5e-05",
-      "pilot.lr_sft_default_gain": "absent -> 0.015",
-      "pilot.lr_sft_grid": "absent -> [3e-05, 9e-05]",
       "pilot.lr_sft_max_exclusive": "absent -> 0.0002",
+      "pilot.min8_margin": "absent -> 0.03",
       "pilot.prompts_big": "absent -> 48",
       "pilot.prompts_small": "absent -> 32",
-      "pilot.rl_steps": "absent -> 10",
+      "pilot.rl_steps": "absent -> 15",
+      "pilot.run4_steps_big": "absent -> 80",
+      "pilot.run4_steps_small": "absent -> 120",
+      "pilot.tie_within": "absent -> 0.005",
       "pilot.valid_json_min": "absent -> 0.99",
       "reward.cal_scale": "0.35 -> 0.6",
       "reward.cal_tilt": "1.0 -> 2.0",
@@ -307,6 +316,7 @@
       "train.dev_unclear_n": "absent -> 48",
       "train.early_stop_min_delta": "0.01 -> 0.005",
       "train.lr_rl": "4e-06 -> 3e-05",
+      "train.max_tokens": "100 -> 128",
       "train.no_stop_before_step": "absent -> 48",
       "train.prompts_per_step": "32 -> 48",
       "train.rl_max_steps": "150 -> 80",
@@ -314,7 +324,9 @@
     },
     "design_changes": {
       "control_arm": "dropped from the run (Carbon, ruling 2): it cut the booked cap from 23 to 17 inside the owner's 89; the Stage-1 reference and frozen_run2 replace it as the baselines",
-      "max_tokens": "stays 100 as ruled; the answers carry a trace now: measured 113 tokens at most, 69 of 5000 over 100 (see the run-4 report)"
+      "max_tokens": "100 -> 128 (Carbon, run-4 ruling R4): the answers carry a trace, measured 113 tokens at most, 69 of 5000 over 100, none over 128",
+      "pilots": "ruling R1/R5: no SFT sweep (lr_sft 3e-05); one Stage-1 seed, two 15-step RL pilots; the winner sets run 4's shape (80 x 48 or 120 x 32) and kl_coef (0.08 if KL in (0.035, 0.060])",
+      "rl_arm_cap": "14.5 -> 15.2 inside the same $17 booking (ruling R5): 120 steps of 6 x 32 at max_tokens 128 estimate $15.09 for the RL arm; 1.29 + 15.2 + 0.5 = 16.99"
     },
     "schemes": {
       "stage1_format_gate": "after Stage 1 the first 60 dev items are sampled once (a valid rate under 0.95 stops the run); the dev slice must then reach a macro balanced accuracy of 0.60, else no RL step is paid",
@@ -325,7 +337,7 @@
       "reward": "the answer writes a short trace first, then evidence, p_leak and the verdict; the trace earns nothing; p_leak digits are credited by the calibration term alone (factored advantage)",
       "gates": "unchanged byte for byte",
       "answers": "every answer the run teaches, trace included, is checked against max_tokens in the run's own tokens, end token included, before anything is booked; a longer one refuses the run",
-      "collapse": "the RL arm stops and rolls back to the best fully feasible checkpoint (else Stage 1) after two dev evaluations in a row flagged by KL, valid rate, Call-1 slice, macro BA, abstention or misses",
+      "collapse": "the RL arm stops and rolls back to the best fully feasible checkpoint (else Stage 1): on one flagged evaluation for KL, valid rate or Call-1 under 0.865; on two in a row for the other flags",
       "seed": "the data seed comes from the last commit that changed c2_tasks.py (6afd964), its pre-listed fallback after a guard refusal; no held-out item was seen before the pin"
     }
   }
