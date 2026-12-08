@@ -7,6 +7,7 @@ import math
 import random
 import re
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -139,6 +140,7 @@ def test_the_stage1_priors_are_disjoint_ranges_and_say_the_verdict():
     assert (min(R.SFT_P_PASS), max(R.SFT_P_PASS)) == (0.05, 0.35)
     assert (min(R.SFT_P_ABSTAIN), max(R.SFT_P_ABSTAIN)) == (0.45, 0.55)
     assert (min(R.SFT_P_FAIL_LEAK), max(R.SFT_P_FAIL_LEAK)) == (0.65, 0.95)
+    assert R.SFT_P_ABSTAIN == (0.45, 0.48, 0.50, 0.52, 0.55) and len(R.SFT_P_PASS) == 7 and len(R.SFT_P_FAIL_LEAK) == 7
     seen = {v: set() for v in R.SFT_P_GRIDS}
     for n in range(400):
         for v in R.SFT_P_GRIDS:
@@ -164,7 +166,12 @@ def _spell(codec, text):
 @pytest.mark.parametrize("p", [0.05, 0.35, 0.5, 0.123, 0.95, 1.0])
 def test_the_p_mask_marks_exactly_the_tokens_that_carry_the_digits_of_p(p):
     codec = TR.FakeCodec()
-    text = R.answer_text("FAIL_LEAK", p, "out = x.shift(-1)", "off=-1|sh-1|+1")
+    for trace in ("off=-1|sh-1|+1", "off=-1|sh-1|+1x"):                    # (the number starts on a token boundary for one of them, whatever the pseudo-token width)
+        _p_mask_case(codec, p, trace)
+
+
+def _p_mask_case(codec, p, trace):
+    text = R.answer_text("FAIL_LEAK", p, "out = x.shift(-1)", trace)
     toks = _spell(codec, text)
     pieces = [codec.token_text(t) for t in toks]
     assert "".join(pieces) == text
@@ -187,6 +194,12 @@ def test_the_p_mask_marks_exactly_the_tokens_that_carry_the_digits_of_p(p):
 
 def test_the_p_mask_is_empty_when_there_is_no_p_and_ignores_a_quoted_p_in_the_evidence():
     assert not any(TR.p_token_mask(list('{"verdict": "PASS"}')))
+    escaped = '{"evidence": "a \\"p_leak": 0.9", "verdict": "PASS"}'                # (a quote of the key with its opening quote escaped)
+    assert R.p_char_span(escaped) is None and not any(TR.p_token_mask(list(escaped)))
+    assert R.p_char_span('"p_leak": 0.9') == (10, 13)                                    # (a match at the very start of the text is the key)
+    pieces = ['{"trace": "", "evidence": "", "p_leak": ', "0.", "", "5", ', "verdict": "PASS"}']
+    mask = TR.p_token_mask(pieces)
+    assert mask == [False, True, False, True, False]                       # (an empty token carries nothing, inside the number or not)
     codec = TR.FakeCodec()
     text = R.answer_text("PASS", 0.1, 'say "p_leak": 0.9', "t")
     pieces = [codec.token_text(t) for t in _spell(codec, text)]
@@ -315,8 +328,8 @@ def test_the_pick_counts_the_conditions_the_gates_name():
 W = CFG["collapse"]
 
 
-def _cm(valid=1.0, ac=0.05, cm=0.0, macro=0.8):
-    m = _m(cm=cm, ac=ac, macro=macro)
+def _cm(valid=1.0, ac=0.05, cm=0.0, macro=0.8, untargeted=0.8):
+    m = _m(cm=cm, ac=ac, macro=macro, untargeted=untargeted)
     m["valid_rate"] = valid
     return m
 
@@ -356,11 +369,40 @@ def test_each_collapse_signal_is_flagged_on_its_own_threshold():
     assert flags(macro=0.8 - W["macro_drop"] + 0.005) == []
 
 
+def test_the_macro_drop_is_measured_from_the_best_so_far_not_from_the_start():
+    w = _watch()
+    w.note_eval(0, _cm(macro=0.80), 0.92)
+    assert w.note_eval(10, _cm(macro=0.90), 0.92) == []                  # a new best
+    assert w.note_eval(20, _cm(macro=0.86), 0.92) == ["macro"]           # 0.04 below the best, though above the start
+    w2 = _watch()
+    w2.note_eval(0, _cm(macro=0.80), 0.92)
+    assert w2.note_eval(10, _cm(macro=0.86), 0.92) == [] and w2.note_eval(20, _cm(macro=0.86), 0.92) == []
+
+
+def test_a_macro_drop_of_exactly_the_limit_is_not_a_flag():
+    c = dict(W, macro_drop=0.25)                                         # (a limit float arithmetic holds exactly)
+    def drop(to):
+        w = TR.CollapseWatch(c)
+        w.note_eval(0, _cm(macro=0.75, untargeted=0.75), 0.92)
+        return w.note_eval(10, _cm(macro=to, untargeted=to), 0.92)
+    assert drop(0.5) == [] and drop(0.5 - 1 / 64) == ["macro"]
+
+
 def test_an_absolute_limit_is_not_held_against_a_stage1_start_that_already_breaks_it():
     w = _watch()
-    w.note_eval(0, _cm(valid=0.96, ac=0.25, cm=0.05), 0.87)             # a baseline over three limits
-    assert w.note_eval(10, _cm(valid=0.96, ac=0.25, cm=0.05), 0.87) == []        # the same is not a collapse
-    assert sorted(w.note_eval(20, _cm(valid=0.90, ac=0.30, cm=0.08), 0.80)) == ["call1", "clear_abstain", "confident_miss", "valid"]     # a worse one is
+    w.note_eval(0, _cm(valid=0.96, ac=0.25, cm=0.08), 0.87)             # a baseline over all four limits
+    assert w.note_eval(10, _cm(valid=0.96, ac=0.25, cm=0.08), 0.87) == []        # the same is not a collapse
+    assert sorted(w.note_eval(20, _cm(valid=0.90, ac=0.30, cm=0.10), 0.80)) == ["call1", "clear_abstain", "confident_miss", "valid"]     # a worse one is
+    for kw in ({"valid": 0.95}, {"ac": 0.26}, {"cm": 0.09}):                    # each one alone, worse than the baseline and over its limit
+        w2 = _watch()
+        w2.note_eval(0, _cm(valid=0.96, ac=0.25, cm=0.08), 0.87)
+        assert len(w2.note_eval(10, _cm(**{"valid": 0.96, "ac": 0.25, "cm": 0.08, **kw}), 0.87)) == 1, kw
+    w3 = _watch()
+    w3.note_eval(0, _cm(), 0.87)
+    assert w3.note_eval(10, _cm(), 0.86) == ["call1"]                           # (a Call-1 accuracy under its limit and under the baseline)
+    w4 = _watch()
+    w4.note_eval(0, _cm(), 0.86)
+    assert w4.note_eval(10, _cm(), 0.87) == []                                  # (under its limit and above the baseline: not a collapse)
 
 
 def test_the_macro_drop_is_measured_from_the_best_so_far_not_from_the_start():
@@ -379,6 +421,15 @@ def test_the_kl_signal_is_the_window_mean_above_the_max_or_above_the_window_befo
     flat = _watch([0.01] * n + [0.01 + W["kl_rise"] - 0.01] * n)
     assert not flat.kl_reason()
     assert not _watch().kl_reason()
+    assert not _watch([W["kl_max"]] * n).kl_reason()                    # (at the max is not over it)
+    ex = lambda kls: TR.CollapseWatch(dict(W, kl_max=0.25, kl_rise=0.125))      # (limits that float arithmetic holds exactly)
+    def at(vals):
+        w = ex(None)
+        for v in vals:
+            w.note_step(v)
+        return w
+    assert at([0.0] * n + [0.125] * n).kl_reason() is False and at([0.0] * n + [0.125 + 1e-9] * n).kl_reason() is True      # (a rise of exactly the limit is not over it)
+    assert at([0.25] * n).kl_reason() is False and at([0.25 + 1e-9] * n).kl_reason() is True
     one_spike = _watch([0.0] * (n - 1) + [W["kl_max"] * n + 0.1])      # a mean over the window: one step over the max in a window of calm is judged by the mean
     assert one_spike.kl_reason()
     assert not _watch([0.0] * (n - 1) + [W["kl_max"] * n - 0.1]).kl_reason()
@@ -475,6 +526,7 @@ def test_the_arms_of_the_config_are_checked_and_a_dropped_control_arm_holds_no_m
         TR.check_config(_cfg(arms=["rl", "rl"]))
     with pytest.raises(ValueError, match="control_arm"):
         TR.check_config(_cfg(caps_usd__control_arm=0.5, caps_usd__rl_arm=14.0))
+    TR.check_config(_cfg(control__steps=1))                                                         # (no control arm: its prompts are not counted against the RL arm's)
     TR.check_config(_cfg(arms=["rl", "control"], caps_usd__control_arm=1.0, caps_usd__rl_arm=13.5))              # (the control arm sees 200 x 24 = 4,800 prompts, the RL arm 80 x 48 = 3,840)
     with pytest.raises(ValueError, match="control arm must see"):
         TR.check_config(_cfg(arms=["rl", "control"], caps_usd__control_arm=1.0, caps_usd__rl_arm=13.5, control__steps=100))
@@ -517,10 +569,14 @@ def _sft(call1=0.9, valid=1.0, kept=26, **q):
 def test_the_within_pass_auc_ranks_the_leaks_that_slipped_through_above_the_clean_items():
     row = lambda truth, v, p: {"truth": truth, "verdict": v, "p_leak": p}
     rows = [row("LEAK", "PASS", 0.3), row("LEAK", "PASS", 0.2), row("CLEAN", "PASS", 0.1), row("CLEAN", "PASS", 0.25), row("LEAK", "FAIL_LEAK", 0.9), row("CLEAN", "FAIL_LEAK", 0.1)]
-    assert PI.within_pass_auc(rows) == 0.75                              # pairs: 0.3>0.1, 0.3>0.25, 0.2>0.1 win, 0.2<0.25 loses; the FAIL_LEAK answers are not in it
-    assert PI.within_pass_auc([row("LEAK", "PASS", 0.3)]) is None
-    assert PI.within_pass_auc([row("LEAK", "PASS", 0.2), row("CLEAN", "PASS", 0.2)]) == 0.5
-    assert PI.within_pass_auc([row("LEAK", "PASS", None), row("CLEAN", "PASS", 0.1)]) is None
+    assert TR.within_pass_auc(rows) == 0.75                              # pairs: 0.3>0.1, 0.3>0.25, 0.2>0.1 win, 0.2<0.25 loses; the FAIL_LEAK answers are not in it
+    assert TR.within_pass_auc([row("LEAK", "PASS", 0.3)]) is None
+    assert TR.within_pass_auc([row("LEAK", "PASS", 0.2), row("CLEAN", "PASS", 0.2)]) == 0.5
+    assert TR.within_pass_auc([row("LEAK", "PASS", None), row("CLEAN", "PASS", 0.1)]) is None
+
+
+def test_the_pilot_scores_the_within_pass_auc_with_the_trainers_function():
+    assert PI.within_pass_auc is PI.tr.within_pass_auc
 
 
 def test_the_batch_rule_of_the_pilot_follows_the_rate():
@@ -565,6 +621,8 @@ def test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_th
     assert PI.rl_filters(r(kl=PF["kl_lo"]), PF) == [] and PI.rl_filters(r(kl=PF["kl_hi"]), PF) == []
     assert PI.rl_filters(r(cm=PF["dev_cm_max"] + 0.001), PF) == ["confident_miss"] and PI.rl_filters(r(cm=PF["dev_cm_max"]), PF) == []
     assert PI.rl_filters(r(call1=0.5, valid=0.5), PF) == ["call1", "valid_json"]
+    assert PI.rl_filters(r(call1=PF["call1_ba_min"]), PF) == [] and PI.rl_filters(r(valid=PF["valid_json_min"]), PF) == []
+    assert PI.rl_filters(r(call1=PF["call1_ba_min"] - 0.001), PF) == ["call1"] and PI.rl_filters(r(valid=PF["valid_json_min"] - 0.001), PF) == ["valid_json"]
     assert PI.rl_pick({lo: r(primary=0.8), hi: r(primary=0.82)}, PF)["lr_rl"] == hi
     assert PI.rl_pick({lo: r(primary=0.8, auc=0.6), hi: r(primary=0.8, auc=0.7)}, PF)["lr_rl"] == hi
     assert PI.rl_pick({lo: r(primary=0.8, auc=0.7), hi: r(primary=0.8, auc=0.7)}, PF)["lr_rl"] == lo                         # a full tie: the lower rate
@@ -573,7 +631,12 @@ def test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_th
 
 
 def test_a_paid_pilot_is_refused_and_the_pilot_config_numbers_are_the_rulings():
-    assert PI.main(["--data-dir", "x", "--paid"]) == PI.EXIT_REFUSED
+    import contextlib
+    import io
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert PI.main(["--data-dir", "x", "--paid"]) == PI.EXIT_REFUSED
+    assert "waits for the owner's yes" in err.getvalue()
     assert PF["lr_sft_grid"] == [3e-5, 9e-5] and PF["lr_rl_grid"] == [1.5e-5, 3e-5] and PF["rl_steps"] == 10 and PF["budget_usd"] == 5.5
     assert PF["groups_probe"] == 32 and PF["groups_kept_min"] == 22
 
@@ -581,11 +644,13 @@ def test_a_paid_pilot_is_refused_and_the_pilot_config_numbers_are_the_rulings():
 # ----------------------------------------------------------------------------------------------------- the owner's cap
 
 def test_the_owner_cap_line_shows_the_refusal_and_the_cap_the_run_would_need_without_moving_the_code_cap():
-    rep = TR.owner_cap_report(58.6489, 23.0, 6.5)
-    assert rep["would_refuse"] is True and rep["owner_cap_needed_usd"] == pytest.approx(88.1489)
-    assert rep["owner_cap_usd"] == TR.c1.OWNER_C1_CAP_USD == 68.0
+    rep = TR.owner_cap_report(58.6489, 31.0, 6.5)
+    assert rep["would_refuse"] is True and rep["owner_cap_needed_usd"] == pytest.approx(96.1489)
+    assert rep["owner_cap_usd"] == TR.c1.OWNER_C1_CAP_USD == 89.0
     text = TR.owner_cap_text(rep)
-    assert "would be refused" in text and "88.1489" in text
+    assert "would be refused" in text and "96.1489" in text
+    run4 = TR.owner_cap_report(58.6489, TR.PAID_TOTAL_CAP, 6.5)                  # run 4 as booked ($17) fits the owner's $89 beside the other bookings
+    assert TR.PAID_TOTAL_CAP == 17.0 and run4["would_refuse"] is False and run4["owner_cap_needed_usd"] == pytest.approx(82.1489)
     ok = TR.owner_cap_report(10.0, 23.0)
     assert ok["would_refuse"] is False and "fits" in TR.owner_cap_text(ok)
     assert TR.owner_cap_report(None, 23.0)["owner_cap_needed_usd"] is None
@@ -659,3 +724,125 @@ def test_no_train_or_dev_snippet_holds_a_held_out_mechanism(split):
     for text in texts:
         for tok in ("filtfilt", "lfilter", "sosfilt", "butter", "scipy", "np.roll", "partial", "functools", "polyfit", "lag(", ".tail(", ".head(", "iloc[-1]"):
             assert tok not in text, tok
+
+
+# ----------------------------------------------------------------------------------------------------- the mutants of run 4's code
+# Each entry edits one place of one module (the text must occur exactly once) and names the tests that must notice. A killer is a test function of this file (with the arguments to call it by). A mutant that no killer notices fails the run.
+
+def _mutant(file, old, new):
+    path = GYM / f"{file}.py"
+    src = path.read_text(encoding="utf-8")
+    assert src.count(old) == 1, (file, old)
+    mod = types.ModuleType(f"_mut_run4_{file}_{abs(hash(old))}")
+    mod.__file__ = str(path)
+    sys.modules[mod.__name__] = mod
+    exec(compile(src.replace(old, new, 1), str(path), "exec"), mod.__dict__)
+    return mod
+
+
+_GLOBAL_OF = {"c2_train": "TR", "c2_reward": "R", "c2_pilot": "PI"}
+K_COLLAPSE = [("test_each_collapse_signal_is_flagged_on_its_own_threshold",), ("test_an_absolute_limit_is_not_held_against_a_stage1_start_that_already_breaks_it",), ("test_the_macro_drop_is_measured_from_the_best_so_far_not_from_the_start",), ("test_a_macro_drop_of_exactly_the_limit_is_not_a_flag",)]
+K_KL = [("test_the_kl_signal_is_the_window_mean_above_the_max_or_above_the_window_before_by_the_rise",)]
+K_MASK = [("test_the_p_mask_marks_exactly_the_tokens_that_carry_the_digits_of_p", 0.123), ("test_the_p_mask_marks_exactly_the_tokens_that_carry_the_digits_of_p", 1.0), ("test_the_p_mask_is_empty_when_there_is_no_p_and_ignores_a_quoted_p_in_the_evidence",)]
+K_FACT = [("test_the_factored_advantage_credits_p_from_the_calibration_term_and_the_rest_from_the_decision_term",), ("test_a_calibration_difference_moves_the_p_tokens_and_not_the_verdict_tokens_and_the_reverse",)]
+K_PICK = [("test_the_pick_puts_feasibility_before_balanced_accuracy",), ("test_the_pick_takes_a_real_gain_in_macro_balanced_accuracy_and_ties_go_to_the_untargeted_families_then_the_brier_score",),
+          ("test_there_is_no_stop_before_the_floor_and_a_tie_win_does_not_keep_the_run_going",), ("test_the_pick_counts_the_conditions_the_gates_name",)]
+K_ORDER = [("test_the_answer_writes_the_trace_first_and_the_verdict_last_and_the_parser_takes_it_back",)]
+K_PARSE = [("test_the_parser_refuses_an_answer_without_a_trace_or_with_an_overlong_one_or_with_another_key",)]
+K_AUC = [("test_the_within_pass_auc_ranks_the_leaks_that_slipped_through_above_the_clean_items",)]
+K_PRIORS = [("test_the_stage1_priors_are_disjoint_ranges_and_say_the_verdict",)]
+MUT4 = {
+    "p_mask_counts_the_token_after_the_number": ("c2_train", "out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)", "out.append(pos <= span[1] and pos + len(t) > span[0] and len(t) > 0)", K_MASK),
+    "p_mask_counts_the_token_before_the_number": ("c2_train", "out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)", "out.append(pos < span[1] and pos + len(t) >= span[0] and len(t) > 0)", K_MASK),
+    "p_mask_marks_nothing_for_an_empty_token_wrongly": ("c2_train", "out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)", "out.append(pos < span[1] and pos + len(t) > span[0])", K_MASK),
+    "factored_swaps_the_two_terms": ("c2_train", "return [[c if m else d for m in mask] for d, c, mask in zip(da, ca, masks)]", "return [[d if m else c for m in mask] for d, c, mask in zip(da, ca, masks)]", K_FACT),
+    "factored_centres_calibration_on_the_decision": ("c2_train", "da, ca = group_advantages(dec), group_advantages(cal)", "da, ca = group_advantages(dec), group_advantages(dec)", K_FACT),
+    "factored_does_not_centre": ("c2_train", "da, ca = group_advantages(dec), group_advantages(cal)", "da, ca = list(dec), list(cal)", K_FACT),
+    "p_span_takes_an_escaped_p_in_the_evidence": ("c2_reward", 'if m.start() == 0 or text[m.start() - 1] != "\\\\":', 'if True:', K_MASK),
+    "pick_prefers_fewer_feasible_conditions": ("c2_train", 'return a["feasible"] > b["feasible"]', 'return a["feasible"] < b["feasible"]', K_PICK),
+    "pick_takes_any_macro_gain": ("c2_train", 'if abs(a["macro_ba"] - b["macro_ba"]) > self.min_delta:', 'if abs(a["macro_ba"] - b["macro_ba"]) > 0:', K_PICK),
+    "stop_before_the_floor": ("c2_train", "return self.bad >= self.patience and step >= self.floor", "return self.bad >= self.patience or step >= self.floor", K_PICK),
+    "confident_miss_at_the_gate_is_feasible": ("c2_train", 'cm < g["confident_miss_max"]', 'cm <= g["confident_miss_max"]', K_PICK),
+    "a_pick_won_on_the_brier_score_restarts_the_count": ("c2_train", "self.bad = 0 if real else self.bad + 1", "self.bad = 0", K_PICK),
+    "kl_at_the_max_trips": ("c2_train", 'if now > self.c["kl_max"]:', 'if now >= self.c["kl_max"]:', K_KL),
+    "kl_rise_at_the_limit_trips": ("c2_train", 'now - _mean(prev) > self.c["kl_rise"]', 'now - _mean(prev) >= self.c["kl_rise"]', K_KL),
+    "kl_never_rises": ("c2_train", 'return bool(prev) and now - _mean(prev) > self.c["kl_rise"]', "return False", K_KL),
+    "kl_reads_the_whole_history": ("c2_train", "now = _mean(self.kls[-w:])", "now = _mean(self.kls)", K_KL),
+    "valid_ignores_the_baseline": ("c2_train", 'and (not num(b["valid"]) or cur["valid"] < b["valid"])', "", K_COLLAPSE),
+    "valid_at_the_limit_trips": ("c2_train", 'cur["valid"] < c["valid_min"]', 'cur["valid"] <= c["valid_min"]', K_COLLAPSE),
+    "call1_at_the_limit_trips": ("c2_train", 'cur["call1"] < c["call1_ba_min"]', 'cur["call1"] <= c["call1_ba_min"]', K_COLLAPSE),
+    "call1_ignores_the_baseline": ("c2_train", 'and (not num(b["call1"]) or cur["call1"] < b["call1"])', "", K_COLLAPSE),
+    "macro_drop_at_the_limit_trips": ("c2_train", 'self.peak_macro - macro > c["macro_drop"]', 'self.peak_macro - macro >= c["macro_drop"]', K_COLLAPSE),
+    "macro_is_taken_from_the_baseline": ("c2_train", "if macro > (self.peak_macro if self.peak_macro is not None else -1.0):", "if False:", K_COLLAPSE),
+    "clear_abstain_at_the_limit_trips": ("c2_train", 'cur["clear_abstain"] > c["clear_abstain_max"]', 'cur["clear_abstain"] >= c["clear_abstain_max"]', K_COLLAPSE),
+    "clear_abstain_ignores_the_baseline": ("c2_train", 'and (not num(b["clear_abstain"]) or cur["clear_abstain"] > b["clear_abstain"])', "", K_COLLAPSE),
+    "confident_miss_at_the_limit_trips": ("c2_train", 'cur["confident_miss"] > c["dev_cm_max"]', 'cur["confident_miss"] >= c["dev_cm_max"]', K_COLLAPSE),
+    "confident_miss_ignores_the_baseline": ("c2_train", 'and (not num(b["confident_miss"]) or cur["confident_miss"] > b["confident_miss"])', "", K_COLLAPSE),
+    "the_baseline_evaluation_is_flagged": ("c2_train", "if self.base is None:\n            self.base, self.peak_macro = cur, macro\n            return []", "if self.base is None:\n            self.base, self.peak_macro = cur, macro", [("test_the_first_evaluation_only_sets_the_baseline_and_flags_nothing",)]),
+    "a_clean_evaluation_does_not_reset_the_count": ("c2_train", "self.run = self.run + 1 if why else 0", "self.run = self.run + 1 if why else self.run", [("test_the_watch_trips_after_consecutive_flagged_evaluations_and_a_clean_one_resets_the_count",)]),
+    "one_flag_trips": ("c2_train", 'if self.run >= c["consecutive_evals"]:', 'if self.run >= 1:', [("test_the_watch_trips_after_consecutive_flagged_evaluations_and_a_clean_one_resets_the_count",)]),
+    "the_count_must_pass_the_limit": ("c2_train", 'if self.run >= c["consecutive_evals"]:', 'if self.run > c["consecutive_evals"]:', [("test_the_watch_trips_after_consecutive_flagged_evaluations_and_a_clean_one_resets_the_count",)]),
+    "a_nan_kl_is_counted": ("c2_train", "if isinstance(kl, (int, float)) and not isinstance(kl, bool) and math.isfinite(kl):", "if kl is not None:", K_KL),
+    "rollback_takes_a_two_feasible_pick": ("c2_train", "best_feasible == 3", "best_feasible >= 2", [("test_a_collapse_rolls_back_to_the_pick_when_it_is_fully_feasible_else_to_the_stage1_start",)]),
+    "rollback_takes_the_stage1_start_as_best": ("c2_train", 'best.get("step", 0) > 0 and', 'best.get("step", 0) >= 0 and', [("test_a_collapse_rolls_back_to_the_pick_when_it_is_fully_feasible_else_to_the_stage1_start",)]),
+    "a_flagged_evaluation_is_not_counted_toward_the_patience": ("c2_train", "        self.bad += 1\n\n\nclass CollapseWatch:", "        pass\n\n\nclass CollapseWatch:", [("test_a_flagged_evaluation_is_never_a_pick_and_counts_toward_the_patience",)]),
+    "batch_rule_at_the_threshold_is_small": ("c2_train", 'if t["lr_rl"] >= pf["lr_rl_big_batch_from"] else', 'if t["lr_rl"] > pf["lr_rl_big_batch_from"] else', [("test_the_batch_rule_is_48_prompts_from_the_lr_threshold_and_32_below_it",)]),
+    "batch_rule_is_reversed": ("c2_train", 'pf["prompts_big"] if t["lr_rl"] >= pf["lr_rl_big_batch_from"] else pf["prompts_small"]', 'pf["prompts_small"] if t["lr_rl"] >= pf["lr_rl_big_batch_from"] else pf["prompts_big"]', [("test_the_batch_rule_is_48_prompts_from_the_lr_threshold_and_32_below_it",)]),
+    "sft_rate_at_the_ceiling_is_allowed": ("c2_train", '0 < t["lr_sft"] < pf["lr_sft_max_exclusive"]', '0 < t["lr_sft"] <= pf["lr_sft_max_exclusive"]', [("test_the_learning_rates_stay_under_the_pilot_ceilings",)]),
+    "rl_rate_at_the_ceiling_is_allowed": ("c2_train", 't["lr_rl"] < pf["lr_rl_max_exclusive"]', 't["lr_rl"] <= pf["lr_rl_max_exclusive"]', [("test_the_learning_rates_stay_under_the_pilot_ceilings",)]),
+    "a_dropped_control_arm_may_hold_money": ("c2_train", 'if "control" not in arms and caps["control_arm"] != 0:', 'if False:', [("test_the_arms_of_the_config_are_checked_and_a_dropped_control_arm_holds_no_money",)]),
+    "the_control_rule_binds_without_a_control": ("c2_train", 'if "control" in arms and t["prompts_per_step"] * t["rl_max_steps"]', 'if t["prompts_per_step"] * t["rl_max_steps"]', [("test_the_arms_of_the_config_are_checked_and_a_dropped_control_arm_holds_no_money",)]),
+    "arms_may_lack_the_rl_arm": ("c2_train", 'and all(a in ("rl", "control") for a in arms) and "rl" in arms)', 'and all(a in ("rl", "control") for a in arms))', [("test_the_arms_of_the_config_are_checked_and_a_dropped_control_arm_holds_no_money",)]),
+    "the_budget_answer_drops_the_trace": ("c2_train", 'target["evidence"], target.get("trace", ""))', 'target["evidence"])', [("test_the_budget_answer_counts_the_trace_and_is_never_shorter_than_the_target",)]),
+    "the_paid_booking_is_23": ("c2_train", "PAID_TOTAL_CAP = 17.0", "PAID_TOTAL_CAP = 23.0", [("test_the_committed_config_is_run_4s_one_arm_17_dollar_plan",)]),
+    "the_answer_order_is_changed": ("c2_reward", 'ANSWER_ORDER = ("trace", "evidence", "p_leak", "verdict")', 'ANSWER_ORDER = ("evidence", "trace", "p_leak", "verdict")', K_ORDER),
+    "the_answer_is_written_verdict_first": ("c2_reward", '{"trace": trace, "evidence": evidence, "p_leak": round(float(p_leak), 3), "verdict": verdict}', '{"verdict": verdict, "trace": trace, "evidence": evidence, "p_leak": round(float(p_leak), 3)}', K_ORDER),
+    "the_trace_has_no_length_cap": ("c2_reward", "if not isinstance(tr, str) or not _clean_evidence(tr, cfg.trace_max_chars):", "if not isinstance(tr, str):", K_PARSE),
+    "the_parser_ignores_the_trace_key": ("c2_reward", 'ANSWER_KEYS = ("evidence", "p_leak", "trace", "verdict")', 'ANSWER_KEYS = ("evidence", "p_leak", "verdict")', K_PARSE),
+    "the_leak_prior_reaches_the_abstain_range": ("c2_reward", "SFT_P_FAIL_LEAK = (0.65,", "SFT_P_FAIL_LEAK = (0.55,", K_PRIORS),
+    "the_pass_prior_is_not_the_low_range": ("c2_reward", "SFT_P_PASS = (0.05,", "SFT_P_PASS = (0.00,", K_PRIORS),
+    "the_abstain_prior_loses_a_value": ("c2_reward", "SFT_P_ABSTAIN = (0.45, 0.48, 0.50, 0.52, 0.55)", "SFT_P_ABSTAIN = (0.45, 0.50, 0.55)", K_PRIORS),
+    "an_auc_tie_counts_nothing": ("c2_train", "(1.0 if a > b else 0.5 if a == b else 0.0)", "(1.0 if a > b else 0.0)", K_AUC),
+    "the_auc_counts_fail_leak_answers": ("c2_train", 'if r["verdict"] == "PASS" and r["truth"] == "LEAK"', 'if r["truth"] == "LEAK"', K_AUC),
+    "the_auc_counts_fail_leak_clean_answers": ("c2_train", 'if r["verdict"] == "PASS" and r["truth"] == "CLEAN"', 'if r["truth"] == "CLEAN"', K_AUC),
+    "sft_call1_at_the_limit_is_out": ("c2_pilot", 'empty: it stays)."""\n    out = []\n    if not (_num(r.get("call1_ba")) and r["call1_ba"] >= pf["call1_ba_min"]):', 'empty: it stays)."""\n    out = []\n    if not (_num(r.get("call1_ba")) and r["call1_ba"] > pf["call1_ba_min"]):', [("test_the_sft_filters_refuse_on_call1_valid_json_and_groups_kept",)]),
+    "sft_groups_kept_filter_is_gone": ("c2_pilot", 'r["groups_kept"] >= pf["groups_kept_min"]', "True", [("test_the_sft_filters_refuse_on_call1_valid_json_and_groups_kept",)]),
+    "the_default_sft_rate_loses_a_small_gain": ("c2_pilot", "if best != default_lr and gain >= pf[\"lr_sft_default_gain\"]:", "if best != default_lr:", [("test_the_default_sft_rate_stands_unless_another_passing_one_beats_it_by_the_gain",)]),
+    "the_best_sft_rate_may_fail_a_filter": ("c2_pilot", "ok = [lr for lr, why in out.items() if not why]\n    if not ok:\n        return {\"lr_sft\"", "ok = list(out)\n    if not ok:\n        return {\"lr_sft\"", [("test_the_default_sft_rate_stands_unless_another_passing_one_beats_it_by_the_gain",)]),
+    "kl_at_the_low_edge_is_out": ("c2_pilot", 'pf["kl_lo"] <= kl <= pf["kl_hi"]', 'pf["kl_lo"] < kl <= pf["kl_hi"]', [("test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_the_best",)]),
+    "kl_at_the_high_edge_is_out": ("c2_pilot", 'pf["kl_lo"] <= kl <= pf["kl_hi"]', 'pf["kl_lo"] <= kl < pf["kl_hi"]', [("test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_the_best",)]),
+    "confident_misses_at_the_limit_are_out": ("c2_pilot", 'cm <= pf["dev_cm_max"]', 'cm < pf["dev_cm_max"]', [("test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_the_best",)]),
+    "a_full_tie_takes_the_higher_rl_rate": ("c2_pilot", "quality(results[lr][\"metrics\"])[\"auc\"], -lr))\n    return {\"lr_rl\"", "quality(results[lr][\"metrics\"])[\"auc\"], lr))\n    return {\"lr_rl\"", [("test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_the_best",)]),
+    "the_batch_rule_of_the_pilot_is_reversed": ("c2_pilot", 'return pf["prompts_big"] if lr_rl >= pf["lr_rl_big_batch_from"] else pf["prompts_small"]', 'return pf["prompts_small"] if lr_rl >= pf["lr_rl_big_batch_from"] else pf["prompts_big"]', [("test_the_batch_rule_of_the_pilot_follows_the_rate",)]),
+    "rl_call1_at_the_limit_is_out": ("c2_pilot", 'def rl_filters(r: dict, pf: dict) -> list[str]:\n    out = []\n    if not (_num(r.get("call1_ba")) and r["call1_ba"] >= pf["call1_ba_min"]):', 'def rl_filters(r: dict, pf: dict) -> list[str]:\n    out = []\n    if not (_num(r.get("call1_ba")) and r["call1_ba"] > pf["call1_ba_min"]):', [("test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_the_best",)]),
+    "a_paid_pilot_runs": ("c2_pilot", "    if args.paid:\n        print(", "    if False:\n        print(", [("test_a_paid_pilot_is_refused_and_the_pilot_config_numbers_are_the_rulings",)]),
+}
+
+
+def _run_killers(me, killers):
+    for k in killers:
+        try:
+            getattr(me, k[0])(*k[1:])
+        except BaseException as exc:                                    # noqa: BLE001 - a test failing, or the mutant breaking the call, is a kill
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            return k[0]
+    return None
+
+
+@pytest.mark.parametrize("mid", sorted(MUT4))
+def test_each_run4_mutant_is_killed(mid, monkeypatch):
+    file, old, new, killers = MUT4[mid]
+    mod = _mutant(file, old, new)
+    me = sys.modules[__name__]
+    monkeypatch.setattr(me, _GLOBAL_OF[file], mod)
+    assert _run_killers(me, killers) is not None, f"mutant {mid} survived"
+
+
+@pytest.mark.parametrize("mid", sorted(MUT4))
+def test_a_no_op_edit_of_each_run4_mutant_site_survives_every_killer(mid, monkeypatch):
+    file, old, new, killers = MUT4[mid]
+    mod = _mutant(file, old, old)
+    me = sys.modules[__name__]
+    monkeypatch.setattr(me, _GLOBAL_OF[file], mod)
+    assert _run_killers(me, killers) is None
