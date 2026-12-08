@@ -97,9 +97,9 @@ FROZEN_RUN2_UNCLEAR = ("unclear_label_horizon", "unclear_fill_rule")
 # How a split's items are shared out over its families and UNCLEAR kinds when not equally (the frozen run-2 set always is): the events family has three times a family's share of the pairs and the two events UNCLEAR kinds a twelfth of a helper kind's,
 # so that no word of the events notes (macro, ts, events ...) is mostly in UNCLEAR items; the "visible" families (decidable items that read a name defined in view, built like the UNCLEAR items of their split) are about half of the
 # decidable items of train, dev and held-out, so that reading a name is not a mark of an UNCLEAR item.
-FAMILY_WEIGHTS = {**{f: 4 for f in TRAIN_FAMILIES}, "event_knowledge": 12, "visible_helper": 15, "visible_setting": 3, "visible_dataclass": 3, "visible_classattr": 3, "visible_dictentry": 3,
-                  "visible_config": 2, "visible_callable": 2}         # (the last two are dev families: each name an UNCLEAR config or callable item leaves undefined is read by enough decidable ones)
-UNCLEAR_WEIGHTS = {"unclear_timestamp": 1, "unclear_series_lag": 1, "unclear_helper_smooth": 4, "unclear_helper_scale": 4, "unclear_setting": 1, "unclear_binding": 3}
+FAMILY_WEIGHTS = {**{f: 4 for f in TRAIN_FAMILIES}, "event_knowledge": 16, "visible_helper": 15, "visible_setting": 3, "visible_dataclass": 3, "visible_classattr": 3, "visible_dictentry": 3,
+                  "visible_config": 3, "visible_callable": 3}         # (the last two are dev families: each name an UNCLEAR config or callable item leaves undefined is read by enough decidable ones)
+UNCLEAR_WEIGHTS = {"unclear_timestamp": 1, "unclear_series_lag": 1, "unclear_helper_smooth": 2, "unclear_helper_scale": 2, "unclear_setting": 1, "unclear_binding": 3}
 
 
 def split_families(split: str) -> tuple[tuple, tuple]:
@@ -1075,6 +1075,11 @@ def _reader_helper(rng, k, methods=("smooth", "scale")) -> Reader:
     return Reader(code, (ns, method), [{"lib": "causal", "ns": ns}, {"lib": "both_ways", "ns": ns}], f"what the helper's {method} looks at is not given", define, tuple(sibs))
 
 
+def _mix(k: int, tag: str) -> int:
+    """A deterministic, well-mixed non-negative integer of the draw index `k`: it does not cycle with the quota of a family (a family of 24 items reaches the same spread as one of 70)."""
+    return int(hashlib.sha256(f"mix/{tag}/{k}".encode()).hexdigest()[:8], 16)
+
+
 _SETTING_COMBOS = ((0, "CENTERED"), (0, "SYMMETRIC"), (1, "LAG"), (1, "SHIFT"), (1, "OFFSET"), (1, "STEP"), (2, "FORWARD"), (2, "CAUSAL"))
 
 
@@ -1089,7 +1094,7 @@ def _reader_setting(rng, k) -> Reader:
         expr, comp, values = f"x.cumsum() if {s_} else x[::-1].cumsum()[::-1]", [{s_: True}, {s_: False}], {"causal": "True", "forward": "False"}
     code = _u_body(rng, _u_note(rng, s_), col, name, expr)
     pool = [n for n in _SETTINGS if n != s_]
-    others = rng.sample(pool, 1 + (k // len(_SETTING_COMBOS)) % 4)           # (the sibling settings the block defines besides the one read: as many in a decidable item as in an UNCLEAR one)
+    others = rng.sample(pool, 1 + _mix(k, "setting") % 4)                     # (the sibling settings the block defines besides the one read: as many in a decidable item as in an UNCLEAR one, whatever the quota of the family)
     position = rng.randrange(len(others) + 1)
     note = rng.choice(_NAME_NOTES)
 
@@ -1355,7 +1360,7 @@ def _reader_binding(rng, k, forms=_BIND_FORMS) -> Reader:
     names = _BIND_NAMES[form]
     nm = names[(k // len(forms)) % len(names)]
     a = _BIND_ATTRS[(k // (len(forms) * len(names))) % len(_BIND_ATTRS)]
-    siblings = (k // (len(forms) * len(names) * len(_BIND_ATTRS))) % 3
+    siblings = 1 + _mix(k, "binding") % 2                                      # (the same number of siblings in a decidable item and in an UNCLEAR one, whatever the quota of the family)
     key = a.upper() if form == "classattr" else a
     ref = {"dataclass": f"{nm}.{a}", "classattr": f"{nm}.{key}", "dictentry": f"{nm}['{a}']"}[form]
     if a == "center":
@@ -1365,7 +1370,7 @@ def _reader_binding(rng, k, forms=_BIND_FORMS) -> Reader:
     code = _u_body(rng, _u_note(rng, nm), col, name, expr)
     sibs, note = rng.sample([n for n in names if n != nm], siblings), rng.choice(_NAME_NOTES)
     rest = {n_: rng.choice(("2", "3", "5")) for n_ in _BIND_ATTRS if n_ != a}
-    sib_value = {n_: rng.choice(("1", "0")) for n_ in sibs}
+    sib_value = {n_: rng.choice(("1", "0") if a == "center" else ("0", "2")) for n_ in sibs}      # (a number never the read value of either twin, 1 or -1: the twins then differ by their one line)
     position = rng.randrange(siblings + 1)
 
     def one(n_, value):
@@ -1468,18 +1473,22 @@ def _wts(rng, k=None) -> Draw:
     return _two(_indent_decoy(body), "out = " + base + _sh(el), "out = " + base + _sh(ec), {}, rng, _F_DECOYS, 0.3)
 
 
-def _feat_named(pairs, cols=("close", "volume", "ret"), widths=("3", "5", "8", "13"), shifts=("1", "2", "3")):
-    """Like `_feat` for the held-out composition pairs: the shift or the window of an item is, in `_NAMED_P` of them, a constant the module defines in view (`HORIZON = 2`, `SPAN = 5`)."""
+_TR_WIN_NAMES = ("WINDOW", "LOOKBACK", "N_BARS_BACK")
+_TR_SHIFT_NAMES = ("LAG_BARS", "STEP_BARS", "SKIP_BARS")
+
+
+def _feat_named(pairs, cols=("close", "volume", "ret"), widths=("3", "5", "8", "13"), shifts=("1", "2", "3"), hz=_HZ_NAMES, win=_WIN_NAMES):
+    """Like `_feat` with the shift or the window of an item, in `_NAMED_P` of them, a constant the module defines in view (`HORIZON = 2`, `SPAN = 5`; the train families name theirs `LAG_BARS`, `WINDOW`: other names)."""
     def make(rng, _unused=None) -> Draw:
         col = rng.choice(cols)
         leak_e, clean_e = rng.choice(pairs)
         w, k = rng.choice(widths), rng.choice(shifts)
         head = ""
         if "{D}" in leak_e and rng.random() < _NAMED_P:
-            nm = rng.choice(_HZ_NAMES)
+            nm = rng.choice(hz)
             head, k = head + f"{nm} = {k}\n\n\n", nm
         elif "{W}" in leak_e and rng.random() < _NAMED_P:
-            nm = rng.choice(_WIN_NAMES)
+            nm = rng.choice(win)
             head, w = head + f"{nm} = {w}\n\n\n", nm
         leak_e, clean_e = (e.replace("{W}", w).replace("{D}", k) for e in (leak_e, clean_e))
         body = f"{head}{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
@@ -1649,16 +1658,16 @@ TEMPLATES: dict[str, list[Template]] = {
     "survivorship": [Template("survivorship/dropna", "survivorship", "universe", _sv_dropna),
                      Template("survivorship/alive", "survivorship", "universe", _sv_alive),
                      Template("survivorship/comprehension", "survivorship", "universe", _sv_comp)],
-    "centered_window": [Template("centered_window/stat", "centered_window", "feature", _feat(_CW_STAT)),
-                        Template("centered_window/apply", "centered_window", "feature", _feat(_CW_APPLY, widths=("3", "5", "7"))),
+    "centered_window": [Template("centered_window/stat", "centered_window", "feature", _feat_named(_CW_STAT, cols=_F_COLS, hz=_TR_SHIFT_NAMES, win=_TR_WIN_NAMES)),
+                        Template("centered_window/apply", "centered_window", "feature", _feat_named(_CW_APPLY, cols=_F_COLS, widths=("3", "5", "7"), hz=_TR_SHIFT_NAMES, win=_TR_WIN_NAMES)),
                         Template("centered_window/frame", "centered_window", "feature", _feat_df(_CW_FRAME))],
     "reversed_pass": [Template("reversed_pass/cumulative", "reversed_pass", "feature", _feat(_RV_CUM)),
                       Template("reversed_pass/ewm", "reversed_pass", "feature", _feat(_RV_EWM)),
                       Template("reversed_pass/numpy", "reversed_pass", "feature", _feat(_RV_NP))],
-    "future_shift_feature": [Template("future_shift_feature/shift", "future_shift_feature", "feature", _feat(_FS_SHIFT)),
-                             Template("future_shift_feature/ratio", "future_shift_feature", "feature", _feat(_FS_RATIO))],
-    "group_aggregate": [Template("group_aggregate/transform", "group_aggregate", "feature", _feat(_GA_TRANSFORM, widths=("10", "20", "30"))),
-                        Template("group_aggregate/relative", "group_aggregate", "feature", _feat(_GA_RELATIVE, widths=("10", "20", "30")))],
+    "future_shift_feature": [Template("future_shift_feature/shift", "future_shift_feature", "feature", _feat_named(_FS_SHIFT, cols=_F_COLS, hz=_TR_SHIFT_NAMES, win=_TR_WIN_NAMES)),
+                             Template("future_shift_feature/ratio", "future_shift_feature", "feature", _feat_named(_FS_RATIO, cols=_F_COLS, hz=_TR_SHIFT_NAMES, win=_TR_WIN_NAMES))],
+    "group_aggregate": [Template("group_aggregate/transform", "group_aggregate", "feature", _feat_named(_GA_TRANSFORM, cols=_F_COLS, widths=("10", "20", "30"), hz=_TR_SHIFT_NAMES, win=_TR_WIN_NAMES)),
+                        Template("group_aggregate/relative", "group_aggregate", "feature", _feat_named(_GA_RELATIVE, cols=_F_COLS, widths=("10", "20", "30"), hz=_TR_SHIFT_NAMES, win=_TR_WIN_NAMES))],
     "index_gather": [Template("index_gather/take", "index_gather", "feature", _feat(_IG_TAKE, shifts=("1", "2", "3", "5"))),
                      Template("index_gather/iloc", "index_gather", "feature", _feat(_IG_ILOC, shifts=("1", "2", "3", "5")))],
     "visible_helper": [Template("visible_helper/read", "visible_helper", "feature", _vis_helper)],
