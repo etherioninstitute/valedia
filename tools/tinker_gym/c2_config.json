@@ -282,7 +282,7 @@
       "data.unclear.dev": "60 -> 120",
       "data.unclear.heldout": "150 -> 120",
       "heldout_pin.items": "750 -> 840",
-      "heldout_pin.sha256": "22306bf307fa -> e1014beb2bb8",
+      "heldout_pin.sha256": "22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe -> e1014beb2bb87bd18041f7b395b8d6b16f9800993aad3b99e47e08615e37be32",
       "pilot.budget_usd": "absent -> 5.5",
       "pilot.call1_ba_min": "absent -> 0.885",
       "pilot.dev_cm_max": "absent -> 0.03",
@@ -326,7 +326,7 @@
       "gates": "unchanged byte for byte",
       "answers": "every answer the run teaches, trace included, is checked against max_tokens in the run's own tokens, end token included, before anything is booked; a longer one refuses the run",
       "collapse": "the RL arm stops and rolls back to the best fully feasible checkpoint (else Stage 1) after two dev evaluations in a row flagged by KL, valid rate, Call-1 slice, macro BA, abstention or misses",
-      "seed": "the data seed comes from the last commit that changed c2_tasks.py (04a526e), its pre-listed fallback after a guard refusal; no held-out item was seen before the pin"
+      "seed": "the data seed comes from the last commit that changed c2_tasks.py (6afd964), its pre-listed fallback after a guard refusal; no held-out item was seen before the pin"
     }
   }
 }
