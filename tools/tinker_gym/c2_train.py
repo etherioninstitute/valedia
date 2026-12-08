@@ -240,10 +240,10 @@ _CONFIG_RANGES = {
     "pilot.rl_steps": (1, 1000, _R_COUNT), "pilot.lr_sft_default_gain": (0, 1, _R_FRAC), "pilot.lr_rl_big_batch_from": (0, 0.1, "a learning rate"),
     "pilot.prompts_big": (1, 10000, "prompts per RL step"), "pilot.prompts_small": (1, 10000, "prompts per RL step"), "pilot.call1_ba_min": (0, 1, _R_FRAC),
     "pilot.valid_json_min": (0, 1, _R_FRAC), "pilot.groups_kept_min": (0, 10000, _R_COUNT), "pilot.groups_probe": (1, 10000, _R_COUNT),
-    "pilot.kl_lo": (0, 100, "a KL value"), "pilot.kl_hi": (0, 100, "a KL value"), "pilot.dev_cm_max": (0, 1, _R_FRAC),
+    "pilot.kl_lo": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.kl_hi": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.dev_cm_max": (0, 1, _R_FRAC),
     "pilot.budget_usd": (0, 100, _R_USD), "pilot.lr_sft_max_exclusive": (0, 0.1, "a learning rate"), "pilot.lr_rl_max_exclusive": (0, 0.1, "a learning rate"),
 }
-_CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is the run-3 held-out scheme, 194 characters (a test counts it); its model id is 31 characters
+_CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is run 4's seed rule, 196 characters (a test counts it); its model id is 31 characters
 
 
 def _numeric_leaves(cfg, path=""):
@@ -713,6 +713,11 @@ class CollapseWatch:
             self.tripped = True
         self.log.append({"step": step, "reasons": why})
         return why
+
+
+def pick_record(key: dict | None) -> dict | None:
+    """The pick's key as the report writes it: a number that is not finite (the Brier score of an evaluation that has none is infinite, so that it loses every tie) is written as null; the file takes no infinity."""
+    return None if key is None else {k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in key.items()}
 
 
 def rollback_target(best: dict, best_feasible: int | None, stage1_start: dict) -> tuple[dict, str]:
@@ -1556,7 +1561,7 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
         log.warning("RL arm: cost cap reached in %s: %s", phase, _exc_text(exc))
         stop = "cost_cap_reached"
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
-            "stopper_best_step": stopper.best_step, "pick": stopper.best, "cap_in": phase if stop == "cost_cap_reached" else None,
+            "stopper_best_step": stopper.best_step, "pick": pick_record(stopper.best), "cap_in": phase if stop == "cost_cap_reached" else None,
             "collapse": {"tripped": watch.tripped, "log": watch.log, "rolled_back_to": rolled}}
 
 
@@ -1703,7 +1708,7 @@ def stage1_format_gate(ctx: Ctx, stage1: dict) -> dict:
         comp = evaluate(ctx, sampler, comp_items, meter, hold, "stage1_composition_gate")
         macro = _mean([f["balanced_accuracy"] for f in comp["metrics"]["by_family"].values()])
         rec["composition_ba"] = macro
-        rec["composition_passed"] = bool(macro is not None and macro >= t["stage1_dev_ba_min"])
+        rec["composition_passed"] = bool(t["stage1_dev_ba_min"] <= 0 or (macro is not None and macro >= t["stage1_dev_ba_min"]))          # (a floor of 0 is no floor: the fake client's small rigs run without one; the committed floor is 0.6)
         rec["passed"] = rec["composition_passed"]
         rec["failed"] = None if rec["passed"] else "composition"
     else:
@@ -1777,7 +1782,7 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
 
 # The longest question of the committed data is 668 characters; these are the bounds an item may have (a question up to 4000 characters: just under six times that one).
 # The cost of the items that pass is then checked as a whole by `worst_case_costs` against the meter's own last checks, so the size of an item does not take a run that was admitted to a cap.
-_FIELD_MAX = {"id": 100, "split": 20, "template": 100, "family": 100, "question": 4000, "answer": 100, "leaky_line": 400}
+_FIELD_MAX = {"id": 100, "split": 20, "template": 100, "family": 100, "question": 4000, "answer": 100, "leaky_line": 400, "code": 4000, "detector": 40}
 _CHOICE_MAX, _LABEL_MAX, _DESC_MAX = 26, 100, 600
 
 
@@ -1806,9 +1811,9 @@ def _text_problem(item: dict, keys: tuple[str, ...]) -> str | None:
 
 def _audit_item_problem(item: dict) -> str | None:
     """Why an audit item (train, dev or held-out) cannot be used, or None: every field the prompt, the grader and the evaluation read has the
-    kind they rely on (c2_reward reads `truth` and `leaky_line` (`.strip()`), c2_tasks.build_prompt reads `question`, the run reads
+    kind they rely on (c2_reward reads `truth` and `leaky_line` (`.strip()`) and, for the causal trace, `code` and `detector`, c2_tasks.build_prompt reads `question`, the run reads
     `id`, `split`, `template` and `family`)."""
-    why = _text_problem(item, ("id", "split", "template", "family", "question"))
+    why = _text_problem(item, ("id", "split", "template", "family", "question", "code", "detector"))
     if why:
         return why
     truth, line = item.get("truth"), item.get("leaky_line")

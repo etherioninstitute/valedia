@@ -575,6 +575,15 @@ def test_the_within_pass_auc_ranks_the_leaks_that_slipped_through_above_the_clea
     assert TR.within_pass_auc([row("LEAK", "PASS", None), row("CLEAN", "PASS", 0.1)]) is None
 
 
+def test_the_pick_record_writes_an_infinite_brier_as_null_and_leaves_the_key_alone():
+    key = {"feasible": 3, "macro_ba": 0.8, "untargeted_ba": 0.75, "brier": math.inf, "step": 4}
+    rec = TR.pick_record(key)
+    assert rec == {"feasible": 3, "macro_ba": 0.8, "untargeted_ba": 0.75, "brier": None, "step": 4} and TR.pick_record(None) is None
+    json.dumps(rec, allow_nan=False)
+    assert key["brier"] == math.inf and TR.pick_record({"brier": 0.2})["brier"] == 0.2
+    assert TR.pick_record({"x": -math.inf, "y": math.nan}) == {"x": None, "y": None}
+
+
 def test_the_pilot_scores_the_within_pass_auc_with_the_trainers_function():
     assert PI.within_pass_auc is PI.tr.within_pass_auc
 
@@ -749,6 +758,7 @@ K_PICK = [("test_the_pick_puts_feasibility_before_balanced_accuracy",), ("test_t
           ("test_there_is_no_stop_before_the_floor_and_a_tie_win_does_not_keep_the_run_going",), ("test_the_pick_counts_the_conditions_the_gates_name",)]
 K_ORDER = [("test_the_answer_writes_the_trace_first_and_the_verdict_last_and_the_parser_takes_it_back",)]
 K_PARSE = [("test_the_parser_refuses_an_answer_without_a_trace_or_with_an_overlong_one_or_with_another_key",)]
+K_PICKREC = [("test_the_pick_record_writes_an_infinite_brier_as_null_and_leaves_the_key_alone",)]
 K_AUC = [("test_the_within_pass_auc_ranks_the_leaks_that_slipped_through_above_the_clean_items",)]
 K_PRIORS = [("test_the_stage1_priors_are_disjoint_ranges_and_say_the_verdict",)]
 MUT4 = {
@@ -815,6 +825,8 @@ MUT4 = {
     "a_full_tie_takes_the_higher_rl_rate": ("c2_pilot", "quality(results[lr][\"metrics\"])[\"auc\"], -lr))\n    return {\"lr_rl\"", "quality(results[lr][\"metrics\"])[\"auc\"], lr))\n    return {\"lr_rl\"", [("test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_the_best",)]),
     "the_batch_rule_of_the_pilot_is_reversed": ("c2_pilot", 'return pf["prompts_big"] if lr_rl >= pf["lr_rl_big_batch_from"] else pf["prompts_small"]', 'return pf["prompts_small"] if lr_rl >= pf["lr_rl_big_batch_from"] else pf["prompts_big"]', [("test_the_batch_rule_of_the_pilot_follows_the_rate",)]),
     "rl_call1_at_the_limit_is_out": ("c2_pilot", 'def rl_filters(r: dict, pf: dict) -> list[str]:\n    out = []\n    if not (_num(r.get("call1_ba")) and r["call1_ba"] >= pf["call1_ba_min"]):', 'def rl_filters(r: dict, pf: dict) -> list[str]:\n    out = []\n    if not (_num(r.get("call1_ba")) and r["call1_ba"] > pf["call1_ba_min"]):', [("test_the_rl_pick_filters_on_kl_confident_misses_call1_and_json_then_takes_the_best",)]),
+    "the_pick_record_keeps_an_infinity": ("c2_train", "None if isinstance(v, float) and not math.isfinite(v) else v", "v", K_PICKREC),
+    "the_pick_record_drops_a_finite_number": ("c2_train", "None if isinstance(v, float) and not math.isfinite(v) else v", "None if isinstance(v, float) else v", K_PICKREC),
     "a_paid_pilot_runs": ("c2_pilot", "    if args.paid:\n        print(", "    if False:\n        print(", [("test_a_paid_pilot_is_refused_and_the_pilot_config_numbers_are_the_rulings",)]),
 }
 
