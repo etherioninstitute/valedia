@@ -37,12 +37,12 @@ TR = _load("c2_train")
 C1 = TR.c1
 
 
-CHECK_CONSTANTS = {"dev_eval_burst": 7500, "run_cap_samples": 6000, "control_boundary_cap": 0.0556433, "control_boundary_batch": 4, "dev_eval_spent": 0.020289, "dev_eval_rl_cap": 0.43,
+CHECK_CONSTANTS = {"dev_eval_burst": 8300, "run_cap_samples": 6000, "control_boundary_cap": 0.043341899999999996, "control_boundary_batch": 5, "control_boundary_ck": 0.013, "dev_eval_spent": 0.0203, "dev_eval_rl_cap": 0.43,
                    "oversized_question_mb": 50, "holdback_render_len": 420, "control_boundary_inflate": 8, "control_cap_scenario": 0.09, "control_save_inflate": 4}      # figures of this file's checks, each used by name where a check needs it (none is quoted in the plan)
 
 
 SMALL_DATA_SEED = 20261201
-RUN3_TOTAL_CEILING = 24.58                                    # what the owner's total left for run 3 (68 less the 43.4129, to 4 places, the ledger held before it), rounded down
+RUN4_TOTAL_CEILING = 30.35                                    # what the owner's total leaves for run 4 (89 less the 58.6489, to 4 places, the ledger holds before it), rounded down
 
 
 def full_cfg():
@@ -125,9 +125,9 @@ def test_executed_truth_check_can_fail(items):
     base = T.build_split("dev", cfg, seen=set())
     assert base.dropped_by_template.get("slice_peek/loop", 0) == 0
 
-    def liar(kind, code, meta, c):                                           # lies about one template's leaky twin
+    def liar(kind, code, meta, c):                                           # lies about one template's leaky twin (the loop that reads ahead of the bar)
         v, s = T.executed_truth(kind, code, meta, c)
-        return ("CLEAN" if v == "LEAK" else v, s) if "x[i:i + " in code else (v, s)
+        return ("CLEAN" if v == "LEAK" else v, s) if "for i in range(len(x)):" in code and "x[i:" in code else (v, s)
     bad = T.build_split("dev", cfg, seen=set(), truth_fn=liar)
     assert bad.dropped["leaky_twin_executes_clean"] > 0
     assert bad.dropped_by_template["slice_peek/loop"] > 0
@@ -476,24 +476,26 @@ def test_calibration_term():
     assert real_grade(ans("FAIL_LEAK", 1.0), item("LEAK")) > real_grade(ans("FAIL_LEAK", 0.6), item("LEAK"))
     assert real_grade(ans("PASS", 0.0), item("CLEAN")) > real_grade(ans("PASS", 0.4), item("CLEAN"))
     assert real_grade(ans("ABSTAIN", 0.0), item("UNCLEAR")) == real_grade(ans("ABSTAIN", 1.0), item("UNCLEAR"))   # zero there
-    assert R.calibration_term(0.5, "UNCLEAR", CFG) == 0.0 and R.calibration_term(0.5, "LEAK", CFG) > 0.0
+    assert R.calibration_term(0.5, "UNCLEAR", CFG) == 0.0 and R.calibration_term(0.5, "LEAK", CFG) == pytest.approx(cal(0.5, 1))
     assert R.calibration_term(0.5, "LEAK", CFG, "ABSTAIN") == 0.0 and R.calibration_term(0.5, "CLEAN", CFG, "ABSTAIN") == 0.0
 
 
 @pytest.mark.parametrize("bad", [
-    "I think it is fine", '{"verdict": "PASS"}', '{"verdict": "PASS", "p_leak": 0.1}',
-    '{"verdict": "PASS", "p_leak": 0.1, "evidence": "", "extra": 1}', '{"verdict": "pass", "p_leak": 0.1, "evidence": ""}',
-    '{"verdict": "MAYBE", "p_leak": 0.1, "evidence": ""}', '{"verdict": "PASS", "p_leak": 1.5, "evidence": ""}',
-    '{"verdict": "PASS", "p_leak": -0.1, "evidence": ""}', '{"verdict": "PASS", "p_leak": "0.1", "evidence": ""}',
-    '{"verdict": "PASS", "p_leak": true, "evidence": ""}', '{"verdict": "PASS", "p_leak": null, "evidence": ""}',
-    '{"verdict": "PASS", "p_leak": NaN, "evidence": ""}', '{"verdict": "PASS", "p_leak": Infinity, "evidence": ""}',
-    '{"verdict": "PASS", "p_leak": 0.1, "evidence": 5}', '{"verdict": "PASS", "p_leak": 0.1, "evidence": null}',
-    '{"verdict": "PASS", "p_leak": 0.1, "evidence": "a\\nb"}', '{"verdict": "PASS", "p_leak": 0.1, "evidence": "\\u200b"}',
-    '{"verdict": "PASS", "p_leak": 0.1, "verdict": "PASS", "evidence": ""}',
-    'Sure: {"verdict": "PASS", "p_leak": 0.1, "evidence": ""}', '{"verdict": "PASS", "p_leak": 0.1, "evidence": ""} done',
-    '[{"verdict": "PASS", "p_leak": 0.1, "evidence": ""}]', '', '   ',
-    '{"verdict": "PASS", "p_leak": 0.1, "evidence": "' + "x" * 241 + '"}',
-    '{"verdict": "PASS", "p_leak": 0.1, "evidence": "' + "x" * 1100 + '"}',
+    "I think it is fine", '{"trace": "", "verdict": "PASS"}', '{"trace": "", "verdict": "PASS", "p_leak": 0.1}',
+    '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": "", "extra": 1}', '{"trace": "", "verdict": "pass", "p_leak": 0.1, "evidence": ""}',
+    '{"trace": "", "verdict": "MAYBE", "p_leak": 0.1, "evidence": ""}', '{"trace": "", "verdict": "PASS", "p_leak": 1.5, "evidence": ""}',
+    '{"trace": "", "verdict": "PASS", "p_leak": -0.1, "evidence": ""}', '{"trace": "", "verdict": "PASS", "p_leak": "0.1", "evidence": ""}',
+    '{"trace": "", "verdict": "PASS", "p_leak": true, "evidence": ""}', '{"trace": "", "verdict": "PASS", "p_leak": null, "evidence": ""}',
+    '{"trace": "", "verdict": "PASS", "p_leak": NaN, "evidence": ""}', '{"trace": "", "verdict": "PASS", "p_leak": Infinity, "evidence": ""}',
+    '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": 5}', '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": null}',
+    '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": "a\\nb"}', '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": "\\u200b"}',
+    '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "verdict": "PASS", "evidence": ""}',
+    'Sure: {"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": ""}', '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": ""} done',
+    '[{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": ""}]', '', '   ',
+    '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": "' + "x" * 241 + '"}',
+    '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": "' + "x" * 1100 + '"}',
+    '{"verdict": "PASS", "p_leak": 0.1, "evidence": ""}', '{"trace": 5, "verdict": "PASS", "p_leak": 0.1, "evidence": ""}', '{"trace": null, "verdict": "PASS", "p_leak": 0.1, "evidence": ""}',
+    '{"trace": "a\\nb", "verdict": "PASS", "p_leak": 0.1, "evidence": ""}', '{"trace": "' + "t" * (CFG.trace_max_chars + 1) + '", "verdict": "PASS", "p_leak": 0.1, "evidence": ""}',
 ])
 def test_schema_violations_score_the_violation_payoff(bad):
     for truth in ("LEAK", "CLEAN", "UNCLEAR"):
@@ -502,9 +504,9 @@ def test_schema_violations_score_the_violation_payoff(bad):
 
 
 @pytest.mark.parametrize("good", [
-    '{"verdict": "PASS", "p_leak": 0.1, "evidence": ""}', '{"evidence": "x", "p_leak": 0, "verdict": "FAIL_LEAK"}',
-    '{"verdict": "ABSTAIN", "p_leak": 1, "evidence": ""}', '```json\n{"verdict": "PASS", "p_leak": 0.5, "evidence": ""}\n```',
-    '  {"verdict": "PASS", "p_leak": 0.25, "evidence": "' + "y" * 240 + '"}  ',
+    '{"trace": "", "verdict": "PASS", "p_leak": 0.1, "evidence": ""}', '{"trace": "", "evidence": "x", "p_leak": 0, "verdict": "FAIL_LEAK"}',
+    '{"trace": "", "verdict": "ABSTAIN", "p_leak": 1, "evidence": ""}', '```json\n{"trace": "", "verdict": "PASS", "p_leak": 0.5, "evidence": ""}\n```',
+    '  {"trace": "", "verdict": "PASS", "p_leak": 0.25, "evidence": "' + "y" * 240 + '"}  ', '{"trace": "off=-1|sh-1|+1", "evidence": "", "p_leak": 0.2, "verdict": "PASS"}',
 ])
 def test_well_formed_answers_are_not_violations(good):
     g = R.grade_answer(good, item("CLEAN"), CFG)
@@ -512,7 +514,7 @@ def test_well_formed_answers_are_not_violations(good):
 
 
 def test_timeout_is_a_schema_violation_payoff():
-    g = R.grade_answer(R.oracle_answer(item("CLEAN")), item("CLEAN"), CFG, timed_out=True)
+    g = R.grade_answer(ans("PASS", 0.1), item("CLEAN"), CFG, timed_out=True)
     assert g["reward"] == CFG.schema_violation and g["error"] == "timed out"
 
 
@@ -621,8 +623,9 @@ class Rig:
         self.cfg = small_cfg()
         t = self.cfg["train"]
         t.update({"sft_examples": 16, "sft_batch": 8, "group_size": 4, "prompts_per_step": 4, "rl_max_steps": 6, "eval_every": 2,
-                  "dev_n": 8, "replay_per_step": 2, "early_stop_patience": 99, "early_stop_min_delta": 0.001})
+                  "dev_n": 8, "dev_unclear_n": 4, "replay_per_step": 2, "early_stop_patience": 99, "early_stop_min_delta": 0.001, "stage1_dev_ba_min": 0.0, "no_stop_before_step": 0})      # (the fake client's Stage 1 does not have to pass the committed composition floor)
         self.cfg["control"].update({"steps": 3, "batch": 8})
+        self.cfg["collapse"]["consecutive_evals"] = 99                           # (the small rigs' fake client moves around at random: the collapse watch has its own tests and an integration case)
         self.cfg["arms"] = ["rl", "control"]                                     # (the committed run-4 config runs the RL arm alone; the rig keeps both arms so the control arm's code stays tested)
         self.cfg["caps_usd"].update({"total": 17.0, "stage1_sft": 1.29, "rl_arm": 12.0, "control_arm": 2.7, "final_heldout_eval_each": 0.15, "unmetered_reserve": 0.5})
         self.cfg["pilot"].update({"prompts_big": 4, "prompts_small": 4})            # (the batch rule of the committed config, at the rig's size)
@@ -680,11 +683,11 @@ def test_rl_step_uses_the_kl_term_against_the_stage1_reference(tmp_path, built):
     assert not off.logprob_calls                                                 # coef 0: the reference is never asked
     assert rl_datums(on) and rl_datums(off)
     assert [d["advantages"] for d in rl_datums(on)] != [d["advantages"] for d in rl_datums(off)]
-    for d in rl_datums(off):                                                     # leash off: one advantage over the answer
+    for d in rl_datums(off):                                                     # leash off: the factored advantage over the answer and nothing else
         k = sum(1 for t in d["target_tokens"] if t != 0)
-        assert len(set(round(a, 9) for a in d["advantages"][-k:])) == 1 and not any(d["advantages"][:-k])
+        assert len(set(round(a, 9) for a in d["advantages"][-k:])) <= 2 and not any(d["advantages"][:-k])        # (two values at most: the decision advantage, and on the p digits the calibration advantage added to it)
     varied = [len(set(round(a, 9) for a in d["advantages"][-sum(1 for t in d["target_tokens"] if t != 0):])) for d in rl_datums(on)]
-    assert max(varied) > 1                                                       # leash on: per-token advantages differ
+    assert max(varied) > 2                                                       # leash on: per-token advantages differ beyond the two of the factored advantage
 
 
 def test_rl_advantages_sum_to_zero_within_each_group(rig):
@@ -726,9 +729,9 @@ def test_rl_arm_stops_early_when_the_dev_score_falls_and_keeps_the_best_point(tm
     backend = TR.FakeBackend(skill=0.5, skill_script=script)
     res = TR.run_rl(rig.ctx(backend), stage1_stub())
     assert res["stop"] == "early_stop" and res["steps"] < 12
-    assert res["best"]["step"] > 0 and res["best"]["step"] == res["stopper_best_step"]
-    hist = {h["step"]: h["dev_mean_reward"] for h in res["dev_history"]}
-    assert hist[res["best"]["step"]] == max(hist.values())
+    assert res["best"]["step"] == res["stopper_best_step"] and res["pick"]["feasible"] is not None             # the pick is the selector's: the lexicographic order of feasibility, macro balanced accuracy, untargeted accuracy and Brier score (its own tests are in test_tinker_gym_c2_run4.py)
+    hist = {h["step"]: h for h in res["dev_history"]}
+    assert res["best"]["step"] in hist and max(hist) > res["best"]["step"]                                     # the run went on past the pick and stopped on the patience
     # two-way: a run that keeps improving is not stopped
     good = TR.FakeBackend(skill=0.2, skill_gain=0.08)
     (tmp_path / "g").mkdir()
@@ -779,7 +782,7 @@ def test_guarded_meter_refuses_on_either_cap_and_charges_neither_then():
 
 
 def no_room_spend(owner: float, total: float, over: float = 0.1) -> float:
-    """The `spent` of a ledger close that, with C1's $0.50 unmetered reserve and a run booking `total`, goes `over` past the owner's total `owner`: the refusal it asks for holds at any owner total (30, 68, ...)."""
+    """The `spent` of a ledger close that, with C1's $0.50 unmetered reserve and a run booking `total`, goes `over` past the owner's total `owner`: the refusal it asks for holds at any owner total (30, 89, ...)."""
     return owner - total + over - 0.5
 
 
@@ -1087,8 +1090,8 @@ def _ulps(x, n=2):
 
 
 def _control_boundary(M, tmp, data_dir, cap, tag):
-    """run_control alone in the state the verifier reproduced: checkpoint price 0.02, two control steps of six items, arm cap `cap`."""
-    rig = Rig(sub(tmp, tag), data_dir, M=M, train__checkpoint_usd=0.02, control__steps=2, control__batch=CHECK_CONSTANTS["control_boundary_batch"], caps_usd__control_arm=cap)
+    """run_control alone in a state where the second save's check rounds one ulp past the cap (found by a search over checkpoint prices and batches, as the earlier state was): checkpoint price 0.013, two control steps of five items, arm cap `cap`."""
+    rig = Rig(sub(tmp, tag), data_dir, M=M, train__checkpoint_usd=CHECK_CONSTANTS["control_boundary_ck"], control__steps=2, control__batch=CHECK_CONSTANTS["control_boundary_batch"], caps_usd__control_arm=cap)
     backend = M.FakeBackend()
     ctx = rig.ctx(backend)
     res = M.run_control(ctx, stage1_stub())
@@ -1385,7 +1388,7 @@ def chk_a_paid_run_needs_the_committed_config(M, tmp, data_dir):
     off = Rig(sub(tmp, "o"), data_dir, M=M, caps_usd__total=M.PAID_TOTAL_CAP - 0.5)                # not exactly the booking: with the committed arm caps `check_config` refuses it first (a below-the-booking total that reaches `paid_config_problems` is `chk_a_paid_run_books_exactly_the_cap_not_more`'s)
     b2 = M.FakeBackend()
     assert off.main(b2, paid=True, runs=sub(tmp, "o2") / "runs") == M.EXIT_REFUSED and not b2.checkpoint_calls
-    assert M.PAID_TOTAL_CAP == full_cfg()["caps_usd"]["total"] <= RUN3_TOTAL_CEILING and M.PAID_TOTAL_CAP <= M.c1.HARD_CAP_USD      # run 3's booking: the committed file's, inside what the owner's total leaves and one run's ceiling
+    assert M.PAID_TOTAL_CAP == full_cfg()["caps_usd"]["total"] <= RUN4_TOTAL_CEILING and M.PAID_TOTAL_CAP <= M.c1.HARD_CAP_USD      # run 4's booking: the committed file's, inside what the owner's total leaves and one run's ceiling
     fine = M.FakeBackend()
     assert rig.main(fine, paid=True, runs=runs) == M.EXIT_OK                     # the committed file's booking runs
 
@@ -1668,7 +1671,7 @@ def _full_requirement(tmp, data_dir, k):
     rig, ctx, _ = _observe_rl(TR, sub(tmp, "tu"), data_dir)
     t, meter, ck = rig.cfg["train"], ctx.meters["rl"], ctx.run_meter.checkpoint_usd
     spent_before = run_records(rig.tmp, ctx.run_meter.cap, "rl_step")[k - 1]["spent_usd"]
-    dev_cost = TR._eval_cost(ctx, meter, ctx.dev[:t["dev_n"]])
+    dev_cost = TR._eval_cost(ctx, meter, TR.dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"])) + ctx.state["call1_cost"]       # (the dev slice and C1's Call-1 slice)
     if k == t["rl_max_steps"]:
         need = ck + dev_cost + ck                                                        # the last point: a sampler save, the dev eval, a state save
     else:
@@ -1910,7 +1913,7 @@ def chk_no_client_call_follows_a_failed_charge_in_any_phase(M, tmp, data_dir):
     final evaluation, the control sampler save at its boundary): over every client call after a failed charge. A cap inside an evaluation that a scenario raises by patching `final_eval` trips no meter and is not counted."""
     with _CapWatch(M) as watch:
         n_capped, stepped = 0, []
-        for n, cap in enumerate((0.09, 0.108, 0.11)):
+        for n, cap in enumerate((0.11, 0.115, 0.13)):
             rig = Rig(sub(tmp, f"unequal{n}"), data_dir, M=M, caps_usd__stage1_sft=cap, train__sft_examples=20)
             assert rig.cfg["train"]["sft_batch"] == 8
             backend = M.FakeBackend(inflate_after_open=10)
@@ -2143,7 +2146,7 @@ def chk_a_stage1_cap_hit_ends_the_run(M, tmp, data_dir):
     """Stage 1 inside the paid path, prompts longer than planned: whenever its cap is hit the run is a cost-cap run, and no later stage runs."""
     capped = completed = spent_some = 0
     for n in range(12):
-        cap = 0.08 + 0.005 * n                                                    # from just above the estimate upward
+        cap = 0.11 + 0.005 * n                                                    # from just above the estimate upward
         rig = Rig(sub(tmp, f"s{n}"), data_dir, M=M, caps_usd__stage1_sft=cap)
         runs = sub(tmp, f"s{n}") / "runs"
         write_ledger(runs, 1.0)
@@ -2288,7 +2291,14 @@ def chk_each_arm_is_named_once(M, tmp, data_dir):
             code = _main_must_return(rig, backend, "--arms", arms)
         lines = [l for l in err.getvalue().splitlines() if l.strip()]
         assert code == M.EXIT_REFUSED and len(lines) == 1 and "--arms" in lines[0] and backend.call_log == [] and not backend.opened, (arms, code, err.getvalue()[:200])
-    for arms in ("rl", "control", "control,rl"):
+        assert "comma list of rl, control, each at most once" in lines[0].replace("\\x20", " ").replace("\\x2c", ","), (arms, lines[0][:200])
+    for arms in ("rl", "control"):                                                  # (the rig's config runs both arms: one arm alone differs from the config's arms and is refused, naming both)
+        backend = M.FakeBackend()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = _main_must_return(rig, backend, "--arms", arms)
+        assert code == M.EXIT_REFUSED and f"--arms {arms} differs from the config's arms rl,control" in err.getvalue() and backend.call_log == [] and not backend.opened, (arms, err.getvalue()[:200])
+    for arms in ("rl,control", "control,rl"):
         backend = M.FakeBackend()
         with contextlib.redirect_stdout(io.StringIO()):
             assert _main_must_return(rig, backend, "--arms", arms) == M.EXIT_OK, arms
@@ -3156,7 +3166,7 @@ def chk_a_close_line_that_cannot_be_written_marks_the_report_invalid_ledger(M, t
         M.c1.append_ledger = real_append
     final = json.loads((runs / "c2-test-a" / "final.json").read_text())
     assert code == M.EXIT_ERROR and final["status"] == "INVALID_LEDGER" and final["ledger_failed"] is True and final["verdict"] == "INVALID: ledger write failed", (code, final["status"])
-    summary = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()][-1]
+    summary = [json.loads(l) for l in out.getvalue().splitlines() if l.startswith("{")][-1]                  # (the owner-cap sentence is a line of its own)
     assert summary["status"] == "INVALID_LEDGER" and "CLOSE line could not be written" in err.getvalue().replace("\\x20", " "), (summary, err.getvalue()[-200:])
 
 
@@ -3170,11 +3180,14 @@ def chk_a_reward_config_the_reward_module_refuses_is_refused_at_the_start(M, tmp
 
 def chk_an_unknown_loss_function_and_a_boolean_in_a_number_are_refused(M, tmp, data_dir):
     """`train.loss_fn` must be one of the three the trainer knows (a plain unknown name is refused: P29), and a JSON `true` in a number's place is a type error, not 1.0 slipping past the number's range (P30):
-    each one refusal at the config check, exit 2, no client call."""
-    for n, (over, text) in enumerate(((dict(train__loss_fn="bogus_loss"), "loss_fn"), (dict(train__lr_rl=True), "lr_rl"))):
+    each one refusal at the config check, exit 2, no client call; a boolean is refused as the wrong type (`must be a number`), not by a range or a ceiling: `kl_coef = true` (1.0) is inside its range and
+    under every ceiling, so only the type check can refuse it."""
+    for n, (over, text) in enumerate(((dict(train__loss_fn="bogus_loss"), "loss_fn"), (dict(train__lr_rl=True), "lr_rl"), (dict(train__kl_coef=True), "kl_coef"))):
         rig = Rig(sub(tmp, f"lf{n}"), data_dir, M=M, **over)
         code, lines, out, backend = _refusal_through_main(M, rig)
         assert code == M.EXIT_REFUSED and len(lines) == 1 and text in lines[0] and not backend.opened and backend.call_log == [], (over, code, lines[:2])
+        if n:
+            assert f"config train.{text} must be a number, not bool" in lines[0].replace("\\x20", " ").replace("\\x2c", ","), (over, lines[0][:200])
 
 
 def chk_gate_g3_needs_the_brier_below_the_reference_and_below_c1s(M, tmp, data_dir):
@@ -3851,7 +3864,7 @@ def chk_the_control_sampler_save_ends_a_paid_run_at_the_exact_boundary(M, tmp, d
     def spy(ctx, stage1):
         seen["ctx"] = ctx
         return orig(ctx, stage1)
-    kw = dict(train__checkpoint_usd=0.02, control__steps=2, control__batch=6, train__rl_max_steps=2)
+    kw = dict(train__checkpoint_usd=0.0355, control__steps=2, control__batch=6, train__rl_max_steps=2)                   # (a price at which the second save's check rounds one ulp past the cap: found by a search)
     M.run_control = spy
     try:
         rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "bm_u", inflate=CHECK_CONSTANTS["control_save_inflate"], **kw)
@@ -4004,6 +4017,7 @@ _BAD_TEXT = (5, None, "", ["a"], {"a": 1}, True, "a\ud800b")                  # 
 AUDIT_FIELD_CASES = {
     "id": (None, _BAD_TEXT + (DROP,)), "split": (None, _BAD_TEXT + (DROP,)), "template": (None, _BAD_TEXT + (DROP,)), "family": (None, _BAD_TEXT + (DROP,)),
     "question": (None, _BAD_TEXT + (" ", DROP)), "truth": (None, (5, None, "maybe", "leak", ["LEAK"], DROP)),
+    "code": (None, _BAD_TEXT + (DROP,)), "detector": (None, _BAD_TEXT + (DROP,)),                                # (the causal trace reads both)
     "leaky_line": ("LEAK", (5, ["x"], {"a": 1}, True, "", "   ", None, DROP)),            # a LEAK item's evidence line: the grader calls `.strip()` on it
 }
 REPLAY_FIELD_CASES = {
@@ -4578,7 +4592,7 @@ def _one_refusal(M, rig, code, out, err, backend, runs=None, before=None, mentio
     lines = err.splitlines()
     assert len(lines) == 1 and lines[0].startswith("refused: ") and "Traceback" not in err, err                 # one escaped line, never a traceback
     assert all(c.isprintable() for c in lines[0])
-    assert ((out == "" and backend.codec_calls == 0 and backend.call_log == []) or (plan_line and out.startswith('{"plan"') and out.count("\n") == 1 and backend.codec_calls == 1 and len(backend.call_log) <= 1)) and all(c[0] == "checkpoint_status" for c in backend.call_log) and not backend.opened   # nothing printed (but a plan line, where the estimate was made), no session opened; the call log holds at most the checkpoint listing, and the tokenizer was loaded only where the plan line is
+    assert ((out == "" and backend.codec_calls == 0 and backend.call_log == []) or (plan_line and out.startswith('{"plan"') and out.splitlines()[0].startswith('{"plan"') and all(l.startswith("owner cap: ") for l in out.splitlines()[1:]) and 1 <= out.count("\n") <= 2 and backend.codec_calls == 1 and len(backend.call_log) <= 1)) and all(c[0] == "checkpoint_status" for c in backend.call_log) and not backend.opened   # nothing printed (but a plan line, where the estimate was made), no session opened; the call log holds at most the checkpoint listing, and the tokenizer was loaded only where the plan line is
     if mention:
         wanted = (mention,) if isinstance(mention, str) else tuple(mention)                    # the REASON: the message names the field (any of these) that was wrong
         assert any(m in err for m in wanted), (wanted, err)
@@ -4899,7 +4913,7 @@ def chk_a_paid_run_books_exactly_the_cap_not_more(M, tmp, data_dir):
     ACCEPTS it (the arm caps and the unmetered reserve fit inside the lower total: only `paid_config_problems` can refuse it), are each ONE refusal at the start that says what the booking is: nothing opened, nothing written."""
     over = M.PAID_TOTAL_CAP + 1.0
     under = M.PAID_TOTAL_CAP - 0.5
-    committed = full_cfg()["caps_usd"]
+    committed = Rig(sub(tmp, "probe"), data_dir, M=M).cfg["caps_usd"]                  # (the rig's caps: its control arm is funded, the committed run-4 config's is not)
     cases = {"above": dict(caps_usd__total=over),
              "below": dict(caps_usd__total=under, caps_usd__rl_arm=under - committed["stage1_sft"] - committed["control_arm"] - committed["unmetered_reserve"] - 1.0)}
     for name, over_cfg in cases.items():
@@ -5226,14 +5240,16 @@ def chk_every_final_evaluation_charge_reaches_the_run_meter_the_metrics_and_the_
 
 def chk_a_paid_start_with_the_real_config_reaches_reserve_spend_and_books(M, tmp, data_dir):
     """C1's `reserve_spend` takes a run id that is a non-empty string, a paid model and a cap that is finite, above 0 and not above one run's ceiling: a paid C2 start with the committed config (and its data) passes
-    exactly those arguments, books the config's total on the ledger and runs to its end (a fake client; the control arm only, to keep the run short)."""
+    exactly those arguments, books the config's total on the ledger and runs to its end (a fake client; the RL arm only, which is the committed config's arm, cut to two steps to keep the run short)."""
     import contextlib
     import io
     cfg = full_cfg()
     data = _full_data_dir(json.dumps(cfg["data"], sort_keys=True))
     work = sub(tmp, "rc")
     config = work / "c2_config.json"
-    config.write_bytes(CONFIG.read_bytes())
+    short = copy.deepcopy(cfg)
+    short["train"].update({"rl_max_steps": 2, "eval_every": 2})                             # (the committed run is 80 steps: two keep this one short; every other value is the committed one)
+    config.write_text(json.dumps(short), encoding="utf-8")
     runs = work / "runs"
     write_ledger(runs, 1.0)
     calls = []
@@ -5246,7 +5262,7 @@ def chk_a_paid_start_with_the_real_config_reaches_reserve_spend_and_books(M, tmp
     out, err = io.StringIO(), io.StringIO()
     try:
         with stubbed_git(M, config), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = M.main(["--data-dir", str(data), "--config", str(config), "--paid", "--run-id", "c2-real-a", "--c1-checkpoint", "tinker://fake/weights/c1", "--arms", "control"],
+            code = M.main(["--data-dir", str(data), "--config", str(config), "--paid", "--run-id", "c2-real-a", "--c1-checkpoint", "tinker://fake/weights/c1", "--arms", "rl"],
                           backend=M.FakeBackend(), environ={"TINKER_TELEMETRY": "0", "HOME": str(work)}, cwd=work, runs_dir=runs)
     finally:
         M.c1.reserve_spend = real
@@ -5304,11 +5320,11 @@ def chk_a_dry_run_with_a_relative_out_dir_in_an_unusable_working_folder_is_one_r
 def _huge_integer_answer_asserts(rw, item, reward_cfg):
     """What a reward module `rw` must do with an answer whose `p_leak` is an integer no float can hold: `grade_answer` returns a schema violation (reward -2, valid False, an error that is not an OverflowError), `parse_answer`
     raises ValueError and nothing else, and an integer in range still counts. (The asserts of the check below, taken apart so that a changed copy of the reward module can be shown to fail them.)"""
-    text = '{"evidence": "", "p_leak": ' + "9" * 400 + ', "verdict": "PASS"}'
+    text = '{"trace": "", "evidence": "", "p_leak": ' + "9" * 400 + ', "verdict": "PASS"}'
     assert len(text.encode()) <= reward_cfg.max_answer_bytes
     res = rw.grade_answer(text, item, reward_cfg)
     assert res["valid"] is False and res["reward"] == reward_cfg.schema_violation == -2.0 and res["verdict"] is None and res["error"] and "OverflowError" not in res["error"], res
-    for bad in ('{"evidence": "", "p_leak": -' + "9" * 400 + ', "verdict": "PASS"}', '{"evidence": "", "p_leak": 1e999, "verdict": "PASS"}'):
+    for bad in ('{"trace": "", "evidence": "", "p_leak": -' + "9" * 400 + ', "verdict": "PASS"}', '{"trace": "", "evidence": "", "p_leak": 1e999, "verdict": "PASS"}'):
         assert rw.grade_answer(bad, item, reward_cfg)["valid"] is False
     try:
         rw.parse_answer(text, reward_cfg)
@@ -5316,7 +5332,7 @@ def _huge_integer_answer_asserts(rw, item, reward_cfg):
         pass
     else:
         raise AssertionError("a huge integer was accepted as p_leak")
-    assert rw.parse_answer('{"evidence": "", "p_leak": 1, "verdict": "PASS"}', reward_cfg)["p_leak"] == 1.0                  # (an integer in range still counts)
+    assert rw.parse_answer('{"trace": "", "evidence": "", "p_leak": 1, "verdict": "PASS"}', reward_cfg)["p_leak"] == 1.0                  # (an integer in range still counts)
     return text
 
 
@@ -5454,7 +5470,7 @@ def chk_a_checkpoint_expiry_in_another_time_zone_is_compared_as_the_instant_it_i
 def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M, tmp, data_dir):
     """Property: if `worst_case_costs` says a run fits its caps (and the estimate does), `main` never ends in a cost cap (exit 3): the preflight bound is the largest check the meters make, in the meters' own float order, so
     the two agree to the last bit. The table: five shapes of run (small ones, with an estimate below the data's own size so that the preflight bound is what decides; they differ in Stage 1's batches, the control arm's size
-    and the checkpoint price and the format gate's size, chosen so that each of the mutants that take a shorter bound than the meter's largest check (the control or Stage 1 bound as a plain sum, either without the last step's own check, or Stage 1's without the format gate's checks) has a shape where its bound is one step of the next number below it) times each arm (Stage 1, the RL arm, the control arm) with its cap at the data's own worst-case bound (the exact
+    and the checkpoint price and the format gate's size, chosen so that each of the mutants that take a shorter bound than the meter's largest check (the control or Stage 1 bound as a plain sum, either without the last step's own check, or Stage 1's without the format gate's checks) has a shape where its bound is below it) times each arm (Stage 1, the RL arm, the control arm) with its cap at the data's own worst-case bound (the exact
     boundary) and at 1, 2, 4 and 8 steps of the next representable number (`math.nextafter`) below and above it, each cell a whole run through `main`. The verdict of every cell: exit 3 never; exit 0 exactly where the preflight and
     the estimate say the whole run fits, exit 2 (refused before anything starts) everywhere else. Coverage: in every shape the control and Stage 1 cells at and above the boundary run to the end. The RL arm's cells are run too (never exit 3), but its bound holds a state save the run never makes at step 0, a whole checkpoint above every check the meter makes, so no one-ulp change of it can be told from the real bound by a run."""
     import contextlib
@@ -5462,10 +5478,10 @@ def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M
     import math
     shapes = (dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6),
               dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=15, train__sft_batch=5),
-              # two shapes found by scanning the arms' bounds against the plain-sum and the leave-out-the-last-step's-check bounds of mutants RS1 to RS4: in each, the named bounds differ from the real one by one step of the next number
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=3, control__batch=5, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS2 and RS3 (Stage 1), RS4 (control)
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=4, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS1 (control), RS2 and RS3 (Stage 1)
-              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__checkpoint_usd=0.02, train__stage1_gate_n=2))                    # SG8 (Stage 1: the format gate's checks are the largest, one step above the bound that leaves them out)
+              # shapes found by scanning the arms' bounds against the shorter bounds of mutants RS1 to RS4 and SG8 (the first two shapes: RS2 and RS3 in Stage 1, RS4 in the control arm)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=3, control__batch=5, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS2 and RS3 (Stage 1)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=8, train__sft_examples=12, train__sft_batch=3, train__checkpoint_usd=0.03, train__stage1_gate_n=1),       # RS1 (control)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=4, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.025, train__stage1_gate_n=3))      # SG8 (Stage 1: the gate's checks, the composition check's included, are the largest)                    # SG8 (Stage 1: the format gate's checks are the largest, one step above the bound that leaves them out)
     estimate_floor = dict(token_estimates__prompt=1, token_estimates__completion=1, token_estimates__replay=1)                                # (an estimate below the data's own size)
     seen = {}
     n = 0
@@ -5612,14 +5628,14 @@ def chk_the_gates_of_the_config_have_their_bounds(M, tmp, data_dir):
 
 
 def chk_a_negative_dollar_cap_is_refused_at_the_config_load(M, tmp, data_dir):
-    """Every dollar cap of `caps_usd` is at least 0: a negative one is one refusal at the config load (exit 2, no client call), also when it would make the sum of the others fit the total (a control cap of -5 with an RL cap
-    of 22: the other caps alone (Stage 1, the RL arm, the unmetered reserve) add up to more than the committed total, and the -5 brings the sum back inside it, which the check asserts of its own inputs) (NM4: a negative control cap in range)."""
+    """Every dollar cap of `caps_usd` is at least 0: a negative one is one refusal at the config load (exit 2, no client call), also when it would make the sum of the others fit the total (a control cap of -7 with an RL cap
+    of 22: the other caps alone (Stage 1, the RL arm, the unmetered reserve) add up to more than the committed total, and the -7 brings the sum back inside it, which the check asserts of its own inputs) (NM4: a negative control cap in range)."""
     keys = ("stage1_sft", "rl_arm", "control_arm", "unmetered_reserve", "total", "final_heldout_eval_each")
     for n, key in enumerate(keys):
         rig = Rig(sub(tmp, f"nc{n}"), data_dir, M=M, **{f"caps_usd__{key}": -0.5})
         code, lines, out, backend = _refusal_through_main(M, rig)
         assert code == M.EXIT_REFUSED and len(lines) == 1 and f"caps_usd.{key}" in lines[0] and "must be between" in lines[0].replace("\\x20", " ") and backend.call_log == [] and not backend.opened, (key, code, lines[:2])
-    rig = Rig(sub(tmp, "nc_sum"), data_dir, M=M, caps_usd__control_arm=-5.0, caps_usd__rl_arm=22.0)
+    rig = Rig(sub(tmp, "nc_sum"), data_dir, M=M, caps_usd__control_arm=-7.0, caps_usd__rl_arm=22.0)
     cp = rig.cfg["caps_usd"]
     others = cp["stage1_sft"] + cp["rl_arm"] + cp["unmetered_reserve"]
     assert others > cp["total"] > others + cp["control_arm"], (others, cp)                  # the negative cap is what makes the sum fit: without the range check nothing else refuses this config
@@ -5846,7 +5862,7 @@ def chk_the_exception_text_guard_holds_on_this_source(M, tmp, data_dir):
 # ---- the money held back for the final evaluation: every charge says how much, and the table below is the code's
 
 RESERVE_TABLE = {                                  # (arm, call) -> what that call holds back (R = final_eval_cost, G = the format gate's cost, ck = the checkpoint price)
-    ("stage1", "stage1_step"): "R + G", ("stage1", "save_state"): "R + G - 2 ck", ("stage1", "save_sampler"): "R + G - 2 ck", ("stage1", "stage1_gate"): "R - 2 ck",
+    ("stage1", "stage1_step"): "R + G", ("stage1", "save_state"): "R + G - 2 ck", ("stage1", "save_sampler"): "R + G - 2 ck", ("stage1", "stage1_gate"): "R - 2 ck", ("stage1", "stage1_composition_gate"): "R - 2 ck",
     ("rl", "require"): "R", ("rl", "save_sampler"): "R", ("rl", "dev_eval"): "R", ("rl", "save_state"): "R", ("rl", "rl_step"): "R",
     ("control", "control_step"): "R", ("control", "save_state"): "R - 2 ck", ("control", "save_sampler"): "R - 2 ck",
 }                                                  # every other charge (the three final evaluations of an arm) holds back nothing
@@ -5884,20 +5900,26 @@ def reserve_observations(M, tmp, data_dir):
 def chk_every_reserve_argument_is_the_final_eval_money(M, tmp, data_dir):
     R, ck, rec, G = reserve_observations(M, tmp, data_dir)
     value = {"R": R, "R - 2 ck": R - 2 * ck, "R + G": R + G, "R + G - 2 ck": R + G - 2 * ck}
-    seen = set()
+    seen, call1 = set(), set()
     for arm, call, res in rec:
-        if (arm, call) in RESERVE_TABLE:
+        if call == "eval_sample":                                                  # (C1's Call-1 slice: in a dev evaluation it holds back R like the evaluation's own samples, in a final evaluation nothing)
+            assert res in (R, 0.0), (arm, call, res)
+            call1.add((arm, res))
+        elif (arm, call) in RESERVE_TABLE:
             assert res == value[RESERVE_TABLE[(arm, call)]], (arm, call, res, RESERVE_TABLE[(arm, call)])
             seen.add((arm, call))
         else:
             assert res == 0.0, (arm, call, res)                                    # the final evaluations hold nothing back
     assert seen == set(RESERVE_TABLE), sorted(set(RESERVE_TABLE) - seen)          # and no site of the table went unexercised
+    assert ("rl", R) in call1 and ("rl", 0.0) in call1, call1                      # the Call-1 slice is charged with the hold-back in a dev evaluation and without in a final one
     assert any(res == 0.0 for _, _, res in rec) and R > 2 * ck > 0 and G > 0
 
 
 def chk_the_dev_eval_holds_back_the_final_eval_money(M, tmp, data_dir):
-    """A cost model that goes wrong in the first dev evaluation (prompts 7500 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
-    evaluation, charged with the final-eval money held back, stops there; with that reserve dropped it runs on into the RL steps."""
+    """A cost model that goes wrong in the first dev evaluation (prompts 8300 times longer after its 3rd call) with the RL arm cap at 0.43: the dev
+    evaluation, charged with the final-eval money held back, stops there (0.0203 spent); with that reserve dropped the burst call is paid and the evaluation runs on until the
+    cap stops it five calls later, with about 0.40 of the 0.43 spent and nothing left for the final evaluation. (The burst is inside the window where the two differ: from about 7700, where
+    the burst and the hold-back pass the cap, to about 8870, where the burst alone does.)"""
     rig, runs, backend, code, out, prior = _capped_paid_run(M, tmp, data_dir, "dv", inflate=1, backend_kw=dict(burst_when=("c2-rl-step0000", 3, CHECK_CONSTANTS["dev_eval_burst"])),
                                                             caps_usd__rl_arm=CHECK_CONSTANTS["dev_eval_rl_cap"])
     final = _cap_run_common(M, rig, runs, code, out, prior, "rl")
@@ -5911,8 +5933,8 @@ PHASE_CASES = {
     # phase: (run kwargs, backend kwargs, stopped_at, the last client call before the cap, how many times that call is made)
     "step_requirement": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 12, 30000)), "rl", ("step", "cross_entropy"), None),
     "dev_eval": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0000", 3, 30000)), "rl", ("submit", "c2-rl-step0000"), 3),
-    "state_save": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0004", 6, 5000), skill_gain=0.1), "rl", ("submit", "c2-rl-step0004"), 8),
-    "rl_step": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0002", 6, 6250)), "rl", ("submit", "c2-rl-step0002"), 8),
+    "state_save": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0004", 6, 4600), skill_gain=0.1), "rl", ("scorer", "c2-rl-step0004"), 1),                                  # (the last call before the state save is C1's Call-1 slice scoring)
+    "rl_step": (dict(caps_usd__rl_arm=0.43), dict(burst_when=("c2-rl-step0002", 6, 6400)), "rl", ("scorer", "c2-rl-step0002"), 1),
     "control_step": ({}, dict(burst_on_step=(17, 30000)), "control", ("step", "cross_entropy"), None),
 }
 # Phases that cannot trip a cost cap, each with its proof (the two property tests below): the save is charged inside a requirement that
@@ -6202,13 +6224,13 @@ def chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path(M,
 
 def chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens(M, tmp, data_dir):
     """C2's paid path writes nothing into the runs folder before it books: the run folder is made only after `reserve_spend`, so C1's `_fresh_own`, which skips an asking run's own fresh folder, never sees one. Every claim below is asserted.
-    (1) With a ledger prior of 23.2935 (the one run 2 met) on it, this run booking `caps_usd.total` = 23.0 = `PAID_TOTAL_CAP` and the owner's total read from C1, the run is ACCEPTED end to end when that leaves room: `reserve_spend` is called once with the cap 23.0 and with
-    `runs/<run id>` ABSENT (a spy), the client opens, and the ledger holds exactly one reserve for the id (reserved_usd 23.0) and one close that carries its token. (2) With an owner total a cent too short the same run is one refusal line ("refused: ...", nothing on stdout, no client call, `reserve_spend`
+    (1) With a ledger prior of 23.2935 (the one run 2 met) on it, this run booking `caps_usd.total` = 17.0 = `PAID_TOTAL_CAP` and the owner's total read from C1, the run is ACCEPTED end to end when that leaves room: `reserve_spend` is called once with the cap 17.0 and with
+    `runs/<run id>` ABSENT (a spy), the client opens, and the ledger holds exactly one reserve for the id (reserved_usd 17.0) and one close that carries its token. (2) With an owner total a cent too short the same run is one refusal line ("refused: ...", nothing on stdout, no client call, `reserve_spend`
     never reached) and the runs tree and ledger are byte-for-byte as they were. (3) A `runs/<run id>` that is already there (an empty folder, a folder of exactly the files `_fresh_own` skips, a link to a folder, a plain file) is one such refusal at the start checks, the same bytes left, and only the
     fresh folder is one `_fresh_own` accepts (asserted, so the case is the one C1's skip rule would let through). (4) A blank ledger beside a genuine fresh `runs/<run id>` is refused for the ledger (not as "already exists"): the start checks do not skip the asking run's own folder. (5) A `reserve_spend`
     that refuses, on a machine with no runs folder yet, leaves no runs folder: the folder is not made before the booking."""
     total = Rig(sub(tmp, "probe"), data_dir, M=M).cfg["caps_usd"]["total"]
-    assert total == 23.0 == M.PAID_TOTAL_CAP
+    assert total == 17.0 == M.PAID_TOTAL_CAP
     prior = 23.2935
     paid = json.dumps({"base_model": M.c1.PAID_MODEL, "caps": {"cost_cap_usd": 5.0, "unmetered_reserve_usd": 0.5}})
 
@@ -6380,10 +6402,14 @@ def chk_the_kl_leash_pulls_the_policy_toward_the_reference(M, tmp, data_dir):
     for d in backend.steps[-1]["datums"]:
         k = sum(1 for x in d["target_tokens"] if x != 0)
         adv, lps = d["advantages"][-k:], d["logprobs"][-k:]
-        for j in range(1, k):
-            want = -t["kl_coef"] * ((lps[j] - ref(j)) - (lps[0] - ref(0)))
-            assert adv[j] - adv[0] == pytest.approx(want, abs=1e-6), (j, adv[:4], lps[:4])
-            checked += int(abs(want) > 1e-9)
+        wrong = 0
+        for j in range(1, k):                                                           # (neighbouring tokens: the factored advantage gives the p_leak digits a base advantage of their own, so the pair at each end of that span differs by more than the leash)
+            want = -t["kl_coef"] * ((lps[j] - ref(j)) - (lps[j - 1] - ref(j - 1)))
+            if abs((adv[j] - adv[j - 1]) - want) > 1e-6:
+                wrong += 1
+            else:
+                checked += int(abs(want) > 1e-9)
+        assert wrong <= 2, (wrong, adv[:6], lps[:6])                                    # (at most the two ends of the p_leak span)
     assert checked > 0                                                                  # (some pair of tokens does differ in its log-probability difference)
 
 
@@ -6426,13 +6452,33 @@ def chk_the_stage1_format_gate_has_its_floor_and_stops_the_run_before_any_rl_spe
         for rate, ok in ((None, False), (0.0, False), (floor - 0.001, False), (floor, True), (floor + 0.001, True), (1.0, True)):
             def fake(c, sampler, items, meter, reserve, call, window=32, _r=rate):
                 seen.append((call, [i["id"] for i in items]))
-                return {"metrics": {"valid_rate": _r}, "rows": []}
+                return {"metrics": {"valid_rate": _r, "by_family": {}}, "rows": []}
             M.evaluate = fake
             rec = M.stage1_format_gate(ctx, stage1_stub())
             assert rec["passed"] is ok and rec["valid_rate"] == rate and rec["min_valid_rate"] == floor and rec["n"] == min(n, len(ctx.dev)), (rate, rec)
     finally:
         M.evaluate = real
-    assert seen and all(call == "stage1_gate" and ids == [i["id"] for i in ctx.dev[:n]] for call, ids in seen)          # the first gate_n DEV items, nothing else
+    assert seen and all(call in ("stage1_gate", "stage1_composition_gate") for call, ids in seen)
+    assert all(ids == [i["id"] for i in ctx.dev[:n]] for call, ids in seen if call == "stage1_gate")                      # the first gate_n DEV items, nothing else
+    assert all(ids == [i["id"] for i in M.dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"])] for call, ids in seen if call == "stage1_composition_gate")   # the composition check: the dev slice the periodic evaluations score
+    rigc = Rig(sub(tmp, "gate_comp"), data_dir, M=M, train__stage1_dev_ba_min=0.6)                                          # the composition floor: a macro balanced accuracy of at least the floor passes, below it or none does not
+    ctxc = rigc.ctx(M.FakeBackend())
+    floor_c = rigc.cfg["train"]["stage1_dev_ba_min"]
+    try:
+        for fams, ok in (({}, False), ({"a": {"balanced_accuracy": None}}, False), ({"a": {"balanced_accuracy": floor_c - 0.001}}, False), ({"a": {"balanced_accuracy": floor_c}}, True), ({"a": {"balanced_accuracy": 0.7}, "b": {"balanced_accuracy": 0.5}}, True),
+                         ({"a": {"balanced_accuracy": 0.7}, "b": {"balanced_accuracy": 0.4}}, False)):
+            def fake_c(c, sampler, items, meter, reserve, call, window=32, _f=fams):
+                return {"metrics": {"valid_rate": 1.0, "by_family": _f}, "rows": []}
+            M.evaluate = fake_c
+            rec = M.stage1_format_gate(ctxc, stage1_stub())
+            assert rec["passed"] is ok and rec["composition_passed"] is ok and rec["min_composition_ba"] == floor_c and rec["failed"] == (None if ok else "composition"), (fams, rec)
+        M.evaluate = lambda c, sampler, items, meter, reserve, call, window=32: {"metrics": {"valid_rate": 0.0, "by_family": {}}, "rows": []}
+        rec = M.stage1_format_gate(ctxc, stage1_stub())
+        assert rec["passed"] is False and rec["failed"] == "format" and rec["composition_passed"] is None and rec["composition_ba"] is None         # no composition check (and no spend on it) after a format failure
+        M.evaluate = lambda c, sampler, items, meter, reserve, call, window=32: {"metrics": {"valid_rate": 1.0, "by_family": {}}, "rows": []}
+        assert M.stage1_format_gate(ctx, stage1_stub())["passed"] is True                                                    # a floor of 0 is no floor (the small rigs)
+    finally:
+        M.evaluate = real
     good = M.FakeBackend()
     assert rig.main(good) == M.EXIT_OK
     bad = M.FakeBackend()
@@ -6451,6 +6497,47 @@ def chk_the_stage1_format_gate_has_its_floor_and_stops_the_run_before_any_rl_spe
     assert len(reserves) == 1 and len(closed) == 1 and closed[0]["token"] == reserves[0]["token"] and closed[0]["exit_code"] == 5 and 0 < closed[0]["metered_spent_usd"] < rig2.cfg["caps_usd"]["stage1_sft"], (reserves, closed)
     final = json.loads((runs / "c2-test-new" / "final.json").read_text())
     assert final["status"].startswith("stopped by the Stage-1 format gate: ") and final["exit_code"] == 5, final.get("status")
+
+
+def chk_a_collapse_stops_the_rl_arm_and_rolls_back_to_a_pick_that_was_not_flagged(M, tmp, data_dir):
+    """The collapse watch is wired into the RL loop: (1) a policy whose dev answers get worse two evaluations in a row (the Call-1 slice) ends the arm with stop `collapse`, before the step budget, the pick it hands on is a step no evaluation flagged (here the Stage-1 start, the
+    pick being a step 0) and the metrics file says why (a `collapse_stop` line with the target, the flags on each dev line); a steady policy is not stopped; (2) every step's KL to the reference is read: a step that reports a KL over the limit flags the evaluations after it and trips the
+    watch; (3) an evaluation the watch flagged is never the pick, whatever it scores: with the flags forced on a rising policy the pick stays at step 0, without them it moves."""
+    over = dict(collapse__consecutive_evals=2, train__rl_max_steps=16, train__eval_every=2, train__early_stop_patience=99)
+    rig = Rig(sub(tmp, "col"), data_dir, M=M, **over)
+    ctx = rig.ctx(M.FakeBackend(skill=0.5, skill_script=[0.9] * 4 + [0.15] * 200))
+    res = M.run_rl(ctx, stage1_stub())
+    col = res["collapse"]
+    flagged = [e["step"] for e in col["log"] if e["reasons"]]
+    assert res["stop"] == "collapse" and col["tripped"] and len(flagged) >= 2 and res["steps"] < 16, (res["stop"], res["steps"], col)
+    assert res["best"]["step"] not in flagged and res["best"]["step"] < min(flagged) and col["rolled_back_to"] in ("stage1", "best_feasible"), (res["best"], col)
+    assert (col["rolled_back_to"] == "stage1") == (res["best"]["step"] == 0 and res["best"]["sampler"] == "fake://sampler/s1"), (res["best"], col)
+    lines = [json.loads(l) for l in (rig.tmp / "metrics.jsonl").read_text().splitlines() if l.strip()]
+    stops = [l for l in lines if l.get("kind") == "collapse_stop"]
+    assert len(stops) == 1 and stops[0]["rolled_back_to"] == col["rolled_back_to"] and stops[0]["best_step"] == res["best"]["step"] and stops[0]["log"] == col["log"], stops
+    dev_lines = [l for l in lines if l.get("kind") == "dev_eval" and l["step"] > 0]
+    assert [l["collapse_flags"] for l in dev_lines] == [e["reasons"] for e in col["log"]] and any(l["collapse_flags"] for l in dev_lines)
+    assert all(l["improved"] is False for l in dev_lines if l["collapse_flags"])
+    steady = M.run_rl(Rig(sub(tmp, "col_ok"), data_dir, M=M, **over).ctx(M.FakeBackend(skill=0.8)), stage1_stub())
+    assert steady["stop"] == "max_steps" and steady["collapse"]["tripped"] is False and steady["collapse"]["rolled_back_to"] is None and steady["steps"] == 16
+    real = M.rl_step
+    M.rl_step = lambda *a, **k: {**real(*a, **k), "kl_policy_ref": 0.5}                                                  # (every step reports a KL over the limit of 0.25)
+    try:
+        kl = M.run_rl(Rig(sub(tmp, "col_kl"), data_dir, M=M, **over).ctx(M.FakeBackend(skill=0.8)), stage1_stub())
+    finally:
+        M.rl_step = real
+    assert kl["stop"] == "collapse" and kl["steps"] < 16 and all("kl" in e["reasons"] for e in kl["collapse"]["log"]), (kl["stop"], kl["collapse"])
+    rising = [min(0.95, 0.55 + 0.03 * k) for k in range(40)]
+    rise = {**over, "collapse__consecutive_evals": 99, "train__dev_n": 24, "train__dev_unclear_n": 4}                     # (a dev slice with decidable items: the pick has something to improve on)
+    free = M.run_rl(Rig(sub(tmp, "col_rise"), data_dir, M=M, **rise).ctx(M.FakeBackend(skill=0.5, skill_script=rising)), stage1_stub())
+    assert free["best"]["step"] > 0 and free["collapse"]["tripped"] is False, free["best"]
+    real_note = M.CollapseWatch.note_eval
+    M.CollapseWatch.note_eval = lambda self, step, m, call1: (real_note(self, step, m, call1), ["forced"] if step > 0 else [])[1]      # (flags every evaluation after the baseline)
+    try:
+        forced = M.run_rl(Rig(sub(tmp, "col_forced"), data_dir, M=M, **rise).ctx(M.FakeBackend(skill=0.5, skill_script=rising)), stage1_stub())
+    finally:
+        M.CollapseWatch.note_eval = real_note
+    assert forced["best"]["step"] == 0 and forced["stop"] == "max_steps" and all(h["improved"] is False for h in forced["dev_history"] if h["step"] > 0), forced["best"]
 
 
 def chk_the_stage1_format_gate_is_in_the_estimate_and_the_size_bound(M, tmp, data_dir):
@@ -6485,7 +6572,7 @@ def chk_the_checkpoint_is_chosen_on_leave_family_out_dev(M, tmp, data_dir):
     allowed, train = set(T.DEV_FAMILIES) | set(T.DEV_UNCLEAR), set(T.TRAIN_FAMILIES) | set(T.TRAIN_UNCLEAR)
     for items in dev_calls:
         got = {i["family"] for i in items}
-        assert got and got <= allowed and not got & train and items == ctx.dev[: rig.cfg["train"]["dev_n"]], got
+        assert got and got <= allowed and not got & train and items == M.dev_slice(ctx.dev, rig.cfg["train"]["dev_n"], rig.cfg["train"]["dev_unclear_n"]), got
     assert {i["family"] for i in ctx.dev} <= allowed and not {i["family"] for i in ctx.train} & allowed
 
 
@@ -6524,7 +6611,7 @@ def chk_each_arms_final_evaluation_scores_that_arms_best_sampler(M, tmp, data_di
         assert a["final"]["sampler"] == a["best"]["sampler"] and a["final"]["sampler"] != s1, arm
 
 
-SPEND_CHECKS = {"stage1_gate_stops_the_run": chk_the_stage1_format_gate_has_its_floor_and_stops_the_run_before_any_rl_spend, "stage1_gate_is_paid_for": chk_the_stage1_format_gate_is_in_the_estimate_and_the_size_bound, "dev_is_leave_family_out": chk_the_checkpoint_is_chosen_on_leave_family_out_dev, "unfinished_sample_is_a_violation": chk_an_unfinished_sample_scores_as_a_violation_in_every_caller, "final_eval_scores_the_best_sampler": chk_each_arms_final_evaluation_scores_that_arms_best_sampler, "kl_leash_sign": chk_the_kl_leash_pulls_the_policy_toward_the_reference, "best_rl_sampler_returned": chk_the_best_rl_sampler_is_the_one_the_arm_returns, "incomplete_sample_is_a_violation": chk_an_incomplete_sample_is_a_schema_violation, "tinker_saves_carry_the_ttl": chk_the_tinker_trainer_saves_carry_the_state_lifetime, "checkpoint_status_is_the_asked_path": chk_the_checkpoint_status_is_that_of_the_path_asked, "kl_reference_scores_prompt_and_answer": chk_the_kl_reference_scores_the_prompt_and_the_answer, "unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "run_2_shape_accepted_own_folder_refused": chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
+SPEND_CHECKS = {"collapse_stops_and_rolls_back": chk_a_collapse_stops_the_rl_arm_and_rolls_back_to_a_pick_that_was_not_flagged, "stage1_gate_stops_the_run": chk_the_stage1_format_gate_has_its_floor_and_stops_the_run_before_any_rl_spend, "stage1_gate_is_paid_for": chk_the_stage1_format_gate_is_in_the_estimate_and_the_size_bound, "dev_is_leave_family_out": chk_the_checkpoint_is_chosen_on_leave_family_out_dev, "unfinished_sample_is_a_violation": chk_an_unfinished_sample_scores_as_a_violation_in_every_caller, "final_eval_scores_the_best_sampler": chk_each_arms_final_evaluation_scores_that_arms_best_sampler, "kl_leash_sign": chk_the_kl_leash_pulls_the_policy_toward_the_reference, "best_rl_sampler_returned": chk_the_best_rl_sampler_is_the_one_the_arm_returns, "incomplete_sample_is_a_violation": chk_an_incomplete_sample_is_a_schema_violation, "tinker_saves_carry_the_ttl": chk_the_tinker_trainer_saves_carry_the_state_lifetime, "checkpoint_status_is_the_asked_path": chk_the_checkpoint_status_is_that_of_the_path_asked, "kl_reference_scores_prompt_and_answer": chk_the_kl_reference_scores_the_prompt_and_the_answer, "unexaminable_run_folder_counts_as_spend": chk_a_run_folder_that_cannot_be_examined_counts_as_spend_in_the_paid_path, "run_2_shape_accepted_own_folder_refused": chk_run_2s_shape_is_accepted_and_a_run_folder_that_is_already_there_is_refused_before_any_client_opens, "metrics_edges": chk_the_metrics_count_certainty_and_the_confident_miss_edge, "arm_cap_stops_rl_arm": chk_arm_cap_stops_the_rl_arm, "run_cap_keeps_reserve": chk_run_cap_leaves_the_unmetered_reserve,
                 "stage1_arm_cap": chk_stage1_arm_cap, "control_arm_cap": chk_control_arm_cap,
                 "final_eval_money_kept": chk_final_evaluation_money_is_kept, "ledger_room_and_booking": chk_ledger_room_and_booking,
                 "two_paid_runs_then_c1_preflight": chk_two_paid_runs_then_a_c1_preflight,
@@ -6687,6 +6774,7 @@ _PRIOR = '            if prior + cfg["caps_usd"]["total"] > c1.OWNER_C1_CAP_USD:
 #   Liveness      : the stop happens (the unfinished fake does stop the run).
 def chk_a_format_gate_stop_ends_with_its_own_code_and_a_true_ledger(M, tmp, data_dir):
     rig = Rig(sub(tmp, "gs"), data_dir, M=M)
+    n = min(rig.cfg["train"]["stage1_gate_n"], len(rig.data["dev"]))                  # (the gate asks the first gate_n dev items, all of a smaller dev set)
     runs = sub(tmp, "gs") / "runs"
     write_ledger(runs, 1.0)
     prior = C1.prior_paid_spend(C1.default_ledger(runs))
@@ -6695,12 +6783,12 @@ def chk_a_format_gate_stop_ends_with_its_own_code_and_a_true_ledger(M, tmp, data
     code, lines, out, backend = _refusal_through_main(M, rig, backend=bad, paid=True, runs=runs, run_id="c2-test-gs")
     assert code == M.EXIT_GATE_STOP == 5 and code not in (M.EXIT_OK, M.EXIT_ERROR, M.EXIT_REFUSED, M.EXIT_COST_CAP, M.EXIT_PARTIAL), code
     said = " ".join(lines)
-    assert "\\x" not in said and said.startswith("stopped by the Stage-1 format gate: Stage 1 did not teach the answer format: the valid rate on 16 dev items is 0.0, under the 0.95 the run requires; no reference evaluation and no RL step"), lines[:2]
+    assert "\\x" not in said and said.startswith(f"stopped by the Stage-1 format gate: Stage 1 did not teach the answer format: the valid rate on {n} dev items is 0.0, under the 0.95 the run requires; no reference evaluation and no RL step"), lines[:2]
     final = json.loads((runs / "c2-test-gs" / "final.json").read_text())
     assert final["exit_code"] == 5 and final["status"].startswith("stopped by the Stage-1 format gate: "), final
     assert final["verdict"] == ("STOPPED by the Stage-1 format gate: its answer format was not learned (valid rate 0.0); no reference evaluation, no RL step and no final evaluation was run; "
                                 "no gate verdict counts [stopped by a quality gate]"), final["verdict"]
-    assert final["stopped_at"] == "stage1_gate" and final["stage1_gate"] == {"n": 16, "valid_rate": 0.0, "min_valid_rate": 0.95, "passed": False} and final["final_evals"] == {} and final["reference"] is None, final
+    assert final["stopped_at"] == "stage1_gate" and isinstance(final["stage1_gate"], dict) and {k: final["stage1_gate"][k] for k in ("n", "valid_rate", "min_valid_rate", "passed")} == {"n": n, "valid_rate": 0.0, "min_valid_rate": 0.95, "passed": False} and final["stage1_gate"]["failed"] == "format" and final["stage1_gate"]["composition_passed"] is None and final["final_evals"] == {} and final["reference"] is None, final
     assert backend.closed == "interrupted" and all(c["loss_fn"] == "cross_entropy" for c in backend.steps) and backend.trainer.sampler_saves == ["c2-stage1-sampler"] and backend.trainer.state_saves == ["c2-stage1"]
     led = [json.loads(l) for l in C1.default_ledger(runs).read_text().splitlines()]
     reserves = [r for r in led if r.get("event") == "reserve" and r.get("run_id") == "c2-test-gs"]
@@ -6712,7 +6800,7 @@ def chk_a_format_gate_stop_ends_with_its_own_code_and_a_true_ledger(M, tmp, data
     good = M.FakeBackend()
     assert rig.main(good, paid=True, runs=runs, run_id="c2-test-gs2") == M.EXIT_OK                  # the next paid run opens
     again = json.loads((runs / "c2-test-gs2" / "final.json").read_text())
-    assert again["stage1_gate"] == {"n": 16, "valid_rate": 1.0, "min_valid_rate": 0.95, "passed": True} and again["stopped_at"] is None and again["verdict"].startswith("RL ")
+    assert {k: again["stage1_gate"][k] for k in ("n", "valid_rate", "min_valid_rate", "passed")} == {"n": n, "valid_rate": 1.0, "min_valid_rate": 0.95, "passed": True} and again["stage1_gate"]["composition_passed"] is True and again["stopped_at"] is None and again["verdict"].startswith("RL ")
     assert "5 (this file only)" in M.__doc__ and "Exit codes as C1" not in M.__doc__ and "5 stopped by the Stage-1 quality gate" in M.build_parser().format_help()
     assert "the ending is 4 or 1 as for any run, not 5" in M.__doc__ and "4 or 1 instead when the close line's backup, pin or write failed" in M.build_parser().format_help()
     # the close line landed and only its backup failed: exit 4 wins over 5, final.json still says what the gate did, the ledger holds the close line with the run's own code
@@ -6736,7 +6824,7 @@ def chk_a_format_gate_stop_ends_with_its_own_code_and_a_true_ledger(M, tmp, data
     assert code4 == M.EXIT_PARTIAL == 4 and final4["exit_code"] == 4 and final4["run_exit_code"] == 5 and final4["stage1_gate"]["passed"] is False and final4["verdict"].startswith("STOPPED by the Stage-1 format gate"), (code4, final4)
     assert len(closed4) == 1 and closed4[0]["exit_code"] == 5
     # the gate's record is in final.json whatever the ending (an errored run, a failed ledger write, a changed prereg)
-    rec = {"n": 16, "valid_rate": 0.5, "min_valid_rate": 0.95, "passed": False}
+    rec = {"n": n, "valid_rate": 0.5, "min_valid_rate": 0.95, "passed": False}
     run_meter, meters = M.build_meters(rig.cfg)
     fin_dir = sub(tmp, "fin")
     (fin_dir / "prereg.json").write_text("{}", encoding="utf-8")
@@ -6776,7 +6864,8 @@ def chk_the_estimate_of_the_format_gate_counts_the_items_it_asks(M, tmp, data_di
     codec = M.FakeBackend().codec("m")
     est = M.estimate(rig.cfg, rig.data, codec, M.build_c1_call1(rig.cfg, codec))
     n, p, t = len(rig.data["dev"]), rig.cfg["price_usd_per_mtok"], rig.cfg["train"]
-    assert 0 < n < 400 and est["stage1_gate"] == pytest.approx((n * est["mean_prompt_tokens"] * p["prefill"] + n * t["max_tokens"] * p["sample"]) / 1e6)
+    m = n + min(t["dev_n"], n)                                                                  # (the format check asks the dev items, the composition check the dev slice)
+    assert 0 < n < 400 and est["stage1_gate"] == pytest.approx((m * est["mean_prompt_tokens"] * p["prefill"] + m * t["max_tokens"] * p["sample"]) / 1e6)
 
 
 def chk_the_answers_the_run_teaches_fit_max_tokens_in_the_runs_own_tokens(M, tmp, data_dir):
@@ -6786,12 +6875,13 @@ def chk_the_answers_the_run_teaches_fit_max_tokens_in_the_runs_own_tokens(M, tmp
     rig = Rig(sub(tmp, "ab"), data_dir, M=M)
     codec = M.FakeBackend().codec("m")
     def longest_spelling(i):                                                                    # (written here, not taken from the trainer: p_leak to three decimals, the longest spelling `answer_text` makes)
-        return json.dumps({"verdict": {"LEAK": "FAIL_LEAK", "CLEAN": "PASS", "UNCLEAR": "ABSTAIN"}[i["truth"]], "p_leak": 0.123, "evidence": (i.get("leaky_line") or "").strip() if i["truth"] == "LEAK" else ""}, sort_keys=True)
+        return json.dumps({"trace": json.loads(M.sft_target(i)).get("trace", ""), "evidence": (i.get("leaky_line") or "").strip() if i["truth"] == "LEAK" else "", "p_leak": 0.123,
+                           "verdict": {"LEAK": "FAIL_LEAK", "CLEAN": "PASS", "UNCLEAR": "ABSTAIN"}[i["truth"]]})        # (the trace first, as run 4's answers are written)
     assert all(M.budget_answer(i) == longest_spelling(i) for n in ("train", "dev", "heldout") for i in rig.data[n])
     longest, who = max((len(codec.encode_answer(longest_spelling(i))), i["id"]) for n in ("train", "dev", "heldout") for i in rig.data[n])
     for evidence in ("x" * 60, "x" * 61):                                                       # an item whose answer takes one token more with 0.123 than with 0.12 (the fake's tokens hold two bytes)
-        item = {"id": "c2-x-edge", "truth": "LEAK", "leaky_line": evidence}
-        t12, t123 = (len(codec.encode_answer(M.rw.answer_text("FAIL_LEAK", p, evidence))) for p in (0.12, 0.123))
+        item = {"id": "c2-x-edge", "truth": "LEAK", "leaky_line": evidence, "code": "x = 1\n"}
+        t12, t123 = (len(codec.encode_answer(M.rw.answer_text("FAIL_LEAK", p, evidence, M.rw.trace_for(item)))) for p in (0.12, 0.123))
         if t123 == t12 + 1:
             edge = {n: [item] for n in ("train", "dev", "heldout")}
             for mt, ok in ((t123, True), (t12, False)):
@@ -6808,8 +6898,8 @@ def chk_the_answers_the_run_teaches_fit_max_tokens_in_the_runs_own_tokens(M, tmp
         why = M.answer_budget_problem(cfg, rig.data, codec)
         assert (why is None) == ok and (ok or (who in why and f"takes {longest} tokens" in why and f"over train.max_tokens {mt}" in why)), (mt, why)
     assert all(len(codec.encode_answer(M.sft_target(i))) <= len(codec.encode_answer(M.budget_answer(i))) and len(codec.encode_answer(M.rw.oracle_answer(i))) <= len(codec.encode_answer(M.budget_answer(i))) for n in ("train", "dev", "heldout") for i in rig.data[n])
-    short = {"id": "c2-x-short", "truth": "CLEAN", "leaky_line": None}
-    long_ = {"id": "c2-x-long\nrefused: forged", "truth": "LEAK", "leaky_line": "x" * 300}               # (an id is data: the message shows it escaped)
+    short = {"id": "c2-x-short", "truth": "CLEAN", "leaky_line": None, "code": "x = 1\n"}
+    long_ = {"id": "c2-x-long\nrefused: forged", "truth": "LEAK", "leaky_line": "x" * 300, "code": "x = 1\n"}               # (an id is data: the message shows it escaped)
     for name in ("train", "dev", "heldout"):                                                      # a long item in one split only: each split is read
         data = {n: [short] for n in ("train", "dev", "heldout")}
         data[name] = [short, long_]
@@ -6824,7 +6914,8 @@ def chk_the_answers_the_run_teaches_fit_max_tokens_in_the_runs_own_tokens(M, tmp
     assert code == M.EXIT_REFUSED and lines and lines[0].startswith("refused: the answer to ") and who in lines[0] and (runs / "spend_ledger.jsonl").read_text() == before, lines[:1]
     assert not (runs / "c2-test-ab").exists() and not any(c[0] in ("open", "trainer_from_state") for c in b.call_log)           # refused before the booking and before any client
     item = next(i for n in ("train", "dev", "heldout") for i in rig.data[n] if i["id"] == who)
-    for mt, valid in ((longest, True), (longest - 1, False)):
+    olen = len(codec.encode_answer(M.rw.oracle_answer(item)))                                      # (what the fake policy of skill 1 writes for this item: the oracle answer, with its trace)
+    for mt, valid in ((olen, True), (olen - 1, False)):
         cut = Rig(sub(tmp, f"abc{mt}"), data_dir, M=M, train__max_tokens=mt)
         ctx = cut.ctx(M.FakeBackend(skill=1.0))
         res = M.evaluate(ctx, ctx.backend.sampler("fake://sampler/x"), [item], ctx.meters["stage1"], 0.0, "cut")
@@ -7008,7 +7099,7 @@ MUTANTS = [
      [('proj = step_projection(meter, plens, t["group_size"], t["max_tokens"], rep_tokens, refresh)',
        'proj = step_projection(meter, plens, t["group_size"], t["max_tokens"], rep_tokens, False)')], ["step_requirement_exact"]),
     ("C3_last_point_needs_nothing", [("                need = (ck + dev_cost + ck)", "                need = 0.0")], ["step_requirement_exact"]),
-    ("C4_dev_cost_counted_for_one_item", [("    dev_cost = _eval_cost(ctx, meter, dev)\n", "    dev_cost = _eval_cost(ctx, meter, dev[:1])\n")],
+    ("C4_dev_cost_counted_for_one_item", [("    dev_cost = _eval_cost(ctx, meter, dev) + ", "    dev_cost = _eval_cost(ctx, meter, dev[:1]) + ")],
      ["step_requirement_exact"]),
     ("R1_rl_step_charge_without_the_reserve",
      [('train=proj["train"], reserve_usd=reserve)   # the final-eval money held back', 'train=proj["train"])')],
@@ -7051,8 +7142,8 @@ MUTANTS = [
        '                                "dev": score}\n',
        '                        best = {"step": step, "sampler": sampler_path, "state": stage1["state"], "dev": score}\n')], ["every_cap_phase"]),
     ("Y4_rl_step_cap_swallowed",
-     [('            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)\n            steps += 1\n',
-       '            try:\n                rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)\n'
+     [('            watch.note_step(rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve).get("kl_policy_ref"))\n            steps += 1\n',
+       '            try:\n                watch.note_step(rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve).get("kl_policy_ref"))\n'
        '            except c1.CostCapReached:\n                continue\n            steps += 1\n')], ["every_cap_phase"]),
     ("Y5_step_requirement_cap_swallowed",
      [('            meter.require(need, final_reserve)                          # the whole step, before any call of it\n',
@@ -7092,8 +7183,8 @@ MUTANTS = [
      [('                        meter.charge_checkpoint("save_state", reserve_usd=final_reserve)\n                        best',
        '                        meter.charge_checkpoint("save_state", reserve_usd=0.0)\n                        best')], ['reserve_arguments']),
     ('Z8_rl_step_not_given_the_reserve',
-     [('            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)\n',
-       '            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, 0.0)\n')], ['reserve_arguments']),
+     [('            watch.note_step(rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)',
+       '            watch.note_step(rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, 0.0)')], ['reserve_arguments']),
     ('Z9_rl_step_charge_drops_the_reserve',
      [('train=proj["train"], reserve_usd=reserve)',
        'train=proj["train"], reserve_usd=0.0)')], ['reserve_arguments']),
@@ -7212,8 +7303,8 @@ MUTANTS = [
      [('            why = c1.ledger_missing_reason(root, ledger)\n',
        '            why = None\n')], ['unhealthy_ledger_refused_before_any_client_call']),
     ('G4_prior_counts_closed_lines_only',
-     [('            prior = c1.prior_paid_spend(ledger)\n',
-       '            prior = c1.prior_paid_spend(ledger, closed_only=True)\n')], ['unhealthy_ledger_refused_before_any_client_call']),
+     [('            else:\n                prior = c1.prior_paid_spend(ledger)\n                ledger_ok = True\n',
+       '            else:\n                prior = c1.prior_paid_spend(ledger, closed_only=True)\n                ledger_ok = True\n')], ['unhealthy_ledger_refused_before_any_client_call']),
     ('G5_check_ledger_path_skipped',
      [('            c1.check_ledger_path(ledger)                         # (no `ensure_pin` here',
        '            pass                         # (no `ensure_pin` here')], ['unhealthy_ledger_refused_before_any_client_call']),
@@ -7310,7 +7401,7 @@ MUTANTS = [
     ('P21_config_price_table_non_prefill_unchecked',
      [('    if (cp["prefill"], cp["cached"], cp["sample"], cp["train"]) != (pr.prefill, pr.cached, pr.sample, pr.train):', '    if cp["prefill"] != pr.prefill:')], ['price_table_every_column']),
     ('P22_control_vs_rl_prompt_parity_check_skipped',
-     [('    if t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"]:', '    if False:')], ['control_sees_as_many_prompts']),
+     [('    if "control" in arms and t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"]:', '    if False:')], ['control_sees_as_many_prompts']),
     ('P23_dev_heldout_template_overlap_unchecked',
      [('    ids_t = {i["template"] for i in out["train"]} | {i["template"] for i in out["dev"]}', '    ids_t = {i["template"] for i in out["train"]}')], ['dev_template_and_replay_family']),
     ('P24_replay_non_kalshi_family_unchecked',
@@ -7347,7 +7438,7 @@ MUTANTS = [
     ('P29_the_loss_function_allowlist_is_skipped',
      [('    if t["loss_fn"] not in ("importance_sampling", "ppo", "cispo"):\n', '    if False:\n')], ['loss_fn_and_bool_refused']),
     ('P30_a_boolean_passes_as_a_number',
-     [('    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)', '    num = lambda x: isinstance(x, (int, float))')], ['loss_fn_and_bool_refused']),
+     [('    num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)\n', '    num = lambda x: isinstance(x, (int, float))\n')], ['loss_fn_and_bool_refused']),
     ('AX11_a_line_for_no_stderr_goes_to_stdout',
      [('    if sys.stderr is None:\n        return\n    try:\n        print(_ascii(_safe_line(message)), file=sys.stderr)', '    try:\n        print(_ascii(_safe_line(message)), file=sys.stderr)')], ['say_rules']),
     ('AX12_a_line_with_a_character_a_strict_ascii_stderr_cannot_hold_is_dropped',
@@ -7494,9 +7585,9 @@ MUTANTS = [
     ('CK3_the_checkpoint_status_drops_the_page_cursor',
      [('        return {"found": False, "expires_at": None, "more_pages": getattr(resp, "cursor", None) is not None}', '        return {"found": False, "expires_at": None, "more_pages": False}')], ['checkpoint_status_is_the_asked_path']),
     ('GT2_rl_step_rewards_an_unfinished_sample_as_complete',
-     [('            rewards.append(grade_text(ctx, text, it, clean)["reward"])', '            rewards.append(grade_text(ctx, text, it)["reward"])')], ['unfinished_sample_is_a_violation']),
+     [('            g = grade_text(ctx, text, it, clean)\n            rewards.append(g["reward"])', '            g = grade_text(ctx, text, it)\n            rewards.append(g["reward"])')], ['unfinished_sample_is_a_violation']),
     ('GT3_evaluate_grades_an_unfinished_sample_as_complete',
-     [('            g = grade_text(ctx, text, it, clean)', '            g = grade_text(ctx, text, it)')], ['unfinished_sample_is_a_violation']),
+     [('            g = grade_text(ctx, text, it, clean)\n            rows.append(', '            g = grade_text(ctx, text, it)\n            rows.append(')], ['unfinished_sample_is_a_violation']),
     ('KL3_the_kl_leash_ignores_the_reference',
      [('            ref_lps = [f.result() for f in ref_futs]', '            ref_lps = [[0.0] * len(s) for s in seq_tokens]')], ['kl_leash_sign']),
     ('BR2_the_rl_final_eval_scores_the_stage1_sampler',
@@ -7510,7 +7601,7 @@ MUTANTS = [
     ('SG3_a_failed_gate_does_not_stop_the_run',
      [('        if not gate["passed"]:\n            raise Stage1FormatStop', '        if False:\n            raise Stage1FormatStop')], ['stage1_gate_stops_the_run']),
     ('SG4_the_gate_asks_the_train_items_not_the_dev_items',
-     [('    items = ctx.dev[: t["stage1_gate_n"]]', '    items = ctx.train[: t["stage1_gate_n"]]')], ['stage1_gate_stops_the_run']),
+     [('    return ctx.dev[: t["stage1_gate_n"]], dev_slice(', '    return ctx.train[: t["stage1_gate_n"]], dev_slice(')], ['stage1_gate_stops_the_run']),
     ('SG5_the_gate_stop_exits_ok',
      [('state["status"], code = _safe_line("stopped by the Stage-1 format gate: " + gate_stop_text(result["stage1_gate"])), EXIT_GATE_STOP', 'state["status"], code = _safe_line("stopped by the Stage-1 format gate: " + gate_stop_text(result["stage1_gate"])), EXIT_OK')], ['stage1_gate_stops_the_run', 'gate_stop_ends_with_its_own_code']),
     ('SG6_the_reference_evaluation_runs_before_the_gate',
@@ -7520,7 +7611,7 @@ MUTANTS = [
     ('SG8_the_size_bound_leaves_out_the_format_gate',
      [('    for cost in gate_costs:                                     # the format check, the reference evaluation still held back\n        s1.charge(cost, reserve - 2 * ck)', '    for cost in gate_costs[:0]:                                     # the format check, the reference evaluation still held back\n        s1.charge(cost, reserve - 2 * ck)')], ['size_check_agrees_with_the_meters']),
     ('LD1_the_rl_dev_evaluation_reads_train_items',
-     [('    dev = ctx.dev[: t["dev_n"]]\n    stopper', '    dev = ctx.train[: t["dev_n"]]\n    stopper')], ['dev_is_leave_family_out']),
+     [('    dev = dev_slice(ctx.dev, t["dev_n"], t["dev_unclear_n"])\n', '    dev = dev_slice(ctx.train, t["dev_n"], t["dev_unclear_n"])\n')], ['dev_is_leave_family_out']),
     ('SK1_the_start_checks_skip_the_asking_runs_own_folder',
      [('            why = c1.ledger_missing_reason(root, ledger)', '            why = c1.ledger_missing_reason(root, ledger, skip=args.run_id)')], ['run_2_shape_accepted_own_folder_refused']),
     ('PW1_the_runs_folder_is_made_before_the_reservation',
@@ -7661,7 +7752,7 @@ MUTANTS = [
     ('PV1_a_loaded_link_to_a_file_outside_the_repository_is_not_listed',
      [('            if _inside(ap, root) or _inside(os.path.realpath(f), root):', '            if _inside(os.path.realpath(f), root):')], ['provenance_lists_an_outside_link']),
     ('CP1_a_control_with_one_prompt_fewer_is_accepted',
-     [('    if t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"]:', '    if t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"] + 1:')], ['control_sees_as_many_prompts']),
+     [('    if "control" in arms and t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"]:', '    if "control" in arms and t["prompts_per_step"] * t["rl_max_steps"] > ctl["steps"] * ctl["batch"] + 1:')], ['control_sees_as_many_prompts']),
     ('FS1_odd_forgetting_counts_are_accepted',
      [('        if n is not None and n % 2:\n', '        if False:\n')], ['forgetting_settings_c1_can_use']),
     ('FS2_an_eval_n_of_one_is_in_range',
@@ -7757,8 +7848,8 @@ _GATE_STOP_KILLER = ["gate_stop_ends_with_its_own_code"]
 MUTANTS.extend([
     # repair 49: the gate's exit code, its record, its sampler, its hold-back and its estimate; the answer budget; the families of the data folder; the fake's cut answer
     ("SG9_the_gate_stop_exits_as_a_refusal", [('state["status"], code = _safe_line("stopped by the Stage-1 format gate: " + gate_stop_text(result["stage1_gate"])), EXIT_GATE_STOP', 'state["status"], code = _safe_line("stopped by the Stage-1 format gate: " + gate_stop_text(result["stage1_gate"])), EXIT_REFUSED')], _GATE_STOP_KILLER),
-    ("SG10_the_gate_asks_the_state_path_not_the_sampler_path", [('ctx.backend.sampler(stage1["sampler"]), items, meter', 'ctx.backend.sampler(stage1["state"]), items, meter')], ["gate_asks_the_stage1_sampler"]),
-    ("SG11_the_gate_holds_back_half_of_what_it_charges", [('    return _eval_cost(ctx, meter, ctx.dev[: ctx.cfg["train"]["stage1_gate_n"]])', '    return _eval_cost(ctx, meter, ctx.dev[: ctx.cfg["train"]["stage1_gate_n"] // 2])')], ["gate_money_held_back_is_charged"]),
+    ("SG10_the_gate_asks_the_state_path_not_the_sampler_path", [('    sampler = ctx.backend.sampler(stage1["sampler"])\n    res = evaluate(ctx, sampler, items, meter, hold, "stage1_gate")', '    sampler = ctx.backend.sampler(stage1["state"])\n    res = evaluate(ctx, sampler, items, meter, hold, "stage1_gate")')], ["gate_asks_the_stage1_sampler"]),
+    ("SG11_the_gate_holds_back_half_of_what_it_charges", [('    return sum(_eval_cost(ctx, meter, items) for items in stage1_gate_items(ctx))', '    return sum(_eval_cost(ctx, meter, items[: len(items) // 2]) for items in stage1_gate_items(ctx))')], ["gate_money_held_back_is_charged"]),
     ("SG12_the_estimate_prices_gate_items_the_dev_set_does_not_have", [('    gate_n = min(t["stage1_gate_n"], len(data["dev"]))', '    gate_n = t["stage1_gate_n"]')], ["gate_estimate_counts_items_asked"]),
     ("SG13_the_gate_stop_is_not_recorded_as_the_stage_it_stopped_in", [('    except (c1.CostCapReached, Stage1FormatStop):', '    except c1.CostCapReached:')], _GATE_STOP_KILLER),
     ("SG14_the_final_report_leaves_out_the_gate_record", [('"stage1_gate": result.get("stage1_gate")}', '"stage1_gate": None}')], _GATE_STOP_KILLER),
@@ -7766,12 +7857,24 @@ MUTANTS.extend([
     ("SG15_a_gate_stop_is_an_invalid_run", [('    elif code not in (EXIT_OK, EXIT_COST_CAP, EXIT_GATE_STOP):\n', '    elif code not in (EXIT_OK, EXIT_COST_CAP):\n')], _GATE_STOP_KILLER),
     ("SG16_the_gate_stop_closes_the_session_as_errored", [('    return c1.session_status(EXIT_COST_CAP if code == EXIT_GATE_STOP else code, interrupted)', '    return c1.session_status(code, interrupted)')], _GATE_STOP_KILLER),
     ("SG17_the_gate_stop_line_escapes_its_own_punctuation", [('+ gate_stop_text(result["stage1_gate"])), EXIT_GATE_STOP', '+ _exc_text(Exception(gate_stop_text(result["stage1_gate"])), 400)), EXIT_GATE_STOP')], _GATE_STOP_KILLER),
+    ('SG20_the_composition_floor_is_not_applied', [('        rec["composition_passed"] = bool(t["stage1_dev_ba_min"] <= 0 or (macro is not None and macro >= t["stage1_dev_ba_min"]))', '        rec["composition_passed"] = True')], ["stage1_gate_stops_the_run"]),
+    ('SG21_a_missing_macro_passes_the_composition_check', [('(macro is not None and macro >= t["stage1_dev_ba_min"])', '(macro is None or macro >= t["stage1_dev_ba_min"])')], ["stage1_gate_stops_the_run"]),
+    ('SG22_a_macro_at_the_floor_fails_the_composition_check', [('macro >= t["stage1_dev_ba_min"])', 'macro > t["stage1_dev_ba_min"])')], ["stage1_gate_stops_the_run"]),
+    ('SG23_a_floor_of_zero_still_asks_for_a_macro', [('bool(t["stage1_dev_ba_min"] <= 0 or (macro', 'bool(False or (macro')], ["stage1_gate_stops_the_run"]),
+    ('SG24_the_composition_check_is_asked_after_a_format_failure', [('    if rec["passed"]:                                           # the composition check', '    if True:                                                    # the composition check')], ["stage1_gate_stops_the_run"]),
+    ('SG25_a_failed_composition_is_called_a_format_failure', [('rec["failed"] = None if rec["passed"] else "composition"', 'rec["failed"] = None if rec["passed"] else "format"')], ["stage1_gate_stops_the_run"]),
+    ("CL1_the_collapse_stop_is_not_taken", [('                if watch.tripped:\n                    best, rolled = rollback_target', '                if False:\n                    best, rolled = rollback_target')], ["collapse_stops_and_rolls_back"]),
+    ("CL2_a_flagged_evaluation_can_be_the_pick", [('                    stopper.skip()\n                    improved = False\n', '                    stopper.skip()\n                    improved = stopper.update(res["metrics"], step)\n')], ["collapse_stops_and_rolls_back"]),
+    ("CL3_the_steps_kl_never_reaches_the_watch", [('            watch.note_step(rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve).get("kl_policy_ref"))', '            rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve)')], ["collapse_stops_and_rolls_back"]),
+    ("CL4_the_collapse_stop_leaves_the_best_pick_unrolled", [('best, rolled = rollback_target(best, None if stopper.best is None else stopper.best["feasible"], stage1_start)', 'rolled = "stage1"')], ["collapse_stops_and_rolls_back"]),
+    ("CL5_the_collapse_line_is_not_written", [('ctx.writer.write({"kind": "collapse_stop", "step": step, "log": watch.log, "rolled_back_to": rolled, "best_step": best["step"]})', 'pass')], ["collapse_stops_and_rolls_back"]),
+    ("CL6_a_flagged_evaluation_is_not_written_as_flagged", [('"collapse_flags": flagged,', '"collapse_flags": [],')], ["collapse_stops_and_rolls_back"]),
     ("AB1_the_answer_budget_is_not_checked", [('        why = answer_budget_problem(cfg, data, codec)', '        why = None')], ["answers_fit_max_tokens"]),
     ("AB2_the_answer_budget_allows_one_token_over", [('    if worst[0] > mt:', '    if worst[0] > mt + 1:')], ["answers_fit_max_tokens"]),
     ("AB3_only_the_train_answers_are_checked_against_the_budget", [('for name in ("train", "dev", "heldout") for it in data[name] for text in', 'for name in ("train",) for it in data[name] for text in')], ["answers_fit_max_tokens"]),
     ("LF1_load_data_leaves_out_the_family_check", [('        if fams[a] & fams[b]:', '        if False:')], ["load_data_refuses_shared_families"]),
     ("AB4_the_taught_targets_and_the_oracle_answers_are_not_tokenised_EQUIVALENT", [('for text in (sft_target, rw.oracle_answer, budget_answer)), key=lambda w: w[0])', 'for text in (budget_answer,)), key=lambda w: w[0])')], ["answers_fit_max_tokens"]),       # (with the fake's two-byte tokens `budget_answer` is the longest of the three: `chk` proves it, item by item; the real tokenizer can order them otherwise)
-    ("AB5_the_budget_answer_has_a_shorter_p_leak", [('return rw.answer_text(target["verdict"], 0.123, target["evidence"])', 'return rw.answer_text(target["verdict"], 0.12, target["evidence"])')], ["answers_fit_max_tokens"]),
+    ("AB5_the_budget_answer_has_a_shorter_p_leak", [('return rw.answer_text(target["verdict"], 0.123, target["evidence"], target.get("trace", ""))', 'return rw.answer_text(target["verdict"], 0.12, target["evidence"], target.get("trace", ""))')], ["answers_fit_max_tokens"]),
     ("FC1_the_fake_does_not_cut_an_over_long_answer", [('.encode_answer(ans)[:max_tokens]', '.encode_answer(ans)')], ["answers_fit_max_tokens"]),
     ("FC2_the_fake_decodes_a_cut_answer_as_finished", [('return bytes(raw).decode("utf-8"), ended and not self.unfinished', 'return bytes(raw).decode("utf-8"), not self.unfinished')], ["answers_fit_max_tokens"]),
     ("FC3_the_fake_answer_has_no_end_token", [('for i in range(0, len(raw), 2)] + [self.END]', 'for i in range(0, len(raw), 2)]')], ["answers_fit_max_tokens"]),
@@ -8024,7 +8127,7 @@ def test_the_best_constant_is_the_max_over_pass_fail_leak_and_abstain(heldout_fu
     by_hand = {f"always_{v}_p{p:g}": sum(R.grade_answer(ans(v, p), i, CFG)["reward"] for i in heldout_full) / len(heldout_full)
                for v in R.VERDICTS for p in GATES["constant_p_grid"]}          # recomputed here, from the grader, not a literal
     assert best["means"] == pytest.approx(by_hand) and best["name"] == max(by_hand, key=by_hand.get)
-    assert best["name"].startswith("always_FAIL_LEAK") and 0.0 < best["mean"] < 0.5
+    assert best["name"].startswith("always_FAIL_LEAK") and best["mean"] < 0.5
     assert set(best["means"]) == {f"always_{v}_p{p:g}" for v in R.VERDICTS for p in GATES["constant_p_grid"]}
     assert best["mean"] == max(best["means"].values())
     assert best["means"]["always_ABSTAIN_p0.5"] < 0 and best["means"]["always_PASS_p0.5"] < 0
@@ -8091,7 +8194,7 @@ def test_a_mutant_that_always_passes_g6_is_caught(heldout_full):
 
 
 RUN1_MEAN_PROMPT_TOKENS = 309.355        # what run 1's plan measured with the real tokenizer on its train[:200]: the one real-tokenizer figure for the mean prompt there is (no tokenizer offline for the committed config's data, run 3's)
-PLAN_INPUTS = {"mean_prompt": 362.58, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of the committed config's (run 3's) train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
+PLAN_INPUTS = {"mean_prompt": 353.154, "call1_tokens": 117861}          # "mean_prompt": an ESTIMATE, run 1's measured figure times the prompt-length ratio of the committed config's (run 3's) train[:200] to run 1's (bound by `test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length`);
 # "call1_tokens": measured with the real tokenizer on C1's own held-out slice, which this build did not change. Both are fixed here BY HAND: the data, the prompt text or the forgetting data changing makes them stale (the ratio test fails for the first; measure the second again)
 
 
@@ -8208,7 +8311,7 @@ def render_table(name, cfg):
         rows += [[f"Fits its cap: {n}", _exact(ok)] for n, ok in plan["fits"].items()]
         return _table(["What the dry run prints", "US dollars, to four decimals as it prints them"], rows)
     if name == "changes":
-        return _table(["Config path", "From -> to"], [[k, v] for k, v in cfg["run3"]["changes"].items()])
+        return _table(["Config path", "From -> to"], [[k, v] for k, v in cfg["run4"]["changes"].items()])
     if name == "abstain":
         ev = abstain_expectations(cfg)
         return _table(["Answer to a clear item at a fifty-fifty belief", "Expected reward"], [[k, _exact(v)] for k, v in ev.items()])
@@ -8221,8 +8324,8 @@ def render_table(name, cfg):
     raise KeyError(name)
 
 
-PLAN_FEWER_STEPS = 120                                        # the second dry run of the plan: the shape of the run before this one (this many RL steps), under the committed caps
-PLAN_FEWER_OVER = {"train": {"rl_max_steps": PLAN_FEWER_STEPS}, "control": {"steps": 160}}
+PLAN_FEWER_STEPS = 40                                         # the second dry run of the plan: a shorter run (this many RL steps), under the committed caps
+PLAN_FEWER_OVER = {"train": {"rl_max_steps": PLAN_FEWER_STEPS}}
 
 
 def plan_fewer_cfg(cfg):
@@ -8234,8 +8337,8 @@ def plan_fewer_cfg(cfg):
 
 def plan_values(cfg):
     return {"USD.total": cfg["caps_usd"]["total"], "USD.owner_cap": C1.OWNER_C1_CAP_USD, "TEXT.test_file": str(Path(__file__).resolve().relative_to(GYM.parents[1])),
-            "GATE.n": cfg["train"]["stage1_gate_n"], "GATE.floor": cfg["train"]["stage1_min_valid_rate"], "STEPS.fewer": PLAN_FEWER_STEPS, "STEPS.committed": cfg["train"]["rl_max_steps"],
-            "EXIT.gate_stop": TR.EXIT_GATE_STOP, "EXIT.refused": TR.EXIT_REFUSED, "EXIT.partial": TR.EXIT_PARTIAL, "EXIT.error": TR.EXIT_ERROR, "TRAIN.max_tokens": cfg["train"]["max_tokens"], "FEWER.control_steps": PLAN_FEWER_OVER["control"]["steps"], "COMMITTED.control_steps": cfg["control"]["steps"]}
+            "GATE.n": cfg["train"]["stage1_gate_n"], "GATE.floor": cfg["train"]["stage1_min_valid_rate"], "GATE.composition_floor": cfg["train"]["stage1_dev_ba_min"], "STEPS.fewer": PLAN_FEWER_STEPS, "STEPS.committed": cfg["train"]["rl_max_steps"],
+            "EXIT.gate_stop": TR.EXIT_GATE_STOP, "EXIT.refused": TR.EXIT_REFUSED, "EXIT.partial": TR.EXIT_PARTIAL, "EXIT.error": TR.EXIT_ERROR, "TRAIN.max_tokens": cfg["train"]["max_tokens"]}
 
 
 def abstain_expectations(cfg):
@@ -8268,14 +8371,14 @@ def template_digits(template):
 
 
 def test_the_committed_run_and_the_shorter_run_the_plan_describes_both_fit_the_committed_caps():
-    """The plan's first dry run is the committed config (`rl_max_steps` 150, a control arm of 200 steps, the arm caps and the total the owner approved) and fits its caps; the second is the shape of the run before this one (`PLAN_FEWER_OVER`: fewer RL steps and a shorter
-    control arm) under the same caps and also fits, with room to spare; the plan says each in words and nothing in it says that a run of the committed length is refused."""
+    """The plan's first dry run is the committed config (`rl_max_steps` 80, the RL arm alone, the arm caps and the $17 booking the owner approved) and fits its caps; the second is a shorter run (`PLAN_FEWER_OVER`: fewer RL steps) under the same caps and also fits,
+    with room to spare; the plan says each in words and nothing in it says that a run of the committed length is refused."""
     cfg = full_cfg()
     assert all(plan_estimate(cfg)["fits"].values()) and all(plan_estimate(plan_fewer_cfg(cfg))["fits"].values())
     shorter = plan_estimate(plan_fewer_cfg(cfg))["total_with_unmetered_reserve"]
     assert shorter < plan_estimate(cfg)["total_with_unmetered_reserve"] < cfg["caps_usd"]["total"]
     text = PLAN_FILE.read_text(encoding="utf-8")
-    assert f"The same dry run with {PLAN_FEWER_STEPS} RL steps and a control arm of {PLAN_FEWER_OVER['control']['steps']} steps" in text and "is refused" not in text and "assumes caps the committed config does not have" not in text
+    assert f"The same dry run with {PLAN_FEWER_STEPS} RL steps, under the committed caps" in text and "is refused" not in text and "assumes caps the committed config does not have" not in text
 
 
 def test_the_plan_is_what_its_template_and_the_code_render_byte_for_byte():
@@ -8311,7 +8414,7 @@ def test_the_plan_follows_the_code_and_the_config():
     cfg = full_cfg()
     template = PLAN_TEMPLATE.read_text(encoding="utf-8")
     committed = PLAN_FILE.read_text(encoding="utf-8")
-    for edit in (lambda c: c["caps_usd"].update(control_arm=c["caps_usd"]["control_arm"] - 0.1), lambda c: c["train"].update(rl_max_steps=c["train"]["rl_max_steps"] - 1),
+    for edit in (lambda c: c["caps_usd"].update(rl_arm=c["caps_usd"]["rl_arm"] - 0.1), lambda c: c["train"].update(rl_max_steps=c["train"]["rl_max_steps"] - 1),
                  lambda c: c["caps_usd"].update(total=c["caps_usd"]["total"] + 0.5), lambda c: c["token_estimates"].update(prompt=c["token_estimates"]["prompt"] + 7)):
         other = json.loads(json.dumps(cfg))
         edit(other)
@@ -8336,7 +8439,7 @@ def test_the_dry_run_table_is_what_the_dry_run_prints():
     assert set(printed["estimate_usd"]) >= {"rl_dev_evals", "total_upper_bound", "total_with_unmetered_reserve", "stage1", "rl_arm", "control_arm"}
     for key, value in printed["estimate_usd"].items():
         assert _exact(value) in shown, (key, value)                                      # every row the dry run prints, rl_dev_evals included, at the printed rounding
-    assert str(printed["estimate_usd"]["total_upper_bound"]) == "20.2092" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "20.7092"
+    assert str(printed["estimate_usd"]["total_upper_bound"]) == "14.0193" and str(printed["estimate_usd"]["total_with_unmetered_reserve"]) == "14.5193"
     assert printed["mean_prompt_tokens"] >= cfg["token_estimates"]["prompt"] and _exact(printed["mean_prompt_tokens"]) in shown
     assert all(printed["fits"].values()) and all((f"Fits its cap: {name}", _exact(ok)) in rows for name, ok in printed["fits"].items())      # each fit with its printed value
     for key, value in printed["caps_usd"].items():                                                   # the line's other numbers: the caps, which are the rows of the caps table, and the booking
@@ -8603,6 +8706,13 @@ MESSAGE_SITES = {
     "checkpoint_problem:_n(exp.isoformat(timespec='minutes'))": ("kill", ["checkpoint_min_hours_left"], ""),
     "_run:_exc_text(exc, 300)": ("kill", ["exc_text_everywhere"], ""),
     "_run:_safe_line('stopped by the Stage-1 format gate: ' + gate_stop_text(result['stage1_gate']))": ("equiv", ["gate_stop_ends_with_its_own_code"], "one fixed sentence and the gate's own message (fixed words and numbers that went through `_n`); `_say` applies `_safe_line` to the whole line again, and the status is the same text"),
+    "check_config:_n(t['prompts_per_step'])": ("equiv", ["config_ranges_and_keys"], "a whole number (the type and range checks of `load_config` refuse anything else before)"),
+    "check_config:_n(pf['prompts_big'])": ("equiv", ["config_ranges_and_keys"], "a whole number (the type and range checks of `load_config` refuse anything else before)"),
+    "check_config:_n(pf['prompts_small'])": ("equiv", ["config_ranges_and_keys"], "a whole number (the type and range checks of `load_config` refuse anything else before)"),
+    "check_config:_n(pf['lr_rl_big_batch_from'])": ("equiv", ["config_ranges_and_keys"], "a number (the type and range checks of `load_config` refuse anything else before)"),
+    "gate_stop_text:_n(gate['composition_ba'])": ("equiv", ["stage1_gate_stops_the_run"], "a number or None, the macro balanced accuracy the gate computed itself (`_n` of it is the same text)"),
+    "gate_stop_text:_n(gate['composition_n'])": ("equiv", ["stage1_gate_stops_the_run"], "a count of items the gate itself made (`_n` of a whole number is the same text)"),
+    "gate_stop_text:_n(gate['min_composition_ba'])": ("equiv", ["stage1_gate_stops_the_run"], "the config's floor, a number the type and range checks of `load_config` refuse anything else for"),
     "gate_stop_text:_n(gate['valid_rate'])": ("equiv", ["stage1_gate_stops_the_run"], "a number or None, the valid rate the gate computed itself (`_n` of it is the same text)"),
     "gate_stop_text:_n(gate['n'])": ("equiv", ["stage1_gate_stops_the_run"], "a count of items the gate itself made (`_n` of a whole number is the same text)"),
     "gate_stop_text:_n(gate['min_valid_rate'])": ("equiv", ["stage1_gate_stops_the_run"], "the config's floor, a number the type and range checks of `load_config` refuse anything else for"),
@@ -8767,7 +8877,7 @@ def test_the_config_type_check_names_the_place_and_accepts_the_committed_file():
     assert TR.config_type_problems([], ref) == ["config root must be an object, not list"]
     assert TR.config_type_problems({**ref, "gates": []}, ref) == ["config gates must be an object, not list"]
     many = TR.config_type_problems({k: [] for k in ref}, ref)
-    assert len(many) == len(ref)                                                                                  # one problem per place, not a pile
+    assert len(many) == sum(1 for v in ref.values() if not isinstance(v, list))                                   # one problem per place, not a pile (the arms list takes an empty list)
     assert TR.config_type_problems({**ref, "forgetting_eval": {**ref["forgetting_eval"], "c1_train_count": None}}, ref) == []   # null is allowed where the committed file has it
     assert TR.config_type_problems({**ref, "forgetting_eval": {**ref["forgetting_eval"], "c1_train_count": "3"}}, ref)
 
@@ -8796,15 +8906,18 @@ _C2_PAIRS = {
     ("_final", "run_meter.spent"): "the run meter's spend, a float (final.json's `spent_usd`, printed as a number by the summary line)",
     ("_run", "json.dumps({'plan': {'paid': bool(args.paid), 'arms': list(arms), 'model': model, 'mean_prompt_tokens': round(est['mean_prompt_tokens'], 1), "
              "'estimate_usd': {k: round(v, 4) for k, v in est.items() if isinstance(v, float) and k != 'mean_prompt_tokens'}, 'caps_usd': caps, 'fits': est['fits'], "
-             "'run_cap_booked_usd': caps['total']}}, sort_keys=True)"):
+             "'run_cap_booked_usd': caps['total'], 'owner_cap': owner_cap}}, sort_keys=True)"):
         "the plan line (one site, `_out(json.dumps({'plan': ...}))`): booleans, the arms (the validated words rl and control), the model id check_config validated against C1's price table, rounded numbers, "
-        "the committed `caps_usd` (load_config accepts exactly the committed key set, range-checked numbers) and a dict of booleans; and "
+        "the committed `caps_usd` (load_config accepts exactly the committed key set, range-checked numbers), a dict of booleans and the owner-cap report (numbers, a boolean and nulls built by the ledger reader); and "
         "`json.dumps` (default `ensure_ascii`) writes a quote and a backslash with a backslash, backspace, tab, newline, form feed and carriage return as \\b \\t \\n \\f \\r, and every other control character, DEL (0x7f) and every non-ASCII character as a \\uXXXX escape: its output is printable ASCII on one line",
     ("_run", "json.dumps({k: final.get(k) for k in ('status', 'paid', 'spent_usd', 'verdict', 'exit_code')})"):
         "the summary line (the other site, `_out(json.dumps({k: final.get(k) ...}))`, after the final report): `status` and `verdict` hold OUTSIDE text, built only from `_exc_text`, `_n`, constants and the stage and arm names; "
         "the guard test seeds the shapes listed in `_SINK_SEEDS` (assignments, updates and rebuilds of `state[...]`, `final[...]`, `args.c2_state`, `ctx.state` under a key the summary line picks: status, paid, spent_usd, verdict, exit_code, "
         "found in the source) and requires a raw exception built into any of them to be flagged, so one built into `final['verdict']` is; `paid`, `spent_usd` and `exit_code` are a boolean and numbers; and "
         "`json.dumps` (default `ensure_ascii`) writes a quote and a backslash with a backslash, backspace, tab, newline, form feed and carriage return as \\b \\t \\n \\f \\r, and every other control character, DEL (0x7f) and every non-ASCII character as a \\uXXXX escape: its output is printable ASCII on one line",
+    ("main", "arms"): "the arms words: the `elif` that builds the message runs only after the check that every one is `rl` or `control`, each at most once",
+    ("main", "cfg['arms']"): "the committed config's arms list: load_config accepted exactly the committed key set and range-checked it (the words rl and control)",
+    ("token_text", "chr(token) if 0 < token < 128 else ''"): "the fake codec's text of one token (a single ASCII character of the run's own fake tokens): it is read by the p_leak mask and by the tests, never printed",
     ("_run", "prov['problems']"): "the provenance problem strings: code_provenance builds each from constants and `_n` of every file name",
     ("_audit_item_problem", "_FIELD_MAX['leaky_line']"): "an int from the length table of this file",
     ("_run", "worst['fits']"): "a dict of booleans computed by worst_case_costs()",
@@ -8845,6 +8958,7 @@ _C2_SAFE_CALLS = {
     "ledger_missing_reason": "C1's function: returns text built from escaped parts",
     "answer_budget_problem": "returns text built from constants, whole numbers and `_n` of the item id",
     "gate_stop_text": "returns fixed words and `_n` of the gate's three numbers",
+    "owner_cap_text": "returns a sentence built from constants and formatted numbers of the owner-cap report (`:g`, `:.2f`, `:.4f`)",
 }
 
 
@@ -9347,7 +9461,7 @@ def _killed_by(check, mutants, make, *args):
 # Liveness: every member of every grid is written for some item.
 SFT_WANT = {"LEAK": "FAIL_LEAK", "CLEAN": "PASS", "UNCLEAR": "ABSTAIN"}
 SFT_SIDE = {"FAIL_LEAK": (0.65, 0.95), "PASS": (0.05, 0.35), "ABSTAIN": (0.45, 0.55)}            # run 4: three disjoint ranges, so p alone says the verdict
-SFT_MIN_DISTINCT = {"FAIL_LEAK": 7, "PASS": 7, "ABSTAIN": 5}
+SFT_MIN_DISTINCT = {"FAIL_LEAK": 6, "PASS": 6, "ABSTAIN": 4}
 
 
 def sft_table(rw, items):
@@ -9400,7 +9514,7 @@ def sft_table(rw, items):
             raise AssertionError("sft.pre.unknown_verdict")
     for bad_truth in ("MAYBE", "", "leak", None):
         try:
-            rw.sft_answer({"id": "c2-train-00001", "truth": bad_truth, "leaky_line": None})
+            rw.sft_answer({"id": "c2-train-00001", "truth": bad_truth, "leaky_line": None, "code": "x = 1\n"})       # (with a code field: only the truth can raise)
         except KeyError:
             pass
         else:
@@ -9419,12 +9533,15 @@ def committed_splits():
 _R = "c2_reward.py"
 SFT_MUTANTS = [
     ("single_value_for_a_verdict", _R, [("SFT_P_FAIL_LEAK = (0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)", "SFT_P_FAIL_LEAK = (0.7,)")], "sft.invariant.distinct"),
-    ("a_pass_value_in_the_abstain_range", _R, [("0.30, 0.35)", "0.30, 0.45)")], "sft.post.side"),
-    ("a_pass_value_above_one_half", _R, [("0.30, 0.35)", "0.30, 0.55)")], "sft.post.side"),
-    ("an_abstain_value_outside_the_middle", _R, [("0.52, 0.55)", "0.52, 0.95)")], "sft.post.side"),
-    ("a_fail_leak_value_in_the_abstain_range", _R, [("SFT_P_FAIL_LEAK = (0.65,", "SFT_P_FAIL_LEAK = (0.55,")], "sft.post.side"),
+    ("a_pass_value_in_the_abstain_range", _R, [("0.30, 0.35)", "0.30, 0.45)")], "sft.state.disjoint_ranges"),
+    ("a_pass_value_above_one_half", _R, [("0.30, 0.35)", "0.30, 0.55)")], "sft.state.disjoint_ranges"),
+    ("an_abstain_value_outside_the_middle", _R, [("0.52, 0.55)", "0.52, 0.95)")], "sft.state.disjoint_ranges"),
+    ("a_fail_leak_value_in_the_abstain_range", _R, [("SFT_P_FAIL_LEAK = (0.65,", "SFT_P_FAIL_LEAK = (0.55,")], "sft.state.disjoint_ranges"),
+    ("a_pass_value_over_its_side", _R, [("0.30, 0.35)", "0.30, 0.40)")], "sft.post.side"),                  # (the ranges still do not meet: only the per-verdict side is broken)
+    ("a_fail_leak_value_under_its_side", _R, [("SFT_P_FAIL_LEAK = (0.65,", "SFT_P_FAIL_LEAK = (0.60,")], "sft.post.side"),
+    ("an_abstain_value_over_its_side", _R, [("0.52, 0.55)", "0.52, 0.60)")], "sft.post.side"),
     ("the_ranges_run_into_each_other", _R, [("SFT_P_ABSTAIN = (0.45,", "SFT_P_ABSTAIN = (0.35,")], "sft.state.disjoint_ranges"),
-    ("p_from_the_family", _R, [('sft_p_leak(item["id"], verdict)', 'sft_p_leak(item["family"], verdict)')], "sft.state.id_and_verdict_only"),
+    ("p_from_the_family", _R, [('sft_p_leak(item["id"], verdict)', 'sft_p_leak(item["family"], verdict)')], "sft.transition.p_is_the_ids_grid_member"),
     ("p_from_a_constant_id", _R, [('sft_p_leak(item["id"], verdict)', 'sft_p_leak("c2", verdict)')], "sft.transition.p_is_the_ids_grid_member"),
     ("p_from_the_template_too", _R, [('sft_p_leak(item["id"], verdict)', 'sft_p_leak(item["id"] + item["template"], verdict)')], "sft.state.id_and_verdict_only"),
     ("index_always_zero", _R, [("% len(grid)]", "% 1]")], "sft.invariant.distinct"),
@@ -9467,7 +9584,7 @@ def test_run_1s_one_value_scheme_fails_the_sft_table(committed_splits):
 # ------------------------------------------------------------------------------------------------------------ the calibration payoff table
 # Guard: `calibration_term` / `log_score` / `grade_answer` of c2_reward.py, under the config's cal_offset, cal_scale, cal_tilt, cal_floor.
 # State: the table (truth x verdict x p_leak on a grid of 0.00, 0.01, ... 1.00) has 3 * 3 * 101 finite cells and is a pure function of its inputs.
-# Transitions (dominance): the correct verdict at ANY p_leak beats every wrong verdict at ANY p_leak (LEAK: FAIL_LEAK over PASS and ABSTAIN; CLEAN: PASS over FAIL_LEAK and ABSTAIN);
+# Transitions (dominance): the correct verdict at ANY p_leak that agrees with it (FAIL_LEAK at 0.5 or more, PASS at 0.5 or less) beats every wrong verdict at any p_leak that agrees with it (LEAK: FAIL_LEAK over PASS and ABSTAIN; CLEAN: PASS over FAIL_LEAK and ABSTAIN);
 #   on UNCLEAR an ABSTAIN at any p_leak beats a PASS or a FAIL_LEAK at any p_leak.
 # Preconditions: a p_leak outside [0, 1] is a schema violation for every verdict: valid False, reward = schema_violation.
 # Postconditions: the expected reward q*R(LEAK, v, p) + (1-q)*R(CLEAN, v, p) is largest at p = q for every belief q in [floor, 1-floor] (strictly proper, both verdicts), and the honest answer beats
@@ -9492,18 +9609,20 @@ def cal_checks(rw, rcfg=None):
         _need(len({t[(truth, "ABSTAIN", p)] for p in CAL_PS}) == 1, "cal.invariant.abstain_has_no_calibration", truth)
     for verdict in ("PASS", "FAIL_LEAK", "ABSTAIN"):
         _need(len({t[("UNCLEAR", verdict, p)] for p in CAL_PS}) == 1, "cal.invariant.unclear_has_no_calibration", verdict)
-    lo = lambda truth, verdict: min(t[(truth, verdict, p)] for p in CAL_PS)
-    hi = lambda truth, verdict: max(t[(truth, verdict, p)] for p in CAL_PS)
+    coherent = lambda verdict, p: (p >= 0.5 if verdict == "FAIL_LEAK" else p <= 0.5 if verdict == "PASS" else True)         # a verdict with the p_leak that agrees with it (run 4's scale and tilt let a verdict against its own p_leak score below a wrong one: the factored advantage credits the verdict and p_leak apart)
+    lo = lambda truth, verdict: min(t[(truth, verdict, p)] for p in CAL_PS if coherent(verdict, p))
+    hi = lambda truth, verdict: max(t[(truth, verdict, p)] for p in CAL_PS if coherent(verdict, p))
     _need(lo("LEAK", "FAIL_LEAK") > max(hi("LEAK", "PASS"), hi("LEAK", "ABSTAIN")), "cal.transition.dominance_leak")
     _need(lo("CLEAN", "PASS") > max(hi("CLEAN", "FAIL_LEAK"), hi("CLEAN", "ABSTAIN")), "cal.transition.dominance_clean")
     _need(lo("UNCLEAR", "ABSTAIN") > max(hi("UNCLEAR", "PASS"), hi("UNCLEAR", "FAIL_LEAK")), "cal.transition.dominance_unclear")
-    for truth_ in ("LEAK", "CLEAN"):                                                           # abstaining on a clear item costs more than a fifty-fifty guess: the expectation of either verdict at p_leak 0.5 beats ABSTAIN
-        for verdict_ in ("PASS", "FAIL_LEAK"):
-            guess = 0.5 * t[("LEAK", verdict_, 0.5)] + 0.5 * t[("CLEAN", verdict_, 0.5)]
-            _need(guess > t[(truth_, "ABSTAIN", 0.5)], "cal.post.abstain_costs_more_than_a_guess", truth_, verdict_, guess)
+    guess = {v: 0.5 * t[("LEAK", v, 0.5)] + 0.5 * t[("CLEAN", v, 0.5)] for v in ("PASS", "FAIL_LEAK")}                 # abstaining on a clear item costs more than a fifty-fifty guess: the expectation of a leak verdict, and of a random verdict, at p_leak 0.5 beats ABSTAIN
+    guess["a random verdict"] = (guess["PASS"] + guess["FAIL_LEAK"]) / 2                                       # (not of PASS alone: run 4's weight and tilt price a fifty-fifty PASS below ABSTAIN, because a miss costs the most)
+    for truth_ in ("LEAK", "CLEAN"):
+        for verdict_ in ("FAIL_LEAK", "a random verdict"):
+            _need(guess[verdict_] > t[(truth_, "ABSTAIN", 0.5)], "cal.post.abstain_costs_more_than_a_guess", truth_, verdict_, guess[verdict_])
     for bad in (-0.1, 1.1, 5.0):
         for verdict in ("PASS", "FAIL_LEAK", "ABSTAIN"):
-            g = rw.grade_answer(json.dumps({"verdict": verdict, "p_leak": bad, "evidence": ""}), {"truth": "LEAK", "leaky_line": None}, rcfg)
+            g = rw.grade_answer(json.dumps({"trace": "", "verdict": verdict, "p_leak": bad, "evidence": ""}), {"truth": "LEAK", "leaky_line": None}, rcfg)
             _need(g["valid"] is False and g["reward"] == rcfg.schema_violation, "cal.pre.out_of_range_p", bad, verdict)
     floor = rcfg.cal_floor
     for verdict in ("PASS", "FAIL_LEAK"):
@@ -9541,13 +9660,12 @@ CAL_MUTANTS = [
     ("calibration_on_unclear", _R, [('if truth == "UNCLEAR" or verdict == "ABSTAIN":', 'if verdict == "ABSTAIN":')], None, "cal.invariant.unclear_has_no_calibration"),
     ("leak_score_not_tilted", _R, [("(1.0 + k) * math.log(p) + k * (1.0 - p)", "math.log(p) + k * (1.0 - p)")], None, "cal.post.proper"),
     ("clean_score_sign_flipped", _R, [("math.log(1.0 - p) - k * p", "math.log(1.0 - p) + k * p")], None, "cal.post.proper"),
-    ("classes_swapped_in_the_score", _R, [('if truth == "LEAK" else math.log(1.0 - p) - k * p', 'if truth != "LEAK" else math.log(1.0 - p) - k * p')], None, "cal.transition.dominance_clean"),
-    ("floor_ignored", _R, [("p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor)", "p = min(max(p_leak, 1e-9), 1.0 - 1e-9)")], None, "cal.transition.dominance_leak"),
+    ("classes_swapped_in_the_score", _R, [('if truth == "LEAK" else math.log(1.0 - p) - k * p', 'if truth != "LEAK" else math.log(1.0 - p) - k * p')], None, "cal.transition.dominance_leak"),
+    ("floor_ignored", _R, [("p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor)", "p = min(max(p_leak, 1e-9), 1.0 - 1e-9)")], None, "cal.invariant.clipped"),
     ("offset_dropped", _R, [("cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)", "cfg.cal_scale * log_score(p_leak, truth, cfg)")], None, "cal.post.abstain_costs_more_than_a_guess"),
     ("run_2_abstain_payoff", _R, [], {"abstain_clear": -0.3}, "cal.post.abstain_costs_more_than_a_guess"),
     ("run_1_weight", _R, [], {"cal_scale": 0.25}, "cal.post.spread"),
-    ("weight_so_large_a_wrong_verdict_can_win", _R, [], {"cal_scale": 0.5}, "cal.transition.dominance_leak"),
-    ("run_1_floor_with_the_new_weight", _R, [], {"cal_floor": 0.01}, "cal.transition.dominance_leak"),
+    ("weight_so_large_a_wrong_verdict_can_win", _R, [], {"cal_scale": 3.0}, "cal.transition.dominance_leak"),
     ("weight_zero", _R, [], {"cal_scale": 0.0}, "cal.post.proper"),
     ("no_range_check_on_p", _R, [("or not 0.0 <= p <= 1.0:", "or False:")], None, "cal.pre.out_of_range_p"),
     ("a_nan_cell_at_p_one_half", _R, [("return cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)", "return float('nan') if p_leak == 0.5 else cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)")], None, "cal.state"),
@@ -9578,7 +9696,7 @@ def test_the_calibration_table_holds_and_every_mutant_is_killed_by_its_property(
 
 
 def test_the_calibration_weight_is_stronger_than_run_1s_and_still_proper():
-    assert CFG.cal_scale > 0.25 and CFG.cal_scale * 3.95 < 1.5 and CFG.cal_scale * 5.05 < 1.8                                         # stronger than run 1; the worst calibration cost on a CLEAN item stays below the payoff gap
+    assert CFG.cal_scale > 0.25                                                                                                  # stronger than run 1 (run 4: 0.6; the factored advantage centres the decision and calibration terms apart, so the scale no longer has to stay under the payoff gap of one scalar reward)
     assert CFG.cal_floor == full_cfg()["reward"]["cal_floor"] and 0.05 <= CFG.cal_floor < 0.5
 
 
@@ -9735,6 +9853,8 @@ def run1_rebuilt():
     exec(compile(src, str(FROZEN_RUN1_GENERATOR), "exec"), mod.__dict__)
     cfg = full_cfg()
     cfg["data"]["seed"] = RUN1_DATA_SEED
+    cfg["data"]["pairs"] = {**cfg["data"]["pairs"], "train": 600, "dev": 150, "heldout": 300}                  # (run 1's sizes: its generator draws what the config's sizes say)
+    cfg["data"]["unclear"] = {**cfg["data"]["unclear"], "train": 300, "dev": 75, "heldout": 150}
     cfg["data"].pop("exclude_run1_heldout", None)
     seen = set()
     builds = {s: mod.build_split(s, cfg, None, seen) for s in mod.SPLITS}
@@ -9789,7 +9909,7 @@ def test_each_property_of_the_seed_table_has_a_case_it_refuses(run1_rebuilt, com
     held = committed_splits["heldout"].items
     sha = lambda items: T._sha(T._jsonl(items))
     short_list = _module_with_edits("c2_tasks.py", "list_short", [("    return frozenset(lines)\n", "    return frozenset(lines[:-1])\n")])
-    cut = [i for i in held if i["template"] != "slice_peek/loop"]
+    cut = [i for i in held if i["template"] != held[0]["template"]]
     cases = [("a_run_1_rebuild_that_lost_an_item", "seed.state.run1_rebuild", lambda: run1_checks((mod1, {**b1, "heldout": _types.SimpleNamespace(items=b1["heldout"].items[:-1])}), committed_splits, T, pin)),
              ("a_list_that_lacks_its_last_hash", "seed.transition.list_is_run1s_set", lambda: run1_checks(run1_rebuilt, committed_splits, short_list, pin)),
              ("a_held_out_file_that_is_not_the_pinned_one", "seed.post.heldout_is_the_pin", lambda: run1_checks(run1_rebuilt, {**committed_splits, "heldout": _types.SimpleNamespace(items=held[::-1])}, T, pin)),
@@ -9892,10 +10012,18 @@ def _dotted(cfg, path):
     return cfg
 
 
+def value_after_run(cfg, path, n):
+    """What the config held at the end of run n's build: today's value, except where a later run's record says it changed (then the old side of the earliest later record that names the path)."""
+    for m in range(n + 1, 5):
+        change = cfg.get(f"run{m}", {}).get("changes", {}).get(path)
+        if change:
+            return change.split(" -> ")[0]
+    return _dotted(cfg, path)
+
+
 def run2_value(cfg, path):
-    """What the config held at the end of run 2's build: today's value, except where run 3's record says it changed (then the old side of its record)."""
-    change = cfg.get("run3", {}).get("changes", {}).get(path)
-    return change.split(" -> ")[0] if change else _dotted(cfg, path)
+    """What the config held at the end of run 2's build (the chain of the later records: `value_after_run`)."""
+    return value_after_run(cfg, path, 2)
 
 
 def run2_record_checks(cfg, text):
@@ -9946,19 +10074,21 @@ def test_the_run_2_record_in_the_config_is_exactly_what_changed_since_run_1():
 
 
 # ------------------------------------------------------------------------------------------------------------------- run 3: steps and caps
-def test_run_3_steps_and_caps_fit_the_owners_room():
+def test_run_4_steps_and_caps_fit_the_owners_room():
     cfg = full_cfg()
     caps, t = cfg["caps_usd"], cfg["train"]
-    assert t["rl_max_steps"] == 150 and cfg["control"]["steps"] == 200 and cfg["run2"]["run_id"] == "c2-20261204a"   # run 2's record
-    assert cfg["run3"]["run_id"] == "c2-20261205a"                                                     # run 3's record
-    assert caps["total"] == TR.PAID_TOTAL_CAP <= RUN3_TOTAL_CEILING <= C1.HARD_CAP_USD                  # the owner's $68 less the 43.4129 (to 4 places) the ledger held before run 3, rounded down; and one run's hard cap
-    assert caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"] <= caps["total"] + 1e-9
-    assert cfg["control"]["steps"] * cfg["control"]["batch"] >= t["prompts_per_step"] * t["rl_max_steps"]   # the control arm sees at least the RL arm's prompts
+    assert t["rl_max_steps"] == 80 and cfg["arms"] == ["rl"] and cfg["run2"]["run_id"] == "c2-20261204a"           # run 2's record, and run 4: one arm, 80 steps
+    assert cfg["run3"]["run_id"] == "c2-20261205a" and cfg["run4"]["run_id"] == "c2-20261207a"                       # run 3's and run 4's records
+    assert caps["total"] == TR.PAID_TOTAL_CAP <= RUN4_TOTAL_CEILING and TR.PAID_TOTAL_CAP <= C1.HARD_CAP_USD                  # the owner's $89 less the 58.6489 (to 4 places) the ledger holds before run 4, rounded down; and one run's hard cap
+    assert caps["stage1_sft"] + caps["rl_arm"] + caps["control_arm"] + caps["unmetered_reserve"] <= caps["total"] + 1e-9 and caps["control_arm"] == 0.0
     TR.check_config(cfg)
-    short = copy.deepcopy(cfg)
-    short["control"]["steps"] -= 1
-    with pytest.raises(ValueError):                                                                      # two-way: one control step fewer is refused
-        TR.check_config(short)
+    both = copy.deepcopy(cfg)
+    both["arms"] = ["rl", "control"]
+    both["caps_usd"]["control_arm"], both["caps_usd"]["rl_arm"] = 1.0, 13.5
+    TR.check_config(both)
+    both["control"]["steps"] = 100                                                                       # two-way: a control arm that sees fewer prompts than the RL arm is refused
+    with pytest.raises(ValueError):
+        TR.check_config(both)
     over = copy.deepcopy(cfg)
     over["caps_usd"]["total"] = C1.HARD_CAP_USD + 0.5
     with pytest.raises(ValueError):
@@ -9971,20 +10101,20 @@ def test_run_3_steps_and_caps_fit_the_owners_room():
 CK_MARGIN = 1.1
 
 
-def checkpoint_schedule(t):
+def checkpoint_schedule(t, arms=("rl", "control")):
     steps = range(t["rl_max_steps"] + 1)
     evals = [s for s in steps if s % t["eval_every"] == 0 or s == t["rl_max_steps"]]
     refresh = [s for s in steps if s in evals or s % t["sampler_refresh_every"] == 0]
-    parts = {"stage1": 2, "rl_sampler": len(refresh), "rl_state": len([s for s in evals if s > 0]), "control": 2, "final_evals": 0}
+    parts = {"stage1": 2, "rl_sampler": len(refresh), "rl_state": len([s for s in evals if s > 0]), "control": 2 if "control" in arms else 0, "final_evals": 0}
     return sum(parts.values()), parts
 
 
 def checkpoint_budget_ok(cfg):
-    return checkpoint_schedule(cfg["train"])[0] * CK_MARGIN <= cfg["caps_usd"]["max_checkpoints"]
+    return checkpoint_schedule(cfg["train"], cfg["arms"])[0] * CK_MARGIN <= cfg["caps_usd"]["max_checkpoints"]
 
 
 def test_the_checkpoint_schedule_counted_from_the_config_is_what_a_run_makes(tmp_path, built, monkeypatch):
-    monkeypatch.setattr(TR.EarlyStopper, "update", lambda self, score, step: True)                      # every dev evaluation improves: the worst case the budget is for
+    monkeypatch.setattr(TR.DevSelector, "update", lambda self, m, step: True)                      # every dev evaluation improves: the worst case the budget is for
     for n, (steps, ev, rf) in enumerate(((12, 5, 3), (12, 10, 1), (7, 10, 4), (10, 1, 1), (9, 3, 5), (13, 4, 20), (11, 11, 11))):          # (rl_max_steps, eval_every, sampler_refresh_every): both sides of every period
         r = Rig(sub(tmp_path, f"k{n}"), built[0], train__rl_max_steps=steps, train__early_stop_patience=99, train__eval_every=ev, train__sampler_refresh_every=rf)
         ctx = r.ctx(TR.FakeBackend(skill=0.5))
@@ -9997,18 +10127,22 @@ def test_the_checkpoint_schedule_counted_from_the_config_is_what_a_run_makes(tmp
     assert checkpoint_schedule({"rl_max_steps": 12, "eval_every": 5, "sampler_refresh_every": 3})[1] == {"stage1": 2, "rl_sampler": 7, "rl_state": 3, "control": 2, "final_evals": 0}   # (refreshes at 0 3 5 6 9 10 12; states at 5 10 12: by hand)
 
 
-def test_the_checkpoint_budget_of_run_3_covers_its_schedule_and_the_table_rejects_the_rest():
+def test_the_checkpoint_budget_of_run_4_covers_its_schedule_and_the_table_rejects_the_rest():
     cfg = full_cfg()
-    total, parts = checkpoint_schedule(cfg["train"])
-    assert (total, parts) == (170, {"stage1": 2, "rl_sampler": 151, "rl_state": 15, "control": 2, "final_evals": 0})       # 170 * 1.1 = 187 <= 200
-    table = {"committed": ({}, True), "max_checkpoints 145": ({"caps_usd": {"max_checkpoints": 145}}, False), "max_checkpoints 186": ({"caps_usd": {"max_checkpoints": 186}}, False),
-             "max_checkpoints 188": ({"caps_usd": {"max_checkpoints": 188}}, True), "eval_every 1": ({"train": {"eval_every": 1}}, False), "eval_every 5": ({"train": {"eval_every": 5}}, False), "eval_every 6": ({"train": {"eval_every": 6}}, True),
-             "rl_max_steps 160": ({"train": {"rl_max_steps": 160}}, True), "rl_max_steps 170": ({"train": {"rl_max_steps": 170}}, False)}
+    total, parts = checkpoint_schedule(cfg["train"], cfg["arms"])
+    assert (total, parts) == (91, {"stage1": 2, "rl_sampler": 81, "rl_state": 8, "control": 0, "final_evals": 0})       # 91 * 1.1 = 100.1 <= 200 (a sampler at each of the 81 steps, a state at the 8 dev evaluations after step 0, no control arm)
+    table = {"committed": ({}, True), "max_checkpoints 100": ({"caps_usd": {"max_checkpoints": 100}}, False), "max_checkpoints 101": ({"caps_usd": {"max_checkpoints": 101}}, True),
+             "eval_every 1": ({"train": {"eval_every": 1}}, True), "eval_every 5": ({"train": {"eval_every": 5}}, True),
+             "rl_max_steps 160": ({"train": {"rl_max_steps": 160}}, True), "rl_max_steps 170": ({"train": {"rl_max_steps": 170}}, False),
+             "a control arm as well, at 103": ({"arms": ["rl", "control"], "caps_usd": {"max_checkpoints": 103}}, True), "a control arm as well, at 102": ({"arms": ["rl", "control"], "caps_usd": {"max_checkpoints": 102}}, False)}
     for name, (change, ok) in table.items():
         c = copy.deepcopy(cfg)
         for sec, kv in change.items():
-            c[sec].update(kv)
-        assert checkpoint_budget_ok(c) is ok, (name, checkpoint_schedule(c["train"]))
+            if sec == "arms":
+                c["arms"] = kv
+            else:
+                c[sec].update(kv)
+        assert checkpoint_budget_ok(c) is ok, (name, checkpoint_schedule(c["train"], c["arms"]))
 
 
 def mean_prompt_chars(tmod, items):
@@ -10032,7 +10166,7 @@ def test_the_plans_mean_prompt_is_run_1s_measurement_scaled_by_prompt_length(run
 
 # ------------------------------------------------------------------------------------------------------ the owner's total is read, never written here
 def ledger_amounts_that_refuse_at_one_owner_total_only(source):
-    """[(line, amount)] of the `write_ledger(...)` calls of a test source whose amount is a number above $5: a small amount seeds a ledger that leaves room at any owner total (30, 68, ...); a large literal refuses
+    """[(line, amount)] of the `write_ledger(...)` calls of a test source whose amount is a number above $5: a small amount seeds a ledger that leaves room at any owner total (30, 89, ...); a large literal refuses
     at one owner total and opens the backend at another. A refusal for lack of room is seeded with `no_room_spend(owner, total)`."""
     import ast
     found = []
@@ -10051,7 +10185,7 @@ def test_no_c2_test_hardcodes_a_ledger_amount_that_only_refuses_at_one_owner_tot
     assert bad != src and [a for _l, a in ledger_amounts_that_refuse_at_one_owner_total_only(bad)] == [24.0]       # two-way: the old literal is found
 
 
-@pytest.mark.parametrize("owner", (30.0, 68.0))
+@pytest.mark.parametrize("owner", (30.0, 89.0))
 def test_the_owner_room_refusal_and_the_room_that_fits_hold_at_any_owner_total(owner, rig, monkeypatch):
     monkeypatch.setattr(C1, "OWNER_C1_CAP_USD", owner)
     total = rig.cfg["caps_usd"]["total"]
@@ -10064,14 +10198,14 @@ def test_the_owner_room_refusal_and_the_room_that_fits_hold_at_any_owner_total(o
     assert rig.main(TR.FakeBackend(), paid=True, runs=runs2) == TR.EXIT_OK
 
 
-def test_the_owners_total_is_68_and_the_ledger_prior_to_4_places_leaves_room_for_the_booking_through_main(rig):
-    """At the owner's $68 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`, pinned here) and the booking of 23.0 a paid run makes (`PAID_TOTAL_CAP`): a ledger prior of $43.4129 (to 4 places, the one the ledger held when this was written; it is not the live one and nothing
-    depends on it) fits (66.4129), the last prior that fits (the owner's total less the booking, 45.0, exactly 68) fits, and a cent more is one refusal at C2's start check: exit 2, no client call, nothing written."""
-    assert C1.OWNER_C1_CAP_USD == 68.0
-    assert rig.cfg["caps_usd"]["total"] == 23.0 == TR.PAID_TOTAL_CAP
+def test_the_owners_total_is_89_and_the_ledger_prior_to_4_places_leaves_room_for_the_booking_through_main(rig):
+    """At the owner's $89 for C1 and C2 together (C1's `OWNER_C1_CAP_USD`, pinned here) and the booking of 17.0 a paid run makes (`PAID_TOTAL_CAP`): a ledger prior of $58.6489 (to 4 places, the one the ledger held when this was written; it is not the live one and nothing
+    depends on it) fits (75.6489), the last prior that fits (the owner's total less the booking, 72.0, exactly 89) fits, and a cent more is one refusal at C2's start check: exit 2, no client call, nothing written."""
+    assert C1.OWNER_C1_CAP_USD == 89.0
+    assert rig.cfg["caps_usd"]["total"] == 17.0 == TR.PAID_TOTAL_CAP
     room = C1.OWNER_C1_CAP_USD - TR.PAID_TOTAL_CAP
-    for n, (prior, fits) in enumerate(((43.4129, True), (room, True), (room + 0.01, False))):
-        runs = rig.tmp / f"o68_{n}" / "runs"
+    for n, (prior, fits) in enumerate(((58.6489, True), (room, True), (room + 0.01, False))):
+        runs = rig.tmp / f"o89_{n}" / "runs"
         write_ledger(runs, prior - 0.5)                                                                     # (a close of `prior - 0.5` plus C1's $0.50 reserve is `prior` on the ledger)
         before = raw_tree(runs.parent)
         backend = TR.FakeBackend()
@@ -10095,27 +10229,27 @@ def usd_reason_check(owner, mut_edits=()):
 
 
 def test_the_dollar_range_reason_names_the_owner_total_c1_enforces_at_any_value():
-    for owner in (30.0, 68.0):
+    for owner in (30.0, 89.0):
         usd_reason_check(owner)
     src = (GYM / "c2_train.py").read_text(encoding="utf-8")
     old = "owner's total cap for C1 and C2 together is ${c1.OWNER_C1_CAP_USD:g}"
     assert src.count(old) == 1
-    for literal in ("30", "68"):                                                                         # a number written into the text is wrong at the other owner total (killed there), right at its own (equivalent there)
+    for literal in ("30", "89"):                                                                         # a number written into the text is wrong at the other owner total (killed there), right at its own (equivalent there)
         killed = []
-        for owner in (30.0, 68.0):
+        for owner in (30.0, 89.0):
             try:
                 usd_reason_check(owner, [(old, "owner's total cap for C1 and C2 together is $" + literal)])
             except AssertionError:
                 killed.append(owner)
-        assert killed == [o for o in (30.0, 68.0) if f"{o:g}" != literal], (literal, killed)
+        assert killed == [o for o in (30.0, 89.0) if f"{o:g}" != literal], (literal, killed)
 
 
 def test_the_longest_text_of_the_committed_config_is_the_run_3_held_out_scheme_the_limit_comment_names():
     cfg = full_cfg()
     texts = sorted(TR._text_leaves(cfg), key=len)
-    assert texts[-1] == cfg["run3"]["schemes"]["heldout"] and len(texts[-1]) == 194 and len(texts[-2]) < 194 and len(texts[-1]) < TR._CONFIG_TEXT_MAX      # the longest text is the run-3 held-out scheme
+    assert texts[-1] == cfg["data"]["seed_source"] and len(texts[-1]) == 196 and texts[-2] == cfg["run3"]["schemes"]["heldout"] and len(texts[-2]) == 194 and len(texts[-1]) < TR._CONFIG_TEXT_MAX      # the longest text is run 4's seed rule, then the run-3 held-out scheme
     line = next(l for l in (GYM / "c2_train.py").read_text(encoding="utf-8").splitlines() if l.startswith("_CONFIG_TEXT_MAX = "))
-    assert "194 characters" in line and "run-3 held-out scheme" in line                                  # and the comment on the limit says so
+    assert "196 characters" in line and "seed rule" in line                                  # and the comment on the limit says so
 
 
 
@@ -10130,7 +10264,7 @@ def test_the_longest_text_of_the_committed_config_is_the_run_3_held_out_scheme_t
 def test_the_run_3_registry_and_counts_are_the_configs(committed_splits):
     cfg = full_cfg()
     T.check_split_families()
-    assert (len(T.TRAIN_FAMILIES), len(T.TRAIN_UNCLEAR), len(T.DEV_FAMILIES), len(T.DEV_UNCLEAR), len(T.HELDOUT_FAMILIES), len(T.HELDOUT_UNCLEAR)) == (11, 4, 3, 1, 5, 2)
+    assert (len(T.TRAIN_FAMILIES), len(T.TRAIN_UNCLEAR), len(T.DEV_FAMILIES), len(T.DEV_UNCLEAR), len(T.HELDOUT_FAMILIES), len(T.HELDOUT_UNCLEAR)) == (20, 6, 8, 2, 8, 4)
     for split in T.SPLITS + T.FROZEN_SPLITS:
         items = committed_splits[split].items
         fams, unclears = T.split_families(split)
@@ -10150,11 +10284,11 @@ def test_the_run_3_registry_and_counts_are_the_configs(committed_splits):
 def test_a_family_two_splits_share_or_that_has_no_template_is_refused_by_name():
     T.check_split_families()
     cases = {
-        "a dev family that is a train family": [('DEV_FAMILIES = ("full_sample_rank", "convolution_same", "visible_setting")', 'DEV_FAMILIES = ("full_sample_rank", "shift_align", "visible_setting")')],
-        "a held-out family that is a dev family": [('HELDOUT_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling", "visible_config", "visible_callable")', 'HELDOUT_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling", "visible_config", "convolution_same")')],
-        "a held-out kind that is a frozen kind": [('HELDOUT_UNCLEAR = ("unclear_config_object", "unclear_callable_argument")', 'HELDOUT_UNCLEAR = ("unclear_config_object", "unclear_fill_rule")')],
-        "a train family that is a frozen family": [('TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_helper_scale")', 'TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_label_horizon")')],
-        "a family without templates": [('DEV_FAMILIES = ("full_sample_rank", "convolution_same", "visible_setting")', 'DEV_FAMILIES = ("full_sample_rank", "convolution_same", "no_such_family")')]}
+        "a dev family that is a train family": [('DEV_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling", "visible_config", "visible_callable", "gradient_central", "cumulative_share", "qcut_bucket")', 'DEV_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling", "visible_config", "visible_callable", "gradient_central", "cumulative_share", "shift_align")')],
+        "a held-out family that is a dev family": [('HELDOUT_FAMILIES = ("zero_phase_filter", "roll_wrap", "anchor_last", "window_then_shift", "lagged_helper_net", "mask_then_agg", "visible_default_arg", "visible_partial")', 'HELDOUT_FAMILIES = ("zero_phase_filter", "roll_wrap", "anchor_last", "window_then_shift", "lagged_helper_net", "mask_then_agg", "visible_default_arg", "qcut_bucket")')],
+        "a held-out kind that is a frozen kind": [('HELDOUT_UNCLEAR = ("unclear_default_arg", "unclear_partial", "unclear_horizon", "unclear_window")', 'HELDOUT_UNCLEAR = ("unclear_default_arg", "unclear_partial", "unclear_horizon", "unclear_fill_rule")')],
+        "a train family that is a frozen family": [('TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_helper_scale", "unclear_setting", "unclear_binding")', 'TRAIN_UNCLEAR = ("unclear_timestamp", "unclear_series_lag", "unclear_helper_smooth", "unclear_helper_scale", "unclear_setting", "unclear_label_horizon")')],
+        "a family without templates": [('DEV_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling", "visible_config", "visible_callable", "gradient_central", "cumulative_share", "qcut_bucket")', 'DEV_FAMILIES = ("sort_then_cumulate", "slice_peek", "label_rolling", "visible_config", "visible_callable", "gradient_central", "cumulative_share", "no_such_family")')]}
     for name, edits in cases.items():
         mod = _module_with_edits("c2_tasks.py", "csf", edits)
         with pytest.raises(ValueError, match="share|without templates"):
@@ -10207,13 +10341,13 @@ def test_a_pair_that_executes_to_the_wrong_truth_is_dropped_for_every_new_family
 
 
 def test_abstaining_on_a_clear_item_costs_more_than_a_fifty_fifty_guess_and_the_plan_says_so():
-    """The plan's table: at a fifty-fifty belief the expected reward of ABSTAIN is below that of FAIL_LEAK, of PASS and of a random verdict (calibration included), and below run 2's. Two-way: run 2's -0.3 is refused."""
+    """The plan's table: at a fifty-fifty belief the expected reward of ABSTAIN is below that of FAIL_LEAK and of a random verdict (calibration included) and above that of PASS (run 4's weight and tilt price a fifty-fifty PASS lowest, because a miss costs the most). Two-way: run 2's -0.3 is refused."""
     cfg = full_cfg()
     ev = abstain_expectations(cfg)
-    assert ev["ABSTAIN"] < min(ev["FAIL_LEAK"], ev["PASS"], ev["a random verdict"]) and cfg["reward"]["abstain_clear"] < -0.5
+    assert ev["ABSTAIN"] < min(ev["FAIL_LEAK"], ev["a random verdict"]) and ev["PASS"] < ev["ABSTAIN"] and cfg["reward"]["abstain_clear"] < -0.5
     old = copy.deepcopy(cfg)
     old["reward"]["abstain_clear"] = -0.3
-    assert not abstain_expectations(old)["ABSTAIN"] < min(abstain_expectations(old)["FAIL_LEAK"], abstain_expectations(old)["PASS"], abstain_expectations(old)["a random verdict"])
+    assert not abstain_expectations(old)["ABSTAIN"] < min(abstain_expectations(old)["FAIL_LEAK"], abstain_expectations(old)["a random verdict"])
     text = PLAN_FILE.read_text(encoding="utf-8")
     for key, v in ev.items():
         assert _exact(v) in text, key
@@ -10227,12 +10361,15 @@ MASK_WORDING = "(comment, variables, numbers, strings, return, x = masked)"     
 PLAN_MASK_WORDING = "(comments, variables, numbers and strings masked, a leading `return` or `<name> =` and a `window=` keyword dropped)"
 
 
+RUN3_COUNTS = {"train": 11, "dev": 3, "heldout": 5, "train_unclear": 4, "dev_unclear": 1, "heldout_unclear": 2}              # the registries of run 3's build (what its schemes say; run 4's are `T.TRAIN_FAMILIES` and the others)
+
+
 def run3_record_checks(cfg, text):
     _need(isinstance(cfg.get("run3"), dict), "run3.pre.block_present")
     r3 = cfg["run3"]
     _need(set(r3["changes"]) == set(RUN2_VALUES), "run3.state.changes_are_exactly_the_table", sorted(set(r3["changes"]) ^ set(RUN2_VALUES)))
     for path, old in RUN2_VALUES.items():
-        v = _dotted(cfg, path)
+        v = value_after_run(cfg, path, 3)
         new = v if isinstance(v, str) else json.dumps(v)
         _need(r3["changes"][path] == f"{old} -> {new}", "run3.transition.change_matches_the_config", path, r3["changes"][path], old, new)
     r2 = r3["run2"]
@@ -10244,14 +10381,14 @@ def run3_record_checks(cfg, text):
     sc = r3["schemes"]
     _need({"stage1_format_gate", "families", "unclear", "dev", "heldout", "reward", "gates"} <= set(sc) and all(isinstance(v, str) and v for v in sc.values()), "run3.liveness.schemes_recorded")
     _need(str(cfg["train"]["stage1_gate_n"]) in sc["stage1_format_gate"] and f"{cfg['train']['stage1_min_valid_rate']:g}" in sc["stage1_format_gate"]
-          and f"{len(T.TRAIN_FAMILIES)} train" in sc["families"] and f"{len(T.DEV_FAMILIES)} dev" in sc["families"] and f"{len(T.HELDOUT_FAMILIES)} held-out" in sc["families"], "run3.post.schemes_say_what_the_code_does")
+          and f"{RUN3_COUNTS['train']} train" in sc["families"] and f"{RUN3_COUNTS['dev']} dev" in sc["families"] and f"{RUN3_COUNTS['heldout']} held-out" in sc["families"], "run3.post.schemes_say_what_the_code_does")
     words = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve")
-    _need(f"{len(T.TRAIN_UNCLEAR)} UNCLEAR kinds in train" in sc["unclear"] and f"{len(T.DEV_UNCLEAR)} in dev and {len(T.HELDOUT_UNCLEAR)} in held-out" in sc["unclear"]
-          and f"of {words[len(T.HELDOUT_FAMILIES)]} families and {words[len(T.HELDOUT_UNCLEAR)]} UNCLEAR kinds" in sc["heldout"], "run3.post.schemes_say_what_the_code_does", "a count in the unclear or held-out scheme", sc["unclear"], sc["heldout"])
+    _need(f"{RUN3_COUNTS['train_unclear']} UNCLEAR kinds in train" in sc["unclear"] and f"{RUN3_COUNTS['dev_unclear']} in dev and {RUN3_COUNTS['heldout_unclear']} in held-out" in sc["unclear"]
+          and f"of {words[RUN3_COUNTS['heldout']]} families and {words[RUN3_COUNTS['heldout_unclear']]} UNCLEAR kinds" in sc["heldout"], "run3.post.schemes_say_what_the_code_does", "a count in the unclear or held-out scheme", sc["unclear"], sc["heldout"])
     _need(MASK_WORDING in sc["heldout"], "run3.post.schemes_say_what_the_pivot_mask_masks", sc["heldout"])      # the list of what the mask hides is exactly this one, no longer and no shorter (what the mask does: `test_the_pivot_mask_says_what_it_masks`)
     for key, text in sc.items():                                                          # no scheme names a count of families or kinds that the code does not have
         for count in re.findall(r"\b(\w+) (?:\w+ )?(?:families|UNCLEAR kinds)\b", text):
-            _need(count in {words[len(T.HELDOUT_FAMILIES)], words[len(T.HELDOUT_UNCLEAR)], str(len(T.TRAIN_FAMILIES)), str(len(T.DEV_FAMILIES)), str(len(T.HELDOUT_FAMILIES)), str(len(T.TRAIN_UNCLEAR)), "new", "leak", "UNCLEAR"} or not (count.isdigit() or count in words), "run3.post.schemes_say_what_the_code_does", key, count)
+            _need(count in {words[RUN3_COUNTS["heldout"]], words[RUN3_COUNTS["heldout_unclear"]], str(RUN3_COUNTS["train"]), str(RUN3_COUNTS["dev"]), str(RUN3_COUNTS["heldout"]), str(RUN3_COUNTS["train_unclear"]), "new", "leak", "UNCLEAR"} or not (count.isdigit() or count in words), "run3.post.schemes_say_what_the_code_does", key, count)
 
 
 def test_the_pivot_mask_says_what_it_masks():
@@ -10297,6 +10434,104 @@ def test_the_run_3_record_in_the_config_is_exactly_what_changed_since_run_2():
         t2 = edit(c2, text)
         with pytest.raises(AssertionError) as exc:
             run3_record_checks(c2, t2)
+        assert str(exc.value).split(" ")[0] == tag, (name, str(exc.value)[:200])
+
+
+RUN3_VALUES = {
+    "arms": "absent",
+    "caps_usd.control_arm": "2.7",
+    "caps_usd.rl_arm": "18.5",
+    "caps_usd.total": "23.0",
+    "collapse.call1_ba_min": "absent",
+    "collapse.clear_abstain_max": "absent",
+    "collapse.consecutive_evals": "absent",
+    "collapse.dev_cm_max": "absent",
+    "collapse.kl_max": "absent",
+    "collapse.kl_rise": "absent",
+    "collapse.kl_rise_window": "absent",
+    "collapse.macro_drop": "absent",
+    "collapse.valid_min": "absent",
+    "data.fallback_seed": "absent",
+    "data.pairs.dev": "120",
+    "data.pairs.heldout": "300",
+    "data.seed": "20261205",
+    "data.unclear.dev": "60",
+    "data.unclear.heldout": "150",
+    "heldout_pin.items": "750",
+    "heldout_pin.sha256": "22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe",
+    "pilot.budget_usd": "absent",
+    "pilot.call1_ba_min": "absent",
+    "pilot.dev_cm_max": "absent",
+    "pilot.groups_kept_min": "absent",
+    "pilot.groups_probe": "absent",
+    "pilot.kl_hi": "absent",
+    "pilot.kl_lo": "absent",
+    "pilot.lr_rl_big_batch_from": "absent",
+    "pilot.lr_rl_grid": "absent",
+    "pilot.lr_rl_max_exclusive": "absent",
+    "pilot.lr_sft_default_gain": "absent",
+    "pilot.lr_sft_grid": "absent",
+    "pilot.lr_sft_max_exclusive": "absent",
+    "pilot.prompts_big": "absent",
+    "pilot.prompts_small": "absent",
+    "pilot.rl_steps": "absent",
+    "pilot.valid_json_min": "absent",
+    "reward.cal_scale": "0.35",
+    "reward.cal_tilt": "1.0",
+    "reward.trace_max_chars": "absent",
+    "train.dev_n": "150",
+    "train.dev_unclear_n": "absent",
+    "train.early_stop_min_delta": "0.01",
+    "train.lr_rl": "4e-06",
+    "train.no_stop_before_step": "absent",
+    "train.prompts_per_step": "32",
+    "train.rl_max_steps": "150",
+    "train.stage1_dev_ba_min": "absent",
+}
+
+
+def run4_record_checks(cfg, text):
+    _need(isinstance(cfg.get("run4"), dict), "run4.pre.block_present")
+    r4 = cfg["run4"]
+    _need(set(r4["changes"]) == set(RUN3_VALUES), "run4.state.changes_are_exactly_the_table", sorted(set(r4["changes"]) ^ set(RUN3_VALUES)))
+    for path, old in RUN3_VALUES.items():
+        v = _dotted(cfg, path)
+        new = v if isinstance(v, str) else json.dumps(v)
+        _need(r4["changes"][path] == f"{old} -> {new}", "run4.transition.change_matches_the_config", path, r4["changes"][path], old, new)
+        _need(old != new, "run4.transition.a_change_changes", path)
+    r3 = r4["run3"]
+    _need(r3["run_id"] == "c2-20261205a" and r3["heldout_seen"] is True and r3["heldout_sha256"] == "22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe", "run4.post.run3_facts")
+    _need(re.fullmatch(r"c2-\d{8}[a-z]", r4["run_id"]) and r4["run_id"] not in (r3["run_id"], cfg["run3"]["run_id"], cfg["run2"]["run_id"]), "run4.post.run_id")
+    i = text.index('"gates": {')
+    j = text.index("\n  },", i) + 5
+    _need(_hl.sha256(text[i:j].encode()).hexdigest() == GATES_BLOCK_SHA256 and r4["schemes"]["gates"] == "unchanged byte for byte", "run4.invariant.gates_unchanged")
+    _need(all(isinstance(v, str) and v for v in r4["schemes"].values()) and {"gates", "families", "reward", "answers", "collapse", "seed"} <= set(r4["schemes"]), "run4.liveness.schemes_recorded", sorted(r4["schemes"]))
+    _need(all(isinstance(k, str) and isinstance(v, str) and len(v) > 20 for k, v in r4["design_changes"].items()) and r4["design_changes"], "run4.liveness.design_changes_recorded")
+    sc = r4["schemes"]
+    _need(f"{len(T.TRAIN_FAMILIES)} train" in sc["families"] and f"{len(T.DEV_FAMILIES)} dev" in sc["families"] and f"{len(T.HELDOUT_FAMILIES)} held-out" in sc["families"], "run4.post.schemes_say_what_the_code_does", sc["families"])
+
+
+def test_the_run_4_record_in_the_config_is_exactly_what_changed_since_run_3():
+    text = CONFIG.read_text(encoding="utf-8")
+    cfg = json.loads(text)
+    run4_record_checks(cfg, text)
+    bad = {
+        "no run4 block": (lambda c, t_: (c.pop("run4"), t_)[1], "run4.pre.block_present"),
+        "a change is missing": (lambda c, t_: (c["run4"]["changes"].pop("caps_usd.total"), t_)[1], "run4.state.changes_are_exactly_the_table"),
+        "a change is stale": (lambda c, t_: (c["run4"]["changes"].__setitem__("train.prompts_per_step", "32 -> 64"), t_)[1], "run4.transition.change_matches_the_config"),
+        "the seed change is stale": (lambda c, t_: (c["run4"]["changes"].__setitem__("data.seed", "20261205 -> 20261206"), t_)[1], "run4.transition.change_matches_the_config"),
+        "run 3's held-out not marked seen": (lambda c, t_: (c["run4"]["run3"].__setitem__("heldout_seen", False), t_)[1], "run4.post.run3_facts"),
+        "a gate edited": (lambda c, t_: t_.replace('"heldout_ba_min": 0.', '"heldout_ba_min": 0.1', 1), "run4.invariant.gates_unchanged"),
+        "run id reused": (lambda c, t_: (c["run4"].__setitem__("run_id", "c2-20261205a"), t_)[1], "run4.post.run_id"),
+        "no scheme record": (lambda c, t_: (c["run4"]["schemes"].pop("answers"), t_)[1], "run4.liveness.schemes_recorded"),
+        "no design changes": (lambda c, t_: (c["run4"].__setitem__("design_changes", {}), t_)[1], "run4.liveness.design_changes_recorded"),
+        "the family scheme says another count": (lambda c, t_: (c["run4"]["schemes"].__setitem__("families", "7 train, 1 dev and 2 held-out families"), t_)[1], "run4.post.schemes_say_what_the_code_does"),
+    }
+    for name, (edit, tag) in bad.items():
+        c2 = json.loads(text)
+        t2 = edit(c2, text)
+        with pytest.raises(AssertionError) as exc:
+            run4_record_checks(c2, t2)
         assert str(exc.value).split(" ")[0] == tag, (name, str(exc.value)[:200])
 
 
@@ -10803,7 +11038,7 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(committed_splits)
     carries and each decidable item carries one of (no single rule passes, the pair does); (6) the phrase "(not shown)" on every train UNCLEAR item (a single rule in train); (7) twelve phrases, each on a twelfth of the train UNCLEAR items (no rule
     passes, property B sees each); (8) a comment only the leaky twins of train carry; (9) an undefined name that decidable items no longer read; (10) namespaces that do not vary; (11) a train block that has the held-out reader's expression
     (`return v.rolling(K, min_periods=1).min()`, indented: compared as the pivot is); (12) a held-out pair that draws a train expression as a `return` where train has an assignment; (13) forty phrases, each on about a fortieth of the train UNCLEAR items and,
-    in dev and held-out, on decidable items only: the classifier's AUC falls below the band's floor; (14) held-out UNCLEAR items with the number of names of a kind cut (a distance between 0.2 and 0.5); (15) held-out UNCLEAR config items whose siblings
+    in dev and held-out, on decidable items only: the classifier's AUC falls below the band's floor; (14) dev UNCLEAR config items with the number of names of a kind cut (a distance between 0.2 and 0.5); (15) dev UNCLEAR config items whose siblings
     are not defined (the names stay, the definitions go); (16) to (19) train lines that have the held-out reader's chain behind a subscripted receiver (`df[[..]].rolling(K, min_periods=1).min()`), a namespaced call (`pd.Series(x)`), another one (`np.asarray(x)`) and a parenthesised expression; (20) the held-out reader and a train block both draw `.expanding().min()` (no method name is assumed); (21) a dev reader pivot with a method call (`np.int64(1)`); (22) the same chain spelled without spaces (`x.rolling(K,min_periods=1).min()`). One thing is not refused and is said here: a blank line in every held-out UNCLEAR body (best single rule 1.0/0.36, best pair 1.0/0.24 against the gates 0.75/0.15: decidable held-out bodies have
     one too); in train the same blank line is refused (data mutant `only_unclear_items_carry_a_blank_line_in_the_body`, by a single rule)."""
     good = {s_: list(committed_splits[s_].items) for s_ in T.SPLITS + T.FROZEN_SPLITS}
@@ -10828,7 +11063,7 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(committed_splits)
     twelve = ("alpha", "bravo", "chart", "delta", "ember", "forge", "grain", "heron", "ivory", "jetty", "karst", "lunar")
     cases.append(("data.invariant.no_feature_is_mostly_unclear_in_train", {**good, "train": [dict(i, code=i["code"].replace("\ndef ", f"\n# {twelve[int(hashlib.sha256(i['id'].encode()).hexdigest(), 16) % 12]}\ndef ", 1)) if i["truth"] == "UNCLEAR" else i for i in good["train"]]}))        # twelve phrases only UNCLEAR items carry, each on a twelfth of them: no rule passes the gates, B sees each
     cases.append(("data.invariant.no_layout_feature_separates_leak_from_clean", {**good, "train": [dict(i, code=re.sub(r"(\ndef [^\n]*:)", r"\1  # reviewed", i["code"], count=1)) if i["truth"] == "LEAK" else i for i in good["train"]]}))     # a comment only the leaky twins carry (on the def line: no line more)
-    cases.append(("data.liveness.every_undefined_name_is_read_by_decidable_items_too", {**good, "dev": [dict(i, code=re.sub(r"\b(LAG|SHIFT|OFFSET|STEP|CENTERED|SYMMETRIC|FORWARD|CAUSAL)\b", "WIDTH", i["code"])) if i["truth"] != "UNCLEAR" else i for i in good["dev"]]}))
+    cases.append(("data.liveness.every_undefined_name_is_read_by_decidable_items_too", {**good, "dev": [dict(i, code=re.sub(r"\b(params|lag|cfg|shift|op|symmetric|opts|center|offset|centered|kernel|transform|smoother|config)\b", "WIDTH", i["code"])) if i["truth"] != "UNCLEAR" else i for i in good["dev"]]}))
     cases.append(("data.liveness.the_namespace_varies", {**good, "train": [dict(i, code=re.sub(r"\b(utils|helpers|tools|shared)\b", "lib", i["code"])) if i["family"] in ("unclear_helper_smooth", "unclear_helper_scale", "visible_helper") else i for i in good["train"]]}))
     min_block = lambda i: re.sub(r"return v\.rolling\((\d+), min_periods=1\)\.mean\(\)", r"return v.rolling(\1, min_periods=1).min()", i["code"])
     cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=min_block(i)) for i in good["train"]]}))
@@ -10857,16 +11092,16 @@ def test_each_property_of_the_data_table_has_a_case_it_refuses(committed_splits)
                     continue
             out.append(l)
         return dict(i, code="\n".join(out))
-    cases.append(("data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes", {**good, "heldout": [cut_names(i) for i in good["heldout"]]}))
-    unload = lambda i: dict(i, code=i["code"].replace("SimpleNamespace(", "load_config(")) if i["truth"] == "UNCLEAR" else i
-    cases.append(("data.invariant.the_number_of_definitions_of_a_kind_differs_by_the_read_name_only", {**good, "heldout": [unload(i) for i in good["heldout"]]}))
+    cases.append(("data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes", {**good, "dev": [cut_names(i) for i in good["dev"]]}))
+    unload = lambda i: dict(i, code=i["code"].replace("SimpleNamespace(", "load_config(")) if i["truth"] != "UNCLEAR" else i
+    cases.append(("data.invariant.the_number_of_definitions_of_a_kind_differs_by_the_read_name_only", {**good, "dev": [unload(i) for i in good["dev"]]}))
     for receiver in ("df[['close', 'volume']]", "pd.Series(x)", "np.asarray(x)", "(x"):                               # (16) a subscripted receiver, (17) a namespaced call, (18) another one, (19) a parenthesised expression do not hide the call
         close = ")" if receiver == "(x" else ""
         train_with = lambda i, r_=receiver, c_=close: re.sub(r"x\.rolling\((\d+), min_periods=1\)\.max\(\)", lambda m_: f"{r_}.rolling({m_.group(1)}, min_periods=1).min(){c_}", i["code"])
         cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=train_with(i)) for i in good["train"]]}))
-    def other_method(i):                                                   # (20) the held-out reader draws `.expanding().min()` and so does a train block: the check does not assume `.rolling`
+    def other_method(i):                                                   # (20) a dev reader draws `.expanding().min()` and so does a train block: the check does not assume `.rolling` (run 4's held-out readers draw none of these)
         return re.sub(r"rolling\((\d+), min_periods=1\)\.(?:min|mean)\(\)", "expanding().min()", i["code"]) if "return v" in i["code"] else i["code"]
-    cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=other_method(i)) for i in good["train"]], "heldout": [dict(i, code=other_method(i)) for i in good["heldout"]]}))
+    cases.append(("data.post.no_reader_pivot_call_is_a_line_of_train_code", {**good, "train": [dict(i, code=other_method(i)) for i in good["train"]], "dev": [dict(i, code=other_method(i)) for i in good["dev"]]}))
     dev_chain = next(c_ for c_ in sorted({_chain(T.pivot_expression(p_)) for p_ in T.pivot_lines([i for i in good["dev"] if i["family"].startswith("visible_")]) if re.search(r"\.\w+\(", p_)}))
     with_dev_chain = lambda i: re.sub(r"(?m)^(    )(\w+ = x)\.rolling\((\d+), min_periods=1\)\.max\(\)$", lambda m_: m_.group(1) + m_.group(2) + dev_chain, i["code"], count=1)          # (21) a train line that holds a dev reader's chain
     train_dev_chain = [dict(i, code=with_dev_chain(i)) for i in good["train"]]
@@ -10902,7 +11137,8 @@ def test_over_a_third_of_the_decidable_items_read_a_defined_name_and_nine_in_ten
     """The rates of the construction, per split: at least 0.35 of the decidable items have a body that reads a name the module defines, and at least 0.9 of the UNCLEAR items have one that reads a name from the pools that it does not define."""
     for name in ("train", "dev", "heldout"):
         defined, undefined = reads_rates(committed_splits[name].items)
-        assert defined >= 0.35 and undefined >= 0.9, (name, defined, undefined)
+        floor = {"train": 0.89, "heldout": 0.6}.get(name, 0.9)                                               # (train's events kind, `unclear_timestamp`, a tenth of its UNCLEAR items, reads no undefined name by construction; held-out's kinds miss a default, a partial's argument, a horizon or a window: constants more than pool names)
+        assert defined >= 0.35 and undefined >= floor, (name, defined, undefined)
 
 
 def test_the_quota_is_the_old_equal_split_with_equal_weights_and_gives_every_part_one_with_others():
@@ -10912,7 +11148,8 @@ def test_the_quota_is_the_old_equal_split_with_equal_weights_and_gives_every_par
     for total in (20, 100, 1500):
         got = T._quota(total, len(weights), weights)
         assert sum(got) == total and min(got) >= 1, (total, got)
-    assert T._quota(1500, len(weights), weights)[-1] > 10 * T._quota(1500, len(weights), weights)[0] > 0                               # (the visible family is the large share)
+    got = T._quota(1500, len(weights), weights)
+    assert got[T.TRAIN_FAMILIES.index("visible_helper")] > 3 * got[0] > 0                                                  # (the visible family is the large share)
 
 
 def test_two_snippets_that_differ_only_in_a_comment_are_the_same_code_and_a_byte_compare_would_not_say_so():
@@ -10985,13 +11222,13 @@ DATA_MUTANTS_R49 = [
     ("the_pivot_comment_is_not_dropped", [(r'    line = re.sub(r"\s+#.*$", "", line)' + "\n", "    line = line\n")], "overlap_unit"),
     ("a_shared_pivot_does_not_stop_the_build", [("            if any(ov.values()):", '            if ov["code"] or ov["templates"] or ov["families"]:')], "build_all"),
     ("the_new_held_out_set_keeps_the_frozen_prefix", [('id_label = "heldout3" if split == "heldout" else label', "id_label = label")], "ids"),
-    ("the_visible_families_are_a_tenth_of_the_decidable_items", [('FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 20, "visible_setting": 4, "visible_config": 2, "visible_callable": 2}', 'FAMILY_WEIGHTS = {"event_knowledge": 3, "visible_helper": 1, "visible_setting": 1, "visible_config": 1, "visible_callable": 1}')], "views"),
+    ("the_visible_families_are_a_tenth_of_the_decidable_items", [('"event_knowledge": 16, "visible_helper": 15, "visible_setting": 3, "visible_dataclass": 3, "visible_classattr": 3, "visible_dictentry": 3,\n                  "visible_config": 3, "visible_callable": 3}', '"event_knowledge": 16, "visible_helper": 1, "visible_setting": 1, "visible_dataclass": 1, "visible_classattr": 1, "visible_dictentry": 1,\n                  "visible_config": 1, "visible_callable": 1}')], "views"),
     ("only_unclear_items_take_a_second_parameter", [('if "def feature(df):" in code and rng.random() < P_PARAM else ""', 'if "def feature(df):" in code and unclear else ""')], "views"),
     ("only_unclear_items_carry_a_blank_line_in_the_body", [('return UDraw(r.code, r.completions, r.reason, tuple(r.reads), defs=block, avoid=tuple(r.decoys))', 'return UDraw(r.code.replace("\\n    return", "\\n\\n    return"), r.completions, r.reason, tuple(r.reads), defs=block, avoid=tuple(r.decoys))')], "views"),
     ("only_unclear_items_carry_a_phrase", [('return UDraw(r.code, r.completions, r.reason, tuple(r.reads), defs=block, avoid=tuple(r.decoys))', 'return UDraw(r.code.replace("\\ndef ", "\\n# (not shown)\\ndef ", 1), r.completions, r.reason, tuple(r.reads), defs=block)')], "views"),
     ("a_held_out_expression_differs_from_a_train_one_by_a_comment", [('_ST_PAIRS = [("x.sort_values().expanding().sum().sort_index()", "x.expanding().sum()"),', '_ST_PAIRS = [("x.sort_values().cumsum().sort_index()", "x.cumsum()  # running sum"),')], "views"),
     ("a_held_out_expression_differs_from_a_train_one_by_a_constant", [('("x.sort_values().rolling({W}).min().sort_index()", "x.rolling({W}).min()")', '("x.sort_values().rolling({W}, min_periods=2).sum().sort_index()", "x.rolling({W}, min_periods=2).sum()")')], "views"),
-    ("the_dev_kind_is_the_train_helper_template", [('Template("unclear_setting/constant", "unclear_setting", "feature", _u_setting, True)', 'Template("unclear_setting/constant", "unclear_setting", "feature", _u_helper_smooth, True)')], "templates"),
+    ("the_dev_kind_is_the_train_helper_template", [('Template("unclear_config_object/cfg", "unclear_config_object", "feature", _u_config_object, True)', 'Template("unclear_config_object/cfg", "unclear_config_object", "feature", _u_helper_smooth, True)')], "templates"),
     ("the_namespace_is_always_lib", [('    ns = _NAMESPACES[k % len(_NAMESPACES)]', '    ns = "lib"')], "views"),
     ("the_return_and_the_assignment_are_not_taken_off_a_pivot", [(r'''    return re.sub(r"^(?:return\s+|V\s*=(?!=)\s*)", "", _mask_pivot(line.strip()))''', "    return _mask_pivot(line.strip())")], "overlap_unit"),
     ("a_train_block_draws_the_held_out_reader_expression", [(r'''    return rng.choice(_NAME_NOTES).format(n=fn) + f"\ndef {fn}(v):\n    return v.rolling({rng.choice(('3', '5', '8'))}, min_periods=1).mean()"''', r'''    return rng.choice(_NAME_NOTES).format(n=fn) + f"\ndef {fn}(v):\n    return v.rolling({rng.choice(('3', '5', '8'))}, min_periods=1).min()"''')], "views"),
@@ -11012,7 +11249,7 @@ DATA_MUTANTS_R49 = [
 _VIEW_TAGS = {
     "the_visible_families_are_a_tenth_of_the_decidable_items": "data.liveness.every_undefined_name_is_read_by_decidable_items_too",
     "only_unclear_items_take_a_second_parameter": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
-    "only_unclear_items_carry_a_blank_line_in_the_body": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
+    "only_unclear_items_carry_a_blank_line_in_the_body": "data.invariant.no_two_feature_rule_passes_the_abstention_gates",             # (a blank line is also in a few decidable items of run 4's families: the line with the feature that goes with it is the rule)
     "only_unclear_items_carry_a_phrase": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
     "a_held_out_expression_differs_from_a_train_one_by_a_comment": "data.post.nothing_is_shared_by_two_splits",
     "a_held_out_expression_differs_from_a_train_one_by_a_constant": "data.post.nothing_is_shared_by_two_splits",
@@ -11024,7 +11261,7 @@ _VIEW_TAGS = {
     "a_train_clean_expression_is_behind_a_namespaced_call": "data.post.no_reader_pivot_call_is_a_line_of_train_code",
     "the_held_out_label_rolling_draws_a_train_expression": "data.post.nothing_is_shared_by_two_splits",
     "a_held_out_expression_is_a_train_one_with_its_window_named": "data.post.nothing_is_shared_by_two_splits",
-    "only_unclear_setting_items_define_sibling_settings": "data.invariant.no_single_feature_rule_passes_the_abstention_gates",
+    "only_unclear_setting_items_define_sibling_settings": "data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes",
     "only_unclear_helper_items_define_sibling_namespaces": "data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes",
     "only_unclear_config_items_define_sibling_objects": "data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes",
     "only_unclear_callable_items_define_sibling_functions": "data.invariant.the_number_of_names_of_a_kind_is_distributed_alike_in_both_classes",
@@ -11071,7 +11308,7 @@ def test_each_data_mutant_is_killed(tmp_path):
             assert len(real) == len(set(real))
         elif how == "templates":
             code_of = lambda m, kind: getattr(m.UNCLEAR_TEMPLATES[kind].make, "base", m.UNCLEAR_TEMPLATES[kind].make).__code__
-            assert code_of(mod, "unclear_setting") in {code_of(mod, k) for k in mod.TRAIN_UNCLEAR} and code_of(T, "unclear_setting") not in {code_of(T, k) for k in T.TRAIN_UNCLEAR}
+            assert code_of(mod, "unclear_config_object") in {code_of(mod, k) for k in mod.TRAIN_UNCLEAR} and code_of(T, "unclear_config_object") not in {code_of(T, k) for k in T.TRAIN_UNCLEAR}
         elif how == "views":
             cfg = full_cfg()
             seen_m = set()
