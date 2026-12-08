@@ -1521,13 +1521,14 @@ def _vpa(rng, k=None) -> Draw:
     lk, cl = ("-1", "1") if shape == "shift" else ("True", "False")
     const = rng.choice(_PARTIAL_CONSTS)
     sib = rng.choice([n for n in _PARTIAL_CONSTS if n != const]) if rng.random() < 0.5 else ""
-    sib_line = f"{sib} = {rng.choice(('2', '3', '5'))}\n\n\n" if sib else ""
+    sib_line = f"{sib} = 0 + {rng.choice(('2', '3', '5'))}\n\n\n" if sib else ""
     imp, helper, line = _partial_text(rng, shape, w, style, fn, "@Q@" if via == "literal" else const)
     if via == "literal":
         body = f"{imp}\n\n\n{sib_line}{helper}\n\n\n@P@\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {fn}(x)\n    return out.to_frame('out')"
         return _two(_indent_decoy(body), line.replace("@Q@", lk), line.replace("@Q@", cl), {}, rng, _F_DECOYS, 0.3)
     body = f"{imp}\n\n\n{sib_line}@P@\n\n\n{helper}\n\n\n{line}\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {fn}(x)\n    return out.to_frame('out')"
-    return _two(_indent_decoy(body), f"{const} = {lk}", f"{const} = {cl}", {}, rng, _F_DECOYS, 0.3)
+    spell = {"-1": "0 - 1", "1": "0 + 1", "True": "bool(1)", "False": "bool(0)"}            # (a constant written as a sum or a call: no line of a train setting is spelled like it)
+    return _two(_indent_decoy(body), f"{const} = {spell[lk]}", f"{const} = {spell[cl]}", {}, rng, _F_DECOYS, 0.3)
 
 
 # --- held-out UNCLEAR kinds of run 4: an argument the caller supplies, a partial's missing value, a horizon and a window that the snippet does not give ---------------------------------
@@ -1553,7 +1554,7 @@ def _u_partial(rng, k=0) -> UDraw:
     comp = [1, -1] if shape == "shift" else [False, True]
     imp, helper, line = _partial_text(rng, shape, w, style, fn, const)
     sib = rng.choice([n for n in _PARTIAL_CONSTS if n != const]) if rng.random() < 0.5 else ""
-    sib_line = f"{sib} = {rng.choice(('2', '3', '5'))}\n\n\n" if sib else ""
+    sib_line = f"{sib} = 0 + {rng.choice(('2', '3', '5'))}\n\n\n" if sib else ""
     code = _fill(_indent_decoy(f"{imp}\n\n\n{sib_line}{helper}\n\n\n{line}\n\n\n{_note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {fn}(x)\n    return out.to_frame('out')"),
                  "", rng.choice(_F_DECOYS) if rng.random() < 0.3 else "")
     return UDraw(code, [{"consts": {const: c}} for c in comp], f"what {const} holds is not given", (const,), avoid=(sib,) if sib else ())
