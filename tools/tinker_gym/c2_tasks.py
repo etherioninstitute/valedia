@@ -1885,6 +1885,16 @@ def run1_heldout_content() -> frozenset:
     return frozenset(lines)
 
 
+_LEGACY_LAST = re.compile(r"\.iloc\[len\((\w+)\) - 1\]")
+
+
+def _legacy_spelling(draw: Draw) -> Draw:
+    """Run 2's spelling of the last row, `.iloc[-1]`: the templates write `.iloc[len(x) - 1]` now (a held-out family reads `.iloc[-1]`, and no train or dev code may hold its mechanism), and the frozen run-2 set is kept byte for byte, so its items are put back."""
+    for f in ("leaky", "clean", "leaky_line", "clean_line"):
+        setattr(draw, f, _LEGACY_LAST.sub(".iloc[-1]", getattr(draw, f)))
+    return draw
+
+
 def build_split(split: str, cfg: dict | None = None, seed: int | None = None, seen: set | None = None,
                 truth_fn: Callable = executed_truth) -> SplitBuild:
     """The items of one split. `seen` (a set of normalised code texts) is shared across splits so no code is in two of
@@ -1913,6 +1923,8 @@ def build_split(split: str, cfg: dict | None = None, seed: int | None = None, se
                 raise RuntimeError(f"{split}/{fam}: could not draw {quota} distinct executed pairs")
             tpl = templates[tries % len(templates)]
             draw = tpl.make(rng, tries) if getattr(tpl.make, "indexed", False) else tpl.make(rng)
+            if frozen:
+                draw = _legacy_spelling(draw)
             sty = rng.randrange(style_variants())
             draw.leaky, draw.clean = _style(draw.leaky, sty), _style(draw.clean, sty)
             if not frozen:                                                         # (a note, a block of unrelated definitions, a second parameter, the item's own definition block: the same to both twins, and drawn as for an UNCLEAR item)
