@@ -41,7 +41,21 @@ PRICE_TICK = Decimal("0.0001")   # Kalshi prices sit on a tick of at most 4 deci
 # about 1e-16; a price written with more places (0.30000000001) is not a rounding error and refuses.
 FLOAT_TICK_TOLERANCE = Decimal("1e-12")
 _PRICE_REFUSAL = "the Kalshi fee needs a Python int, float or Decimal price, finite and strictly between 0 and 1"
-_COEF_CONTEXT = Context(prec=60)
+
+
+# Guard: every decimal context here is built from explicit settings.
+# State: the process-wide decimal.DefaultContext, which a bare Context(prec=...) copies its traps, flags,
+#   rounding and exponent limits from. Values: a DefaultContext trapping Inexact, Rounded or
+#   FloatOperation, or rounding another way. Pre: none on the process. Post: each context below has
+#   exactly the settings written here, so the answers never change with DefaultContext.
+def decimal_context(prec: int, *, trap_inexact: bool = False) -> Context:
+    """A fresh decimal context that takes nothing from decimal.DefaultContext."""
+    traps = [InvalidOperation, DivisionByZero, Overflow] + ([Inexact] if trap_inexact else [])
+    return Context(prec=prec, rounding=ROUND_HALF_EVEN, Emin=-999999, Emax=999999, capitals=1, clamp=0,
+                   flags=[], traps=traps)
+
+
+_COEF_CONTEXT = decimal_context(60)
 _SUB_MICROSECOND = re.compile(r"[.,]\d{7}")   # any fraction past 6 digits, basic or extended ISO
 
 
@@ -253,7 +267,7 @@ def kalshi_tick_price(price) -> Decimal:
     if type(price) not in (int, float, Decimal):
         raise ValueError(_PRICE_REFUSAL)
     # Own context: exact for any float in (0, 1), and free of a caller's Inexact trap.
-    with localcontext(Context(prec=1200)):
+    with localcontext(decimal_context(1200)):
         exact = Decimal(price)                  # exact for int, float and Decimal alike
         if not exact.is_finite() or not 0 < exact < 1:
             raise ValueError(_PRICE_REFUSAL)
@@ -318,7 +332,7 @@ def fill_fee_mismatch(coefficients: FeeCoefficients, fills: Iterable[tuple[float
         raise ValueError("invalid Kalshi fee coefficients: maker must be nonnegative and taker positive")
     # A finite coefficient times a finite count can have over 600 integer digits. Every step before the
     # one cent ceiling must be exact: Inexact is trapped, so no precision limit can move a cent.
-    exact = Context(prec=1024, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
+    exact = decimal_context(1024, trap_inexact=True)
     paid = raw = Decimal(0)
     zero_rate_maker_paid = False
     # Read every fill first: a caller's generator must run in the caller's own decimal context, never
@@ -340,6 +354,6 @@ def fill_fee_mismatch(coefficients: FeeCoefficients, fills: Iterable[tuple[float
                 raw += (taker if is_taker else maker) * n * p * (1 - p)
     except Inexact:
         raise ValueError("invalid Kalshi fills: the fee sum cannot be computed exactly") from None
-    with localcontext(Context(prec=1024)):
+    with localcontext(decimal_context(1024)):
         theoretical = raw.quantize(_CENT, rounding=ROUND_CEILING)
         return zero_rate_maker_paid or abs(paid - theoretical) > Decimal("0.0101")

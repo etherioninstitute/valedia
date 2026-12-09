@@ -889,3 +889,119 @@ def test_kalshi_record_with_a_non_string_top_level_key_refuses(reg, where):
     (series if where == "series" else history[0])[1] = "x"
     with pytest.raises(UnverifiedFeeError, match="non-string key"):
         reg.register_kalshi_series(series, history, effective_from="2026-01-01T00:00:00Z")
+
+
+# ---- Guard: every fresh decimal context is explicit (never copied from decimal.DefaultContext) ------------
+# State: the process-wide DefaultContext. Values: traps on Inexact, Rounded and FloatOperation, ROUND_UP,
+#   prec 3 and a tiny exponent range. Pre: none on the process. Post: fee_for, round_trip_cost_bps and
+#   fill_fee_mismatch give exactly the answers they give under the stock DefaultContext.
+def test_kalshi_answers_ignore_the_process_default_context(reg):
+    from valedia_trader.data_and_fees.kalshi_series_fees import FeeCoefficients, decimal_context, fill_fee_mismatch
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    calls = []
+    for price in (0.1234, Decimal("0.1234"), 1 - 0.7):
+        kwargs = dict(quantity=7, price=price, as_of="2026-02-01T00:00:00Z", series_ticker="Q")
+        calls += [lambda kw=kwargs: reg.fee_for("kalshi", "event_contract", "taker", **kw),
+                  lambda kw=kwargs: reg.round_trip_cost_bps("kalshi", "event_contract", 0, **kw),
+                  lambda p=price: fill_fee_mismatch(FeeCoefficients(0.0, 0.07), [(p, 7, True, Decimal("0.06"))]),
+                  lambda p=price: fill_fee_mismatch(FeeCoefficients(0.0175, 0.07), [(p, 625, False, 0)])]
+    before = [call() for call in calls]
+    default = decimal.DefaultContext
+    saved = (dict(default.traps), default.rounding, default.prec, default.Emax, default.Emin)
+    try:
+        for signal in (decimal.Inexact, decimal.Rounded, decimal.FloatOperation):
+            default.traps[signal] = True
+        default.rounding, default.prec, default.Emax, default.Emin = decimal.ROUND_UP, 3, 5, -5
+        assert [call() for call in calls] == before
+        made = decimal_context(9)
+        assert (made.prec, made.rounding, made.Emax, made.Emin) == (9, decimal.ROUND_HALF_EVEN, 999999, -999999)
+        assert {s for s, on in made.traps.items() if on} == {decimal.InvalidOperation, decimal.DivisionByZero,
+                                                             decimal.Overflow}
+    finally:
+        for signal, on in saved[0].items():
+            default.traps[signal] = on
+        default.rounding, default.prec, default.Emax, default.Emin = saved[1:]
+
+
+# ---- Guard: the plain-record walk visits each shared container once ---------------------------------------
+def _shared_lists(depth):
+    v = []
+    for _ in range(depth):
+        v = [v, v]
+    return v
+
+
+def test_kalshi_record_with_shared_sub_lists_is_walked_once(reg, monkeypatch):
+    real, calls = venue_registry._plain_height, []
+
+    def counting(*args):
+        calls.append(1)
+        if len(calls) > 10_000:
+            raise RuntimeError("the walk revisits shared sub-lists")
+        return real(*args)
+
+    monkeypatch.setattr(venue_registry, "_plain_height", counting)
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic", "shared": _shared_lists(40)}, [],
+                               effective_from="2026-01-01T00:00:00Z")
+    assert len(calls) < 200                     # 2 per level plus the scalars, not 2**40
+
+
+def test_kalshi_record_with_shared_sub_lists_finishes_within_a_second():
+    import threading
+    done = threading.Event()
+
+    def walk():
+        venue_registry._require_plain_record({"ticker": "Q", "shared": _shared_lists(40)}, [])
+        done.set()
+
+    threading.Thread(target=walk, daemon=True).start()
+    assert done.wait(1.0)
+
+
+# ---- Guard: the depth boundary - 63 container levels are stored, 64 refuse --------------------------------
+def _chain(levels, kind):
+    root = [] if kind == "list" else {}
+    node = root
+    for _ in range(levels - 1):
+        child = [] if kind == "list" else {}
+        node.append(child) if kind == "list" else node.__setitem__("k", child)
+        node = child
+    return root, node
+
+
+@pytest.mark.parametrize("kind", ["list", "dict"])
+def test_kalshi_record_depth_boundary_63_stored_64_refused(reg, kind):
+    stored, innermost = _chain(63, kind)
+    innermost.append(1) if kind == "list" else innermost.__setitem__("x", 1)   # a scalar adds no level
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic", "nest": stored}, [],
+                               effective_from="2026-01-01T00:00:00Z")
+    refused, _ = _chain(64, kind)
+    with pytest.raises(UnverifiedFeeError, match="nested deeper than 63 levels"):
+        reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic", "nest": refused}, [],
+                                   effective_from="2026-01-01T00:00:00Z")
+
+
+def test_kalshi_record_shared_container_reached_deeper_counts_its_new_level(reg):
+    shared, _ = _chain(60, "list")
+    ok = {"ticker": "Q", "fee_type": "quadratic", "a": shared, "b": [[[shared]]]}              # 3 + 60 = 63
+    reg.register_kalshi_series(ok, [], effective_from="2026-01-01T00:00:00Z")
+    deep = {"ticker": "Q", "fee_type": "quadratic", "a": shared, "b": [[[[shared]]]]}          # 4 + 60 = 64
+    with pytest.raises(UnverifiedFeeError, match="nested deeper than 63 levels"):
+        reg.register_kalshi_series(deep, [], effective_from="2026-01-01T00:00:00Z")
+
+
+# ---- Pin (M11): the whole breakdown for a NO price equals the one for its decimal tick --------------------
+@pytest.mark.parametrize("count", [1, 7, 13, 100])
+def test_kalshi_breakdown_for_a_no_price_equals_its_decimal_tick(reg, count):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    reg.register_kalshi_series({"ticker": "MK", "fee_type": "quadratic_with_maker_fees"}, [],
+                               effective_from="2026-01-01T00:00:00Z")
+    wrong = []
+    for c in range(1, 100):
+        for ticker, liquidity in (("Q", "taker"), ("MK", "maker")):
+            pair = [reg.fee_for("kalshi", "event_contract", liquidity, quantity=count, price=p,
+                                as_of="2026-02-01T00:00:00Z", series_ticker=ticker)
+                    for p in (1 - c * 0.01, Decimal(f"0.{100 - c:02d}"))]
+            if pair[0] != pair[1]:
+                wrong.append((c, ticker, pair))
+    assert wrong == []

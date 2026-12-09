@@ -21,9 +21,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from decimal import (
-    ROUND_CEILING, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, localcontext,
-)
+from decimal import ROUND_CEILING, Decimal, Inexact, localcontext
 from functools import lru_cache
 
 import duckdb
@@ -32,7 +30,8 @@ import numpy as np
 import pandas as pd
 
 from valedia_trader.data_and_fees.kalshi_series_fees import (
-    UnverifiedFeeError, kalshi_tick_price, resolve_series_fees, utc_instant, validate_series_record,
+    UnverifiedFeeError, decimal_context, kalshi_tick_price, resolve_series_fees, utc_instant,
+    validate_series_record,
 )
 
 __all__ = ["VenueRegistry", "FeeBreakdown", "UnverifiedFeeError", "PreCloseAction", "REFRESH_PLAN",
@@ -163,7 +162,7 @@ def _kalshi_notional(count: Decimal, price: Decimal) -> float:
     """count x tick price in the module's own exact context, so a caller's decimal context never leaks in.
 
     Exact at prec 1024: a count has at most 309 digits and a tick price 4 places."""
-    with localcontext(Context(prec=1024)):
+    with localcontext(decimal_context(1024)):
         return float(count * price)
 
 
@@ -171,17 +170,21 @@ def _kalshi_notional(count: Decimal, price: Decimal) -> float:
 # State: the raw series and changes about to be copied. Values: dict, list, str, int, float, bool, None and
 #   Decimal at any depth (the top-level series and each change may be any Mapping, the history a list or
 #   tuple); anything else (a generator, a set, a tuple or a non-dict Mapping inside, a non-str key, a
-#   cycle, nesting deeper than _PLAIN_DEPTH). Pre: every value is one of the plain types. Refusal:
-#   UnverifiedFeeError, so the copy never raises TypeError and the old entry is dropped.
+#   cycle, more than _PLAIN_DEPTH container levels, shared sub-lists). Pre: every value is one of the plain
+#   types, at most _PLAIN_DEPTH containers deep. Refusal: UnverifiedFeeError, so the copy never raises
+#   TypeError and the old entry is dropped. Liveness: each container is walked once (memoised by id).
 _PLAIN_SCALARS = (str, int, float, bool, type(None), Decimal)
-_PLAIN_DEPTH = 64
+_PLAIN_DEPTH = 63           # container levels in one record value: 63 are stored, 64 refuse
 
 
-def _require_plain_value(value, depth: int, path: str) -> None:
-    if depth > _PLAIN_DEPTH:
-        raise UnverifiedFeeError(f"Kalshi fee record nested deeper than {_PLAIN_DEPTH} levels at {path}")
+def _plain_height(value, level: int, path: str, heights: dict[int, int]) -> int:
+    """Refuse a non-JSON value; return how many container levels it holds (0 for a scalar).
+
+    `level` is the container level the value sits at (1 for a value of the record itself). `heights`
+    memoises, by id, each container already walked, so a sub-list shared many times is walked once. It is
+    written only after a full walk, so a cycle never hits it and refuses at the level limit."""
     if type(value) in _PLAIN_SCALARS:
-        return
+        return 0
     if type(value) is dict:
         items = value.items()
     elif type(value) is list:
@@ -189,20 +192,30 @@ def _require_plain_value(value, depth: int, path: str) -> None:
     else:
         raise UnverifiedFeeError(
             f"Kalshi fee record holds a {type(value).__name__} at {path}; only plain JSON values are stored")
-    for key, item in items:
-        if type(value) is dict and type(key) is not str:
-            raise UnverifiedFeeError(f"Kalshi fee record has a non-string key {key!r} at {path}")
-        _require_plain_value(item, depth + 1, f"{path}[{key!r}]")
+    if level > _PLAIN_DEPTH:
+        raise UnverifiedFeeError(f"Kalshi fee record nested deeper than {_PLAIN_DEPTH} levels at {path}")
+    height = heights.get(id(value))
+    if height is None:
+        height = 1
+        for key, item in items:
+            if type(value) is dict and type(key) is not str:
+                raise UnverifiedFeeError(f"Kalshi fee record has a non-string key {key!r} at {path}")
+            height = max(height, 1 + _plain_height(item, level + 1, f"{path}[{key!r}]", heights))
+        heights[id(value)] = height
+    if level - 1 + height > _PLAIN_DEPTH:      # a shared container reached again at a deeper level
+        raise UnverifiedFeeError(f"Kalshi fee record nested deeper than {_PLAIN_DEPTH} levels at {path}")
+    return height
 
 
 def _require_plain_record(series: Mapping, fee_changes) -> None:
     """Every value in the series and each change is plain JSON (dict, list, str, int, float, bool, None,
-    Decimal); a nesting limit also stops a cycle."""
+    Decimal), at most _PLAIN_DEPTH container levels deep; the level limit also stops a cycle."""
+    heights: dict[int, int] = {}
     for label, record in [("series", series)] + [(f"fee_changes[{i}]", c) for i, c in enumerate(fee_changes)]:
         for key, value in record.items():
             if type(key) is not str:
                 raise UnverifiedFeeError(f"Kalshi fee record has a non-string key {key!r} in {label}")
-            _require_plain_value(value, 1, f"{label}[{key!r}]")
+            _plain_height(value, 1, f"{label}[{key!r}]", heights)
 
 
 def _kalshi_fee(rate: float, count: Decimal, price: Decimal) -> float:
@@ -214,11 +227,11 @@ def _kalshi_fee(rate: float, count: Decimal, price: Decimal) -> float:
     or price outside those bounds refuses instead of rounding.
     """
     try:
-        with localcontext(Context(prec=1024, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])):
+        with localcontext(decimal_context(1024, trap_inexact=True)):
             raw = Decimal(repr(float(rate))) * count * price * (1 - price)
     except Inexact:
         raise ValueError("the Kalshi fee cannot be computed exactly") from None
-    with localcontext(Context(prec=1024)):
+    with localcontext(decimal_context(1024)):
         fee = raw.quantize(_CENT, rounding=ROUND_CEILING)
     commission = float(fee)
     if not math.isfinite(commission):
