@@ -368,3 +368,15 @@ class KalshiData:
         row = self.get_json("/series/%s" % ticker).get("series") or {}
         return {"ticker": row.get("ticker", ticker), "title": row.get("title"), "fee_type": row.get("fee_type"),
                 "fee_multiplier": _num(row.get("fee_multiplier"))}
+
+    def fee_changes(self, ticker: str) -> list[dict]:
+        """Read a series' full fee-change history, including scheduled changes."""
+        if not isinstance(ticker, str) or not ticker.strip():
+            raise KalshiDataError("series fee changes require a nonblank ticker")
+        payload = self.get_json("/series/fee_changes", {"series_ticker": ticker, "show_historical": "true"})
+        if not isinstance(payload, dict) or payload.get("cursor"):
+            raise KalshiDataError("expected a complete series fee-change response")
+        changes = payload.get("series_fee_change_arr", payload.get("fee_changes"))
+        if not isinstance(changes, list) or any(not isinstance(change, dict) for change in changes):
+            raise KalshiDataError("missing or invalid series fee-change array")
+        return changes

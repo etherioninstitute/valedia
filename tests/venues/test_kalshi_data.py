@@ -263,6 +263,56 @@ def test_series_gives_its_fee_fields():
     assert c.series("S") == {"ticker": "S", "title": None, "fee_type": None, "fee_multiplier": None}
 
 
+# Neon round 2, finding 6.5, documented: series() reports an omitted multiplier as None, so feeding its
+# output to the fee registry refuses (fail closed). A raw record that omits the key means 1; callers who
+# want that must pass the raw API record, not series() output.
+def test_series_output_with_omitted_multiplier_is_refused_by_the_fee_registry():
+    from valedia_trader.data_and_fees.venue_registry import UnverifiedFeeError, VenueRegistry
+    c, _ = client({("/series/S", ()): {"series": {"ticker": "S", "fee_type": "quadratic"}}})
+    record = c.series("S")
+    assert record["fee_multiplier"] is None
+    reg = VenueRegistry()
+    try:
+        with pytest.raises(UnverifiedFeeError, match="invalid Kalshi fee multiplier"):
+            reg.load_kalshi_series(record, [], observed_at="2026-06-01T00:00:00Z")
+        reg.load_kalshi_series({"ticker": "S", "fee_type": "quadratic"}, [], observed_at="2026-06-01T00:00:00Z")
+        assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
+                           as_of="2026-06-02T00:00:00Z", series_ticker="S").total == 1.75
+    finally:
+        reg.close()
+
+
+@pytest.mark.parametrize("ticker", ["", "  ", None, 123])
+def test_fee_changes_refuses_blank_or_invalid_ticker_before_transport(ticker):
+    c, _ = client({})
+    with pytest.raises(kd.KalshiDataError, match="nonblank ticker"):
+        c.fee_changes(ticker)
+    assert c.fetch.urls == []
+
+
+@pytest.mark.parametrize("array_key", ["series_fee_change_arr", "fee_changes"])
+@pytest.mark.parametrize("cursor_fields", [{}, {"cursor": ""}, {"cursor": None}])
+def test_fee_changes_requests_history_for_one_series_and_preserves_raw_fields(array_key, cursor_fields):
+    rows = [{"series_ticker": "S+X", "scheduled_ts": "2026-12-06T05:00:00Z",
+             "fee_type": "quadratic", "fee_multiplier": None}]
+    query = (("series_ticker", "S+X"), ("show_historical", "true"))
+    c, _ = client({("/series/fee_changes", query): {array_key: rows} | cursor_fields})
+    assert c.fee_changes("S+X") == rows
+    assert len(c.fetch.urls) == 1
+    assert "series_ticker=S%2BX" in c.fetch.urls[0]
+
+
+@pytest.mark.parametrize("payload", [None, [], {}, {"series_fee_change_arr": None},
+                                     {"series_fee_change_arr": {}, "fee_changes": []},
+                                     {"series_fee_change_arr": [], "cursor": "more"},
+                                     {"series_fee_change_arr": [None]}])
+def test_fee_changes_refuses_missing_malformed_or_incomplete_history(payload):
+    query = (("series_ticker", "S"), ("show_historical", "true"))
+    c, _ = client({("/series/fee_changes", query): payload})
+    with pytest.raises(kd.KalshiDataError, match="fee-change"):
+        c.fee_changes("S")
+
+
 # ---- rev 6 of the order-book loop: the Date header handed back, nothing else changed ----
 
 def test_the_date_header_is_handed_back_and_existing_callers_see_no_difference(monkeypatch):
