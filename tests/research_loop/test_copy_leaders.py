@@ -1803,6 +1803,72 @@ def test_the_command_line_takes_a_memory_limit_and_a_stop_is_a_non_zero_exit(mon
     assert "STOPPED" in capsys.readouterr().err
 
 
+def test_the_default_store_lives_beside_the_repository_not_inside_it():
+    from valedia_trader.research_loop import REPO
+    assert cl.STORE == REPO.parent / "valedia-data" / "polymarket" / "copy_leaders.sqlite"
+    assert REPO not in cl.STORE.parents and cl._store_path(None) == cl.STORE
+
+
+def test_a_store_inside_the_repository_or_on_another_disk_is_refused(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "artifacts").mkdir(parents=True)
+    cl.check_store_home(tmp_path / "data" / "deep" / "s.sqlite", repo=repo)          # beside it, same disk: allowed
+    for inside in (repo / "s.sqlite", repo / "artifacts" / "new" / "s.sqlite"):
+        with pytest.raises(cl.Refused, match="inside the repository"):
+            cl.check_store_home(inside, repo=repo)
+    with pytest.raises(cl.Refused, match="not on the repository's disk"):             # /dev is its own file system
+        cl.check_store_home(Path("/dev/no-such-folder/s.sqlite"), repo=repo)
+    assert not (tmp_path / "data").exists()                                           # a check writes nothing
+
+
+def test_the_pull_refuses_to_start_on_a_store_above_its_size_limit_or_a_disk_below_the_floor(tmp_path, monkeypatch):
+    store = tmp_path / "s.sqlite"
+    store.write_bytes(b"x" * 2000)
+    with pytest.raises(cl.Refused, match="above its limit"):
+        cl.pull(store, _client(FakeService()), phase=1, say=lambda m: None, max_store_gb=1000 / cl.GB)
+    monkeypatch.setattr(cl, "free_bytes", lambda p: 5 * cl.GB)
+    with pytest.raises(cl.Refused, match="below the floor"):
+        cl.pull(store, _client(FakeService()), phase=1, say=lambda m: None, max_store_gb=1, min_free_gb=200)
+    assert store.read_bytes() == b"x" * 2000 and sorted(p.name for p in tmp_path.iterdir()) == ["s.sqlite"]
+    cl.pull(tmp_path / "t.sqlite", _client(FakeService()), phase=1, say=lambda m: None, min_free_gb=1)   # 5 GB free: runs
+
+
+def test_the_pull_stops_cleanly_when_its_disk_falls_below_the_free_space_floor(tmp_path, monkeypatch):
+    monkeypatch.setattr(cl, "_now", lambda: FIXED)
+    w = _small_world(5)
+    store = tmp_path / "s.sqlite"
+    svc = PagedWorld(w, 5, size=20)
+    monkeypatch.setattr(cl, "free_bytes",                     # the disk fills once pro01's third page is in
+                        lambda p: 10 * cl.GB if sum("user=pro01" in u for u in svc.urls) >= 3 else 900 * cl.GB)
+    said = []
+    with pytest.raises(cl.PullStopped, match="below the floor of 200"):
+        cl.pull(store, _paged_client(svc), phase=1, say=said.append, max_store_gb=100, min_free_gb=200)
+    db = sqlite3.connect(str(store))
+    st = dict(db.execute("SELECT key, status FROM walks WHERE kind='trades'"))
+    assert st["pro01"] == "started" and st["pro00"] == "finished" and "pro02" not in st
+    assert db.execute("SELECT COUNT(*) FROM trades WHERE wallet='pro01'").fetchone()[0] == 0
+    db.close()
+    assert sum("user=pro01" in u for u in svc.urls) == 3
+    assert any(m.startswith("stopped:") and "10.0 GB free" in m for m in said), said
+    cl.check_own_shape(store)
+
+
+def test_the_command_line_pull_always_checks_the_store_home_and_its_space(monkeypatch):
+    got = {}
+
+    def fake_pull(store, client, phase=1, leave_out=(), say=None, **kw):
+        got.clear()
+        got.update(kw, store=store)
+        return {"requests": 0}
+    monkeypatch.setattr(cl, "pull", fake_pull)
+    monkeypatch.setattr(cl.pd, "PolymarketData", lambda *a, **k: None)
+    assert cl.main(["pull", "--phase", "1"]) == 0
+    assert got["store"] == cl.STORE and got["home_check"] is True
+    assert got["max_store_gb"] == cl.MAX_STORE_GB == 100 and got["min_free_gb"] == cl.MIN_FREE_GB == 200
+    assert cl.main(["pull", "--phase", "1", "--max-store-gb", "5", "--min-free-gb", "50"]) == 0
+    assert got["max_store_gb"] == 5 and got["min_free_gb"] == 50
+
+
 def test_rss_mb_reads_the_process_resident_memory_now():
     a = cl.rss_mb()
     block = bytearray(150 * 2 ** 20)
@@ -2916,7 +2982,8 @@ def test_t47e_a_store_the_code_before_left_incomplete_is_resumed_asks_only_the_u
     svc, svc2 = RefusingWorld(w, 3, refused), RefusingWorld(w, 3, refused)
     nc, nc2, nc3 = _client_of(pd, svc), _client_of(pd, svc2), _client_of(pd, svc2)
     monkeypatch.setattr(pd, "PolymarketData", lambda: nc)
-    assert cl.main(["pull", "--phase", "1", "--store", str(store)]) == 0       # resumed: complete
+    monkeypatch.setattr(cl, "check_store_home", lambda p, repo=None: None)    # the test's folder is on another disk
+    assert cl.main(["pull", "--phase", "1", "--store", str(store), "--min-free-gb", "0"]) == 0   # resumed: complete
     lines = capsys.readouterr().out.splitlines()
     assert svc.urls and all("/v2/resolutions" in u for u in svc.urls)        # no board, no trade asked again
     asked = _asked_ids(svc.urls)

@@ -100,7 +100,9 @@ No prediction-market strategy has passed; no real event order until one does.
   market without a known resolution, counted) and T47e (the pull narrows a refused request and goes on)
   merged 2026-11-18 03:05 PST (main `cdd5371`); the pull resumed 03:12, answered 119 of the 427 refused
   requests (every refused id so far is a short one) and was stopped at 03:41 by the nightly backup's lock on
-  its store. THE STORE NOW LIVES ON THE INTERNAL DISK, `~/valedia-data/polymarket/copy_leaders.sqlite` (a
+  its store. (SINCE 2026-12-08 THE STORE LIVES AT
+  `/Volumes/NIMROD_SSD/Qwen-Weight-Space/valedia-data/polymarket/copy_leaders.sqlite`; see the 12-01 item in
+  section 1.) From 11-18 to 12-08 it lived on the internal disk, `~/valedia-data/polymarket/copy_leaders.sqlite` (a
   proven copy; the phase-1 original is a cold spare at `/Volumes/NIMROD_SSD/Qwen-Weight-Space/valedia-data/`):
   off the collector's SSD and out of the folders the nightly backup takes. Resumed again 07:38 under the
   lead's wrapper and a guard that stops it if the collector shows strain. Three wallets with more than five
@@ -226,13 +228,22 @@ No prediction-market strategy has passed; no real event order until one does.
 - **NEXT** the nightly backup (03:40) must not take very large research stores: with the 70 GB store in
   `artifacts/` its copy held a read lock for 21 minutes and its integrity check of the copy ran for hours.
   The store has left those folders; the lead checks that today's backup ends and tomorrow's is ordinary.
-- **OWNER** (2026-12-01) move the closed T47 store `~/valedia-data/polymarket/copy_leaders.sqlite` (69.9 GB;
-  boot disk 99% full, 13 GB free) to `/Volumes/NIMROD_SSD/Qwen-Weight-Space/valedia-data/polymarket/`. It does
-  not grow: no job writes it (no launchd, no cron, no open handle), last written 2026-11-18 8:28 PM PST; its only
-  writer is a hand-run `copy_leaders pull --store`. The copy loads the collector's SSD (the reverse copy at
-  100 MB/s cost 30 decisions on 11-18), so it waits for the scored period's end (12-03) and a throttled copy;
-  then verify by hash, delete the internal copy and the superseded phase-1 spare (69.7 GB). Plan and owner yes
-  pending; nothing moved yet.
+- **DONE 2026-12-08 5:28 AM PST** (was **OWNER**, 2026-12-01) the closed T47 store (69.9 GB) moved off the internal
+  disk to `/Volumes/NIMROD_SSD/Qwen-Weight-Space/valedia-data/polymarket/copy_leaders.sqlite`. It does not grow: no
+  job writes it (no launchd, no cron), last written 2026-11-18 8:28 PM PST; its only writer is a hand-run
+  `copy_leaders pull`. Copied
+  at 30 MB/s with guards (load, collector WAL, collector health, backup blackouts); paused twice for the
+  collector's model being unavailable (not the copy); read-back sha256 a3b86511…7918 matches the source; internal
+  copy deleted. The superseded phase-1 spare (69.7 GB) deleted 2026-12-08 11:05 AM PST on the owner's yes.
+- **DONE 2026-12-09 (owner's yes)** copy_leaders' default store is now `valedia-data/polymarket/
+  copy_leaders.sqlite` beside the repository (the store above), for pull, develop, sealed and reread. From the
+  command line a pull refuses a store inside the repository or on another disk (an unmounted drive's empty
+  /Volumes folder included), refuses to start when the store is above `--max-store-gb` (100) or its disk has less
+  than `--min-free-gb` (200) free, and stops itself, as for memory, when either is crossed. The store is 69.9 GB,
+  so a pull into it may add at most about 30 GB. leaders-daily pins copy_leaders.py: the uncommitted edit made it
+  skip 2026-12-09 5:20 AM (P2 alert); its pin moves to this commit (the pass imports only `rss_mb`, unchanged).
+  Not built: a cap on `leaders_monitor`'s `artifacts/leaders_monitor/leaders.sqlite` (24.8 MB, written daily,
+  inside the repository).
 
 ## 2. Path to the first real order of the fund book (in order)
 

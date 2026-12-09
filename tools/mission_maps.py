@@ -51,7 +51,7 @@ TRADING = {
             ("paper", "Webull paper account", "venue"), ("live", "Webull live account|shared with the owner", "venue")]),
         ("Records", [
             ("journal", "Journal and ledgers|append-only", "store"), ("state", "State files|backed up 03:40", "store"),
-            ("obl", "orderbook_loop.sqlite|collector's store", "store"), ("cl", "copy_leaders store|internal disk", "store"),
+            ("obl", "orderbook_loop.sqlite|collector's store", "store"), ("cl", "copy_leaders store|NIMROD_SSD", "store"),
             ("ml", "MASTER-LIST and ROADMAP|the plan", "store")]),
     ],
     "edges": [

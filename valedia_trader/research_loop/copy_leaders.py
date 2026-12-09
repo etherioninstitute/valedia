@@ -10,7 +10,7 @@ finer grain), and never a point at or after the market's resolution time, which 
 `resolved_at` of /v2/resolutions).
 
     python -m valedia_trader.research_loop.copy_leaders pull --phase 1|2 [--store FILE] [--leave-out W ...]
-        [--max-memory-mb MB]
+        [--max-memory-mb MB] [--max-store-gb GB] [--min-free-gb GB]
     python -m valedia_trader.research_loop.copy_leaders develop [--store FILE] [--out-dir DIR] [--leave-out W ...]
     python -m valedia_trader.research_loop.copy_leaders sealed  --i-am-opening-the-sealed-period [--store FILE]
         [--out-dir DIR] [--develop-file FILE] [--leave-out W ...]
@@ -87,6 +87,14 @@ Rules the code holds:
   STORE.pull-tmp beside the store, made by the pull, removed at its end and, after a kill, at the next start; the
   end-of-walk numbering is done in chunks of RENUMBER_CHUNK rows, so its temporary space does not grow with the
   walk.
+* Where the store lives and how big it may get. The default store is valedia-data/polymarket/copy_leaders.sqlite
+  beside the repository, on the repository's own disk. From the command line a pull refuses, with nothing
+  written, a store inside the repository (the nightly backup copies the repository) or on another disk (an
+  unmounted drive's empty /Volumes folder sits on the internal disk). It refuses to start when the store, with its
+  journal, is already above --max-store-gb (MAX_STORE_GB) or its disk has less free space than --min-free-gb
+  (MIN_FREE_GB), and it stops itself as it does for memory when either is crossed (both read after every page):
+  the walk in progress is left unfinished with no row kept. A store never shrinks by itself; a new pull asks only
+  for what is missing.
 * The period wall. Development is every month up to June 2026; sealed is July to October 2026. `develop` reads only
   trades before 2026-07-01 plus one day (the 24-hour purchase sums of 30 June's positions), the resolutions of the
   conditions so read, and the price windows of development positions only. A leader's standing for month M uses only
@@ -191,7 +199,12 @@ SPORTS_PREFIXES = ("nfl-", "nba-", "wnba-", "mlb-", "nhl-", "cfb-", "cbb-", "nca
                    "val-", "boxing-", "pga-", "ipl-", "crint-", "kbo-", "npb-", "afl-", "nrl-", "mma-", "tennis-",
                    "soccer-", "cricket-", "golf-")
 
-STORE = Path("artifacts") / "polymarket" / "copy_leaders.sqlite"
+# The store lives beside the repository, in valedia-data/polymarket on the repository's own disk: never inside the
+# repository (the nightly backup copies the repository, and a store reached 70 GB), never on another disk.
+STORE = REPO.parent / "valedia-data" / "polymarket" / "copy_leaders.sqlite"
+GB = 10 ** 9
+MAX_STORE_GB = 100                        # the pull stops itself when the store (with its journal) passes this size
+MIN_FREE_GB = 200                         # ... or when its disk has less free space than this (--min-free-gb)
 OUT_DIR = Path("artifacts") / "polymarket" / "copy_leaders"
 _BEFORE_CLAIM = None                      # a hook run just before the sealed claim (tests line two processes up here)
 ID_RE = r"[0-9a-f]{32}"
@@ -1698,6 +1711,55 @@ class _MemoryOver(Exception):
         self.mb = mb
 
 
+class _SpaceOver(Exception):
+    """The store passed its size limit, or its disk's free space fell below the floor (the words say which)."""
+
+
+def _existing_ancestor(path: Path) -> Path:
+    a = Path(os.path.abspath(path)).parent
+    while not a.exists():
+        a = a.parent
+    return a.resolve()
+
+
+def check_store_home(path, repo=None) -> None:
+    """Refuse, with nothing written, a pull store inside the repository (the nightly backup copies it) or on a
+    disk other than the repository's (another disk, or the internal disk under an empty /Volumes folder when the
+    repository's drive is not mounted)."""
+    repo = Path(repo if repo is not None else REPO).resolve()
+    a = _existing_ancestor(Path(path))
+    if a == repo or repo in a.parents:
+        raise Refused("the store %s is inside the repository, which the nightly backup copies; the default store "
+                      "is %s (nothing written)" % (path, STORE))
+    if os.stat(a).st_dev != os.stat(repo).st_dev:
+        raise Refused("the store %s is not on the repository's disk (its nearest folder %s is on another disk; is "
+                      "the drive mounted?); nothing written" % (path, a))
+
+
+def store_bytes(path: Path) -> int:
+    """The store's size with its rollback journal or write-ahead log, if any."""
+    return sum(os.path.getsize(p) for p in (str(path), str(path) + "-journal", str(path) + "-wal")
+               if os.path.exists(p))
+
+
+def free_bytes(path: Path) -> int:
+    st = os.statvfs(_existing_ancestor(Path(path)))
+    return st.f_bavail * st.f_frsize
+
+
+def space_problem(path: Path, max_store_gb, min_free_gb) -> str | None:
+    """None, or in words why the store may not grow: past `max_store_gb`, or its disk under `min_free_gb` free."""
+    if max_store_gb is not None:
+        b = store_bytes(path)
+        if b > max_store_gb * GB:
+            return "the store is %.1f GB, above its limit of %s GB (--max-store-gb)" % (b / GB, max_store_gb)
+    if min_free_gb is not None:
+        f = free_bytes(path)
+        if f < min_free_gb * GB:
+            return "its disk has %.1f GB free, below the floor of %s GB (--min-free-gb)" % (f / GB, min_free_gb)
+    return None
+
+
 def _say(msg: str) -> None:
     """The pull's own line: printed and flushed at once, so a log file shows it while the pull runs."""
     print(msg, flush=True)
@@ -1813,6 +1875,7 @@ class _Run:
         self.walk_in_progress: str | None = None
         self.quiet = False                        # phase 2: no line per window, only the counter
         self.windows_planned, self.windows_done, self.points, self.counted = 0, 0, 0, 0
+        self.space = None                         # a callable: None, or why the store may not grow (after every page)
 
     def counter(self) -> None:
         self.counted = self.windows_done
@@ -1833,6 +1896,9 @@ class _Run:
                                                                    self.clock() - st.t0, mb))
         if mb > self.limit:
             raise _MemoryOver(mb)
+        why = self.space() if self.space is not None else None
+        if why:
+            raise _SpaceOver(why)
 
     def walk_done(self, label: str, st: _WalkState) -> None:
         self.walks += 1
@@ -1945,15 +2011,24 @@ def check_integrity(path) -> None:
 
 
 def pull(store_path, client: pd.PolymarketData, phase: int = 1, leave_out=(), say=None, *,
-         max_memory_mb: float = MAX_MEMORY_MB, memory=None, clock=None, page_cap: int = pd.DEFAULT_PAGE_CAP) -> dict:
+         max_memory_mb: float = MAX_MEMORY_MB, memory=None, clock=None, page_cap: int = pd.DEFAULT_PAGE_CAP,
+         max_store_gb: float | None = None, min_free_gb: float | None = None, home_check: bool = False) -> dict:
     """Fill the store, asking only for what is missing, one page at a time (see Store.put_page). Walks that fail
     stay unfinished (PullIncomplete names them); a wallet's trade walk at the page limit ends with its own status
     and the pull goes on; above `max_memory_mb` of resident memory (read after every page) the pull stops itself
-    (PullStopped). For its whole life it holds the store's lock (a second pull refuses) and keeps SQLite's temporary
-    files in STORE.pull-tmp beside the store."""
+    (PullStopped). With `max_store_gb` or `min_free_gb` (the command line always passes both) it refuses to start
+    when the store is already past its size limit or its disk under the free-space floor, and stops itself the same
+    way as for memory when either is crossed (both read after every page). `home_check` (the command line): first
+    refuse a store inside the repository or on another disk (check_store_home). For its whole life it holds the
+    store's lock (a second pull refuses) and keeps SQLite's temporary files in STORE.pull-tmp beside the store."""
     if phase not in (1, 2):
         raise ValueError("phase is 1 or 2")
     path = Path(store_path)
+    if home_check:
+        check_store_home(path)
+    why = space_problem(path, max_store_gb, min_free_gb)
+    if why:
+        raise Refused("%s; no pull started, nothing written" % why)
     path.parent.mkdir(parents=True, exist_ok=True)
     out = say or _say
     first = [True]
@@ -1969,14 +2044,18 @@ def pull(store_path, client: pd.PolymarketData, phase: int = 1, leave_out=(), sa
         tmp.mkdir()
         _set_temp_folder(str(tmp.resolve()))
         try:
-            return _pull(path, client, phase, leave_out, said, max_memory_mb, memory, clock, page_cap)
+            space = None
+            if max_store_gb is not None or min_free_gb is not None:
+                space = lambda: space_problem(path, max_store_gb, min_free_gb)   # noqa: E731
+            return _pull(path, client, phase, leave_out, said, max_memory_mb, memory, clock, page_cap, space)
         finally:
             _set_temp_folder("")
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _pull(store_path, client, phase, leave_out, say, max_memory_mb, memory, clock, page_cap) -> dict:
+def _pull(store_path, client, phase, leave_out, say, max_memory_mb, memory, clock, page_cap, space=None) -> dict:
     run = _Run(say, clock or time.monotonic, memory or rss_mb, max_memory_mb, client)
+    run.space = space
     errors: list = []
     stopped = None
     with Store(store_path, make_id=True) as s:     # the pull makes the store and its id
@@ -1989,6 +2068,10 @@ def _pull(store_path, client, phase, leave_out, say, max_memory_mb, memory, cloc
             stopped = e
             say("stopped: resident memory %d MB is above the limit of %d MB (--max-memory-mb); the walk in progress "
                 "(%s) is left unfinished with no row kept" % (e.mb, max_memory_mb, run.walk_in_progress or "none"))
+        except _SpaceOver as e:
+            stopped = e
+            say("stopped: %s; the walk in progress (%s) is left unfinished with no row kept"
+                % (e, run.walk_in_progress or "none"))
         if phase == 1:
             pace = s.meta("pull_pace") or {"requests": 0, "seconds": 0.0}
             pace = {"requests": pace["requests"] + client.requests - run.req0,
@@ -1998,6 +2081,8 @@ def _pull(store_path, client, phase, leave_out, say, max_memory_mb, memory, cloc
         s.commit()
         limited = s.page_limited("trades")
         _summary(s, run, phase, errors, limited)
+    if isinstance(stopped, _SpaceOver):
+        raise PullStopped("stopped: %s; free space or raise the limit, then re-run to go on" % stopped)
     if stopped is not None:
         raise PullStopped("stopped: resident memory %d MB above the limit of %d MB; re-run to go on"
                           % (stopped.mb, max_memory_mb))
@@ -2565,7 +2650,7 @@ def _provenance(store: Path) -> dict:
 
 
 def _store_path(store) -> Path:
-    return Path(store) if store is not None else REPO / STORE
+    return Path(store) if store is not None else STORE
 
 
 def _out_dir(out_dir, sid: str) -> Path:
@@ -2845,6 +2930,10 @@ def main(argv=None) -> int:
     p.add_argument("--store", default=None)
     p.add_argument("--leave-out", nargs="*", default=[])
     p.add_argument("--max-memory-mb", type=int, default=MAX_MEMORY_MB)
+    p.add_argument("--max-store-gb", type=float, default=MAX_STORE_GB,
+                   help="stop when the store passes this size (default %(default)s)")
+    p.add_argument("--min-free-gb", type=float, default=MIN_FREE_GB,
+                   help="stop when the store's disk has less free space than this (default %(default)s)")
     sealed_help = ("the sealed run, once per store. Before its claim it stops for memory (--max-memory-mb) with the "
                    "period not spent; after the claim it never stops for memory (stopping there would spend the "
                    "period without a result): it prints an alert in capitals at the wallet where the limit was passed "
@@ -2883,7 +2972,8 @@ def main(argv=None) -> int:
             except (AttributeError, ValueError):
                 pass
             print(json.dumps(pull(_store_path(a.store), pd.PolymarketData(), a.phase, a.leave_out,
-                                  max_memory_mb=a.max_memory_mb)), flush=True)
+                                  max_memory_mb=a.max_memory_mb, max_store_gb=a.max_store_gb,
+                                  min_free_gb=a.min_free_gb, home_check=True)), flush=True)
             return 0
         if a.cmd == "develop":
             doc = run_develop(store=a.store, out_dir=a.out_dir, leave_out=a.leave_out, max_memory_mb=a.max_memory_mb)
