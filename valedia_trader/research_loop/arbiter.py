@@ -101,6 +101,36 @@ def _nonblank(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
+# A placeholder written where a name belongs, compared after dropping case, spaces and punctuation.
+_PLACEHOLDER_NAMES = frozenset((
+    "", "na", "nan", "none", "null", "nil", "tbd", "tba", "tbc", "unknown", "placeholder",
+    "notapplicable", "notavailable", "tobedetermined", "tobeannounced", "tobeconfirmed",
+))
+# Names reserved for documentation, testing or private networks never host real contract terms.
+_RESERVED_TLDS = frozenset(("example", "test", "invalid", "localhost", "local", "internal", "lan", "home",
+                            "arpa", "onion"))
+_RESERVED_DOMAINS = frozenset(("example.com", "example.net", "example.org"))
+_PLACEHOLDER_LABELS = frozenset(("tbd", "tba", "tbc", "none", "null", "nil", "unknown", "placeholder"))
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_HOST_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
+
+
+def _placeholder_name(value: str) -> bool:
+    return re.sub(r"[\W_]+", "", value.casefold()) in _PLACEHOLDER_NAMES
+
+
+def _real_host(host: str) -> bool:
+    """A dotted DNS name with an alphabetic public-looking top label; IP literals and reserved names fail."""
+    labels = host.split(".")
+    if len(labels) < 2 or not all(_HOST_LABEL.fullmatch(label) for label in labels):
+        return False
+    if not _HOST_TLD.fullmatch(labels[-1]) or labels[-1] in _RESERVED_TLDS:
+        return False
+    if ".".join(labels[-2:]) in _RESERVED_DOMAINS:
+        return False
+    return not any(label in _PLACEHOLDER_LABELS for label in labels)
+
+
 def _sources(series: _Row) -> set[tuple[str, str]] | None:
     sources = series.get("settlement_sources")
     if not isinstance(sources, list) or not sources:
@@ -109,8 +139,8 @@ def _sources(series: _Row) -> set[tuple[str, str]] | None:
     for source in sources:
         if not isinstance(source, Mapping) or source.keys() != {"name", "url"}:
             return None
-        name, url = _nonblank(source["name"]), _nonblank(source["url"])
-        if name is None or url is None:
+        name, url = _nonblank(source["name"]), _terms_url(source["url"])
+        if name is None or _placeholder_name(name) or url is None:
             return None
         out.add((name, url))
     return out
@@ -123,7 +153,7 @@ def _terms_url(value: object) -> str | None:
     try:
         parts = urlsplit(url)
         host, port = parts.hostname, parts.port
-        if (parts.scheme == "https" and host and "\\" not in host
+        if (parts.scheme == "https" and host and _real_host(host)
                 and parts.username is None and parts.password is None and port != 0):
             return url
     except ValueError:
@@ -298,6 +328,30 @@ def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_val
     return True
 
 
+_MASK_TOKENS = ("<strike>", "<date>")
+_MASKED_FIELDS = ("title", "subtitle", "yes_sub_title", "rules_primary", "rules_secondary")
+
+
+def _mask_collision_gate(left: _Row, right: _Row) -> Verdict | None:
+    # Supplied text that already holds a slot token would compare equal to a masked value.
+    for market in (left, right):
+        for field in _MASKED_FIELDS:
+            text = _text(market.get(field))
+            if text is not None and any(token in text for token in _MASK_TOKENS):
+                return Verdict("UNPARSED_NEEDS_REVIEW", "G2", f"The {field} contains a reserved slot token")
+    return None
+
+
+def _schedule_gate(left: _Row, right: _Row) -> Verdict | None:
+    for field in ("open_time", "close_time"):
+        left_time, right_time = _expiration(left.get(field)), _expiration(right.get(field))
+        if left_time is None or right_time is None:
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"Missing or invalid {field}")
+        if left_time != right_time:
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"Market {field} instants differ")
+    return None
+
+
 def _early_close_gate(left: _Row, right: _Row) -> Verdict | None:
     flags = left.get("can_close_early"), right.get("can_close_early")
     conditions = _text(left.get("early_close_condition")), _text(right.get("early_close_condition"))
@@ -325,6 +379,11 @@ def compare_terms(
     """Compare supplied evidence only, returning the first failing gate."""
     if pair_kind not in ("strike", "date"):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "Unsupported pair kind")
+    if any(not isinstance(row, Mapping) for row in (left_market, right_market, left_series, right_series)):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "A market or series row is missing or not a mapping")
+    for gate in (_mask_collision_gate, _schedule_gate):
+        if (verdict := gate(left_market, right_market)) is not None:
+            return verdict
     terms = _terms_gate(left_series, right_series, (left_pdf_sha256, right_pdf_sha256))
     if terms is not None:
         return terms
@@ -340,11 +399,14 @@ def compare_terms(
         left_value, right_value = _strike_value(left_market), _strike_value(right_market)
         if left_value is None or right_value is None:
             return Verdict("UNPARSED_NEEDS_REVIEW", "G2", "Missing or inconsistent strike metadata")
-        if left_market.get("custom_strike") != right_market.get("custom_strike"):
-            left_custom, right_custom = left_market.get("custom_strike"), right_market.get("custom_strike")
+        left_custom, right_custom = left_market.get("custom_strike"), right_market.get("custom_strike")
+        if left_custom != right_custom:
+            # _strike_value admits only None or a one-key mapping whose value spells the strike itself.
             if not left_custom or not right_custom:
                 return Verdict("UNPARSED_NEEDS_REVIEW", "G2", "Custom strike metadata is incomplete across the pair")
-            return Verdict("DIFFERENT_TERMS", "G2", "Custom strike mappings differ")
+            if left_custom.keys() != right_custom.keys():
+                return Verdict("DIFFERENT_TERMS", "G2", "Custom strike keys differ")
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G2", "Custom strike values carry the ladder strike")
 
     left_rule = _parse_rule(left_market, left_value, pair_kind)
     right_rule = _parse_rule(right_market, right_value, pair_kind)

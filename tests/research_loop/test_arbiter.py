@@ -6,15 +6,16 @@ from valedia_trader.research_loop.arbiter import compare_terms
 from valedia_trader.venues.kalshi_data import normalize_market
 
 
-TERMS_URL = "https://kalshi.example/terms/KXHIGHNY.pdf"
-NOAA = {"name": "NOAA", "url": "https://weather.example/"}
-STATION = {"name": "Central Park Station", "url": "https://station.example/"}
+TERMS_URL = "https://kalshi.com/terms/KXHIGHNY.pdf"
+NOAA = {"name": "NOAA", "url": "https://www.weather.gov/"}
+STATION = {"name": "Central Park Station", "url": "https://www.ncei.noaa.gov/"}
 SERIES = {"ticker": "KXHIGHNY", "settlement_sources": [NOAA, STATION], "contract_terms_url": TERMS_URL}
 HASH = "a1" * 32
 OTHER_HASH = "2b" * 32
 REVIEW = "UNPARSED_NEEDS_REVIEW"
 DIFFERENT = "DIFFERENT_TERMS"
 SAME = "SAME_TERMS"
+OPEN_TIME = "2026-11-01T14:00:00Z"
 
 
 def strike(value=66, rule=None, *, strike_type="greater", **overrides):
@@ -27,7 +28,7 @@ def strike(value=66, rule=None, *, strike_type="greater", **overrides):
         "floor_strike": None if upper else functional, "cap_strike": functional if upper else None,
         "functional_strike": str(value), "strike_type": strike_type,
         "market_type": "binary", "can_close_early": False, "early_close_condition": "",
-        "close_time": "2026-11-12T06:00:00Z", "expected_expiration_time": "2026-11-12T15:00:00Z",
+        "open_time": OPEN_TIME, "close_time": "2026-11-12T06:00:00Z", "expected_expiration_time": "2026-11-12T15:00:00Z",
         "latest_expiration_time": "2026-11-12T16:00:00Z",
         "rules_primary": rule or f"If the Central Park high is above {value} degrees, the market resolves to Yes.",
         "rules_secondary": "Use the final daily report.",
@@ -45,6 +46,7 @@ def deadline(day=12, wording="before", date_text=None, **overrides):
         "expected_expiration_time": f"2026-11-{day:02}T23:00:00Z",
         "latest_expiration_time": f"2026-11-{day:02}T23:59:00Z",
         "can_close_early": False, "early_close_condition": "",
+        "open_time": OPEN_TIME, "close_time": "2026-11-30T23:59:00Z",
         **overrides,
     }, "live")
 
@@ -61,7 +63,7 @@ def pair(left, right, status=SAME, gate=None, kind="strike"):
 @pytest.mark.parametrize(("left", "right", "hashes", "status"), [
     ({}, {"settlement_sources": [STATION, NOAA, STATION]}, (None, None), SAME),
     ({}, {"settlement_sources": [dict(NOAA, name="Other"), STATION]}, (None, None), DIFFERENT),
-    ({}, {"settlement_sources": [dict(NOAA, url="https://other.example/"), STATION]}, (None, None), DIFFERENT),
+    ({}, {"settlement_sources": [dict(NOAA, url="https://data.other-source.org/"), STATION]}, (None, None), DIFFERENT),
     ({}, {"settlement_sources": [NOAA]}, (None, None), DIFFERENT),
     ({"settlement_sources": None}, {}, (None, None), REVIEW),
     ({"settlement_sources": []}, {"settlement_sources": []}, (None, None), REVIEW),
@@ -84,11 +86,11 @@ def pair(left, right, status=SAME, gate=None, kind="strike"):
     ({"contract_terms_url": None}, {}, (HASH, HASH), SAME),
     ({"contract_terms_url": None}, {"contract_terms_url": None}, (HASH, None), REVIEW),
     ({"contract_terms_url": None}, {}, (None, None), REVIEW),
-    ({"contract_terms_url": "HTTPS://kalshi.example/terms.pdf"},
-     {"contract_terms_url": "HTTPS://kalshi.example/terms.pdf"}, (None, None), SAME),
-    ({}, {"contract_terms_url": "https://kalshi.example/terms/other.pdf"}, (None, None), REVIEW),
-    ({}, {"contract_terms_url": "https://kalshi.example/terms/other.pdf"}, (HASH, HASH), SAME),
-    ({}, {"contract_terms_url": "https://kalshi.example/terms/other.pdf"}, (HASH, OTHER_HASH), DIFFERENT),
+    ({"contract_terms_url": "HTTPS://kalshi.com/terms.pdf"},
+     {"contract_terms_url": "HTTPS://kalshi.com/terms.pdf"}, (None, None), SAME),
+    ({}, {"contract_terms_url": "https://kalshi.com/terms/other.pdf"}, (None, None), REVIEW),
+    ({}, {"contract_terms_url": "https://kalshi.com/terms/other.pdf"}, (HASH, HASH), SAME),
+    ({}, {"contract_terms_url": "https://kalshi.com/terms/other.pdf"}, (HASH, OTHER_HASH), DIFFERENT),
 ])
 def test_g1_sources_and_terms_evidence(left, right, hashes, status):
     result = compare_terms(strike(), strike(68), SERIES | left, SERIES | right, "strike",
@@ -96,10 +98,10 @@ def test_g1_sources_and_terms_evidence(left, right, hashes, status):
     check(result, status, None if status == SAME else "G1")
 
 
-@pytest.mark.parametrize("url", ["N/A", "TBD", "   ", "", 123, "http://kalshi.example/terms.pdf", "https://",
-                                 "https://[invalid", "https://kalshi.example/bad url",
-                                 "https://kalshi.example:bogus/terms.pdf", "https://kalshi.example:0/terms.pdf",
-                                 "https://someone@kalshi.example/terms.pdf", "https://bad\\host/terms.pdf"])
+@pytest.mark.parametrize("url", ["N/A", "TBD", "   ", "", 123, "http://kalshi.com/terms.pdf", "https://",
+                                 "https://[invalid", "https://kalshi.com/bad url",
+                                 "https://kalshi.com:bogus/terms.pdf", "https://kalshi.com:0/terms.pdf",
+                                 "https://someone@kalshi.com/terms.pdf", "https://bad\\host/terms.pdf"])
 def test_g1_placeholder_or_invalid_urls_cannot_supply_evidence(url):
     series = SERIES | {"contract_terms_url": url}
     check(compare_terms(strike(), strike(68), series, series, "strike"), REVIEW, "G1")
@@ -226,7 +228,7 @@ def test_g2_compares_full_custom_strike_mappings():
     pair(strike(custom_strike={}), strike(68, custom_strike={}))
     pair(strike(68, custom_strike={"High": "68.0"}), strike(68, custom_strike={"High": "68.0"}))
     pair(strike(68, custom_strike={"High": "68.0"}), strike(68, custom_strike={"Other": "68.0"}), DIFFERENT, "G2")
-    pair(strike(68, custom_strike={"High": "68.0"}), strike(68, custom_strike={"High": "68"}), DIFFERENT, "G2")
+    pair(strike(68, custom_strike={"High": "68.0"}), strike(68, custom_strike={"High": "68"}), REVIEW, "G2")
     pair(strike(100000, custom_strike={"BTC": "100000"}), strike(3000, custom_strike={"ETH": "3000"}), DIFFERENT, "G2")
     pair(strike(), strike(68, custom_strike={"High": "68"}), REVIEW, "G2")
     pair(strike(), strike(68, functional_strike=None, floor_strike=68), REVIEW, "G2")
@@ -407,13 +409,19 @@ def test_g5_blocks_unsupported_pairs(kind, changes):
 def test_verdict_is_order_independent_over_market_and_series_variants():
     strike_variants = [strike(), strike(68), strike(68, strike_type="greater_or_equal"),
                        strike(70, strike_type=None), strike(72, rules_secondary="Different source."),
-                       strike(74, can_close_early=True), strike(76, custom_strike={"High": "76"})]
+                       strike(74, can_close_early=True), strike(76, custom_strike={"High": "76"}),
+                       strike(78, close_time="2026-11-12T07:00:00Z"), strike(80, open_time=None),
+                       strike(82, subtitle="<strike>"), None]
     date_variants = [deadline(12), deadline(20), deadline(20, "after", strike_type="greater"),
-                     deadline(22, title=None), deadline(24, latest_expiration_time=None)]
+                     deadline(22, title=None), deadline(24, latest_expiration_time=None),
+                     deadline(26, open_time="2026-11-02T14:00:00Z"), deadline(28, rules_secondary="<date>"), []]
     terms_variants = [(SERIES, None), (SERIES, HASH), (SERIES, OTHER_HASH),
                       (SERIES | {"settlement_sources": [NOAA]}, HASH),
                       (SERIES | {"contract_terms_url": None}, HASH),
-                      (SERIES | {"contract_terms_url": None}, None)]
+                      (SERIES | {"contract_terms_url": None}, None),
+                      (SERIES | {"contract_terms_url": "https://example.com/terms.pdf"}, None),
+                      (SERIES | {"settlement_sources": [dict(NOAA, name="TBD"), STATION]}, OTHER_HASH),
+                      (None, HASH)]
     for kind, markets in (("strike", strike_variants), ("date", date_variants)):
         inputs = list(product(markets, terms_variants))
         for (left, (left_series, left_hash)), (right, (right_series, right_hash)) in product(inputs, repeat=2):
@@ -422,3 +430,217 @@ def test_verdict_is_order_independent_over_market_and_series_variants():
             ) == compare_terms(
                 right, left, right_series, left_series, kind, left_pdf_sha256=right_hash, right_pdf_sha256=left_hash,
             )
+
+
+# ---- Market schedule: open_time and close_time must be the same UTC instants on both markets.
+# Each schedule input class, and whether it may still pair with the other market's timestamp.
+TIME_VARIANTS = {
+    "same": True, "same_instant_other_offset": True, "one_minute_later": False, "missing": False, "none": False,
+    "unparseable": False, "naive": False, "date_only": False, "not_a_string": False,
+}
+
+
+def _time_variant(base, name):
+    """Return (present, value) for one schedule input class built from the market's own timestamp."""
+    from datetime import datetime, timedelta, timezone
+    instant = datetime.fromisoformat(base)
+    return {
+        "same": (True, base),
+        "same_instant_other_offset": (True, instant.astimezone(timezone(timedelta(hours=-5))).isoformat()),
+        "one_minute_later": (True, (instant + timedelta(minutes=1)).isoformat()),
+        "missing": (False, None),
+        "none": (True, None),
+        "unparseable": (True, "not-a-timestamp"),
+        "naive": (True, instant.replace(tzinfo=None).isoformat()),
+        "date_only": (True, instant.date().isoformat()),
+        "not_a_string": (True, int(instant.timestamp())),
+    }[name]
+
+
+def _with_time(market, field, name):
+    present, value = _time_variant(market[field], name)
+    out = dict(market)
+    if present:
+        out[field] = value
+    else:
+        out.pop(field)
+    return out
+
+
+@pytest.mark.parametrize("kind", ["strike", "date"])
+@pytest.mark.parametrize("open_variant", list(TIME_VARIANTS))
+@pytest.mark.parametrize("close_variant", list(TIME_VARIANTS))
+def test_g4_schedule_input_table(kind, open_variant, close_variant):
+    left, right = (strike(), strike(68)) if kind == "strike" else (deadline(), deadline(20))
+    right = _with_time(_with_time(right, "open_time", open_variant), "close_time", close_variant)
+    if TIME_VARIANTS[open_variant] and TIME_VARIANTS[close_variant]:
+        pair(left, right, kind=kind)
+        return
+    field, variant = (("open_time", open_variant) if not TIME_VARIANTS[open_variant]
+                      else ("close_time", close_variant))
+    reason = f"Market {field} instants differ" if variant == "one_minute_later" else f"Missing or invalid {field}"
+    for result in (compare_terms(left, right, SERIES, SERIES, kind), compare_terms(right, left, SERIES, SERIES, kind)):
+        check(result, REVIEW, "G4")
+        assert result.reason == reason
+
+
+def test_g4_date_pair_differing_only_in_open_time_is_reviewed():
+    pair(deadline(), deadline(20), kind="date")
+    pair(deadline(), deadline(20, open_time="2026-11-01T15:00:00Z"), REVIEW, "G4", "date")
+
+
+def test_g4_strike_pair_differing_only_in_close_time_is_reviewed():
+    pair(strike(), strike(68))
+    pair(strike(), strike(68, close_time="2026-11-12T06:00:01Z"), REVIEW, "G4")
+
+
+def test_g4_identical_schedules_leave_other_verdicts_unchanged():
+    pair(strike(), strike(68, rules_secondary=""), DIFFERENT, "G2")
+    pair(strike(), strike(68, expected_expiration_time="2026-11-12T15:01:00Z"), DIFFERENT, "G4")
+    pair(deadline(), deadline(20, strike_type="less_or_equal"), DIFFERENT, "G3", "date")
+    for field in ("open_time", "close_time"):
+        both_missing = {field: None}
+        pair(strike() | both_missing, strike(68) | both_missing, REVIEW, "G4")
+
+
+# ---- G1: terms URLs and settlement sources must name a real public host and a real source.
+@pytest.mark.parametrize("url", [
+    "https://n/a", "https://n/a/terms.pdf", "https://tbd/terms.pdf", "https://none/", "https://TBD",
+    "https://tbd.com/terms.pdf", "https://none.kalshi.com/terms.pdf",
+    "https://example.com/terms.pdf", "https://www.example.org/terms.pdf", "https://example.net/",
+    "https://kalshi.example/terms.pdf", "https://kalshi.test/terms.pdf", "https://kalshi.invalid/",
+    "https://localhost/terms.pdf", "https://docs.localhost/terms.pdf", "https://kalshi.local/terms.pdf",
+    "https://127.0.0.1/terms.pdf", "https://10.0.0.1/terms.pdf", "https://[::1]/terms.pdf",
+    "https://[::ffff:127.0.0.1]/terms.pdf", "https://2130706433/terms.pdf", "https://0x7f.1/terms.pdf",
+    "https://kalshi/terms.pdf", "https://kalshi.com./terms.pdf", "https://.kalshi.com/terms.pdf",
+    "https://kalshi..com/terms.pdf", "https://-kalshi.com/terms.pdf", "https://kalshi-.com/terms.pdf",
+    "https://kal%73hi.com/terms.pdf", "https://kalshi.c/terms.pdf", "https://kalshi.c0m/terms.pdf",
+    "https://kälshi.com/terms.pdf", "https://" + "a" * 64 + ".com/terms.pdf",
+])
+def test_g1_terms_url_needs_a_real_dotted_host(url):
+    series = SERIES | {"contract_terms_url": url}
+    check(compare_terms(strike(), strike(68), series, series, "strike"), REVIEW, "G1")
+    # Two matching PDF hashes are evidence on their own; the URL is not consulted then.
+    check(compare_terms(strike(), strike(68), series, series, "strike",
+                        left_pdf_sha256=HASH, right_pdf_sha256=HASH), SAME)
+
+
+@pytest.mark.parametrize("url", [
+    "https://kalshi.com/terms.pdf", "https://www.kalshi.com/terms.pdf", "https://KALSHI.COM/terms.pdf",
+    "https://kalshi-public-docs.s3.amazonaws.com/terms.pdf", "https://xn--bcher-kva.de/terms.pdf",
+    "https://kalshi.com:443/terms.pdf", "https://" + "a" * 63 + ".com/terms.pdf",
+])
+def test_g1_terms_url_accepts_real_hosts(url):
+    series = SERIES | {"contract_terms_url": url}
+    check(compare_terms(strike(), strike(68), series, series, "strike"), SAME)
+
+
+@pytest.mark.parametrize("name", ["N/A", "n/a", "NA", "n.a.", "TBD", "tbd", "TBA", "none", "None", "NULL",
+                                  "Unknown", "", "   ", "-", "?", "To be determined", "Not applicable"])
+def test_g1_placeholder_source_names_are_reviewed(name):
+    series = SERIES | {"settlement_sources": [dict(NOAA, name=name), STATION]}
+    check(compare_terms(strike(), strike(68), series, series, "strike"), REVIEW, "G1")
+    check(compare_terms(strike(), strike(68), SERIES, series, "strike"), REVIEW, "G1")
+
+
+@pytest.mark.parametrize("url", ["N/A", "TBD", "none", "https://n/a", "https://tbd/", "http://www.weather.gov/",
+                                 "https://example.com/", "https://weather.example/", "https://localhost/",
+                                 "https://127.0.0.1/", "https://[::1]/", "https://someone@www.weather.gov/",
+                                 None, 123])
+def test_g1_settlement_source_urls_get_the_terms_url_check(url):
+    series = SERIES | {"settlement_sources": [dict(NOAA, url=url), STATION]}
+    check(compare_terms(strike(), strike(68), series, series, "strike"), REVIEW, "G1")
+    check(compare_terms(strike(), strike(68), series, SERIES, "strike"), REVIEW, "G1")
+
+
+# ---- G2: a custom strike that spells the ladder strike cannot prove two rungs differ.
+@pytest.mark.parametrize(("left", "right", "status"), [
+    (strike(66, custom_strike={"High": "66"}), strike(68, custom_strike={"High": "68"}), REVIEW),
+    (strike(68, custom_strike={"High": "68.0"}), strike(68, custom_strike={"High": "68"}), REVIEW),
+    (strike(68, custom_strike={"High": "68"}), strike(68, custom_strike={"Low": "68"}), DIFFERENT),
+    (strike(100000, custom_strike={"BTC": "100000"}), strike(3000, custom_strike={"ETH": "3000"}), DIFFERENT),
+    (strike(68, custom_strike={"High": "68"}), strike(68, custom_strike={"High": "68"}), SAME),
+    (strike(68, custom_strike={}), strike(68, custom_strike={"High": "68"}), REVIEW),
+    (strike(68), strike(68, custom_strike={"High": "68"}), REVIEW),
+])
+def test_g2_custom_strike_ladder_values_are_reviewed(left, right, status):
+    pair(left, right, status, None if status == SAME else "G2")
+    pair(right, left, status, None if status == SAME else "G2")
+
+
+@pytest.mark.parametrize("custom", [{"High": "68", "Low": "68"}, {"High": "68", "Other": "68.0"},
+                                    {"": "68"}, {"   ": "68"}, {None: "68"}, {68: "68"}])
+def test_g2_identical_malformed_custom_strikes_are_still_reviewed(custom):
+    pair(strike(68, custom_strike=custom), strike(68, custom_strike=dict(custom)), REVIEW, "G2")
+
+
+# ---- G5: anything but a mapping in a market or series position is reviewed, never raised.
+@pytest.mark.parametrize("position", range(4))
+@pytest.mark.parametrize("bad", [None, [], ["ticker"], "KXHIGHNY", 0, 1.5, True, ("ticker", "x"), set(), object()])
+@pytest.mark.parametrize("kind", ["strike", "date"])
+def test_g5_non_mapping_rows_are_reviewed(position, bad, kind):
+    rows = [strike(), strike(68), SERIES, SERIES] if kind == "strike" else [deadline(), deadline(20), SERIES, SERIES]
+    rows[position] = bad
+    check(compare_terms(*rows, kind), REVIEW, "G5")
+    check(compare_terms(*rows, kind, left_pdf_sha256=HASH, right_pdf_sha256=OTHER_HASH), REVIEW, "G5")
+
+
+# ---- G2: a supplied text that already holds a slot token is reviewed.
+@pytest.mark.parametrize("field", ["title", "subtitle", "yes_sub_title", "rules_primary", "rules_secondary"])
+@pytest.mark.parametrize("token", ["<strike>", "<date>", "<STRIKE>", "<Date>"])
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("kind", ["strike", "date"])
+def test_g2_mask_token_collision_is_reviewed(field, token, side, kind):
+    left, right = (strike(), strike(68)) if kind == "strike" else (deadline(), deadline(20))
+    target = left if side == "left" else right
+    target[field] = f"{target[field] or ''} {token}".strip()
+    result = compare_terms(left, right, SERIES, SERIES, kind)
+    check(result, REVIEW, "G2")
+    # The rule parser also rejects a stray token, so the reason pins which guard caught it.
+    assert f"The {field} contains a reserved slot token" == result.reason
+
+
+def test_g2_title_mask_collision_cannot_make_titles_agree():
+    left = strike(title="Highest temperature in New York above <strike> or 66 degrees?")
+    right = strike(68, title="Highest temperature in New York above 68 or <strike> degrees?")
+    pair(left, right, REVIEW, "G2")
+
+
+# ---- Mutant killers for slot grounding: exactly one copy of the strike in each text.
+def test_g4_title_with_the_strike_twice_is_reviewed():
+    left = strike(title="Highest temperature in New York above 66 or 66 degrees?")
+    right = strike(68, title="Highest temperature in New York above 68 or 66 degrees?")
+    pair(left, right, REVIEW, "G4")
+    pair(right, left, REVIEW, "G4")
+
+
+@pytest.mark.parametrize("field", ["subtitle", "yes_sub_title"])
+def test_g4_label_with_the_strike_twice_is_reviewed(field):
+    pair(strike(**{field: "Above 66 or 66"}), strike(68, **{field: "Above 68 or 66"}), REVIEW, "G4")
+    pair(strike(68, **{field: "Above 68 or 66"}), strike(**{field: "Above 66 or 66"}), REVIEW, "G4")
+    pair(strike(**{field: "Above 66"}), strike(68, **{field: "Above 68"}))
+
+
+def test_g2_rule_with_the_strike_twice_is_reviewed():
+    def row(n):
+        return strike(n, f"If the S&P 500 index is above {n} points, the market resolves to Yes.",
+                      title=f"S&P 500 index above {n}?")
+
+    pair(row(600), row(700))
+    pair(row(500), row(700), REVIEW, "G2")
+    pair(row(700), row(500), REVIEW, "G2")
+
+
+def test_number_tokens_after_a_hyphen_are_not_slots():
+    def nasdaq(n):
+        return strike(n, f"If the Nasdaq-100 index is above {n} points, the market resolves to Yes.",
+                      title=f"Nasdaq-100 index above {n}?")
+
+    def doubled_minus(n):
+        return strike(n, title=f"Highest temperature in New York above -{n} degrees?", functional_strike=n)
+
+    # "100" inside "Nasdaq-100" is part of a name, so a strike of 100 still has exactly one slot.
+    pair(nasdaq(100), nasdaq(200))
+    # A negative strike grounds once; a doubled minus ("--3.5") grounds neither 3.5 nor -3.5.
+    pair(strike("-3.5", functional_strike="-3.5"), strike("-2.5", functional_strike="-2.5"))
+    pair(doubled_minus("-3.5"), doubled_minus("-2.5"), REVIEW, "G4")
