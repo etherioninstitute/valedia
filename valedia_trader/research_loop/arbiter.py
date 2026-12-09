@@ -1,4 +1,10 @@
-"""Compare settlement terms for the Stage 0 subset of Kalshi binary contracts."""
+"""Compare settlement terms for the Stage 0 subset of Kalshi binary contracts.
+
+Callers must supply `series_ticker` on each market row. Real /markets rows do not carry it, so derive it from the
+market's event (the event's series) before calling. Without it every pair is UNPARSED_NEEDS_REVIEW at G1.
+The rule, title and label templates cover synthetic Stage 0 wording only; templates for real Kalshi wording are a
+later task, and until then real rows also end in review.
+"""
 
 from __future__ import annotations
 
@@ -413,6 +419,30 @@ def _identity_gate(left: _Row, right: _Row, left_series: _Row, right_series: _Ro
     return None
 
 
+_VENUE_VALUES = ("settlement_bounds_type", "price_level_structure", "settlement_timer_seconds")
+_VENUE_TIMES = ("expiration_time", "occurrence_datetime")
+
+
+def _venue_fields_gate(left: _Row, right: _Row) -> Verdict | None:
+    """Fields real /markets rows carry beyond the rules: absent on both markets, or present and equal on both."""
+    for field in _VENUE_VALUES + _VENUE_TIMES:
+        values = left.get(field), right.get(field)
+        if values == (None, None):
+            continue
+        if None in values:
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"The {field} is missing on one market")
+        if field in _VENUE_TIMES:
+            values = tuple(_expiration(value) for value in values)
+            if None in values:
+                return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"Invalid {field}")
+        # The bounds type may decide inclusivity, so a blank one is no evidence.
+        elif field == "settlement_bounds_type" and any(_nonblank(value) is None for value in values):
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Blank or invalid settlement_bounds_type")
+        if type(values[0]) is not type(values[1]) or values[0] != values[1]:
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"Market {field} values differ")
+    return None
+
+
 def _early_close_gate(left: _Row, right: _Row) -> Verdict | None:
     flags = left.get("can_close_early"), right.get("can_close_early")
     conditions = _text(left.get("early_close_condition")), _text(right.get("early_close_condition"))
@@ -461,7 +491,7 @@ _MARKET_FIELDS = (
     "event_ticker", "series_ticker", "title", "subtitle", "yes_sub_title", "no_sub_title", "rules_primary",
     "rules_secondary", "strike_type", "market_type", "functional_strike", "custom_strike", "floor_strike",
     "cap_strike", "open_time", "close_time", "expected_expiration_time", "latest_expiration_time",
-    "can_close_early", "early_close_condition",
+    "can_close_early", "early_close_condition", *_VENUE_VALUES, *_VENUE_TIMES,
 )
 _SERIES_FIELDS = ("ticker", "title", "settlement_sources", "contract_terms_url")
 _STRIKE_FIELDS = ("functional_strike", "custom_strike", "floor_strike", "cap_strike")
@@ -489,7 +519,7 @@ def _snapshot(row: _Row, fields: tuple[str, ...]) -> dict[str, object]:
 
 def _compare(left_market: _Row, right_market: _Row, left_series: _Row, right_series: _Row, pair_kind: str,
              hashes: tuple[str | None, str | None]) -> Verdict:
-    for gate in (_mask_collision_gate, _schedule_gate):
+    for gate in (_mask_collision_gate, _schedule_gate, _venue_fields_gate):
         if (verdict := gate(left_market, right_market)) is not None:
             return verdict
     identity = _identity_gate(left_market, right_market, left_series, right_series)

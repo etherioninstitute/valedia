@@ -1005,6 +1005,11 @@ FUZZ_MARKET_POOL = {
     "early_close_condition": ["", "TBD", "Closes when the final report is published."],
     "strike_type": ["greater", "greater_or_equal", "less"],
     "market_type": ["binary", "scalar"],
+    "settlement_bounds_type": [None, "default", "", "inclusive"],
+    "price_level_structure": [None, "linear_cent", "deci_cent"],
+    "expiration_time": [None, "2026-11-12T16:00:00Z", "2026-11-12T11:00:00-05:00", "2026-11-12T17:00:00Z"],
+    "occurrence_datetime": [None, "2026-11-12T15:00:00Z", "not-a-time"],
+    "settlement_timer_seconds": [None, 60, 45, True],
 }
 FUZZ_SERIES_POOL = {
     "ticker": ["KXHIGHNY", "KXHIGHCHI"],
@@ -1020,7 +1025,8 @@ DATE_LADDER = {"rules_primary", "title", "subtitle", "yes_sub_title", "no_sub_ti
 READ_FIELDS = ("event_ticker", "series_ticker", "title", "subtitle", "yes_sub_title", "no_sub_title",
                "rules_primary", "rules_secondary", "strike_type", "market_type", "functional_strike",
                "custom_strike", "floor_strike", "cap_strike", "open_time", "close_time",
-               "expected_expiration_time", "latest_expiration_time", "can_close_early", "early_close_condition")
+               "expected_expiration_time", "latest_expiration_time", "can_close_early", "early_close_condition",
+               "settlement_bounds_type", "price_level_structure", "settlement_timer_seconds")
 
 
 def _normal(value):
@@ -1071,3 +1077,75 @@ def test_g5_deeply_nested_values_are_reviewed():
     shallow, deep = {"custom_strike": nest(3)}, {"custom_strike": nest(20)}
     pair(deadline() | shallow, deadline(20) | shallow, kind="date")
     pair(deadline() | deep, deadline(20) | deep, REVIEW, "G5", "date")
+
+
+# ---- Round 5.
+def test_g4_early_close_flags_that_differ_under_one_condition_are_different_terms():
+    condition = "Closes early on release."
+    left = strike(3, can_close_early=True, early_close_condition=condition)
+    right = strike(6, can_close_early=False, early_close_condition=condition)
+    pair(left, right, DIFFERENT, "G4")
+    pair(right, left, DIFFERENT, "G4")
+
+
+def test_g4_identical_label_with_a_number_that_is_not_the_slot_is_reviewed():
+    pair(strike(subtitle="Top 10"), strike(68, subtitle="Top 10"), REVIEW, "G4")
+    pair(strike(subtitle="Top ten"), strike(68, subtitle="Top ten"))
+
+
+VENUE = {"settlement_bounds_type": "default", "price_level_structure": "linear_cent",
+         "expiration_time": "2026-11-12T16:00:00Z", "occurrence_datetime": "2026-11-12T15:00:00Z",
+         "settlement_timer_seconds": 60}
+VENUE_OTHER = {"settlement_bounds_type": "inclusive", "price_level_structure": "deci_cent",
+               "expiration_time": "2026-11-12T16:00:01Z", "occurrence_datetime": "2026-11-12T14:00:00Z",
+               "settlement_timer_seconds": 45}
+
+
+@pytest.mark.parametrize("kind", ["strike", "date"])
+def test_g4_venue_fields_absent_on_both_or_equal_on_both(kind):
+    left, right = (strike(), strike(68)) if kind == "strike" else (deadline(), deadline(20))
+    pair(left, right, kind=kind)
+    pair(left | VENUE, right | VENUE, kind=kind)
+    # The same instants written with another offset are the same times.
+    offset = {"expiration_time": "2026-11-12T11:00:00-05:00", "occurrence_datetime": "2026-11-12T10:00:00-05:00"}
+    pair(left | VENUE, right | VENUE | offset, kind=kind)
+
+
+@pytest.mark.parametrize("field", list(VENUE))
+@pytest.mark.parametrize("kind", ["strike", "date"])
+def test_g4_each_venue_field_alone_decides_review(field, kind):
+    left, right = (strike(), strike(68)) if kind == "strike" else (deadline(), deadline(20))
+    left, right = left | VENUE, right | VENUE
+    missing = [right | {field: None}, {k: v for k, v in right.items() if k != field}]
+    for changed in missing:
+        result = compare_terms(left, changed, *(2 * [SERIES if kind == "strike" else DATE_SERIES]), kind)
+        assert result == (REVIEW, "G4", f"The {field} is missing on one market")
+    cases = [right | {field: VENUE_OTHER[field]}]
+    if field in ("expiration_time", "occurrence_datetime"):
+        cases += [right | {field: VENUE[field].removesuffix("Z")}, right | {field: "soon"}]
+    if field == "settlement_timer_seconds":
+        cases += [right | {field: "60"}, right | {field: 60.5}]
+    for changed in cases:
+        result = compare_terms(left, changed, *(2 * [SERIES if kind == "strike" else DATE_SERIES]), kind)
+        check(result, REVIEW, "G4")
+        assert field in result.reason
+
+
+@pytest.mark.parametrize("kind", ["strike", "date"])
+def test_g4_venue_values_that_cannot_be_compared_are_reviewed(kind):
+    left, right = (strike(), strike(68)) if kind == "strike" else (deadline(), deadline(20))
+    for both in ({"settlement_bounds_type": ""}, {"settlement_bounds_type": "  "}, {"settlement_bounds_type": 1},
+                 {"expiration_time": "soon"}, {"occurrence_datetime": "2026-11-12T15:00:00"},
+                 {"settlement_timer_seconds": float("nan")}):
+        pair(left | both, right | both, REVIEW, "G4", kind)
+    # Identity of type, not just ==: True == 1 in Python, but a flag is not a timer.
+    pair(left | {"settlement_timer_seconds": 1}, right | {"settlement_timer_seconds": True}, REVIEW, "G4", kind)
+
+
+def test_real_markets_row_keeps_the_venue_fields():
+    # The five values as the real /markets row in test_chatter_loop.KALSHI_FIXTURE carries them.
+    real = {"ticker": "KXNFLGAME-26NOV23CINWAS-WAS", "settlement_bounds_type": "default",
+            "price_level_structure": "linear_cent", "expiration_time": "2026-11-26T01:15:00Z",
+            "occurrence_datetime": "2026-11-24T04:15:00Z", "settlement_timer_seconds": 60}
+    kept = normalize_market(real, "live")
+    assert {field: kept[field] for field in VENUE} == {field: real[field] for field in VENUE}

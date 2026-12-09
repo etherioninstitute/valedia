@@ -39,7 +39,9 @@ MARKET_KEYS = ("ticker", "event_ticker", "series_ticker", "title", "subtitle", "
                "strike_type", "floor_strike", "cap_strike", "open_time", "close_time", "settlement_ts", "status",
                "result", "expiration_value",
                "rules_primary", "rules_secondary", "can_close_early", "early_close_condition",
-               "expected_expiration_time", "latest_expiration_time", "functional_strike", "custom_strike", "market_type")
+               "expected_expiration_time", "latest_expiration_time", "functional_strike", "custom_strike", "market_type",
+               "settlement_bounds_type", "price_level_structure", "expiration_time", "occurrence_datetime",
+               "settlement_timer_seconds")
 MARKET_RECORD_KEYS = ("ticker", "market_type", "status", "result", "settlement_value_dollars", "settlement_ts")
 
 

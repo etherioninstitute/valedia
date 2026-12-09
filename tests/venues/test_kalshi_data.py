@@ -282,7 +282,9 @@ def test_normalized_market_keeps_rule_fields_as_sent_or_none(tier):
               "rules_secondary": "", "can_close_early": False, "early_close_condition": "",
               "expected_expiration_time": "2026-11-12T15:00:00Z", "latest_expiration_time": "2026-11-12T16:00:00Z",
               "functional_strike": "66.0", "custom_strike": {"High": "66"}, "strike_type": "greater",
-              "market_type": "binary"}
+              "market_type": "binary", "settlement_bounds_type": "default", "price_level_structure": "linear_cent",
+              "expiration_time": "2026-11-12T16:00:00Z", "occurrence_datetime": "2026-11-12T15:00:00Z",
+              "settlement_timer_seconds": 60}
     row = market("KXHIGHNY-26NOV11-T66", "2026-11-12T06:00:00Z", **fields)
     normalized = kd.normalize_market(row, tier)
     assert {key: normalized[key] for key in fields} == fields
