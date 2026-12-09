@@ -399,8 +399,9 @@ def test_dates_use_expected_utc_day_and_keep_title_and_rule_grounded(changes, st
 
 
 def test_date_latest_backstop_cannot_supply_the_rule_or_title_slot():
+    # Both backstops sit 8 days and 59 minutes after the deadline, so only the slot is tested here.
     left = deadline(12, latest_expiration_time="2026-11-20T23:59:00Z")
-    right = deadline(20)
+    right = deadline(20, latest_expiration_time="2026-11-28T23:59:00Z")
     pair(left, right, kind="date")
     pair(left | {"rules_primary": right["rules_primary"]}, right, REVIEW, "G2", "date")
     pair(left | {"title": right["title"]}, right, REVIEW, "G4", "date")
@@ -688,7 +689,8 @@ def test_g4_title_with_the_strike_twice_is_reviewed():
 def test_g4_label_with_the_strike_twice_is_reviewed(field):
     pair(strike(**{field: "Above 66 or 66"}), strike(68, **{field: "Above 68 or 66"}), REVIEW, "G4")
     pair(strike(68, **{field: "Above 68 or 66"}), strike(**{field: "Above 66 or 66"}), REVIEW, "G4")
-    pair(strike(**{field: "Above 66"}), strike(68, **{field: "Above 68"}))
+    good = ("At most 66", "At most 68") if field == "no_sub_title" else ("Above 66", "Above 68")
+    pair(strike(**{field: good[0]}), strike(68, **{field: good[1]}))
 
 
 def test_g2_rule_with_the_strike_twice_is_reviewed():
@@ -812,10 +814,14 @@ def test_strike_labels_hold_only_their_own_slot_in_an_allowlisted_template(field
           REVIEW, "G4")
 
 
-@pytest.mark.parametrize("label", ["Above {n}%", "Above {n}", "Above {n} percent", "More than {n}%", "Over {n}%",
-                                   "Greater than {n}%"])
-@pytest.mark.parametrize("field", ["subtitle", "yes_sub_title", "no_sub_title"])
-def test_strike_labels_in_an_allowlisted_template_still_pair(label, field):
+@pytest.mark.parametrize(("field", "label"), [
+    *product(["subtitle", "yes_sub_title"], ["Above {n}%", "Above {n}", "Above {n} percent", "More than {n}%",
+                                             "Over {n}%", "Greater than {n}%"]),
+    # The No side states the opposite of the rule's "above".
+    *product(["no_sub_title"], ["At most {n}%", "{n} or below", "{n} percent or less", "At or below {n}%",
+                                "No more than {n}"]),
+])
+def test_strike_labels_in_an_allowlisted_template_still_pair(field, label):
     series = CPI_SERIES | IDENTITY_SERIES
     title = {"title": "What will the CPI inflation rate be?", "yes_sub_title": None}
     left = cpi(3, **title) | IDENTITY | {field: label.format(n=3)}
@@ -842,7 +848,8 @@ def test_strike_title_may_not_name_either_strike():
     ("yes_sub_title", "Before May", "Before June"),
 ])
 def test_date_labels_hold_only_their_own_date_in_the_rule_phrase(field, left_label, right_label):
-    pair(deadline() | {field: "Before 2026-11-12"}, deadline(20) | {field: "Before 2026-11-20"}, kind="date")
+    good = "On or after" if field == "no_sub_title" else "Before"  # the No side negates "before"
+    pair(deadline() | {field: f"{good} 2026-11-12"}, deadline(20) | {field: f"{good} 2026-11-20"}, kind="date")
     pair(deadline() | {field: left_label}, deadline(20) | {field: right_label}, REVIEW, "G4", "date")
 
 
@@ -1149,3 +1156,259 @@ def test_real_markets_row_keeps_the_venue_fields():
             "occurrence_datetime": "2026-11-24T04:15:00Z", "settlement_timer_seconds": 60}
     kept = normalize_market(real, "live")
     assert {field: kept[field] for field in VENUE} == {field: real[field] for field in VENUE}
+
+
+# Round 6: Neon's final review (N1-N4). The pairs below are the review's exact JSON.
+def _neon_sec(title_date, expected, latest):
+    return {
+        "event_ticker": "KXSEC-26", "series_ticker": "KXSEC",
+        "title": f"Will the SEC approve a spot bitcoin ETF by {title_date}?", "subtitle": "",
+        "yes_sub_title": f"by {title_date}", "no_sub_title": "No",
+        "rules_primary": f"If the SEC approves a spot bitcoin ETF by {title_date}, the market resolves to yes.",
+        "rules_secondary": "", "strike_type": "less_or_equal", "market_type": "binary",
+        "functional_strike": None, "custom_strike": None, "floor_strike": None, "cap_strike": None,
+        "open_time": "2026-01-01T00:00:00Z", "close_time": "2026-06-01T23:59:00Z",
+        "expected_expiration_time": expected, "latest_expiration_time": latest,
+        "can_close_early": True, "early_close_condition": "This market will close and expire early if the event occurs.",
+    }
+
+
+NEON_SEC_SERIES = {"ticker": "KXSEC", "title": "SEC Spot Bitcoin ETF Approval",
+                   "settlement_sources": [{"name": "SEC", "url": "https://www.sec.gov/rules"}],
+                   "contract_terms_url": "https://kalshi.com/terms/kxsec.pdf"}
+NEON_SEC_LEFT = _neon_sec("2026-06-01", "2026-06-01T23:59:00Z", "2026-12-31T23:59:00Z")
+NEON_SEC_RIGHT = _neon_sec("2026-06-15", "2026-06-15T23:59:00Z", "2026-06-15T23:59:00Z")
+SAME_VERDICT = ("SAME_TERMS", None, None)
+BACKSTOP_REASON = "Date backstops sit at different distances from the deadline"
+
+
+def _sec(left, right):
+    return compare_terms(left, right, NEON_SEC_SERIES, NEON_SEC_SERIES, "date")
+
+
+def test_neon_n1_inverted_date_backstop_is_reviewed():
+    assert _sec(NEON_SEC_LEFT, NEON_SEC_RIGHT) == ("UNPARSED_NEEDS_REVIEW", "G4", BACKSTOP_REASON)
+
+
+def test_neon_n1_same_date_with_different_backstops_is_reviewed():
+    left = _neon_sec("2026-06-01", "2026-06-01T23:59:00Z", "2026-06-01T23:59:00Z")
+    right = _neon_sec("2026-06-01", "2026-06-01T23:59:00Z", "2026-12-31T23:59:00Z")
+    assert _sec(left, right) == ("UNPARSED_NEEDS_REVIEW", "G4", BACKSTOP_REASON)
+
+
+@pytest.mark.parametrize(("left_latest", "right_latest", "same"), [
+    ("2026-06-01T23:59:00Z", "2026-06-15T23:59:00Z", True),     # both at the deadline
+    ("2026-06-08T23:59:00Z", "2026-06-22T23:59:00Z", True),     # both a week after
+    ("2026-06-08T15:59:00-08:00", "2026-06-22T23:59:00Z", True),  # the same instant written in another zone
+    ("2026-06-08T23:59:00Z", "2026-06-22T23:59:01Z", False),    # one second apart
+    ("2026-06-15T23:59:00Z", "2026-06-15T23:59:00Z", False),    # a shared backstop: the earlier rung waits longer
+    ("2026-12-31T23:59:00Z", "2026-12-31T23:59:00Z", False),
+])
+def test_date_backstops_must_sit_at_the_same_distance_from_the_deadline(left_latest, right_latest, same):
+    left = _neon_sec("2026-06-01", "2026-06-01T23:59:00Z", left_latest)
+    right = _neon_sec("2026-06-15", "2026-06-15T23:59:00Z", right_latest)
+    expected = ("SAME_TERMS", None, None) if same else ("UNPARSED_NEEDS_REVIEW", "G4", BACKSTOP_REASON)
+    assert _sec(left, right) == expected
+
+
+@pytest.mark.parametrize("latest", [None, "", "soon", "2026-06-15", "2026-06-15T23:59:00", 1781567940, True])
+def test_date_backstop_missing_or_unreadable_on_either_side_is_reviewed(latest):
+    bad = NEON_SEC_RIGHT | {"latest_expiration_time": latest}
+    good = NEON_SEC_LEFT | {"latest_expiration_time": "2026-06-01T23:59:00Z"}
+    assert _sec(good, bad)[0] == "UNPARSED_NEEDS_REVIEW"
+    assert _sec(good | {"latest_expiration_time": latest}, bad)[0] == "UNPARSED_NEEDS_REVIEW"
+
+
+def test_strike_pairs_compare_the_latest_expiry_itself():
+    pair(strike(), strike(68))
+    pair(strike(), strike(68, latest_expiration_time="2026-11-12T16:00:01Z"), DIFFERENT, "G4")
+    pair(strike(latest_expiration_time="2026-11-12T17:00:00Z"),
+         strike(68, latest_expiration_time="2026-11-12T17:00:00Z"))
+
+
+NEON_N2_LEFT = NEON_SEC_LEFT | {"latest_expiration_time": "2026-06-01T23:59:00Z",
+                                "floor_strike": 0, "custom_strike": {"min_wins": 1}}
+NEON_N2_RIGHT = NEON_SEC_RIGHT | {"floor_strike": False, "custom_strike": {"min_wins": True}}
+
+
+def test_neon_n2_bool_never_equals_int_in_date_strike_fields():
+    assert _sec(NEON_N2_LEFT, NEON_N2_RIGHT) == ("UNPARSED_NEEDS_REVIEW", "G2",
+                                                 "Date markets carry differing strike fields")
+    for field in ("floor_strike", "custom_strike"):
+        assert _sec(NEON_N2_LEFT, NEON_N2_LEFT | {k: v for k, v in NEON_N2_RIGHT.items() if k != field})[0] \
+            == "UNPARSED_NEEDS_REVIEW"
+    assert _sec(NEON_N2_LEFT, NEON_N2_RIGHT | {"floor_strike": 0, "custom_strike": {"min_wins": 1}}) == SAME_VERDICT
+    # Neon's literal delta sits on the N1 pair with both latest expiries at 2026-06-15T23:59:00Z.
+    literal = NEON_N2_LEFT | {"latest_expiration_time": "2026-06-15T23:59:00Z"}
+    assert _sec(literal, NEON_N2_RIGHT) == ("UNPARSED_NEEDS_REVIEW", "G2", "Date markets carry differing strike fields")
+
+
+@pytest.mark.parametrize(("left", "right", "same"), [
+    (0, False, False), (1, True, False), (1, 1.0, False), (0, 0, True), (True, True, True),
+    ({"a": 1}, {"a": True}, False), ([1, [0]], [1, [False]], False), ({"a": [{"b": 0}]}, {"a": [{"b": False}]}, False),
+    ({"a": [{"b": 0}]}, {"a": [{"b": 0}]}, True), ({1: "x"}, {True: "x"}, False), ({1: "x"}, {1.0: "x"}, False),
+    ({"a": 1, "b": 2}, {"b": 2, "a": 1}, True), ([1, 2], [2, 1], False), ([1], [1, 1], False),
+    ({"a": 1}, {"a": 1, "b": 1}, False), ("1", 1, False), (None, None, True), (None, 0, False),
+])
+def test_same_plain_is_type_strict_at_every_depth(left, right, same):
+    from valedia_trader.research_loop.arbiter import _same_plain
+    assert _same_plain(left, right) is same
+    assert _same_plain(right, left) is same
+
+
+@pytest.mark.parametrize(("left", "right"), [({"step": 1}, {"step": True}), ([0], [False]), (1, 1.0)])
+def test_venue_field_equality_is_type_strict_when_nested(left, right):
+    one, other = strike(price_level_structure=left), strike(68, price_level_structure=right)
+    pair(one, other, REVIEW, "G4")
+    assert compare_terms(one, other, SERIES, SERIES, "strike").reason == "Market price_level_structure values differ"
+    pair(one, strike(68, price_level_structure=left))
+
+
+def test_custom_strike_equality_is_type_strict():
+    # Same rung written twice: 66 and 66.0 spell one strike, but the stored values are not the same JSON.
+    one = strike(custom_strike={"temp": 66})
+    pair(one, strike(custom_strike={"temp": 66}))
+    pair(one, strike(custom_strike={"temp": 66.0}), REVIEW, "G2")
+    assert compare_terms(one, strike(custom_strike={"temp": 66.0}), SERIES, SERIES, "strike").reason \
+        == "Custom strike values carry the ladder strike"
+
+
+def _neon_fed(n, yes_sub_title, no_sub_title):
+    return {
+        "event_ticker": "KXFED-26JUN", "series_ticker": "KXFED", "title": "Federal funds rate decision",
+        "subtitle": "", "yes_sub_title": yes_sub_title, "no_sub_title": no_sub_title,
+        "rules_primary": f"If the federal funds rate is above {n}%, the market resolves to yes.",
+        "rules_secondary": "", "strike_type": "greater", "market_type": "binary",
+        "functional_strike": str(n), "custom_strike": None, "floor_strike": n, "cap_strike": None,
+        "open_time": "2026-01-01T00:00:00Z", "close_time": "2026-06-17T18:00:00Z",
+        "expected_expiration_time": "2026-06-17T18:00:00Z", "latest_expiration_time": "2026-06-24T18:00:00Z",
+        "can_close_early": False, "early_close_condition": "",
+    }
+
+
+NEON_FED_SERIES = {"ticker": "KXFED", "title": "Federal Funds Rate",
+                   "settlement_sources": [{"name": "Federal Reserve",
+                                           "url": "https://www.federalreserve.gov/monetarypolicy"}],
+                   "contract_terms_url": "https://kalshi.com/terms/kxfed.pdf"}
+
+
+def _fed(left, right, left_series=NEON_FED_SERIES, right_series=NEON_FED_SERIES):
+    return compare_terms(left, right, left_series, right_series, "strike")
+
+
+def test_neon_n3_label_unit_and_no_side_contradictions_are_reviewed():
+    neon = (_neon_fed(5, "above 5 bps", "above 5%"), _neon_fed(6, "above 6 bps", "above 6%"))
+    assert _fed(*neon)[:2] == ("UNPARSED_NEEDS_REVIEW", "G4")
+    # Each contradiction alone is enough.
+    assert _fed(_neon_fed(5, "above 5 bps", "No"), _neon_fed(6, "above 6 bps", "No"))[:2] \
+        == ("UNPARSED_NEEDS_REVIEW", "G4")
+    assert _fed(_neon_fed(5, "above 5%", "above 5%"), _neon_fed(6, "above 6%", "above 6%"))[:2] \
+        == ("UNPARSED_NEEDS_REVIEW", "G4")
+    assert _fed(_neon_fed(5, "above 5%", "at most 5%"), _neon_fed(6, "above 6%", "at most 6%")) == SAME_VERDICT
+
+
+@pytest.mark.parametrize(("label", "same"), [
+    ("above {n}%", True), ("above {n}", True), ("above {n} percent", True), ("above {n} bps", False),
+    ("above {n} points", False), ("above {n} percentage points", False), ("above ${n}", False),
+    ("above {n} degrees", False), ("at least {n}%", False), ("{n}% or more", False), ("below {n}%", False),
+])
+def test_label_unit_and_comparator_match_the_rule(label, same):
+    for field in ("subtitle", "yes_sub_title"):
+        left = _neon_fed(5, "No", "No") | {field: label.format(n=5)}
+        right = _neon_fed(6, "No", "No") | {field: label.format(n=6)}
+        assert (_fed(left, right) == SAME_VERDICT) is same, (field, label)
+
+
+@pytest.mark.parametrize(("label", "same"), [
+    ("at most {n}%", True), ("{n}% or less", True), ("{n} or below", True), ("no more than {n} percent", True),
+    ("at or below {n}%", True), ("above {n}%", False), ("below {n}%", False), ("at least {n}%", False),
+    ("at most {n} bps", False), ("No", True), ("", True),
+])
+def test_no_side_label_states_the_opposite_comparator_or_no_slot(label, same):
+    left, right = _neon_fed(5, "No", label.format(n=5)), _neon_fed(6, "No", label.format(n=6))
+    assert (_fed(left, right) == SAME_VERDICT) is same, label
+
+
+@pytest.mark.parametrize(("label", "same"), [
+    ("On or after {d}", True), ("At or after {d}", True), ("After {d}", False), ("Before {d}", False),
+    ("By {d}", False), ("Not before {d}", False),
+])
+def test_date_no_side_label_states_the_opposite_comparator(label, same):
+    left = deadline() | {"no_sub_title": label.format(d="2026-11-12")}
+    right = deadline(20) | {"no_sub_title": label.format(d="2026-11-20")}
+    if same:
+        pair(left, right, kind="date")
+    else:
+        pair(left, right, REVIEW, "G4", "date")
+
+
+def test_negation_table_is_an_involution_over_the_directional_comparators():
+    from valedia_trader.research_loop.arbiter import _DIRECTIONAL, _NEGATION
+    assert set(_NEGATION) == set(_DIRECTIONAL)
+    assert all(_NEGATION[_NEGATION[c]] == c and _NEGATION[c] != c for c in _NEGATION)
+
+
+NEON_N4_MARKET = {"settlement_bounds_type": "TBD", "can_close_early": True, "early_close_condition": "TODO"}
+NEON_N4_SERIES = {"settlement_sources": [{"name": "TODO", "url": "https://www.federalreserve.gov/monetarypolicy"}],
+                  "contract_terms_url": "https://kalshi.com/n.a"}
+NEON_N4_GOOD = (_neon_fed(5, "above 5%", "No"), _neon_fed(6, "above 6%", "No"))
+
+
+def test_neon_n4_placeholder_delta_is_reviewed():
+    left, right = (market | NEON_N4_MARKET for market in NEON_N4_GOOD)
+    series = NEON_FED_SERIES | NEON_N4_SERIES
+    assert _fed(*NEON_N4_GOOD) == SAME_VERDICT
+    assert _fed(left, right, series, series)[0] == "UNPARSED_NEEDS_REVIEW"
+    # Each override alone is enough.
+    for key, value in NEON_N4_MARKET.items():
+        extra = {key: value} if key != "early_close_condition" else {"can_close_early": True, key: value}
+        assert _fed(*(market | extra for market in NEON_N4_GOOD))[0] == "UNPARSED_NEEDS_REVIEW", key
+    for key, value in NEON_N4_SERIES.items():
+        series = NEON_FED_SERIES | {key: value}
+        assert _fed(*NEON_N4_GOOD, series, series)[0] == "UNPARSED_NEEDS_REVIEW", key
+
+
+PLACEHOLDER_SPELLINGS = ["TODO", "todo", "To-Do", "TBD", "t.b.d", "T.B.D.", "N/A", "n.a", "NA", "None", "none",
+                         "PLACEHOLDER", "Example", "e.x.a.m.p.l.e", "  tbd  ", "n_a"]
+
+
+@pytest.mark.parametrize("name", PLACEHOLDER_SPELLINGS)
+def test_one_placeholder_test_covers_every_field(name):
+    good = NEON_N4_GOOD
+    early = [market | {"can_close_early": True, "early_close_condition": name} for market in good]
+    assert _fed(*early) == ("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
+    bounds = [market | {"settlement_bounds_type": name} for market in good]
+    assert _fed(*bounds) == ("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": name, "url": "https://www.federalreserve.gov/x"}]}
+    assert _fed(*good, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+
+
+@pytest.mark.parametrize("path", ["/n.a", "/t.b.d", "/T.B.D.", "/terms/n.a", "/terms/t.b.d/x.pdf", "/TODO",
+                                  "/terms/todo.pdf", "/n_a", "/terms/N.A.pdf", "/to-do"])
+def test_terms_url_placeholder_segments_refuse_after_dropping_punctuation(path):
+    series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
+    assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+
+
+@pytest.mark.parametrize("path", ["/terms/kxfed.pdf", "/terms/nato.pdf", "/terms/n.a.t.o", "/terms/v1.2/kxfed"])
+def test_terms_url_real_segments_still_pass(path):
+    series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
+    assert _fed(*NEON_N4_GOOD, series, series) == SAME_VERDICT
+
+
+@pytest.mark.parametrize("bounds", ["inclusive", "Exclusive", "upper_inclusive"])
+def test_real_settlement_bounds_type_still_pairs(bounds):
+    assert _fed(*(market | {"settlement_bounds_type": bounds} for market in NEON_N4_GOOD)) == SAME_VERDICT
+
+
+@pytest.mark.parametrize(("rule_unit", "label", "same"), [
+    (" percent", "above {n}%", True), (" percent", "above {n} percent", True), (" percent", "above {n}", True),
+    (" percent", "above {n} bps", False), (" percent", "above {n} percentage points", False),
+    (" bps", "above {n} bps", True), (" bps", "above {n}%", False),
+    ("", "above {n}", True), ("", "above {n}%", False),  # a unitless rule leaves the label's unit unstated
+])
+def test_label_unit_matches_the_rule_unit_however_the_rule_spells_it(rule_unit, label, same):
+    def market(n):
+        rule = f"If the federal funds rate is above {n}{rule_unit}, the market resolves to yes."
+        return _neon_fed(n, label.format(n=n), "No") | {"rules_primary": rule}
+    assert (_fed(market(5), market(6)) == SAME_VERDICT) is same

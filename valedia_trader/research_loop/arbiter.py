@@ -111,7 +111,7 @@ def _nonblank(value: object) -> str | None:
 # A placeholder written where a name belongs, compared after dropping case, spaces and punctuation.
 _PLACEHOLDER_NAMES = frozenset((
     "", "na", "nan", "none", "null", "nil", "tbd", "tba", "tbc", "unknown", "placeholder",
-    "notapplicable", "notavailable", "tobedetermined", "tobeannounced", "tobeconfirmed",
+    "notapplicable", "notavailable", "tobedetermined", "tobeannounced", "tobeconfirmed", "todo", "example",
 ))
 # Names reserved for documentation, testing or private networks never host real contract terms.
 _RESERVED_TLDS = frozenset(("test", "invalid", "local", "localdomain", "internal", "lan", "home", "arpa", "onion"))
@@ -123,6 +123,7 @@ _HOST_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
 
 
 def _placeholder_name(value: str) -> bool:
+    """The one placeholder test: case, spaces, dots and other punctuation dropped (so N/A, n.a, t.b.d, TODO)."""
     return re.sub(r"[\W_]+", "", value.casefold()) in _PLACEHOLDER_NAMES
 
 
@@ -170,9 +171,6 @@ def _https_url(value: object) -> str | None:
     return None
 
 
-_PLACEHOLDER_SEGMENTS = _PLACEHOLDER_NAMES | {"todo", "example"}
-
-
 def _terms_url(value: object) -> str | None:
     """An HTTPS URL on a real host whose path names a document: not the site root, no placeholder segment."""
     url = _https_url(value)
@@ -182,7 +180,8 @@ def _terms_url(value: object) -> str | None:
     segments = [segment for segment in path.split("/") if segment]
     if not segments or re.search(r"(?:^|/)n/a(?:[/.]|$)", path):
         return None
-    if any(re.sub(r"[\W_]+", "", segment.rsplit(".", 1)[0]) in _PLACEHOLDER_SEGMENTS for segment in segments):
+    # Each segment whole (n.a, t.b.d) and without its extension (tbd.pdf).
+    if any(_placeholder_name(part) for segment in segments for part in (segment, segment.rsplit(".", 1)[0])):
         return None
     return url
 
@@ -290,6 +289,7 @@ class _Rule(NamedTuple):
     phrase: str
     occurrence: str | None
     metric: str | None
+    unit: str
 
 
 def _parse_rule(market: _Row, value: Decimal | date, kind: str) -> _Rule | None:
@@ -304,13 +304,14 @@ def _parse_rule(market: _Row, value: Decimal | date, kind: str) -> _Rule | None:
         if template.kind == kind and (match := template.rule.fullmatch(masked)):
             fields = match.groupdict()
             phrase = fields["phrase"]
+            unit = ""
             if kind == "strike":
                 unit = (fields["currency"] or fields["unit"] or "").strip()
                 if unit not in _METRIC_UNITS[fields["metric"]]:
                     continue
             if phrase in template.comparators:
                 return _Rule(masked, secondary, template.comparators[phrase], phrase, fields.get("occurrence"),
-                             fields.get("metric"))
+                             fields.get("metric"), _UNIT_ALIASES.get(unit, unit))
     return None
 
 
@@ -334,9 +335,16 @@ _STRIKE_LABELS = (
 )
 
 
-def _label(text: str, value: Decimal | date, rule: _Rule) -> str | None:
+_UNIT_ALIASES = {"percent": "%"}
+# The No side of a contract states the opposite comparator.
+_NEGATION = {"greater": "less_or_equal", "less_or_equal": "greater", "greater_or_equal": "less",
+             "less": "greater_or_equal"}
+
+
+def _label(text: str, value: Decimal | date, rule: _Rule, negated: bool = False) -> str | None:
     """A label as compared across the pair: number-free text as written, or an allowlisted label whose only
-    number is this market's own slot, masked. None when it is neither."""
+    number is this market's own slot, masked. None when it is neither. A label with the slot states the rule's
+    comparator in the rule's unit (or no unit); a negated (No-side) label states the opposite comparator."""
     if not _DIGIT.search(text):
         return text
     slots = _spans(text, value)
@@ -344,13 +352,17 @@ def _label(text: str, value: Decimal | date, rule: _Rule) -> str | None:
         return None
     # The templates hold no digit, so a label with any number besides its own slot cannot match.
     masked = _mask(text, slots[0], value)
+    wanted = _NEGATION[rule.comparator] if negated else rule.comparator
     if isinstance(value, date):
+        phrase = masked.removesuffix(" <date>")
+        if negated:
+            return masked if masked != phrase and _TEMPLATES[3].comparators.get(phrase) == wanted else None
         return masked if masked == f"{rule.phrase} <date>" else None
     for pattern, comparators in _STRIKE_LABELS:
         match = pattern.fullmatch(masked)
-        if match and comparators.get(match["phrase"]) == rule.comparator:
+        if match and comparators.get(match["phrase"]) == wanted:
             unit = (match["currency"] or match["unit"] or "").strip()
-            if unit in _METRIC_UNITS[rule.metric]:
+            if _UNIT_ALIASES.get(unit, unit) in ("", rule.unit):
                 return masked
     return None
 
@@ -374,7 +386,8 @@ def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_val
         for market, value in ((left, left_value), (right, right_value)):
             supplied = market.get(field)
             label = None if supplied is None else _text(supplied)
-            if supplied is not None and (label is None or (label := _label(label, value, rule)) is None):
+            negated = field == "no_sub_title"
+            if supplied is not None and (label is None or (label := _label(label, value, rule, negated)) is None):
                 return False
             labels.append(label)
         if labels[0] != labels[1]:
@@ -436,9 +449,10 @@ def _venue_fields_gate(left: _Row, right: _Row) -> Verdict | None:
             if None in values:
                 return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"Invalid {field}")
         # The bounds type may decide inclusivity, so a blank one is no evidence.
-        elif field == "settlement_bounds_type" and any(_nonblank(value) is None for value in values):
-            return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Blank or invalid settlement_bounds_type")
-        if type(values[0]) is not type(values[1]) or values[0] != values[1]:
+        elif field == "settlement_bounds_type" and any(_nonblank(value) is None or _placeholder_name(value)
+                                                       for value in values):
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
+        if not _same_plain(*values):
             return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"Market {field} values differ")
     return None
 
@@ -513,6 +527,18 @@ def _plain(value: object, depth: int = 0) -> object:
     raise TypeError("value is not plain JSON")
 
 
+def _same_plain(left: object, right: object) -> bool:
+    """Sameness of plain values with type identity at every depth: False is not 0, 1.0 is not 1."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is list:
+        return len(left) == len(right) and all(_same_plain(a, b) for a, b in zip(left, right))
+    if type(left) is dict:
+        return ({(type(key), key) for key in left} == {(type(key), key) for key in right}
+                and all(_same_plain(left[key], right[key]) for key in left))
+    return left == right
+
+
 def _snapshot(row: _Row, fields: tuple[str, ...]) -> dict[str, object]:
     return {field: _plain(row.get(field)) for field in fields}
 
@@ -537,14 +563,14 @@ def _compare(left_market: _Row, right_market: _Row, left_series: _Row, right_ser
         # alternative evidence for the date. Both the rule and title use this UTC day.
         left_value, right_value = left_times[0].date(), right_times[0].date()
         # The date is the only ladder slot: any strike field could name another team, asset or size.
-        if any(left_market.get(field) != right_market.get(field) for field in _STRIKE_FIELDS):
+        if not all(_same_plain(left_market.get(field), right_market.get(field)) for field in _STRIKE_FIELDS):
             return Verdict("UNPARSED_NEEDS_REVIEW", "G2", "Date markets carry differing strike fields")
     else:
         left_value, right_value = _strike_value(left_market), _strike_value(right_market)
         if left_value is None or right_value is None:
             return Verdict("UNPARSED_NEEDS_REVIEW", "G2", "Missing or inconsistent strike metadata")
         left_custom, right_custom = left_market.get("custom_strike"), right_market.get("custom_strike")
-        if left_custom != right_custom:
+        if not _same_plain(left_custom, right_custom):
             # _strike_value admits only None or a one-key mapping whose value spells the strike itself.
             if not left_custom or not right_custom:
                 return Verdict("UNPARSED_NEEDS_REVIEW", "G2", "Custom strike metadata is incomplete across the pair")
@@ -578,6 +604,9 @@ def _compare(left_market: _Row, right_market: _Row, left_series: _Row, right_ser
     else:
         if left_rule.phrase not in _CUMULATIVE:
             return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Date template is outside supported cumulative deadlines")
+        # The latest expiry is the settlement backstop; its distance from the deadline must match too.
+        if left_times[1] - left_times[0] != right_times[1] - right_times[0]:
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Date backstops sit at different distances from the deadline")
         if left_times[0].time() != right_times[0].time():
             return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Expected UTC deadline clock times differ")
 
