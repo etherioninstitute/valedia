@@ -36,7 +36,9 @@ USER_AGENT = "market-data-reader/1.0"
 PRICE_KEYS = ("open", "high", "low", "close", "mean", "previous")
 BOOK_KEYS = ("open", "high", "low", "close")
 MARKET_KEYS = ("ticker", "event_ticker", "title", "subtitle", "yes_sub_title", "strike_type", "floor_strike", "cap_strike",
-               "open_time", "close_time", "settlement_ts", "status", "result", "expiration_value")
+               "open_time", "close_time", "settlement_ts", "status", "result", "expiration_value",
+               "rules_primary", "rules_secondary", "can_close_early", "early_close_condition",
+               "expected_expiration_time", "latest_expiration_time", "functional_strike", "custom_strike", "market_type")
 MARKET_RECORD_KEYS = ("ticker", "market_type", "status", "result", "settlement_value_dollars", "settlement_ts")
 
 
@@ -364,7 +366,8 @@ class KalshiData:
         raise KalshiDataError("unreachable")                                   # the loop returns or raises
 
     def series(self, ticker: str) -> dict:
-        """A series' ticker, title, `fee_type` and `fee_multiplier` (None when the series does not say)."""
+        """A series' identity, fee fields and settlement terms (None for absent fields other than ticker)."""
         row = self.get_json("/series/%s" % ticker).get("series") or {}
         return {"ticker": row.get("ticker", ticker), "title": row.get("title"), "fee_type": row.get("fee_type"),
-                "fee_multiplier": _num(row.get("fee_multiplier"))}
+                "fee_multiplier": _num(row.get("fee_multiplier")), "settlement_sources": row.get("settlement_sources"),
+                "contract_terms_url": row.get("contract_terms_url")}
