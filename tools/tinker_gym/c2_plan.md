@@ -2,7 +2,7 @@
 
 This run asks one question: does reinforcement learning on the calibrated, abstaining reward, with a short causal trace written before the verdict, make the supervised look-ahead auditor better when it is judged once on a locked held-out set that no split shares? There is one arm; the weighted cross-entropy control of the earlier runs is dropped, and the design changes of the config say why.
 
-The money is booked once, before anything is paid: the run reserves 17 US dollars on the spend ledger, inside the owner's 89 US dollar cap for the supervised auditor and the reinforcement-learning run together, and the arm caps plus the unmetered reserve add up to less than that booking.
+The money is booked once, before anything is paid: the run reserves 19 US dollars on the spend ledger, inside the owner's 89 US dollar cap for the supervised auditor and the reinforcement-learning run together, and the arm caps plus the unmetered reserve add up to less than that booking.
 
 The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, what each exit code means) are written as tests in tests/tools/test_tinker_gym_c2.py. The tables below are rendered by that file from the code, the config and the generated data, and it fails when the plan on disk differs from what it renders; the only figures it holds by hand are two inputs of the first table: the mean prompt length, an estimate (the first run's real-tokenizer figure scaled by how much longer this data's prompts are, which that file recomputes), and the token count of the held-out slice of the supervised auditor's first call, which only the real tokenizer gives. The run itself measures both with the real tokenizer before it books anything.
 
@@ -10,21 +10,21 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 
 | What | US dollars (an upper bound) |
 |---|---|
-| Stage 1 | 0.9066622000000001 |
-| Stage 1 format check (the gate: the first dev items, answered once) | 0.03509193 |
-| Stage 1 with its format check and its reference evaluation | 1.0742072314 |
-| One final evaluation | 0.1324531014 |
-| One RL step | 0.16844618 |
-| RL arm, all steps | 13.4756944 |
-| RL arm, dev evaluations with their sampler saves | 0.593574246 |
-| RL arm, dev evaluations with their sampler saves and state saves | 0.7735742459999999 |
-| RL arm, total | 14.3817217474 |
+| Stage 1 | 1.1177425 |
+| Stage 1 format check (the gate: the first dev items, answered once) | 0.08875885 |
+| Stage 1 with its format check and its reference evaluation | 1.3311492950000001 |
+| One final evaluation | 0.12464794499999998 |
+| One RL step | 0.1534736 |
+| RL arm, all steps | 12.277887999999999 |
+| RL arm, dev evaluations with their sampler saves | 1.08129105 |
+| RL arm, dev evaluations with their sampler saves and state saves | 1.2612910499999999 |
+| RL arm, total | 13.663826994999999 |
 | Control arm, all steps | 0 |
 | Control arm, saves | 0 |
 | Control arm, total | 0 |
-| Everything metered, upper bound | 15.4559289788 |
-| Everything metered plus the unmetered reserve | 15.9559289788 |
-| Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data | 353.154 |
+| Everything metered, upper bound | 14.994976289999999 |
+| Everything metered plus the unmetered reserve | 15.494976289999999 |
+| Mean prompt tokens, an estimate: the first run's real-tokenizer figure scaled by the prompt length of this data | 294.95 |
 | Tokens of the Call-1 slice, measured offline with the real tokenizer | 117861 |
 | Items of the Call-1 slice, counted from C1's own slices | 400 |
 | Fits its cap: stage1 | yes |
@@ -36,34 +36,34 @@ The behaviour rules of the trainer (what it refuses, how a cost cap ends a run, 
 
 | Cap (US dollars, or a count) | Value |
 |---|---|
-| total | 17 |
-| stage1_sft | 1.29 |
-| rl_arm | 15.2 |
+| total | 19 |
+| stage1_sft | 1.65 |
+| rl_arm | 16.84 |
 | control_arm | 0 |
 | final_heldout_eval_each | 0.15 |
 | unmetered_reserve | 0.5 |
 | max_checkpoints | 200 |
-| the arm caps and the unmetered reserve, added | 16.99 |
+| the arm caps and the unmetered reserve, added | 18.99 |
 | the owner's cap for the supervised auditor and the reinforcement-learning run together | 89 |
 
 ## What the dry run prints, with the fake client
 
 | What the dry run prints | US dollars, to four decimals as it prints them |
 |---|---|
-| Stage 1 | 0.883 |
-| Stage 1 format check (the gate: the first dev items, answered once) | 0.0345 |
-| Stage 1 with its format check and its reference evaluation | 1.0338 |
+| Stage 1 | 1.2326 |
+| Stage 1 format check (the gate: the first dev items, answered once) | 0.0943 |
+| Stage 1 with its format check and its reference evaluation | 1.4433 |
 | One final evaluation | 0.1163 |
-| One RL step | 0.1649 |
-| RL arm, all steps | 13.1916 |
-| RL arm, dev evaluations with their sampler saves | 0.4602 |
-| RL arm, dev evaluations with their sampler saves and state saves | 0.6402 |
-| RL arm, total | 13.9481 |
+| One RL step | 0.1656 |
+| RL arm, all steps | 13.251 |
+| RL arm, dev evaluations with their sampler saves | 0.9984 |
+| RL arm, dev evaluations with their sampler saves and state saves | 1.1784 |
+| RL arm, total | 14.5457 |
 | Control arm, all steps | 0 |
 | Control arm, saves | 0 |
 | Control arm, total | 0 |
-| Everything metered, upper bound | 14.9819 |
-| Everything metered plus the unmetered reserve | 15.4819 |
+| Everything metered, upper bound | 15.989 |
+| Everything metered plus the unmetered reserve | 16.489 |
 | Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt) | 340 |
 | Fits its cap: control | yes |
 | Fits its cap: rl | yes |
@@ -78,72 +78,45 @@ Run three's held-out set was seen in the analysis, so this run has a new locked 
 |---|---|
 | arms | absent -> ["rl"] |
 | caps_usd.control_arm | 2.7 -> 0.0 |
-| caps_usd.rl_arm | 18.5 -> 15.2 |
-| caps_usd.total | 23.0 -> 17.0 |
-| collapse.baseline_free_from_step | absent -> 20 |
-| collapse.call1_ba_min | absent -> 0.875 |
-| collapse.call1_ba_single_min | absent -> 0.865 |
-| collapse.clear_abstain_max | absent -> 0.2 |
-| collapse.consecutive_evals | absent -> 2 |
-| collapse.dev_cm_max | absent -> 0.06 |
-| collapse.kl_max | absent -> 0.25 |
-| collapse.kl_rise | absent -> 0.08 |
-| collapse.kl_rise_window | absent -> 10 |
-| collapse.macro_drop | absent -> 0.03 |
-| collapse.valid_min | absent -> 0.98 |
+| caps_usd.rl_arm | 18.5 -> 16.84 |
+| caps_usd.stage1_sft | 1.29 -> 1.65 |
+| caps_usd.total | 23.0 -> 19.0 |
+| collapse (a new section) | absent -> baseline_free_from_step 20; call1_ba_min 0.875; call1_ba_single_min 0.865; clear_abstain_max 0.2; consecutive_evals 2; dev_cm_max 0.06; kl_max 0.25; kl_rise 0.08; kl_rise_window 10; macro_drop 0.03; valid_min 0.98 |
 | data.fallback_seed | absent -> 3419677652 |
 | data.pairs.dev | 120 -> 320 |
 | data.pairs.heldout | 300 -> 360 |
 | data.seed | 20261205 -> 1795003977 |
 | data.unclear.dev | 60 -> 120 |
 | data.unclear.heldout | 150 -> 120 |
+| free_tier (a new section) | absent -> max_backoff_s 600.0; max_mean_step_s 90.0; step_window 5 |
 | heldout_pin.items | 750 -> 840 |
 | heldout_pin.sha256 | 22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe -> e1014beb2bb87bd18041f7b395b8d6b16f9800993aad3b99e47e08615e37be32 |
-| pilot.big_caps.rl_arm | absent -> 2.81 |
-| pilot.big_caps.stage1_sft | absent -> 0.0 |
-| pilot.big_caps.total | absent -> 3.07 |
-| pilot.big_caps.unmetered_reserve | absent -> 0.25 |
-| pilot.budget_usd | absent -> 6.85 |
-| pilot.call1_ba_min | absent -> 0.885 |
-| pilot.dev_cm_max | absent -> 0.03 |
-| pilot.groups_kept_min | absent -> 22 |
-| pilot.groups_probe | absent -> 32 |
-| pilot.kl_coef_nudged | absent -> 0.08 |
-| pilot.kl_hi | absent -> 0.06 |
-| pilot.kl_lo | absent -> 0.01 |
-| pilot.kl_nudge_above | absent -> 0.035 |
-| pilot.lr_rl_big_batch_from | absent -> 2.5e-05 |
-| pilot.lr_rl_grid | absent -> [1.5e-05, 3e-05] |
-| pilot.lr_rl_max_exclusive | absent -> 5e-05 |
-| pilot.lr_sft_max_exclusive | absent -> 0.0002 |
-| pilot.min8_margin | absent -> 0.03 |
-| pilot.prompts_big | absent -> 48 |
-| pilot.prompts_small | absent -> 32 |
-| pilot.rl_steps | absent -> 15 |
-| pilot.run4_steps_big | absent -> 80 |
-| pilot.run4_steps_small | absent -> 120 |
-| pilot.seed_caps.rl_arm | absent -> 0.0 |
-| pilot.seed_caps.stage1_sft | absent -> 1.09 |
-| pilot.seed_caps.total | absent -> 1.35 |
-| pilot.seed_caps.unmetered_reserve | absent -> 0.25 |
-| pilot.small_caps.rl_arm | absent -> 2.09 |
-| pilot.small_caps.stage1_sft | absent -> 0.0 |
-| pilot.small_caps.total | absent -> 2.35 |
-| pilot.small_caps.unmetered_reserve | absent -> 0.25 |
-| pilot.tie_within | absent -> 0.005 |
-| pilot.valid_json_min | absent -> 0.99 |
+| pilot (a new section) | absent -> big_caps.rl_arm 2.99; big_caps.stage1_sft 0.0; big_caps.total 3.25; big_caps.unmetered_reserve 0.25; budget_usd 7.65; call1_ba_min 0.885; dev_cm_max 0.03; groups_kept_min 22; groups_probe 32; kl_coef_nudged 0.08; kl_hi 0.06; kl_lo 0.01; kl_nudge_above 0.035; lr_rl_big_batch_from 2.5e-05; lr_rl_grid [1.5e-05, 3e-05]; lr_rl_max_exclusive 5e-05; lr_sft_max_exclusive 0.0002; min8_margin 0.03; prompts_big 48; prompts_small 32; replay_big 9; replay_small 6; rl_steps 15; run4_steps_big 80; run4_steps_small 120; seed_caps.rl_arm 0.0; seed_caps.stage1_sft 1.649; seed_caps.total 1.9; seed_caps.unmetered_reserve 0.25; small_caps.rl_arm 2.24; small_caps.stage1_sft 0.0; small_caps.total 2.5; small_caps.unmetered_reserve 0.25; tie_within 0.005; valid_json_min 0.99 |
+| preflight.max_org_checkpoints | absent -> 85 |
+| preflight.org_checkpoint_limit | absent -> 100 |
+| reward.cal_ceil | absent -> 0.9 |
 | reward.cal_scale | 0.35 -> 0.6 |
 | reward.cal_tilt | 1.0 -> 2.0 |
+| reward.cm_penalty | absent -> -1.0 |
 | reward.trace_max_chars | absent -> 64 |
-| train.dev_n | 150 -> 240 |
-| train.dev_unclear_n | absent -> 48 |
+| train.allow_free_tier | absent -> true |
+| train.dev_n | 150 -> 760 |
+| train.dev_unclear_n | absent -> 120 |
 | train.early_stop_min_delta | 0.01 -> 0.005 |
+| train.keep_top_samplers | absent -> 2 |
+| train.loss_fn | importance_sampling -> cispo |
 | train.lr_rl | 4e-06 -> 3e-05 |
+| train.lr_sft | 3e-05 -> 4.5e-05 |
 | train.max_tokens | 100 -> 128 |
 | train.no_stop_before_step | absent -> 48 |
 | train.prompts_per_step | 32 -> 48 |
+| train.replay_per_step | 6 -> 9 |
 | train.rl_max_steps | 150 -> 80 |
+| train.sft_examples | 2400 -> 3400 |
+| train.sft_replay_per_step | absent -> 6 |
 | train.stage1_dev_ba_min | absent -> 0.6 |
+| train.trace_adv_weight | absent -> 0.25 |
+| train.unclear_share | absent -> 0.18 |
 
 ## What abstaining on a clear item costs
 
@@ -162,20 +135,20 @@ The same dry run with 40 RL steps, under the committed caps. It is shown for com
 
 | What the dry run prints | US dollars, to four decimals as it prints them |
 |---|---|
-| Stage 1 | 0.883 |
-| Stage 1 format check (the gate: the first dev items, answered once) | 0.0345 |
-| Stage 1 with its format check and its reference evaluation | 1.0338 |
+| Stage 1 | 1.2326 |
+| Stage 1 format check (the gate: the first dev items, answered once) | 0.0943 |
+| Stage 1 with its format check and its reference evaluation | 1.4433 |
 | One final evaluation | 0.1163 |
-| One RL step | 0.1649 |
-| RL arm, all steps | 6.5958 |
-| RL arm, dev evaluations with their sampler saves | 0.2557 |
-| RL arm, dev evaluations with their sampler saves and state saves | 0.3557 |
-| RL arm, total | 7.0678 |
+| One RL step | 0.1656 |
+| RL arm, all steps | 6.6255 |
+| RL arm, dev evaluations with their sampler saves | 0.5547 |
+| RL arm, dev evaluations with their sampler saves and state saves | 0.6547 |
+| RL arm, total | 7.3965 |
 | Control arm, all steps | 0 |
 | Control arm, saves | 0 |
 | Control arm, total | 0 |
-| Everything metered, upper bound | 8.1016 |
-| Everything metered plus the unmetered reserve | 8.6016 |
+| Everything metered, upper bound | 8.8397 |
+| Everything metered plus the unmetered reserve | 9.3397 |
 | Mean prompt tokens the estimate used (never less than the config's token_estimates.prompt) | 340 |
 | Fits its cap: control | yes |
 | Fits its cap: rl | yes |

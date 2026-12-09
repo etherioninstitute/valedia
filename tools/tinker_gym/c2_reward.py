@@ -17,20 +17,23 @@ c2_config.json, section "reward"):
                 ABSTAIN on UNCLEAR                                                    abstain_unclear (a reward)
                 ABSTAIN on a clear (LEAK or CLEAN) item                               abstain_clear (a small COST, negative)
                 PASS or FAIL_LEAK on UNCLEAR (a guess)                                unclear_commit_pass / _fail_leak
-    calibration cal_offset + cal_scale * S(p', y), p' = clip(p_leak, cal_floor, 1 - cal_floor), y = 1 on LEAK, 0 on CLEAN,
+    calibration cal_offset + cal_scale * S(p', y) [+ cm_penalty], p' = clip(p_leak, cal_floor, cal_ceil), y = 1 on LEAK, 0 on CLEAN,
                 with the tilted log score
                     S(p, 1) = (1 + k) ln p + k (1 - p)        S(p, 0) = ln(1 - p) - k p          (k = cal_tilt)
-                S is STRICTLY PROPER on [cal_floor, 1 - cal_floor]: for a belief q the expected score q S(p,1) + (1-q) S(p,0) has
+                S is STRICTLY PROPER on [cal_floor, cal_ceil]: for a belief q the expected score q S(p,1) + (1-q) S(p,0) has
                 its unique maximum at p = q (derivative q(1+k)/p - (1-q)/(1-p) - k, zero at p = q, concave). The tilt makes a
                 low p_leak on a true LEAK cost more than the mirror error on a CLEAN item: a confident miss is punished through
-                the calibration term, continuously in p_leak, with no step anywhere. Zero on UNCLEAR items and on an ABSTAIN
-                (an abstaining answer earns no calibration credit).
+                the calibration term, continuously in p_leak. The ceiling cal_ceil (below 1 - cal_floor: asymmetric) caps the credit a
+                FAIL_LEAK's confidence can earn. On top of that, ONE step (Carbon tinker-run4-neon-fixes ruling Q2/Q5): cm_penalty (<= 0)
+                when the answer is a confident miss, PASS on a LEAK with p_leak below confident_miss_p_below (the gate G2 metric). It
+                sits in the calibration term only, so the factored advantage of c2_train.py gives it to the p_leak digits and never to
+                the verdict. Zero on UNCLEAR items and on an ABSTAIN (an abstaining answer earns no calibration credit).
     evidence    +evidence_bonus when FAIL_LEAK on a LEAK item and the evidence holds the injected leaky line
                 (stripped) as an exact substring and is at most len(line) + evidence_max_slack_chars long, so
                 pasting the whole snippet earns nothing
     schema      any violation: schema_violation, and nothing else (no calibration, no evidence)
 
-`confident_miss_p_below` is not in the payoff: it is the threshold of the gate G2 metric (a PASS on a LEAK with p_leak below it).
+`confident_miss_p_below` is the threshold of the gate G2 metric (a PASS on a LEAK with p_leak below it) and of the cm_penalty step of the calibration term; the decision payoff never reads it.
 
 The two unclear-commit payoffs and the abstain-on-clear cost are pre-registered choices (their values are in the `reward` section of c2_config.json).
 """
@@ -55,7 +58,7 @@ ANSWER_KEYS = ("evidence", "p_leak", "trace", "verdict")           # (the sorted
 ANSWER_ORDER = ("trace", "evidence", "p_leak", "verdict")        # (the order an answer is written in: the trace first, the verdict and p_leak last)
 
 _REWARD_KEYS = ("correct", "miss", "false_alarm", "abstain_unclear", "abstain_clear", "unclear_commit_fail_leak",
-                "unclear_commit_pass", "cal_offset", "cal_scale", "cal_tilt", "cal_floor", "confident_miss_p_below",
+                "unclear_commit_pass", "cal_offset", "cal_scale", "cal_tilt", "cal_floor", "cal_ceil", "cm_penalty", "confident_miss_p_below",
                 "evidence_bonus", "evidence_max_chars", "evidence_max_slack_chars", "schema_violation",
                 "max_answer_bytes", "trace_max_chars")
 
@@ -84,6 +87,8 @@ class RewardConfig:
     cal_scale: float
     cal_tilt: float
     cal_floor: float
+    cal_ceil: float
+    cm_penalty: float
     confident_miss_p_below: float
     evidence_bonus: float
     evidence_max_chars: int
@@ -110,6 +115,10 @@ def reward_config(raw: dict) -> RewardConfig:
         raise ValueError("confident_miss_p_below must be inside (0, 1)")
     if not 0 < raw["cal_floor"] < 0.5:
         raise ValueError("cal_floor must be inside (0, 0.5)")
+    if not raw["cal_floor"] < raw["cal_ceil"] < 1:
+        raise ValueError("cal_ceil must be above cal_floor and below 1")
+    if raw["cm_penalty"] > 0:
+        raise ValueError("cm_penalty is a cost (cm_penalty <= 0)")
     if raw["miss"] >= 0 or raw["false_alarm"] >= 0:
         raise ValueError("a miss and a false alarm must be negative")
     if raw["abstain_clear"] >= 0:
@@ -187,17 +196,18 @@ def decision_payoff(verdict: str, truth: str, cfg: RewardConfig) -> float:
 
 
 def log_score(p_leak: float, truth: str, cfg: RewardConfig) -> float:
-    """The tilted log score S (<= 0, 0 at the right extreme) of the module docstring, p clipped to [cal_floor, 1 - cal_floor]."""
-    p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor)
+    """The tilted log score S (<= 0, 0 at the right extreme) of the module docstring, p clipped to [cal_floor, cal_ceil]."""
+    p = min(max(p_leak, cfg.cal_floor), cfg.cal_ceil)
     k = cfg.cal_tilt
     return (1.0 + k) * math.log(p) + k * (1.0 - p) if truth == "LEAK" else math.log(1.0 - p) - k * p
 
 
 def calibration_term(p_leak: float, truth: str, cfg: RewardConfig, verdict: str | None = None) -> float:
-    """Zero on UNCLEAR items and on an ABSTAIN; otherwise cal_offset + cal_scale * S."""
+    """Zero on UNCLEAR items and on an ABSTAIN; otherwise cal_offset + cal_scale * S, plus cm_penalty for a confident miss (PASS on a LEAK with p_leak below confident_miss_p_below)."""
     if truth == "UNCLEAR" or verdict == "ABSTAIN":
         return 0.0
-    return cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg)
+    cm = cfg.cm_penalty if (verdict == "PASS" and truth == "LEAK" and p_leak < cfg.confident_miss_p_below) else 0.0
+    return cfg.cal_offset + cfg.cal_scale * log_score(p_leak, truth, cfg) + cm
 
 
 def evidence_term(parsed: dict, item: dict, cfg: RewardConfig) -> float:
@@ -244,6 +254,15 @@ def answer_text(verdict: str, p_leak: float, evidence: str = "", trace: str = ""
     return json.dumps({"trace": trace, "evidence": evidence, "p_leak": round(float(p_leak), 3), "verdict": verdict})
 
 
+_TRACE_FIELD = re.compile(r'^\{"trace": "((?:[^"\\]|\\.)*)"')
+
+
+def trace_char_span(text: str) -> tuple[int, int] | None:
+    """The character span [start, end) of the VALUE of the "trace" key (between its quotes) in an answer text that starts as `answer_text` writes it (`{"trace": "`, the trace first), or None."""
+    m = _TRACE_FIELD.match(text)
+    return None if m is None else m.span(1)
+
+
 _P_FIELD = re.compile(r'"p_leak": (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
 
 
@@ -257,10 +276,10 @@ def p_char_span(text: str) -> tuple[int, int] | None:
     return None if found is None else found.span(1)
 
 
-# What Stage 1 (the SFT warm-up) and the control arm (the same `sft_target`) write as p_leak: a prior per verdict, in DISJOINT ranges (a FAIL_LEAK is written 0.65 to 0.95, a PASS 0.05 to 0.35, an ABSTAIN 0.45 to 0.55), so that the p
+# What Stage 1 (the SFT warm-up) and the control arm (the same `sft_target`) write as p_leak: a prior per verdict, in DISJOINT ranges (a FAIL_LEAK is written 0.65 to 0.90, a PASS 0.05 to 0.35, an ABSTAIN 0.45 to 0.55), so that the p
 # digits of a sample say which verdict was written and the policy's p_leak can be credited from the calibration term alone (the factored advantage of c2_train.py). The value inside a verdict's range is chosen by a hash of the item's own id, so
 # that no single value dominates a verdict and the value says nothing about the item (the run-1 target was 0.9 for every leak, 0.1 for every clean item and 0.5 for every UNCLEAR one). Calibration within the range is left to the RL arm's strictly proper score.
-SFT_P_FAIL_LEAK = (0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)
+SFT_P_FAIL_LEAK = (0.65, 0.70, 0.75, 0.80, 0.85, 0.90)          # Carbon tinker-run4-dr2-1 R4: capped at cal_ceil 0.90 (0.95 dropped), so Stage 1 never anchors p_leak where the clipped log score has no gradient
 SFT_P_PASS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35)
 SFT_P_ABSTAIN = (0.45, 0.48, 0.50, 0.52, 0.55)
 SFT_P_GRIDS = {"FAIL_LEAK": SFT_P_FAIL_LEAK, "PASS": SFT_P_PASS, "ABSTAIN": SFT_P_ABSTAIN}

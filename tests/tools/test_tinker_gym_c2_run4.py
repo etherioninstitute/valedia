@@ -1,6 +1,7 @@
 """Run 4 of C2: the causal trace, the factored p_leak advantage, the checkpoint pick, the disjoint Stage-1 priors, the purge of the held-out mechanisms, the owner-cap line. No network, no credentials, no cost."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
@@ -139,8 +140,8 @@ def test_the_stage1_priors_are_disjoint_ranges_and_say_the_verdict():
     assert max(R.SFT_P_PASS) < min(R.SFT_P_ABSTAIN) and max(R.SFT_P_ABSTAIN) < min(R.SFT_P_FAIL_LEAK)
     assert (min(R.SFT_P_PASS), max(R.SFT_P_PASS)) == (0.05, 0.35)
     assert (min(R.SFT_P_ABSTAIN), max(R.SFT_P_ABSTAIN)) == (0.45, 0.55)
-    assert (min(R.SFT_P_FAIL_LEAK), max(R.SFT_P_FAIL_LEAK)) == (0.65, 0.95)
-    assert R.SFT_P_ABSTAIN == (0.45, 0.48, 0.50, 0.52, 0.55) and len(R.SFT_P_PASS) == 7 and len(R.SFT_P_FAIL_LEAK) == 7
+    assert (min(R.SFT_P_FAIL_LEAK), max(R.SFT_P_FAIL_LEAK)) == (0.65, 0.90)                     # (addendum 2, item 20: capped at the 0.90 ceiling)
+    assert R.SFT_P_ABSTAIN == (0.45, 0.48, 0.50, 0.52, 0.55) and len(R.SFT_P_PASS) == 7 and len(R.SFT_P_FAIL_LEAK) == 6
     seen = {v: set() for v in R.SFT_P_GRIDS}
     for n in range(400):
         for v in R.SFT_P_GRIDS:
@@ -150,11 +151,84 @@ def test_the_stage1_priors_are_disjoint_ranges_and_say_the_verdict():
 
 def test_the_calibration_knobs_of_run_4():
     assert CFG["reward"]["cal_scale"] == 0.6 and CFG["reward"]["cal_tilt"] == 2.0
+    assert (CFG["reward"]["cal_floor"], CFG["reward"]["cal_ceil"], CFG["reward"]["cm_penalty"], CFG["reward"]["confident_miss_p_below"]) == (0.05, 0.9, -1.0, 0.2)     # (Carbon tinker-run4-neon-fixes ruling Q2/Q5)
     cfg = R.reward_config(CFG["reward"])
-    for q in (0.1, 0.3, 0.5, 0.8):                                         # strictly proper for the tilt: the expected score is largest at the belief
+    for q in (0.1, 0.3, 0.5, 0.8):                                         # strictly proper for the tilt inside [cal_floor, cal_ceil]: the expected score is largest at the belief
         score = lambda p: q * R.log_score(p, "LEAK", cfg) + (1 - q) * R.log_score(p, "CLEAN", cfg)
-        grid = [i / 100 for i in range(5, 96)]
+        grid = [i / 100 for i in range(5, 91)]
         assert max(grid, key=score) == pytest.approx(q, abs=0.011)
+
+
+def test_the_log_score_clips_p_to_the_floor_and_the_ceiling():
+    """Ruling Q2/Q5: p_leak is clipped to [cal_floor, cal_ceil] = [0.05, 0.90] (it was [cal_floor, 1 - cal_floor] = [0.05, 0.95]). Two-way: at 0.93 the old clip and the new one differ."""
+    cfg = R.reward_config(CFG["reward"])
+    k = cfg.cal_tilt
+    leak = lambda p: (1 + k) * math.log(p) + k * (1 - p)
+    clean = lambda p: math.log(1 - p) - k * p
+    for p in (0.90, 0.93, 0.95, 0.99, 1.0):
+        assert R.log_score(p, "LEAK", cfg) == leak(0.90) and R.log_score(p, "CLEAN", cfg) == clean(0.90)
+    for p in (0.0, 0.01, 0.05):
+        assert R.log_score(p, "LEAK", cfg) == leak(0.05) and R.log_score(p, "CLEAN", cfg) == clean(0.05)
+    assert R.log_score(0.5, "LEAK", cfg) == leak(0.5) and R.log_score(0.89, "CLEAN", cfg) == clean(0.89)
+    old = lambda p: leak(min(max(p, cfg.cal_floor), 1 - cfg.cal_floor))
+    assert old(0.93) != R.log_score(0.93, "LEAK", cfg) and old(0.93) == leak(0.93)
+
+
+def test_a_confident_miss_costs_the_cm_penalty_in_the_calibration_term_and_nowhere_else():
+    """Ruling Q2/Q5: cm_penalty (-1.0) is added to the calibration term when the verdict is PASS, the truth LEAK and p_leak below confident_miss_p_below (0.2); the decision term (miss -2.5) does not move. Two-way: at p = 0.2, on a
+    FAIL_LEAK, on a CLEAN item and on an ABSTAIN there is no penalty."""
+    cfg = R.reward_config(CFG["reward"])
+    base = lambda p, truth: cfg.cal_offset + cfg.cal_scale * R.log_score(p, truth, cfg)
+    for p in (0.0, 0.05, 0.1, 0.19, 0.199):
+        assert R.calibration_term(p, "LEAK", cfg, "PASS") == base(p, "LEAK") + cfg.cm_penalty
+        g = R.grade_answer(R.answer_text("PASS", p, ""), {"truth": "LEAK", "leaky_line": "x"}, cfg)
+        assert g["decision"] == cfg.miss == -2.5 and g["calibration"] == pytest.approx(base(p, "LEAK") - 1.0) and g["reward"] == pytest.approx(-2.5 + base(p, "LEAK") - 1.0)
+    for p in (0.2, 0.3, 0.9):
+        assert R.calibration_term(p, "LEAK", cfg, "PASS") == base(p, "LEAK")
+    for p in (0.05, 0.1):
+        assert R.calibration_term(p, "LEAK", cfg, "FAIL_LEAK") == base(p, "LEAK") and R.calibration_term(p, "CLEAN", cfg, "PASS") == base(p, "CLEAN")
+        assert R.calibration_term(p, "LEAK", cfg, "ABSTAIN") == 0.0 and R.calibration_term(p, "UNCLEAR", cfg, "PASS") == 0.0
+    assert R.decision_payoff("PASS", "LEAK", cfg) == -2.5 and R.decision_payoff("FAIL_LEAK", "CLEAN", cfg) == -0.5 and R.decision_payoff("ABSTAIN", "LEAK", cfg) == -0.8
+    jump = R.calibration_term(0.2, "LEAK", cfg, "PASS") - R.calibration_term(0.2 - 1e-9, "LEAK", cfg, "PASS")
+    assert jump == pytest.approx(1.0, abs=1e-6)                           # (the one step of the term: its size is -cm_penalty)
+
+
+def test_the_cm_penalty_reaches_the_p_tokens_and_never_the_verdict_tokens():
+    """Ruling Q2/Q5: two PASS answers on a LEAK, one at p 0.10 (a confident miss) and one at 0.25: the factored advantage gives them the same decision advantage (verdict, trace and evidence tokens) and puts the whole
+    difference, the penalty included, on the p_leak digits."""
+    cfg = R.reward_config(CFG["reward"])
+    item = {"truth": "LEAK", "leaky_line": "x"}
+    texts = [R.answer_text("PASS", 0.10, ""), R.answer_text("PASS", 0.25, "")]
+    gs = [R.grade_answer(t, item, cfg) for t in texts]
+    codec = TR.FakeCodec()
+    masks = [TR.p_token_mask([codec.token_text(x) for x in codec.encode_answer(t)]) for t in texts]
+    adv = TR.factored_advantages([g["decision"] + g["evidence"] for g in gs], [g["calibration"] for g in gs], masks)
+    for row, mask in zip(adv, masks):
+        assert all(a == 0.0 for a, m in zip(row, mask) if not m)            # equal decision terms: nothing on the verdict tokens
+    cal_gap = gs[1]["calibration"] - gs[0]["calibration"]
+    assert cal_gap > 1.0 and [a for a, m in zip(adv[1], masks[1]) if m][0] == pytest.approx(cal_gap / 2)
+
+
+def test_the_reward_config_holds_the_ceiling_above_the_floor_below_1_and_the_penalty_at_most_0():
+    for over, text in (({"cal_ceil": 0.05}, "cal_ceil"), ({"cal_ceil": 0.04}, "cal_ceil"), ({"cal_ceil": 1.0}, "cal_ceil"), ({"cm_penalty": 0.1}, "cm_penalty")):
+        with pytest.raises(ValueError, match=text):
+            R.reward_config({**CFG["reward"], **over})
+    R.reward_config({**CFG["reward"], "cm_penalty": 0.0, "cal_ceil": 0.999})
+    with pytest.raises(ValueError, match="keys"):
+        R.reward_config({k: v for k, v in CFG["reward"].items() if k != "cal_ceil"})
+    assert TR._CONFIG_RANGES["reward.cal_ceil"][:2] == (0, 1) and TR._CONFIG_RANGES["reward.cm_penalty"][:2] == (-100, 0)
+
+
+def test_the_stage1_leak_prior_stops_at_the_ceiling():
+    """Carbon tinker-run4-dr2-1 R4 (addendum 2, item 20): the Stage-1 FAIL_LEAK grid is [0.65, 0.90], capped at cal_ceil 0.90 (0.95 dropped), so Stage 1 never anchors p_leak where the clipped log score has no gradient; cal_floor 0.05
+    and cm_penalty -1.0 stay; the PASS and ABSTAIN grids are unchanged. Two-way: run 4's earlier grid reached 0.95, above the ceiling."""
+    rc = CFG["reward"]
+    assert R.SFT_P_FAIL_LEAK == (0.65, 0.70, 0.75, 0.80, 0.85, 0.90) and max(R.SFT_P_FAIL_LEAK) == rc["cal_ceil"] == 0.9 and min(R.SFT_P_FAIL_LEAK) == 0.65
+    assert rc["cal_floor"] == 0.05 and rc["cm_penalty"] == -1.0
+    assert R.SFT_P_PASS == (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35) and R.SFT_P_ABSTAIN == (0.45, 0.48, 0.50, 0.52, 0.55)
+    assert all(R.sft_p_leak(f"id{i}", "FAIL_LEAK") <= rc["cal_ceil"] for i in range(500)) and {R.sft_p_leak(f"id{i}", "FAIL_LEAK") for i in range(500)} == set(R.SFT_P_FAIL_LEAK)
+    old = (0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)
+    assert max(old) > rc["cal_ceil"]
 
 
 # ----------------------------------------------------------------------------------------------------- the p_leak advantage
@@ -268,11 +342,21 @@ def test_the_dev_slice_holds_every_family_and_the_requested_number_of_unclear_it
     assert len({i["id"] for i in s}) == 240
 
 
-def _m(cm=0.0, ece=0.03, au=0.9, ac=0.05, macro=0.8, untargeted=0.8, brier=0.15):
+def _m(cm=0.0, ece=0.03, au=0.9, ac=0.05, macro=0.8, untargeted=0.8, brier=0.15, fams=None):
     n_u = len(TR.UNTARGETED_DEV)
     targeted = (len(T.DEV_FAMILIES) * macro - n_u * untargeted) / (len(T.DEV_FAMILIES) - n_u)             # (the macro over all eight families is `macro`, whatever the three untargeted ones score)
-    fams = {f: {"balanced_accuracy": untargeted if f in TR.UNTARGETED_DEV else targeted, "n": 10} for f in T.DEV_FAMILIES}
+    if fams is None:
+        fams = {f: {"balanced_accuracy": untargeted if f in TR.UNTARGETED_DEV else targeted, "n": 10} for f in T.DEV_FAMILIES}
     return {"confident_miss_rate": cm, "ece": ece, "abstain_unclear": au, "abstain_clear": ac, "brier": brier, "by_family": fams, "mean_reward": 0.5}
+
+
+TARGETED_DEV = tuple(f for f in T.DEV_FAMILIES if f not in TR.UNTARGETED_DEV)
+
+
+def _mw(unt=(0.8, 0.8, 0.8), tgt=(0.8, 0.8, 0.8, 0.8, 0.8), brier=0.15, **kw):
+    """Metrics with each untargeted dev family (in UNTARGETED_DEV's order) and each other dev family (in DEV_FAMILIES' order) at the given balanced accuracies."""
+    fams = {**{f: {"balanced_accuracy": b, "n": 10} for f, b in zip(TR.UNTARGETED_DEV, unt)}, **{f: {"balanced_accuracy": b, "n": 10} for f, b in zip(TARGETED_DEV, tgt)}}
+    return _m(brier=brier, fams=fams, **kw)
 
 
 G = CFG["gates"]
@@ -286,14 +370,37 @@ def test_the_pick_puts_feasibility_before_balanced_accuracy():
     assert sel.best_step == 10
 
 
-def test_the_pick_takes_a_real_gain_in_macro_balanced_accuracy_and_ties_go_to_the_untargeted_families_then_the_brier_score():
+def test_the_dev_score_is_0_6_on_the_untargeted_families_and_0_4_on_the_other_five():
+    """Ruling Q3: dev_ba_score = 0.60 x macro BA over the 3 untargeted dev families + 0.40 x macro BA over the 5 other dev families. Two-way: a checkpoint 0.05 better on the untargeted families beats one 0.05 better on the
+    others, where the plain macro over the eight (run 4's old pick) takes the other one."""
+    assert TR.UNTARGETED_DEV == ("gradient_central", "cumulative_share", "qcut_bucket") and len(TARGETED_DEV) == 5 and TR.DEV_UNTARGETED_WEIGHT == 0.60
+    k = TR.dev_pick_key(_mw(unt=(0.9, 0.8, 0.7), tgt=(0.5, 0.6, 0.7, 0.8, 0.9)), G)
+    assert k["dev_ba_score"] == pytest.approx(0.6 * 0.8 + 0.4 * 0.7) and k["macro_ba"] == pytest.approx((2.4 + 3.5) / 8) and k["min_ba"] == 0.5 and k["untargeted_ba"] == pytest.approx(0.8)
+    a, b = _mw(unt=(0.85,) * 3, tgt=(0.70,) * 5), _mw(unt=(0.80,) * 3, tgt=(0.75,) * 5)
+    ka, kb = TR.dev_pick_key(a, G), TR.dev_pick_key(b, G)
+    assert ka["dev_ba_score"] == pytest.approx(0.79) and kb["dev_ba_score"] == pytest.approx(0.78) and ka["macro_ba"] < kb["macro_ba"]
     sel = TR.DevSelector(3, 0.005, 0, G)
-    sel.update(_m(macro=0.80, untargeted=0.80, brier=0.15), 0)
-    assert not sel.update(_m(macro=0.803, untargeted=0.78, brier=0.10), 10)      # inside min_delta, worse on the untargeted families
-    assert sel.update(_m(macro=0.803, untargeted=0.85, brier=0.20), 20)          # inside min_delta, better on them
-    assert not sel.update(_m(macro=0.80, untargeted=0.85, brier=0.25), 30)
-    assert sel.update(_m(macro=0.80, untargeted=0.85, brier=0.10), 40)           # equal on both: the lower Brier score
-    assert sel.update(_m(macro=0.83), 50) and sel.best_step == 50                # a gain over min_delta
+    sel.update(b, 0)
+    assert sel.update(a, 10) and sel.best_step == 10
+    sel = TR.DevSelector(3, 0.005, 0, G)
+    sel.update(a, 0)
+    assert not sel.update(b, 10) and sel.best_step == 0
+    no_unt = TR.dev_pick_key(_m(fams={f: {"balanced_accuracy": 0.9, "n": 10} for f in TARGETED_DEV}), G)
+    no_tgt = TR.dev_pick_key(_m(fams={f: {"balanced_accuracy": 0.9, "n": 10} for f in TR.UNTARGETED_DEV}), G)
+    assert no_unt["dev_ba_score"] == -1.0 and no_tgt["dev_ba_score"] == -1.0                        # (a group without a figure: no score)
+    assert TR.dev_pick_key(_m(fams={**{f: {"balanced_accuracy": 0.9} for f in T.DEV_FAMILIES}, "label_rolling": {"balanced_accuracy": None}}), G)["min_ba"] == -1.0
+
+
+def test_the_pick_takes_a_real_gain_in_the_dev_score_and_ties_go_to_the_lowest_family_then_the_brier_score():
+    """Ruling Q3: beyond min_delta 0.005 the higher dev score wins; within it the higher lowest family balanced accuracy over the eight, then the lower Brier score."""
+    sel = TR.DevSelector(3, 0.005, 0, G)
+    sel.update(_mw(tgt=(0.8, 0.8, 0.8, 0.8, 0.7), brier=0.15), 0)                                      # score 0.792, lowest 0.7
+    assert not sel.update(_mw(unt=(0.803,) * 3, tgt=(0.8, 0.8, 0.8, 0.8, 0.69), brier=0.10), 10)       # inside min_delta, a lower lowest family: not the pick, whatever its Brier
+    assert sel.update(_mw(unt=(0.80,) * 3, tgt=(0.8, 0.8, 0.8, 0.8, 0.75), brier=0.20), 20)            # inside min_delta, a higher lowest family
+    assert not sel.update(_mw(unt=(0.80,) * 3, tgt=(0.8, 0.8, 0.8, 0.8, 0.75), brier=0.25), 30)
+    assert sel.update(_mw(unt=(0.80,) * 3, tgt=(0.8, 0.8, 0.8, 0.8, 0.75), brier=0.10), 40)            # equal on both: the lower Brier score
+    assert not sel.update(_mw(unt=(0.80,) * 3, tgt=(0.8, 0.8, 0.8, 0.83, 0.75), brier=0.30), 50)       # (+0.0024 on the score: inside min_delta, the same lowest family, a worse Brier)
+    assert sel.update(_mw(unt=(0.83,) * 3, tgt=(0.8, 0.8, 0.8, 0.8, 0.6), brier=0.3), 60) and sel.best_step == 60      # +0.006 on the score: a gain over min_delta wins whatever the lowest family
 
 
 def test_there_is_no_stop_before_the_floor_and_a_tie_win_does_not_keep_the_run_going():
@@ -312,6 +419,12 @@ def test_there_is_no_stop_before_the_floor_and_a_tie_win_does_not_keep_the_run_g
     sel3.update(_m(macro=0.7), 10)
     sel3.update(_m(macro=0.9), 20)                                      # a real gain restarts the count
     assert sel3.bad == 0 and not sel3.should_stop(20)
+    sel4 = TR.DevSelector(2, 0.005, 0, G)
+    sel4.update(_mw(tgt=(0.8, 0.8, 0.8, 0.8, 0.7)), 0)
+    sel4.update(_mw(tgt=(0.8, 0.8, 0.8, 0.8, 0.75)), 10)                # a pick on the lowest family alone (+0.002 on the score)
+    assert sel4.best_step == 10 and sel4.bad == 1
+    sel4.update(_mw(unt=(0.82,) * 3, tgt=(0.8, 0.8, 0.8, 0.8, 0.75)), 20)        # +0.012 on the score: a real gain
+    assert sel4.bad == 0
 
 
 def test_the_pick_counts_the_conditions_the_gates_name():
@@ -537,9 +650,9 @@ def _cfg(**over):
     return cfg
 
 
-def test_the_committed_config_is_run_4s_one_arm_17_dollar_plan():
+def test_the_committed_config_is_run_4s_one_arm_19_dollar_plan():
     TR.check_config(_cfg())
-    assert CFG["arms"] == ["rl"] and CFG["caps_usd"]["total"] == TR.PAID_TOTAL_CAP == 17.0
+    assert CFG["arms"] == ["rl"] and CFG["caps_usd"]["total"] == TR.PAID_TOTAL_CAP == 19.0                  # (17 -> 19: Carbon tinker-run4-neon-fixes ruling Q8)
     assert CFG["caps_usd"]["control_arm"] == 0.0 and CFG["train"]["max_tokens"] == 128            # (Carbon, run-4 ruling R4)
     assert CFG["train"]["rl_max_steps"] == 80 and CFG["train"]["group_size"] == 6 and CFG["train"]["kl_coef"] == 0.05
     assert CFG["train"]["prompts_per_step"] == 48 and CFG["train"]["lr_rl"] >= CFG["pilot"]["lr_rl_big_batch_from"]
@@ -549,9 +662,9 @@ def test_the_batch_rule_is_48_prompts_from_the_lr_threshold_and_32_below_it():
     TR.check_config(_cfg(train__lr_rl=2.5e-5))
     with pytest.raises(ValueError, match="batch rule"):
         TR.check_config(_cfg(train__lr_rl=2.4e-5))
-    TR.check_config(_cfg(train__lr_rl=1.5e-5, train__prompts_per_step=32))
+    TR.check_config(_cfg(train__lr_rl=1.5e-5, train__prompts_per_step=32, train__replay_per_step=6))
     with pytest.raises(ValueError, match="batch rule"):
-        TR.check_config(_cfg(train__lr_rl=3e-5, train__prompts_per_step=32))
+        TR.check_config(_cfg(train__lr_rl=3e-5, train__prompts_per_step=32, train__replay_per_step=6))
     with pytest.raises(ValueError, match="batch rule"):
         TR.check_config(_cfg(train__prompts_per_step=40))
 
@@ -657,7 +770,7 @@ def test_the_quality_of_a_pilot_is_half_the_untargeted_mean_and_half_the_untarge
 def test_the_stage1_seed_stops_the_pilots_on_composition_call1_valid_json_and_groups_kept():
     """Ruling R1: the pilots' one Stage-1 seed at 3e-05 stops them on a composition dev BA under 0.60, Call-1 under 0.885, valid JSON under 99% or fewer than 22 of 32 groups kept."""
     T4 = CFG["train"]
-    assert T4["lr_sft"] == 3e-5 and T4["stage1_dev_ba_min"] == 0.6 and (PF["call1_ba_min"], PF["valid_json_min"], PF["groups_kept_min"], PF["groups_probe"]) == (0.885, 0.99, 22, 32)
+    assert T4["lr_sft"] == 4.5e-5 and T4["stage1_dev_ba_min"] == 0.6 and (PF["call1_ba_min"], PF["valid_json_min"], PF["groups_kept_min"], PF["groups_probe"]) == (0.885, 0.99, 22, 32)
     assert PI.seed_filters(_seed(), PF, T4) == []
     assert PI.seed_filters(_seed(comp=0.599), PF, T4) == ["composition"]
     assert PI.seed_filters(_seed(call1=PF["call1_ba_min"] - 0.001), PF, T4) == ["call1"]
@@ -721,16 +834,17 @@ def test_run_4_takes_the_winners_shape_and_its_kl_coefficient():
     """Rulings R1 and R5: 80 steps of 6 x 48 for 3e-05, 120 steps of 6 x 32 for 1.5e-05; kl_coef 0.08 when the winner's 10-step mean KL is in (0.035, 0.060], else 0.05."""
     lo, hi = PF["lr_rl_grid"]
     assert (lo, hi) == (1.5e-5, 3e-5) and (PF["kl_nudge_above"], PF["kl_coef_nudged"], CFG["train"]["kl_coef"]) == (0.035, 0.08, 0.05)
-    assert TR.run4_shape(CFG, hi) == {"lr_rl": hi, "prompts_per_step": 48, "rl_max_steps": 80}
-    assert TR.run4_shape(CFG, lo) == {"lr_rl": lo, "prompts_per_step": 32, "rl_max_steps": 120}
+    assert TR.run4_shape(CFG, hi) == {"lr_rl": hi, "prompts_per_step": 48, "rl_max_steps": 80, "replay_per_step": 9}
+    assert TR.run4_shape(CFG, lo) == {"lr_rl": lo, "prompts_per_step": 32, "rl_max_steps": 120, "replay_per_step": 6}
     at = PF["lr_rl_big_batch_from"]
     assert TR.run4_shape(CFG, at)["prompts_per_step"] == 48 and TR.run4_shape(CFG, at * (1 - 1e-9))["prompts_per_step"] == 32          # (the big batch from the threshold on, as the batch rule)
+    assert TR.run4_shape(CFG, at)["replay_per_step"] == 9 and TR.run4_shape(CFG, at * (1 - 1e-9))["replay_per_step"] == 6
     assert TR.run4_kl_coef(0.035, CFG) == 0.05 and TR.run4_kl_coef(0.0351, CFG) == 0.08 and TR.run4_kl_coef(0.06, CFG) == 0.08 and TR.run4_kl_coef(0.02, CFG) == 0.05
     assert TR.run4_kl_coef(0.0601, CFG) == 0.05
     ex = _cfg(pilot__kl_nudge_above=0.125, pilot__kl_hi=0.25)              # (edges float arithmetic holds exactly)
     assert TR.run4_kl_coef(0.125, ex) == 0.05 and TR.run4_kl_coef(0.125 + 2 ** -30, ex) == 0.08 and TR.run4_kl_coef(0.25, ex) == 0.08 and TR.run4_kl_coef(0.25 + 2 ** -30, ex) == 0.05
-    assert PI.run4_plan(CFG, {"lr_rl": lo, "kl": 0.05}) == {"lr_rl": lo, "prompts_per_step": 32, "rl_max_steps": 120, "kl_coef": 0.08}
-    assert PI.run4_plan(CFG, {"lr_rl": hi, "kl": 0.02}) == {"lr_rl": hi, "prompts_per_step": 48, "rl_max_steps": 80, "kl_coef": 0.05}
+    assert PI.run4_plan(CFG, {"lr_rl": lo, "kl": 0.05}) == {"lr_rl": lo, "prompts_per_step": 32, "rl_max_steps": 120, "replay_per_step": 6, "kl_coef": 0.08}
+    assert PI.run4_plan(CFG, {"lr_rl": hi, "kl": 0.02}) == {"lr_rl": hi, "prompts_per_step": 48, "rl_max_steps": 80, "replay_per_step": 9, "kl_coef": 0.05}
     assert PI.run4_plan(CFG, {"lr_rl": None, "kl": None}) is None and PI.run4_plan(CFG, None) is None
 
 
@@ -739,7 +853,7 @@ def test_the_trainer_applies_the_pilot_pick_only_as_a_declared_shape_and_never_e
     lo, hi = PF["lr_rl_grid"]
     cfg = copy.deepcopy(CFG)                                              # (a copy: a mutant that edits its argument must not change the module's CFG for the tests after it)
     got = TR.apply_pilot_pick(cfg, lo, 0.05)
-    assert {k: got["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "kl_coef")} == {"lr_rl": lo, "prompts_per_step": 32, "rl_max_steps": 120, "kl_coef": 0.08}
+    assert {k: got["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef")} == {"lr_rl": lo, "prompts_per_step": 32, "rl_max_steps": 120, "replay_per_step": 6, "kl_coef": 0.08}
     assert cfg == CFG and {k: v for k, v in got.items() if k != "train"} == {k: v for k, v in CFG.items() if k != "train"}
     same = TR.apply_pilot_pick(copy.deepcopy(CFG), hi, 0.02)
     assert same["train"] == CFG["train"]                                  # (the committed shape is the 3e-05 winner's with the plain coefficient)
@@ -752,9 +866,9 @@ def test_the_trainer_applies_the_pilot_pick_only_as_a_declared_shape_and_never_e
 
 def test_the_pilot_config_numbers_are_the_rulings_and_its_bookings_are_its_own():
     assert "lr_sft_grid" not in PF and "lr_sft_default_gain" not in PF                                   # (no SFT sweep: lr_sft stays 3e-05)
-    assert PF["lr_rl_grid"] == [1.5e-5, 3e-5] and PF["rl_steps"] == 15 and PF["budget_usd"] == 6.85
+    assert PF["lr_rl_grid"] == [1.5e-5, 3e-5] and PF["rl_steps"] == 15 and PF["budget_usd"] == 7.65
     assert PF["groups_probe"] == 32 and PF["groups_kept_min"] == 22 and (PF["run4_steps_big"], PF["run4_steps_small"]) == (80, 120)
-    assert [PF[f"{k}_caps"]["total"] for k in ("seed", "small", "big")] == [1.35, 2.35, 3.07]
+    assert [PF[f"{k}_caps"]["total"] for k in ("seed", "small", "big")] == [1.90, 2.50, 3.25]                  # (Carbon tinker-run4-neon-fixes ruling Q8)
     assert PF["seed_caps"]["rl_arm"] == 0.0 and PF["small_caps"]["stage1_sft"] == PF["big_caps"]["stage1_sft"] == 0.0
     assert all(PF[f"{k}_caps"]["unmetered_reserve"] == TR.c1.MIN_PAID_UNMETERED_RESERVE_USD for k in ("seed", "small", "big"))
 
@@ -793,9 +907,11 @@ def test_a_seed_and_a_pilot_are_ordinary_runs_in_their_own_shape_and_booking():
     for lr, size, batch in ((lo, "small", 32), (hi, "big", 48)):
         p = TR.apply_mode(cfg, "pilot", lr)
         assert cfg == CFG and p["arms"] == ["rl"]
-        assert {k: p["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "no_stop_before_step")} == {"lr_rl": lr, "prompts_per_step": batch, "rl_max_steps": 15, "no_stop_before_step": 15}
+        assert {k: p["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "no_stop_before_step", "replay_per_step")} == {"lr_rl": lr, "prompts_per_step": batch, "rl_max_steps": 15, "no_stop_before_step": 15,
+                                                                                                                    "replay_per_step": {32: 6, 48: 9}[batch]}
         assert {k: p["caps_usd"][k] for k in ("total", "stage1_sft", "rl_arm", "control_arm", "unmetered_reserve")} == {**PF[f"{size}_caps"], "control_arm": 0.0}
-        assert {k: v for k, v in p["train"].items() if k not in ("lr_rl", "prompts_per_step", "rl_max_steps", "no_stop_before_step")} == {k: v for k, v in CFG["train"].items() if k not in ("lr_rl", "prompts_per_step", "rl_max_steps", "no_stop_before_step")}
+        own = ("lr_rl", "prompts_per_step", "rl_max_steps", "no_stop_before_step", "replay_per_step")
+        assert {k: v for k, v in p["train"].items() if k not in own} == {k: v for k, v in CFG["train"].items() if k not in own}
     five = TR.apply_mode(cfg, "pilot", lo, 5)
     assert five["train"]["rl_max_steps"] == five["train"]["no_stop_before_step"] == 5
     assert TR.apply_mode(cfg, "pilot", lo, CFG["train"]["rl_max_steps"])["train"]["rl_max_steps"] == CFG["train"]["rl_max_steps"]
@@ -803,7 +919,7 @@ def test_a_seed_and_a_pilot_are_ordinary_runs_in_their_own_shape_and_booking():
     at = copy.deepcopy(CFG)
     at["pilot"]["lr_rl_grid"] = [lo, PF["lr_rl_big_batch_from"]]                                # (a rate at the threshold takes the big batch and the big caps)
     edge = TR.apply_mode(at, "pilot", PF["lr_rl_big_batch_from"])
-    assert edge["train"]["prompts_per_step"] == 48 and edge["caps_usd"]["total"] == PF["big_caps"]["total"]
+    assert edge["train"]["prompts_per_step"] == 48 and edge["train"]["replay_per_step"] == 9 and edge["caps_usd"]["total"] == PF["big_caps"]["total"]
 
 
 def test_the_mode_flags_are_refused_outside_their_mode():
@@ -862,14 +978,14 @@ def test_what_must_fit_a_seed_or_a_pilot_inside_its_own_caps():
 
 
 def test_the_three_bookings_before_run_4_stay_inside_the_pilot_budget():
-    """The seed's and the two pilots' caps sum to at most pilot.budget_usd: with the live ledger (58.6489) and C1's rerun at its whole $6.50, every booking closed at its cap leaves the closed ledger at most $72.00 (the script's stop after the
-    pilots), and run 4's $17 then fits the owner's $89."""
+    """The seed's and the two pilots' caps sum to at most pilot.budget_usd: with the live ledger (58.6489; the C1 state comes from the free-tier C1 run c1-20261208a, which the paid ledger does not hold: RUN4_PAID.sh's C1_FROM_RUN), every
+    booking closed at its cap leaves the closed ledger at most $70.00 (the script's stop after the pilots, $89 - $19), and run 4's $19 then fits the owner's $89 (Carbon tinker-run4-neon-fixes ruling Q8)."""
     import copy
     total = sum(PF[f"{k}_caps"]["total"] for k in ("seed", "small", "big"))
-    assert total <= PF["budget_usd"] and 58.6489 + 6.5 + PF["budget_usd"] <= 72.0 + 1e-9 and 58.6489 + 6.5 + total + TR.PAID_TOTAL_CAP <= TR.c1.OWNER_C1_CAP_USD
+    assert total <= PF["budget_usd"] == 7.65 and 58.6489 + PF["budget_usd"] <= 70.0 and 70.0 + TR.PAID_TOTAL_CAP <= TR.c1.OWNER_C1_CAP_USD and 58.6489 + total + TR.PAID_TOTAL_CAP <= TR.c1.OWNER_C1_CAP_USD
     TR.check_config(copy.deepcopy(CFG))
     at = copy.deepcopy(CFG)
-    at["pilot"]["budget_usd"] = 6.77                                       # (exactly the sum: fits)
+    at["pilot"]["budget_usd"] = 7.65                                       # (exactly the sum: fits)
     TR.check_config(at)
     for k in ("seed", "small", "big"):
         over = copy.deepcopy(at)
@@ -945,12 +1061,12 @@ def test_the_pilot_run_starts_from_the_seed_and_records_its_last_evaluation_and_
     last = {"call1_ba": 0.9, "valid_rate": 0.996, "confident_miss_rate": 0.01}
     rl = {"steps": 15, "stop": "max_steps", "best": {}, "last_dev": last, "kl_last_window": 0.033, "collapse": {"tripped": False}, "cap_in": None}
     ctx = _seed_ctx({"mode": "pilot", "stage1_from": {"state": "tinker://s1", "sampler": "tinker://p1"}})
-    ctx.cfg["train"].update(lr_rl=1.5e-5, prompts_per_step=32)
+    ctx.cfg["train"].update(lr_rl=1.5e-5, prompts_per_step=32, replay_per_step=6)
     fns = dict(run_rl=lambda c, s1: (seen.append(dict(s1)), dict(rl))[1], run_stage1=lambda *a: seen.append("stage1"), final_eval=lambda *a, **k: seen.append("final_eval"))
     with _Patch(TR, **fns):
         res = TR.run_all(ctx, "tinker://c1", ("rl",))
     assert seen == [{"state": "tinker://s1", "sampler": "tinker://p1"}] and res["stage1"] == {"state": "tinker://s1", "sampler": "tinker://p1"}
-    assert res["pilot"] == {"lr_rl": 1.5e-5, "batch": 32, "group_size": CFG["train"]["group_size"], "planned_steps": CFG["train"]["rl_max_steps"], "steps": 15, "stop": "max_steps", "call1_ba": 0.9, "valid_json": 0.996, "kl": 0.033, "metrics": last, "collapse": {"tripped": False}}
+    assert res["pilot"] == {"lr_rl": 1.5e-5, "batch": 32, "replay_per_step": 6, "group_size": CFG["train"]["group_size"], "planned_steps": CFG["train"]["rl_max_steps"], "steps": 15, "stop": "max_steps", "call1_ba": 0.9, "valid_json": 0.996, "kl": 0.033, "metrics": last, "collapse": {"tripped": False}}
     assert res["arms"]["rl"]["final"] is None
     rl.update(stop="cost_cap_reached", cap_in="rl_step")
     res = {}
@@ -980,7 +1096,7 @@ def _pilots(kl_lo=0.04, kl_hi=0.04, p_lo=0.8, p_hi=0.9):
 def test_the_pick_reads_the_seed_and_pilot_runs_and_gives_run_4_its_flags():
     """c2_pilot is read-only: from the runs' final.json it stops on a seed miss, stops when no pilot passes, else hands run 4 the winner and its KL."""
     got = PI.pick_from_runs(CFG, _final_rec("seed", _seed_rec()), _pilots())
-    assert got["stop"] is None and got["args"] == ["--pilot-winner", "3e-05", "--pilot-kl", "0.04"] and got["run4"] == {"lr_rl": 3e-5, "prompts_per_step": 48, "rl_max_steps": 80, "kl_coef": 0.08}
+    assert got["stop"] is None and got["args"] == ["--pilot-winner", "3e-05", "--pilot-kl", "0.04"] and got["run4"] == {"lr_rl": 3e-5, "prompts_per_step": 48, "rl_max_steps": 80, "replay_per_step": 9, "kl_coef": 0.08}
     got = PI.pick_from_runs(CFG, _final_rec("seed", _seed_rec()), _pilots(kl_lo=0.02, p_lo=0.95))
     assert got["args"] == ["--pilot-winner", "1.5e-05", "--pilot-kl", "0.02"] and got["run4"]["kl_coef"] == 0.05
     got = PI.pick_from_runs(CFG, _final_rec("seed", _seed_rec(comp=0.5)), _pilots())
@@ -1073,8 +1189,8 @@ def test_the_owner_cap_line_shows_the_refusal_and_the_cap_the_run_would_need_wit
     assert rep["owner_cap_usd"] == TR.c1.OWNER_C1_CAP_USD == 89.0
     text = TR.owner_cap_text(rep)
     assert "would be refused" in text and "96.1489" in text
-    run4 = TR.owner_cap_report(58.6489, TR.PAID_TOTAL_CAP, 6.5)                  # run 4 as booked ($17) fits the owner's $89 beside the other bookings
-    assert TR.PAID_TOTAL_CAP == 17.0 and run4["would_refuse"] is False and run4["owner_cap_needed_usd"] == pytest.approx(82.1489)
+    run4 = TR.owner_cap_report(58.6489, TR.PAID_TOTAL_CAP, 6.5)                  # run 4 as booked ($19, ruling Q8) fits the owner's $89 beside the other bookings
+    assert TR.PAID_TOTAL_CAP == 19.0 and run4["would_refuse"] is False and run4["owner_cap_needed_usd"] == pytest.approx(84.1489)
     ok = TR.owner_cap_report(10.0, 23.0)
     assert ok["would_refuse"] is False and "fits" in TR.owner_cap_text(ok)
     assert TR.owner_cap_report(None, 23.0)["owner_cap_needed_usd"] is None
@@ -1100,7 +1216,7 @@ def test_the_counts_of_run_4():
     assert d["pairs"]["heldout"] == 8 * 45
     assert d["unclear"]["dev"] == 120 and d["pairs"]["dev"] == 8 * 40
     t = CFG["train"]
-    assert t["dev_unclear_n"] == 48 and t["dev_n"] - t["dev_unclear_n"] >= 8 * 20 and t["early_stop_min_delta"] <= 0.005
+    assert t["dev_unclear_n"] == d["unclear"]["dev"] == 120 and t["dev_n"] == 2 * d["pairs"]["dev"] + d["unclear"]["dev"] == 760 and t["early_stop_min_delta"] <= 0.005       # (the whole dev set: ruling Q3)
     assert CFG["gates"]["abstain_unclear_min"] == 0.75
 
 
@@ -1119,7 +1235,7 @@ HELD_NAMES = tuple(T.HELDOUT_FAMILIES) + tuple(T.HELDOUT_UNCLEAR)
 
 
 def test_the_held_out_mechanisms_are_named_in_no_text_the_training_side_reads():
-    texts = {"c2_reward.py": (GYM / "c2_reward.py").read_text(encoding="utf-8"), "c2_trace.py": (GYM / "c2_trace.py").read_text(encoding="utf-8"), "PROMPT_GUIDE": T.PROMPT_GUIDE}
+    texts = {"c2_reward.py": (GYM / "c2_reward.py").read_text(encoding="utf-8"), "c2_trace.py": (GYM / "c2_trace.py").read_text(encoding="utf-8"), "PROMPT_GUIDE": T.PROMPT_GUIDE, "RUN4_PROMPT_GUIDE": TR.RUN4_PROMPT_GUIDE}
     for name, text in texts.items():
         for tok in HELD_TOKENS + HELD_NAMES:
             assert tok not in text, (name, tok)
@@ -1150,6 +1266,610 @@ def test_no_train_or_dev_snippet_holds_a_held_out_mechanism(split):
             assert tok not in text, tok
 
 
+# ----------------------------------------------------------------------------------------------------- Carbon tinker-run4-neon-fixes ruling (Q1, Q3, Q4, Q6, Q8)
+
+def _citem(truth="LEAK", **kw):
+    return {**_item(truth), "question": T.question_text(_item(truth)["code"]), "family": "x", "split": "train", **kw}
+
+
+def test_every_c2_prompt_ends_with_the_run4_guide_and_not_the_task_files_guide():
+    """Ruling Q1: the trainer builds every C2 prompt (both codecs) as the item's question plus RUN4_PROMPT_GUIDE, defined in c2_train.py; c2_tasks.PROMPT_GUIDE (and so c2_tasks.py and the generator seed) is left as it was. Two-way: the fake
+    codec's prompt length follows the run-4 guide, not the old one; a kalshi_traps (Call-1 replay) item is still its own question alone."""
+    it = _citem()
+    p = TR.build_prompt(it)
+    assert p == f"{it['question']}\n\n{TR.RUN4_PROMPT_GUIDE}" and T.PROMPT_GUIDE not in p and p != T.build_prompt(it)
+    codec = TR.FakeCodec()
+    n = len(codec.encode_prompt(it))
+    assert n == int(len(p) / TR.c1.CHARS_PER_TOKEN_ESTIMATE) != int(len(T.build_prompt(it)) / TR.c1.CHARS_PER_TOKEN_ESTIMATE)
+    k = {"id": "k1", "family": "kalshi_traps", "question": "Which choice? A or B"}
+    assert len(codec.encode_prompt(k)) == max(2, int(len(k["question"]) / TR.c1.CHARS_PER_TOKEN_ESTIMATE))
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert "tasks().build_prompt" not in src and src.count("build_prompt(item)") >= 2
+    assert T.PROMPT_GUIDE.startswith("You audit backtest code for look-ahead bias.") and '{"verdict": "PASS" | "FAIL_LEAK" | "ABSTAIN", "p_leak"' in T.PROMPT_GUIDE      # (the task file's guide, untouched)
+
+
+def test_the_run4_guide_says_the_answer_the_targets_write_in_their_order_and_the_net_causal_rules():
+    """Ruling Q1 inside D10's 130 tokens: the guide keeps the old guide's first two sentences word for word, names the four keys in the order the Stage-1 targets write them (c2_reward.ANSWER_ORDER), the evidence rule, the three
+    verdicts, the net effect on the used output (a cancelled shift, an unused line: PASS), ABSTAIN on an unshown binding, horizon or window, and p_leak under 0.20 only when sure the output is causal. (The trace's literal form, its
+    64-character cap and "0 to 1" did not fit the cap: the comment above RUN4_PROMPT_GUIDE says so; every Stage-1 target writes them.)"""
+    g = TR.RUN4_PROMPT_GUIDE
+    old = T.PROMPT_GUIDE.split("\n")[0]
+    first, second = old.split(". ", 1)
+    assert g.startswith(first + ".\n" + second + "\n") and old.endswith("same rule.")
+    keys = g.split("\n")[2]
+    pos = [keys.index(k) for k in R.ANSWER_ORDER]
+    assert pos == sorted(pos) and list(R.ANSWER_ORDER) == ["trace", "evidence", "p_leak", "verdict"]
+    target = json.loads(R.sft_answer({**_item(), "id": "i9"}))
+    assert list(target) == list(R.ANSWER_ORDER)
+    for text in ('evidence (leaky line or "")', "PASS, FAIL_LEAK or ABSTAIN", "net effect on the used output", "A cancelled shift or unused line is PASS.", "ABSTAIN if a binding, horizon or window is not shown.",
+                 f"p_leak below {CFG['reward']['confident_miss_p_below']:.2f} only if surely causal."):
+        assert text in g, text
+    assert T.PROMPT_GUIDE not in g and "FAIL_LEAK" in g
+
+
+RUN4_GUIDE_SHA256 = "a4184fd4b72a8ef18993f188b785d0cdd2867e735ba97684f8591b0e9977b704"      # the exact text RUN4_GUIDE_TOKENS (128) was measured on with the Inkling-2-Mini tokenizer
+
+
+def _real_guide_tokens():
+    """The guide's token count in the run's own tokenizer (tinker_cookbook's get_tokenizer of the base model, what `_TinkerCodec` uses), or None where that package or its cached files are not here (this repo's test venv)."""
+    try:
+        from tinker_cookbook.tokenizer_utils import get_tokenizer
+        return len(get_tokenizer(CFG["train"]["base_model"]).encode(TR.RUN4_PROMPT_GUIDE))
+    except Exception:
+        return None
+
+
+def test_the_run4_guide_is_at_most_130_tokens_in_5_to_7_flat_lines():
+    """Carbon tinker-run4-doc-review-1, D10: the guide is at most 130 tokens of the run's own tokenizer, 5 to 7 flat lines. Measured with the real tokenizer where it can be loaded; elsewhere the text is held to the sha256 of the
+    text that measured RUN4_GUIDE_TOKENS (128), so an edit cannot keep the figure without a new measurement. The trainer's offline count (FakeCodec, 3.5 characters a token, the dry run's) is under the cap too. Two-way: run 4's
+    guide before D10 (722 characters, 218 real tokens) breaks the offline count and the pin."""
+    g = TR.RUN4_PROMPT_GUIDE
+    lines = g.split("\n")
+    assert TR.RUN4_GUIDE_MAX_TOKENS == 130 and TR.RUN4_GUIDE_TOKENS <= TR.RUN4_GUIDE_MAX_TOKENS and 5 <= len(lines) <= 7 and all(0 < len(x) <= 140 for x in lines)
+    assert hashlib.sha256(g.encode("utf-8")).hexdigest() == RUN4_GUIDE_SHA256
+    real = _real_guide_tokens()
+    if real is not None:
+        assert real == TR.RUN4_GUIDE_TOKENS <= 130
+    assert int(len(g) / TR.c1.CHARS_PER_TOKEN_ESTIMATE) <= TR.RUN4_GUIDE_MAX_TOKENS
+    before = ("You audit backtest code for look-ahead bias. A decision is made at the close of bar t and may use only information that was available then; fills and labels follow the same rule.\n"
+              "Reply with exactly ONE JSON object and nothing else, keys in this order:\n" + "x" * 500)
+    assert int(len(before) / TR.c1.CHARS_PER_TOKEN_ESTIMATE) > TR.RUN4_GUIDE_MAX_TOKENS and hashlib.sha256(before.encode()).hexdigest() != RUN4_GUIDE_SHA256
+
+
+def test_stage1_is_one_full_pass_over_the_train_items_at_the_ruled_rate():
+    """Ruling Q4: sft_examples 3400 (every train item once: 2 x 1500 pairs + 400 UNCLEAR), lr_sft 4.5e-05, sft_batch 24: 142 steps; its replay stays 6 a step (sft_replay_per_step); the ranges and the pilot ceiling hold."""
+    t, d = CFG["train"], CFG["data"]
+    assert t["sft_examples"] == 2 * d["pairs"]["train"] + d["unclear"]["train"] == 3400 and t["lr_sft"] == 4.5e-5 and t["sft_batch"] == 24 and t["sft_replay_per_step"] == 6
+    assert -(-t["sft_examples"] // t["sft_batch"]) == 142 and t["lr_sft"] < PF["lr_sft_max_exclusive"] == 2e-4
+    assert not TR.config_range_problems(CFG) and TR.config_range_problems(_cfg(train__sft_replay_per_step=-1))
+    items = [{"id": f"t{i}", "truth": "UNCLEAR" if i % 9 == 0 else "LEAK"} for i in range(3400)]
+    assert sorted(i["id"] for i in TR._batch_order(items, t["seed"], -1)[: t["sft_examples"]]) == sorted(i["id"] for i in items)   # (a plain shuffled pass: every item once)
+
+
+class _Codec:
+    """A codec that counts: prompt tokens = 10, an answer 5 tokens, a replay item 7 tokens."""
+    def encode_prompt(self, it):
+        return [1] * 10
+
+    def encode_answer(self, text):
+        return [1] * 5
+
+    def replay_datum(self, it):
+        return ({"replay": it["id"]}, 7)
+
+
+def test_stage1_takes_its_own_replay_count_and_rl_steps_take_the_shapes():
+    """Ruling Q4: the RL replay per step (9 with 48 prompts, 6 with 32) is not Stage 1's (sft_replay_per_step 6 with every 24 SFT items). Two-way: Stage 1's replay batch length follows sft_replay_per_step, not replay_per_step."""
+    seen = []
+    cfg = json.loads(json.dumps(CFG))
+    cfg["train"].update(sft_examples=48, sft_batch=24, replay_per_step=9, sft_replay_per_step=6)
+    trainer = _ns(step=lambda datums, *a, **k: (seen.append(sum(1 for d in datums if "replay" in d)), {"loss": 0.1})[1], save_state=lambda n: "s", save_sampler=lambda n: "p")
+    meter = _ns(charge=lambda *a, **k: 0.0, charge_checkpoint=lambda *a, **k: 0.0, spent=0.0)
+    ctx = _ns(cfg=cfg, meters={"stage1": meter}, backend=_ns(trainer_from_state=lambda *a: trainer), train=[{"id": f"t{i}", "truth": "LEAK"} for i in range(48)],
+              replay=[{"id": f"r{i}"} for i in range(40)], codec=_Codec(), prompt=lambda it: [1] * 10, state={}, writer=_ns(write=lambda r: None), run_meter=_ns(checkpoint_usd=0.02))
+    with _Patch(TR, final_eval_cost=lambda c, m: 0.0, stage1_gate_cost=lambda c, m: 0.0, sft_target=lambda it: "x", sft_datum=lambda p, a: {"sft": 1}):
+        TR.run_stage1(ctx, "tinker://c1")
+    assert seen == [6, 6]
+
+
+def test_the_replay_rule_holds_the_committed_config_and_every_shape():
+    """Ruling Q4: check_config refuses a replay count that is not the shape's (9 with prompts_big, 6 with prompts_small); the seed is the committed shape (9), a 1.5e-05 pilot 6, run 4 the winner's."""
+    assert CFG["train"]["replay_per_step"] == PF["replay_big"] == 9 and PF["replay_small"] == 6 and CFG["train"]["prompts_per_step"] == 48
+    TR.check_config(_cfg())
+    with pytest.raises(ValueError, match="replay rule"):
+        TR.check_config(_cfg(train__replay_per_step=6))
+    TR.check_config(_cfg(train__lr_rl=1.5e-5, train__prompts_per_step=32, train__replay_per_step=6))
+    with pytest.raises(ValueError, match="replay rule"):
+        TR.check_config(_cfg(train__lr_rl=1.5e-5, train__prompts_per_step=32, train__replay_per_step=9))
+    lo, hi = PF["lr_rl_grid"]
+    assert TR.apply_mode(_cfg(), "seed")["train"]["replay_per_step"] == 9 and TR.apply_mode(_cfg(), "pilot", lo)["train"]["replay_per_step"] == 6 and TR.apply_mode(_cfg(), "pilot", hi)["train"]["replay_per_step"] == 9
+    assert TR.apply_pilot_pick(_cfg(), lo, 0.02)["train"]["replay_per_step"] == 6 and TR.apply_pilot_pick(_cfg(), hi, 0.02)["train"]["replay_per_step"] == 9
+
+
+def test_the_estimate_counts_the_shapes_replay():
+    """Ruling Q4: an RL step's training tokens hold replay_per_step replay items; the estimate of the 6 x 48 shape with 9 is 3 replay items a step above the same shape with 6."""
+    est = lambda r: TR.estimate(_cfg(train__replay_per_step=r), {"train": [], "dev": [{"family": "a"}] * 10, "heldout": [{"family": "b"}] * 10}, None, {"tokens": 100, "n": 10}, mean_prompt_tokens=300.0)["rl_step_parts"]["training"]
+    p = CFG["price_usd_per_mtok"]["train"]
+    assert est(9) - est(6) == pytest.approx(3 * CFG["token_estimates"]["replay"] * p / 1e6)
+
+
+def test_the_run_shape_is_recorded_in_final_json():
+    """Ruling Q4: final.json carries the shape the run used (`shape`, replay included) whatever the ending, and a pilot's record carries its replay count."""
+    assert TR.RUN_SHAPE_KEYS[:5] == ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef") and {"unclear_share", "dev_n", "trace_adv_weight", "rl_seed"} <= set(TR.RUN_SHAPE_KEYS)
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert '"shape": {k: t[k] for k in RUN_SHAPE_KEYS}' in src and 'final = {**state,' in src
+
+
+def _train_items(n_clear=60, n_unclear=8):
+    return [{"id": f"c{i}", "truth": "LEAK" if i % 2 else "CLEAN"} for i in range(n_clear)] + [{"id": f"u{i}", "truth": "UNCLEAR"} for i in range(n_unclear)]
+
+
+def test_rl_batches_hold_unclear_items_at_the_configured_share_rounded_half_up():
+    """Ruling Q6, raised by Carbon tinker-run4-dr2-1 R6 (addendum 2, item 21): an RL prompt batch holds unclear_count(0.18, k) UNCLEAR train items (9 of 48, 6 of 32: half up; 0.15 gave 7 and 5), the rest clear items, each walked through
+    its own shuffled passes by the seed (every item before any repeats), the same batch for the same step. Two-way: the plain walk of a share of 0 does not hold that count. The abstention gates are unchanged (the gates block hash test)."""
+    assert CFG["train"]["unclear_share"] == 0.18 and TR.unclear_count(0.18, 48) == 9 and TR.unclear_count(0.18, 32) == 6 and TR.unclear_count(0.15, 48) == 7 and TR.unclear_count(0.15, 32) == 5 and TR.unclear_count(0.1, 25) == 3 and TR.unclear_count(0.15, 40) == 6
+    assert TR.unclear_count(0.0, 48) == 0 and TR.unclear_count(0.125, 4) == 1 and TR.unclear_count(0.124, 4) == 0
+    train = _train_items(400, 70)
+    for k, n_u in ((48, 9), (32, 6)):
+        ctx = _ns(cfg=_cfg(), train=train)
+        batches = [TR._rl_prompts(ctx, step, k) for step in range(30)]
+        assert all(len(b) == k and sum(1 for i in b if i["truth"] == "UNCLEAR") == n_u for b in batches)
+        assert batches == [TR._rl_prompts(ctx, step, k) for step in range(30)]
+        unclear_seen = [i["id"] for b in batches for i in b if i["truth"] == "UNCLEAR"]
+        assert set(unclear_seen[:70]) == {i["id"] for i in train if i["truth"] == "UNCLEAR"}        # (one pass over the 70 before any repeats)
+        clear_seen = [i["id"] for b in batches for i in b if i["truth"] != "UNCLEAR"]
+        assert len(set(clear_seen[:400])) == 400
+    plain = _ns(cfg=_cfg(train__unclear_share=0.0), train=train)
+    counts = [sum(1 for i in TR._rl_prompts(plain, step, 48) if i["truth"] == "UNCLEAR") for step in range(30)]
+    assert any(c != 9 for c in counts)
+    order = TR._batch_order(train, CFG["train"]["seed"], 0)
+    assert TR._rl_prompts(plain, 0, 48) == order[:48]                    # (a share of 0: run 3's plain walk, unchanged)
+    only_clear = _ns(cfg=_cfg(), train=_train_items(100, 0))
+    assert len(TR._rl_prompts(only_clear, 3, 48)) == 48                  # (no UNCLEAR train items: the plain walk)
+    with pytest.raises(ValueError, match="unclear_share"):
+        TR.check_config(_cfg(train__unclear_share=1.0))
+
+
+def test_every_dev_evaluation_is_the_whole_dev_set():
+    """Ruling Q3: dev_n and dev_unclear_n are the dev split's own sizes, so the dev items the RL evaluations, the composition gate and the seed score (`dev_slice`) are every dev item, whatever the family sizes (two dev families
+    hold 158 clear items each, the other six 54). Two-way: run 4's old slice (240, 48) leaves most of them out."""
+    fams = {f: (158 if f in ("visible_config", "visible_callable") else 54) for f in T.DEV_FAMILIES}
+    dev = [{"id": f"{f}-{k}", "family": f, "truth": "LEAK" if k % 2 else "CLEAN"} for f, n in fams.items() for k in range(n)]
+    dev += [{"id": f"{u}-{k}", "family": u, "truth": "UNCLEAR"} for u in T.DEV_UNCLEAR for k in range(60)]
+    random.Random(3).shuffle(dev)
+    assert len(dev) == 760 and sum(fams.values()) == 640
+    t = CFG["train"]
+    full = TR.dev_slice(dev, t["dev_n"], t["dev_unclear_n"])
+    assert sorted(i["id"] for i in full) == sorted(i["id"] for i in dev)
+    assert len(TR.dev_slice(dev, 240, 48)) == 240
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    calls = re.findall(r"(?<!def )dev_slice\(([^)]*)\)", src)
+    assert len(calls) == 5 and set(calls) == {'ctx.dev, t["dev_n"], t["dev_unclear_n"]'}          # (the RL evaluations, the composition gate, the seed's evaluation and the size check's two: all at the config's sizes)
+
+
+def test_the_caps_of_the_runs_are_the_rulings_and_their_parts_fit_under_them():
+    """Ruling Q8: seed 1.90, small pilot 2.50, big pilot 3.25, run 4 19.00; each total holds its parts (stage1_sft, rl_arm, unmetered reserve) under it by the trainer's micro-dollar rule (a cent short); HARD_CAP 25 and the owner's 89
+    unchanged."""
+    assert TR.c1.HARD_CAP_USD == 25 and TR.c1.OWNER_C1_CAP_USD == 89
+    assert {k: PF[f"{k}_caps"]["total"] for k in ("seed", "small", "big")} == {"seed": 1.9, "small": 2.5, "big": 3.25} and CFG["caps_usd"]["total"] == 19.0
+    for c in [PF[f"{k}_caps"] for k in ("seed", "small", "big")] + [CFG["caps_usd"]]:
+        parts = c["stage1_sft"] + c["rl_arm"] + c["unmetered_reserve"]
+        assert parts < c["total"] and c["total"] - parts <= 0.0100001
+    assert (PF["seed_caps"]["stage1_sft"], PF["small_caps"]["rl_arm"], PF["big_caps"]["rl_arm"]) == (1.649, 2.24, 2.99) and (CFG["caps_usd"]["stage1_sft"], CFG["caps_usd"]["rl_arm"]) == (1.65, 16.84)
+    for k in ("seed", "small", "big"):
+        TR.apply_mode(_cfg(), "seed" if k == "seed" else "pilot", None if k == "seed" else PF["lr_rl_grid"][k == "big"])
+
+
+# ----------------------------------------------------------------------------------------------------- Carbon tinker-run4-doc-review-1 (D11, D3/D4)
+
+def test_no_sdk_call_has_a_timeout_or_retry_of_c2s_own():
+    """D11: every wait on a Tinker SDK future in c2_train.py is C1's one shared knob, c1.RESULT_TIMEOUT_S (900 s; c1_train.py is not C2's to edit), or the 60 s wait of the session close on the way out; c2_train.py has
+    no retry loop or wrapper of its own around sample, forward_backward, optim_step or the saves, so the SDK's own retries govern a slow response. Two-way: a 30-second wait on forward_backward is found."""
+    def waits(src):
+        return re.findall(r"\.result\(timeout=([^)]*)\)", src)
+
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert waits(src) and set(waits(src)) <= {"c1.RESULT_TIMEOUT_S", "60", "timeout"} and waits(src).count("60") == 1 and TR.c1.RESULT_TIMEOUT_S == 900.0
+    retry = r"(?i)\bretr(y|ies|ying)\b|backoff|tenacity"
+    def own_retry(src):                                  # (addendum 2, item 15: the free tier's throttle watch only READS the SDK's own retry log lines; its block and the lines that wire it are left out, and it holds no wait or sleep)
+        a, b = src.index("class ThrottleStop(Exception):"), src.index("def throttle_save(")
+        assert not re.search(r"\.result\(|time\.sleep|\.submit\(|while True", src[a:b])
+        rest = src[:a] + src[b:]
+        return [l for l in rest.splitlines() if re.search(retry, l) and not re.search(r"backoff_held|attach_backoff_log\(|max_backoff|EXIT_THROTTLE = |free_tier\.max_|the SDK's retry sleeps", l)]
+    assert own_retry(src) == []
+    assert own_retry(src.replace("def make_ctx(", "def _again(f):\n    for _ in range(3):  # retry\n        f()\n\n\ndef make_ctx(", 1))
+    bad = src.replace("out = fb.result(timeout=c1.RESULT_TIMEOUT_S)", "out = fb.result(timeout=30)", 1)
+    assert not set(waits(bad)) <= {"c1.RESULT_TIMEOUT_S", "60", "timeout"}
+
+
+def test_the_rl_loss_is_cispo_with_the_same_datum_fields():
+    """D3/D4: the RL arm trains with Tinker's "cispo" (its default clip bounds: no loss_fn_config is sent), a loss the SDK lists with "importance_sampling" and that reads the same datum fields (target_tokens, the sampler's logprobs,
+    the per-token advantages): the factored advantages go in unchanged. Two-way: check_config still takes importance_sampling and refuses a loss it does not know."""
+    assert CFG["train"]["loss_fn"] == "cispo"
+    TR.check_config(_cfg())
+    TR.check_config(_cfg(train__loss_fn="importance_sampling"))
+    with pytest.raises(ValueError, match="loss_fn"):
+        TR.check_config(_cfg(train__loss_fn="dro"))
+    d = TR.rl_datum([1, 2, 3], [7, 8], [-0.1, -0.2], [0.5, -0.5])
+    assert set(d) == {"kind", "tokens", "target_tokens", "logprobs", "advantages"}
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert "self.tc.forward_backward([self._datum(d) for d in datums], loss_fn=loss_fn)" in src and "loss_fn_config" not in src
+    assert CFG["run4"]["changes"]["train.loss_fn"] == "importance_sampling -> cispo"
+
+
+def test_the_numerics_diagnostic_reads_the_sampled_tokens_of_each_sequence():
+    """D3/D4: max |trainer - sampler| over every sampled token and the 99th percentile (nearest rank) of exp(sum of a sequence's deltas); the trainer's prompt positions (before the sampled tokens) are not read. Two-way: a trainer
+    that returned nothing, a different number of sequences or a short row gives {"available": False}."""
+    s = [[-1.0, -2.0], [-0.5], [-0.1, -0.1, -0.1]]
+    t = [[0.0, 0.0, -1.1, -1.9], [9.0, -0.4], [0.0, -0.1, -0.1, 0.1]]           # (prompt positions first: 9.0 is one, never read)
+    d = TR.numerics_diagnostic(s, t)
+    assert d["available"] and d["sequences"] == 3 and d["tokens"] == 6 and d["max_abs_token_logprob_delta"] == pytest.approx(0.2)
+    ratios = sorted([math.exp(-0.1 + 0.1), math.exp(0.1), math.exp(0.2)])
+    assert d["p99_seq_ratio"] == pytest.approx(ratios[-1]) and d["flagged"] is True
+    assert TR.numerics_diagnostic(s, [[x for x in r] for r in s])["flagged"] is False
+    hundred = [[-1.0]] * 100
+    tr = [[-1.0 + (0.001 * k)] for k in range(100)]
+    assert TR.numerics_diagnostic(hundred, tr)["p99_seq_ratio"] == pytest.approx(math.exp(0.098))            # (nearest rank: the 99th of 100, not the largest)
+    for bad in (None, [], t[:2], [[0.0], t[1], t[2]]):
+        assert TR.numerics_diagnostic(s, bad) == {"available": False}
+    assert TR.numerics_diagnostic([[-1.0]], [[float("nan")]]) == {"available": False}
+    assert TR.numerics_diagnostic([[-1.0]], [[100.0]])["p99_seq_ratio"] == math.exp(50.0)                  # (capped: the record stays finite JSON)
+    assert (TR.NUMERICS_TOKEN_DELTA_FLAG, TR.NUMERICS_SEQ_RATIO_FLAG) == (0.15, 1.20)
+
+
+def test_the_first_rl_step_records_the_numerics_in_the_run_state_and_no_later_step_does():
+    """D3/D4: the first RL step (step 0) puts the diagnostic of its own forward_backward into ctx.state (the run's final.json); no other step writes it and no extra trainer or sampler call is made for it."""
+    t_cfg = json.loads(json.dumps(CFG))
+    calls = []
+    backend = TR.FakeBackend()
+    backend.trainer_lp_shift = 0.05
+    trainer = TR.FakeTrainer(backend)
+    seqs = [TR.Seq([5, 6, 7], [-0.3, -0.2, -0.1]), TR.Seq([5, 9, 7], [-0.4, -0.2, -0.1])]
+
+    class Sampler:
+        def submit(self, *a, **k):
+            calls.append("submit")
+            return _ns(result=lambda: seqs)
+    codec = TR.FakeCodec()
+    state = {}
+    ctx = _ns(cfg=t_cfg, state=state, codec=codec, prompt=lambda it: [1, 2, 3], writer=_ns(write=lambda r: None))
+    t_cfg["train"]["kl_coef"] = 0.0
+    graded = iter([{"reward": 1.0, "decision": 1.0, "evidence": 0.0, "calibration": 0.2, "valid": True}, {"reward": -1.0, "decision": -1.0, "evidence": 0.0, "calibration": -0.2, "valid": True}] * 4)
+    with _Patch(TR, grade_text=lambda c, text, it, clean: next(graded), p_token_mask=lambda toks: [False] * len(toks)):
+        meter, proj = _ns(charge=lambda *a, **k: 0.0, spent=0.0), {"prefill": 0, "sample": 0, "train": 0}
+        TR.rl_step(ctx, trainer, None, Sampler(), [{"id": "a", "truth": "LEAK"}], [], proj, meter, 0)
+        first = dict(state["numerics_first_rl_step"])
+        backend.trainer_lp_shift = 0.5
+        TR.rl_step(ctx, trainer, None, Sampler(), [{"id": "a", "truth": "LEAK"}], [], proj, meter, 1)
+    assert first["available"] and first["sequences"] == 2 and first["max_abs_token_logprob_delta"] == pytest.approx(0.05) and first["p99_seq_ratio"] == pytest.approx(math.exp(0.15))
+    assert state["numerics_first_rl_step"] == first and calls == ["submit", "submit"] and [s["loss_fn"] for s in backend.steps] == ["cispo", "cispo"]
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert "self.last_logprobs = _per_datum_logprobs(out) if loss_fn != \"cross_entropy\" else None" in src
+
+
+# ----------------------------------------------------------------------------------------------------- addendum 2 (Carbon tinker-run4-dr2-1)
+
+def test_the_free_tier_is_one_exact_id_behind_the_config_flag_and_the_caps_hold_shadow_dollars():
+    """Item 14 (R1): `--free-tier` runs on exactly c1's free id, only with train.allow_free_tier true; a look-alike id is not the free tier; `c1.is_paid` is unchanged. On the free id the meters charge the PAID rates (shadow dollars) against
+    the run's own caps (seed 1.90, pilots 2.50 / 3.25, run 4 19.00). Two-way: the free id's own price row is zero, so without the shadow price no cap could ever bind."""
+    c1 = TR.c1
+    assert TR.FREE_TIER_MODEL == c1.FREE_MODEL == "thinkingmachines/Inkling-2-Mini:peft:65536:free" and TR.SHADOW_PRICE_MODEL == c1.PAID_MODEL
+    assert c1.is_paid(c1.PAID_MODEL) and not c1.is_paid(c1.FREE_MODEL) and CFG["train"]["allow_free_tier"] is True and CFG["train"]["base_model"] == c1.PAID_MODEL
+    assert not TR.free_tier(CFG)
+    free = TR.use_free_tier(CFG)
+    assert TR.free_tier(free) and free["train"]["base_model"] == TR.FREE_TIER_MODEL and CFG["train"]["base_model"] == c1.PAID_MODEL       # (a copy: the committed config is never edited)
+    TR.check_config(free)
+    for model in (TR.FREE_TIER_MODEL + " ", "x" + TR.FREE_TIER_MODEL, "thinkingmachines/Other:peft:65536:free", TR.FREE_TIER_MODEL.upper()):
+        assert not TR.free_tier(_cfg(train__base_model=model, train__allow_free_tier=True))
+    with pytest.raises(ValueError, match="allow_free_tier"):
+        TR.use_free_tier(_cfg(train__allow_free_tier=False))
+    assert not TR.free_tier({**free, "train": {**free["train"], "allow_free_tier": 1}})                     # (exactly true)
+    paid = c1.price_for(c1.PAID_MODEL)
+    assert TR.meter_price(free) == paid and TR.meter_price(CFG) == paid and c1.price_for(TR.FREE_TIER_MODEL).train == 0.0
+    run_meter, meters = TR.build_meters(free)
+    assert run_meter.price == paid and run_meter.cap == pytest.approx(CFG["caps_usd"]["total"] - CFG["caps_usd"]["unmetered_reserve"]) and meters["rl"].arm.cap == CFG["caps_usd"]["rl_arm"]
+    assert run_meter.project(train=1_000_000) == pytest.approx(0.75) and run_meter.project(prefill=1_000_000) == pytest.approx(0.15) and run_meter.project(sample=1_000_000) == pytest.approx(0.5)
+    with pytest.raises(c1.CostCapReached):
+        meters["rl"].charge("rl_step", train=int(30e6))                                                       # (30M train tokens = $22.50 shadow: over the $16.84 RL cap)
+    caps = {m: TR.apply_mode(free, m, *((PF["lr_rl_grid"][i],) if m == "pilot" else ()))["caps_usd"]["total"] for m, i in (("seed", 0), ("pilot", 0))}
+    assert caps == {"seed": 1.9, "pilot": 2.5} and TR.apply_mode(free, "pilot", PF["lr_rl_grid"][1])["caps_usd"]["total"] == 3.25 and free["caps_usd"]["total"] == 19.0
+    zero = c1.CostMeter(c1.price_for(TR.FREE_TIER_MODEL), 0.01)
+    zero.charge("rl_step", train=int(30e6))
+    assert zero.spent == 0.0
+
+
+def test_a_free_runs_folder_holds_shadow_dollars_and_no_money_field_c1s_gate_reads():
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="c2r4-free-") as tmp:
+        _free_folder_case(Path(tmp))
+
+
+def _free_folder_case(tmp_path):
+    """Item 14 (R1): a free run books $0.00 actual and NOTHING in the spend ledger (C1's own rule: `reserve_spend` refuses a free model; C1's free runs write a zero close line to free_log.jsonl in their folder, and C2 does the same). Every
+    usd / spent_usd of its metrics.jsonl and final.json is 0.0 with the shadow figure beside it, so C1's folder gate sees no money (a later paid run is not blocked). Two-way: the same records unshadowed show money to that gate."""
+    c1 = TR.c1
+    assert TR.shadow_record({"usd": 0.3, "a": [{"spent_usd": 1.2, "n": 3}], "b": "x"}) == {"shadow_usd": 0.3, "usd": 0.0, "a": [{"shadow_spent_usd": 1.2, "spent_usd": 0.0, "n": 3}], "b": "x"}
+    with pytest.raises(c1.LedgerRefused, match="free"):
+        c1.reserve_spend(tmp_path / "spend_ledger.jsonl", "c2-free-x", TR.FREE_TIER_MODEL, 19.0)
+    for shadow in (True, False):
+        d = tmp_path / f"run-{shadow}"
+        d.mkdir()
+        (d / "prereg.json").write_text(json.dumps({"base_model": TR.FREE_TIER_MODEL, "paid": False}), encoding="utf-8")
+        inner = c1.MetricsWriter(d / "metrics.jsonl")
+        w = TR.ShadowWriter(inner) if shadow else inner
+        meter = c1.CostMeter(TR.meter_price(TR.use_free_tier(CFG)), 19.0, sink=w.write)
+        meter.charge("rl_step", prefill=1000, sample=2000, train=3000)
+        w.write({"kind": "dev_eval", "spent_usd": meter.spent, "metrics": {"n": 1}})
+        w.close()
+        final = {"status": "done", "spent_usd": meter.spent, "steps": 1, "spent_by_phase": {"rl": meter.spent}}
+        c1.write_json(d / "final.json", TR.shadow_record(final) if shadow else final)
+        assert meter.spent > 0
+        assert c1._shows_money(d, free=True) is (not shadow)
+        if shadow:
+            lines = [json.loads(x) for x in (d / "metrics.jsonl").read_text().splitlines()]
+            assert all(l.get("usd", 0.0) == 0.0 and l.get("spent_usd", 0.0) == 0.0 for l in lines) and lines[0]["shadow_usd"] == pytest.approx(meter.spent)
+    rec = TR.free_close_record("c2-free-x", meter, CFG["caps_usd"], "2026-12-08T00:00:00+00:00", 0)
+    assert rec["model"] == TR.FREE_TIER_MODEL and rec["metered_spent_usd"] == rec["recorded_usd"] == rec["unmetered_reserve_usd"] == 0.0 and rec["shadow_metered_usd"] == meter.spent and rec["cap_usd"] == 19.0
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert src.count("c1.append_free_log(run_dir / \"free_log.jsonl\", free_close_record(") == 1 and src.count("c1.reserve_spend(") == 1        # (the only reservation is the paid path's)
+
+
+def test_the_free_tier_flags_are_refused_outside_their_run():
+    """Items 14 and 24: --free-tier is a real run (a C1 state path, a run id, no --paid, no ledger, no --out-dir); --rl-seed, --defer-heldout and --seed-runs belong to a --free-tier run 4 and to each other."""
+    base = dict(free_tier=True, paid=False, spend_ledger=None, out_dir=None, c1_checkpoint="tinker://c1", run_id="c2-f", mode="run4", stage1_state=None, stage1_sampler=None, defer_heldout=False, seed_runs=None, rl_seed=None)
+    p = lambda **kw: TR.free_tier_arg_problems(_ns(**{**base, **kw}))
+    assert p() == [] and p(defer_heldout=True, rl_seed=1, stage1_state="tinker://s", stage1_sampler="tinker://p") == [] and p(seed_runs="a,b") == []
+    assert p(free_tier=False, paid=True) == [] and p(free_tier=False, rl_seed=2) and p(free_tier=False, defer_heldout=True) and p(free_tier=False, seed_runs="a,b")
+    for kw in (dict(paid=True), dict(spend_ledger="x"), dict(out_dir="o"), dict(c1_checkpoint="fake://c1"), dict(c1_checkpoint=None), dict(run_id=None), dict(rl_seed=1),
+               dict(defer_heldout=True, rl_seed=1), dict(defer_heldout=True, stage1_state="tinker://s", stage1_sampler="tinker://p"), dict(defer_heldout=True, rl_seed=1, stage1_state="tinker://s", stage1_sampler="tinker://p", seed_runs="a,b"),
+               dict(seed_runs="a,b", stage1_state="tinker://s"), dict(seed_runs="a,b", mode="seed"), dict(mode="pilot")):
+        assert p(**kw), kw
+
+
+def test_the_throttle_watch_stops_on_the_window_mean_or_the_logged_backoff_and_counts_the_sdks_retry_lines():
+    """Item 15 (R1, the lead's change): a free-tier stage stops when its steps average more than 90 s over 5 consecutive steps, or when the SDK's retry backoff totals more than 10 minutes (exactly the limit is not a stop). BackoffLog
+    reads the SDK's own retry lines. The stop is exit 6, the state saved, one line, and nothing relaunches on the paid id (the run code has no second backend)."""
+    ft = CFG["free_tier"]
+    assert ft == {"max_mean_step_s": 90.0, "step_window": 5, "max_backoff_s": 600.0} and TR.EXIT_THROTTLE == 6 and TR.EXIT_THROTTLE not in (TR.EXIT_OK, TR.EXIT_ERROR, TR.EXIT_REFUSED, TR.EXIT_COST_CAP, TR.EXIT_PARTIAL, TR.EXIT_GATE_STOP)
+    w = TR.ThrottleWatch(ft)
+    for _ in range(4):
+        w.note_step(500.0)                                                 # (4 slow steps: the window is not full)
+    with pytest.raises(TR.ThrottleStop, match="averaged"):
+        w.note_step(10.0)
+    w = TR.ThrottleWatch(ft)
+    for s_ in (90.0,) * 7:
+        w.note_step(s_)                                                    # (a mean of exactly 90 s is not a stop)
+    w2 = TR.ThrottleWatch(ft)
+    for s_ in (20.0, 20.0, 20.0, 20.0, 20.0, 200.0):
+        w2.note_step(s_)                                                   # (one slow step: the last 5 average 56 s)
+    with pytest.raises(TR.ThrottleStop, match="92.0 s"):
+        w2.note_step(200.0)                                                # (the last 5 average 92 s)
+    w = TR.ThrottleWatch(ft)
+    w.backoff_s = 600.0
+    w.note_step(1.0)
+    w.backoff_s = 600.5
+    with pytest.raises(TR.ThrottleStop, match="backoff"):
+        w.note_step(1.0)
+    import logging
+    w = TR.ThrottleWatch(ft)
+    held = TR.attach_backoff_log(w)
+    try:
+        logging.getLogger("tinker._base_client").debug("Retrying request to %s in %f seconds", "/api/v1/x", 2.5)
+        logging.getLogger("tinker.lib.retry_handler").debug("Retrying in %.2fs", 1.25)
+        logging.getLogger("tinker._base_client").debug("1 retry left")
+    finally:
+        TR.detach_backoff_log(held)
+    assert w.backoff_s == pytest.approx(3.75) and all(not lg.handlers or not any(isinstance(h, TR.BackoffLog) for h in lg.handlers) for lg, _l, _h in held)
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert src.count("TinkerC2Backend(cfg[\"train\"][\"base_model\"])") == 2 == src.count("TinkerC2Backend(") and "TinkerC2Backend(" not in src.split("def _run(")[1].split("\ndef ")[0]   # (main builds one client per path, on the run's own model; _run never builds a second one)
+    assert src.index("cfg = use_free_tier(cfg)") < src.rindex("TinkerC2Backend(cfg[\"train\"][\"base_model\"])")                  # (the free path's client is built after the swap to the free id)
+
+
+def test_the_retention_keeps_the_top_two_feasible_the_latest_and_the_pinned_and_deletes_only_the_runs_own():
+    """Item 16 (R1/R7, the lead's change): after a dev evaluation the run keeps its two best fully feasible samplers (DevSelector's order), its latest one and every sampler it still points at (the pick, the one in use); it deletes the
+    rest of ITS OWN samplers and nothing else (a path it did not save is never deleted). The preflight refuses above 85/100 checkpoints (and an unknown count)."""
+    gone = []
+    g = CFG["gates"]
+    r = TR.SamplerRetention(gone.append, CFG["train"]["keep_top_samplers"], g, 0.005)
+    key = lambda feas, score: {"feasible": feas, "dev_ba_score": score, "min_ba": 0.5, "macro_ba": score, "untargeted_ba": score, "brier": 0.2}
+    for i, k in enumerate((key(3, 0.80), key(3, 0.85), key(2, 0.95), key(3, 0.70), None)):
+        r.saved(f"fake://sampler/p{i}")
+        if k:
+            r.scored(f"fake://sampler/p{i}", k)
+    assert r.prune({"fake://sampler/p2", "fake://stage1-sampler", "tinker://c1/state"}) == ["fake://sampler/p3"] and gone == ["fake://sampler/p3"]
+    assert r.own == ["fake://sampler/p0", "fake://sampler/p1", "fake://sampler/p2", "fake://sampler/p4"]
+    assert r.prune(set()) == ["fake://sampler/p2"]                                                     # (unpinned and not feasible: it goes)
+    assert set(gone) <= {f"fake://sampler/p{i}" for i in range(5)} and "fake://stage1-sampler" not in gone
+    one = TR.SamplerRetention(gone.append, 1, g, 0.005)
+    for i, k in enumerate((key(3, 0.80), key(3, 0.86), key(3, 0.85), key(3, 0.863))):
+        one.saved(f"q{i}")
+        one.scored(f"q{i}", k)
+        if i == 2:
+            assert one.keep(set()) == {"q1", "q2"}                                                     # (top-1 is q1; q2 is the latest)
+    assert one.keep(set()) == {"q1", "q3"}                                                             # (0.863 is within 0.005 of 0.86, same min_ba and Brier: the earlier stays the top; q3 is the latest)
+    def fail(p):
+        raise RuntimeError("the service refused")
+    f = TR.SamplerRetention(fail, 2, g, 0.005)
+    f.saved("a"), f.saved("b")
+    assert f.prune(set()) == [] and f.failed == ["a"] and f.own == ["b"]
+    assert CFG["preflight"]["max_org_checkpoints"] == 85 and CFG["preflight"]["org_checkpoint_limit"] == 100
+    assert TR.org_checkpoint_problem(85, 85) is None and "86/100" in TR.org_checkpoint_problem(86, 85) and TR.org_checkpoint_problem(None, 85) and TR.org_checkpoint_problem(True, 85) and TR.org_checkpoint_problem(-1, 85)
+
+
+class _NumSampler:
+    def __init__(self, sample_lps=None, compute_shift=0.0):
+        self.sample_lps, self.shift = sample_lps, compute_shift
+
+    def submit(self, prompt, n, max_tokens, temperature):
+        return TR._Done([TR.Seq([7, 8, 9], list(self.sample_lps or [-1.0, -0.5, -0.25]), True)])
+
+    def logprobs(self, tokens, last_n):
+        return TR._Done([x + self.shift for x in (-1.0, -0.5, -0.25)][:last_n])
+
+
+def test_the_inline_numerics_check_compares_the_samplers_free_and_paid_log_probabilities():
+    """Item 17 (R7): on the first 10 Stage-1 items, (a) the free sampler's log-probabilities against compute_logprobs on the free id (bar 0.15 nats a token) and (b) the free id against the paid id (bar 0.05). Built and tested on fakes
+    only: nothing in c2_train.py calls it (the lead runs it; its paid half is about $0.005)."""
+    prompts = [[1, 2]] * 10
+    ok = TR.inline_numerics_check(_NumSampler(), _NumSampler(), prompts, 3)
+    assert ok["passed"] and ok["items"] == 10 and ok["sampler_vs_compute_max_abs"] == 0.0 and ok["free_vs_paid_max_abs"] == 0.0
+    edge = TR.inline_numerics_check(_NumSampler(sample_lps=[-1.15, -0.5, -0.25]), _NumSampler(compute_shift=0.049), prompts, 3)
+    assert edge["sampler_ok"] and edge["parity_ok"] and edge["passed"]
+    drift = TR.inline_numerics_check(_NumSampler(sample_lps=[-1.0, -0.5, -0.41]), _NumSampler(), prompts, 3)
+    assert not drift["sampler_ok"] and drift["parity_ok"] and not drift["passed"] and drift["sampler_vs_compute_max_abs"] == pytest.approx(0.16)
+    split = TR.inline_numerics_check(_NumSampler(), _NumSampler(compute_shift=-0.06), prompts, 3)
+    assert split["sampler_ok"] and not split["parity_ok"] and not split["passed"]
+    assert not TR.inline_numerics_check(_NumSampler(), _NumSampler(), [], 3)["passed"]                  # (nothing compared is no pass)
+    train = _train_items(30, 4)
+    assert TR.numerics_check_items(train, CFG["train"]["seed"]) == TR._batch_order(train, CFG["train"]["seed"], -1)[:10]
+    assert (TR.NUMERICS_SAMPLER_BAR, TR.NUMERICS_PARITY_BAR) == (0.15, 0.05)
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert src.count("inline_numerics_check(") == 1
+
+
+def test_the_trace_value_tokens_take_a_quarter_of_the_decision_advantage():
+    """Item 19 (R3): two valid rollouts (decision advantage +1.0, calibration advantage -0.5) and one malformed (decision -2.0): the decoded trace span is exactly the trace string, its tokens take 0.25, the p_leak tokens -0.5, the
+    verdict and evidence tokens 1.0, and the malformed rollout -2.0 on every token (unattenuated). Two-way: at weight 1 the trace takes the whole decision advantage."""
+    assert CFG["train"]["trace_adv_weight"] == 0.25
+    codec = TR.FakeCodec()
+    trace = "close|shift|-1"
+    rows = []
+    for text in (R.answer_text("FAIL_LEAK", 0.8, "out = x.shift(-1)", trace), R.answer_text("FAIL_LEAK", 0.7, "out = x.shift(-1)", trace), "oops not json"):
+        pieces = [codec.token_text(t) for t in _spell(codec, text)]
+        assert "".join(pieces) == text
+        valid = text.startswith("{")
+        rows.append((text, pieces, TR.p_token_mask(pieces) if valid else [False] * len(pieces), TR.trace_token_mask(pieces) if valid else [False] * len(pieces)))
+    dec, cal = [1.0, 1.0, -2.0], [-0.5, -0.5, 1.0]
+    for w, want in ((CFG["train"]["trace_adv_weight"], 0.25), (1.0, 1.0)):
+        adv = TR.factored_advantages(dec, cal, [r[2] for r in rows], [r[3] for r in rows], w)
+        for (text, pieces, pm, tm), row in list(zip(rows, adv))[:2]:
+            assert trace in "".join(pc for pc, m in zip(pieces, tm) if m)
+            span = R.trace_char_span(text)
+            assert text[span[0]:span[1]] == trace
+            assert all(a == pytest.approx(want) for a, m in zip(row, tm) if m) and any(tm)
+            assert all(a == pytest.approx(-0.5) for a, m in zip(row, pm) if m) and any(pm)
+            rest = [(pc, a) for pc, a, m, t_ in zip(pieces, row, pm, tm) if not m and not t_]
+            assert all(a == pytest.approx(1.0) for _pc, a in rest) and "FAIL_LEAK" in "".join(pc for pc, _a in rest) and "x.shift(-1)" in "".join(pc for pc, _a in rest)
+        assert all(a == pytest.approx(-2.0) for a in adv[2])
+    assert TR.trace_token_mask([codec.token_text(t) for t in _spell(codec, R.answer_text("PASS", 0.1, "", ""))]) == [False] * len(_spell(codec, R.answer_text("PASS", 0.1, "", "")))
+    with pytest.raises(ValueError):
+        TR.factored_advantages([1.0, 0.0], [0.0, 0.0], [[False], [False]], [[False]])
+
+
+def test_an_rl_step_gives_the_trace_tokens_the_configured_share_of_the_decision_advantage():
+    """Item 19 (R3) through `rl_step` itself: the datums the trainer receives carry 0.25 x the decision advantage on the trace value tokens and the whole decision advantage on the verdict tokens."""
+    t_cfg = json.loads(json.dumps(CFG))
+    t_cfg["train"]["kl_coef"] = 0.0
+    backend = TR.FakeBackend()
+    trainer = TR.FakeTrainer(backend)
+    codec = TR.FakeCodec()
+    texts = [R.answer_text("FAIL_LEAK", 0.8, "", "close|shift|-1"), R.answer_text("PASS", 0.1, "", "close|shift|+1")]
+    seqs = [TR.Seq(codec.encode_answer(x), [-0.3] * len(codec.encode_answer(x))) for x in texts]
+
+    class Sampler:
+        def submit(self, *a, **k):
+            return _ns(result=lambda: seqs)
+    ctx = _ns(cfg=t_cfg, state={}, codec=codec, prompt=lambda it: [1, 2, 3], writer=_ns(write=lambda r: None))
+    graded = iter([{"reward": 1.0, "decision": 1.0, "evidence": 0.0, "calibration": 0.0, "valid": True}, {"reward": -1.0, "decision": -1.0, "evidence": 0.0, "calibration": 0.0, "valid": True}])
+    with _Patch(TR, grade_text=lambda c, text, it, clean: next(graded)):
+        TR.rl_step(ctx, trainer, None, Sampler(), [{"id": "a", "truth": "LEAK"}], [], {"prefill": 0, "sample": 0, "train": 0}, _ns(charge=lambda *a, **k: 0.0, spent=0.0), 3)
+    datums = backend.steps[-1]["datums"]
+    for d, s_, text, sign in zip(datums, seqs, texts, (1.0, -1.0)):
+        adv = d["advantages"][2:]
+        pieces = [codec.token_text(x) for x in s_.tokens]
+        tm = TR.trace_token_mask(pieces)
+        assert any(tm) and all(a == pytest.approx(0.25 * sign) for a, m in zip(adv, tm) if m)
+        assert all(a == pytest.approx(sign) for a, m, pm in zip(adv, tm, TR.p_token_mask(pieces)) if not m and not pm)
+
+
+def test_the_dev_temperature_diagnostic_is_fitted_on_the_untargeted_items_and_changes_nothing_else():
+    """Item 22 (R5): the NLL-fitted T on the untargeted dev families' clear items, and the dev ECE / Brier / confident-miss rate at T clamped to at least 1; logged beside the dev evaluation, never in the metrics the pick reads. Over-confident
+    answers fit T > 1; under-confident ones fit T < 1 and are scored at T = 1 (the raw numbers)."""
+    rows = []
+    for i in range(200):
+        fam = TR.UNTARGETED_DEV[i % 3]
+        truth = "LEAK" if i % 2 else "CLEAN"
+        right = i % 10 != 0
+        p = (0.99 if truth == "LEAK" else 0.01) if right else (0.01 if truth == "LEAK" else 0.99)
+        rows.append({"truth": truth, "family": fam, "p_leak": p, "verdict": "FAIL_LEAK" if p > 0.5 else "PASS", "reward": 0.0})
+    rows.append({"truth": "LEAK", "family": "visible_config", "p_leak": 0.01, "verdict": "PASS", "reward": 0.0})
+    d = TR.temperature_diagnostic(rows, 0.2)
+    assert d["n_fit"] == 200 and d["T"] > 1.0 and d["T_clamped"] == d["T"]
+    raw = TR.eval_metrics(rows, 0.2)
+    assert d["brier"] < raw["brier"] and d["confident_miss_rate"] <= raw["confident_miss_rate"]
+    under = [{**r, "p_leak": 0.6 if r["truth"] == "LEAK" else 0.4} for r in rows[:200]]
+    u = TR.temperature_diagnostic(under, 0.2)
+    assert u["T"] < 1.0 and u["T_clamped"] == 1.0 and u["ece"] == pytest.approx(TR.eval_metrics(under, 0.2)["ece"])
+    assert TR.temperature_diagnostic([{"truth": "LEAK", "family": "visible_config", "p_leak": 0.9}], 0.2)["T"] is None
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert src.count("temperature_diagnostic(") == 2 and '"temperature": temperature_diagnostic(res["rows"], ctx.rcfg.confident_miss_p_below)})' in src
+
+
+def test_the_oracle_never_checks_the_first_bars_so_a_cyclic_wrap_reads_clean():
+    """Item 23a (R7), READ-ONLY: how the label oracle labels a cyclic wrap TODAY (c2_tasks.py is not edited). `detect_lookahead` checks bars n//3 .. n-2 only (`_check_points`), never t = 0 .. k, so np.roll(x, +1), whose only look-ahead is
+    the wrap at bar 0 (y[0] = x[n-1]), is labelled CLEAN; np.roll(x, -1) is LEAK at every checked bar. The generated families draw np.roll only with the wrapped bars masked (`.mask(x.index < d)`), so no generated label rests on it."""
+    cfg = json.loads((GYM / "c2_config.json").read_text(encoding="utf-8"))
+    n, k = cfg["data"]["series_len_feature"], cfg["data"]["n_checks"]
+    pts = T._check_points(n, k)
+    assert min(pts) >= n // 3 > 0
+    body = "import numpy as np\nimport pandas as pd\n\n\ndef feature(df):\n    x = df['close']\n    out = pd.Series(np.roll(x.to_numpy(), {d}), index=x.index)\n    return out.to_frame('out')\n"
+    assert T.executed_truth("feature", body.format(d=1), {}, cfg)[0] == "CLEAN"
+    assert T.executed_truth("feature", body.format(d=-1), {}, cfg)[0] == "LEAK"
+    src = (GYM / "c2_tasks.py").read_text(encoding="utf-8")
+    rolls = re.findall(r"np\.roll\(x\.to_numpy\(\), \{d\}(?:, axis=0)?\), index=x\.index\)(\.mask\([^)]*\))?", src)
+    assert rolls and all(m == ".mask(x.index < {d})" for m in rolls)
+
+
+def test_stage1_takes_every_train_item_so_no_twin_pair_is_split():
+    """Item 23b (R7): sft_examples = 3400 is the whole train split (1500 clear twin pairs + 400 UNCLEAR), so Stage 1's items (`_batch_order(train, seed, -1)[:sft_examples]`) hold both twins of every pair. Two-way: one item fewer splits a pair."""
+    d, t = CFG["data"], CFG["train"]
+    assert t["sft_examples"] == 2 * d["pairs"]["train"] + d["unclear"]["train"] == 3400
+    train = [{"id": f"p{i}{s_}", "pair": i, "truth": "LEAK" if s_ == "a" else "CLEAN"} for i in range(d["pairs"]["train"]) for s_ in "ab"] + [{"id": f"u{i}", "pair": None, "truth": "UNCLEAR"} for i in range(d["unclear"]["train"])]
+    def split(n):
+        got = {}
+        for it in TR._batch_order(train, t["seed"], -1)[:n]:
+            if it["pair"] is not None:
+                got[it["pair"]] = got.get(it["pair"], 0) + 1
+        return sum(1 for v in got.values() if v == 1), len(got)
+    assert split(t["sft_examples"]) == (0, d["pairs"]["train"])
+    assert split(2 * d["pairs"]["train"])[0] > 0                                                        # (3000 of the 3400: some pairs lose a twin)
+
+
+def test_two_rl_seeds_record_their_picks_and_one_checkpoint_is_picked_across_them():
+    """Item 24 (R1): a --defer-heldout seed records its pick (sampler, DevSelector key, RL seed, the shared Stage 1) and loads no held-out item; --seed-runs reads two such runs, picks ONE checkpoint by DevSelector's own order (a seed with no
+    key loses; a full tie goes to the first) and only then reads the held-out set (reference and final evaluation, once)."""
+    g = CFG["gates"]
+    key = lambda feas, score, brier=0.2: {"feasible": feas, "dev_ba_score": score, "min_ba": 0.5, "macro_ba": score, "untargeted_ba": score, "brier": brier}
+    rec = lambda i, k: {"run_id": f"s{i}", "rl_seed": i, "sampler": f"tinker://s{i}", "step": 10, "pick": k, "stage1": {"sampler": "tinker://s1"}}
+    pick = lambda a, b: TR.pick_across_seeds([rec(1, a), rec(2, b)], g, 0.005)
+    assert pick(key(3, 0.80), key(3, 0.803)) == 0 and pick(key(3, 0.80), key(3, 0.803, 0.1)) == 1 and pick(key(2, 0.99), key(3, 0.5)) == 1 and pick(key(3, 0.80), key(3, 0.81)) == 1
+    assert pick(None, key(0, 0.1)) == 1 and pick(key(0, 0.1), None) == 0 and pick(None, None) == 0 and pick(key(3, 0.8, None), key(3, 0.8, 0.3)) == 1
+    ok = {"exit_code": 0, "mode": "run4", "defer_heldout": True, "free_tier": True, "deferred": {"sampler": "tinker://a", "stage1": {"sampler": "tinker://s1"}, "rl_seed": 1, "pick": key(3, 0.8)}}
+    assert TR.seed_run_problem(ok) is None
+    for bad in ({**ok, "exit_code": 3}, {**ok, "defer_heldout": None}, {**ok, "free_tier": False}, {**ok, "mode": "pilot"}, {**ok, "deferred": None}, {**ok, "deferred": {**ok["deferred"], "rl_seed": True}}, [ok]):
+        assert TR.seed_run_problem(bad), bad
+    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    assert 'heldout_items=False)' in src and src.count("final_eval(ctx, \"rl\", w[\"sampler\"], ctx.meters[\"rl\"], ref)") == 1
+    events = []
+    ctx = _ns(cfg=_cfg(), meters={"stage1": "m1", "rl": "m2"}, state={"seed_runs": [rec(1, key(3, 0.8)), rec(2, key(3, 0.9))]})
+    with _Patch(TR, final_eval=lambda ctx, name, sampler, meter, ref: events.append((name, sampler, meter)) or {"name": name, "heldout": {}}):
+        res = TR.run_seed_runs_heldout(ctx, {"arms": {}})
+    assert events == [("reference_stage1", "tinker://s1", "m1"), ("rl", "tinker://s2", "m2")] and res["seed_pick"]["winner"] == "s2" and res["arms"]["rl"]["from_seed_run"] == "s2"
+    events.clear()
+    seed_ctx = _ns(cfg=_cfg(train__rl_seed=7), state={"stage1_from": {"state": "tinker://s1s", "sampler": "tinker://s1"}})
+    fake_rl = {"steps": 5, "stop": "max_steps", "best": {"step": 4, "sampler": "tinker://b4"}, "stopper_best_step": 4, "pick": key(3, 0.8), "cap_in": None}
+    with _Patch(TR, run_rl=lambda ctx, s1: events.append(("rl", s1["sampler"])) or fake_rl, final_eval=lambda *a, **k: events.append("HELDOUT")):
+        res = TR.run_rl_seed(seed_ctx, {"arms": {}})
+    assert events == [("rl", "tinker://s1")] and res["deferred"] == {"rl_seed": 7, "stage1": {"state": "tinker://s1s", "sampler": "tinker://s1"}, "sampler": "tinker://b4", "step": 4, "pick": key(3, 0.8), "steps": 5, "stop": "max_steps"}
+    rolled = {**fake_rl, "best": {"step": 0, "sampler": "tinker://s1"}}
+    with _Patch(TR, run_rl=lambda ctx, s1: rolled):
+        assert TR.run_rl_seed(seed_ctx, {"arms": {}})["deferred"]["pick"] is None                    # (rolled back to Stage 1: no key, the seed loses the cross-seed pick)
+    assert TR.rl_seed(_cfg()["train"]) == CFG["train"]["seed"] and TR.rl_seed(_cfg(train__rl_seed=7)["train"]) == 7 and CFG["train"]["rl_seed"] is None
+    train = _train_items(400, 70)
+    a, b = (TR._rl_prompts(_ns(cfg=_cfg(train__rl_seed=s_), train=train), 0, 48) for s_ in (1, 2))
+    assert a != b and TR._rl_prompts(_ns(cfg=_cfg(train__rl_seed=None), train=train), 0, 48) == TR._rl_prompts(_ns(cfg=_cfg(), train=train), 0, 48)
+
+
 # ----------------------------------------------------------------------------------------------------- the mutants of run 4's code
 # Each entry edits one place of one module (the text must occur exactly once) and names the tests that must notice. A killer is a test function of this file (with the arguments to call it by). A mutant that no killer notices fails the run.
 
@@ -1177,7 +1897,7 @@ K_SHAPE = [("test_run_4_takes_the_winners_shape_and_its_kl_coefficient",)]
 K_APPLY = [("test_the_trainer_applies_the_pilot_pick_only_as_a_declared_shape_and_never_edits_the_committed_config",)]
 K_MASK = [("test_the_p_mask_marks_exactly_the_tokens_that_carry_the_digits_of_p", 0.123), ("test_the_p_mask_marks_exactly_the_tokens_that_carry_the_digits_of_p", 1.0), ("test_the_p_mask_is_empty_when_there_is_no_p_and_ignores_a_quoted_p_in_the_evidence",)]
 K_FACT = [("test_the_factored_advantage_credits_p_from_the_calibration_term_and_the_rest_from_the_decision_term",), ("test_a_calibration_difference_moves_the_p_tokens_and_not_the_verdict_tokens_and_the_reverse",)]
-K_PICK = [("test_the_pick_puts_feasibility_before_balanced_accuracy",), ("test_the_pick_takes_a_real_gain_in_macro_balanced_accuracy_and_ties_go_to_the_untargeted_families_then_the_brier_score",),
+K_PICK = [("test_the_pick_puts_feasibility_before_balanced_accuracy",), ("test_the_pick_takes_a_real_gain_in_the_dev_score_and_ties_go_to_the_lowest_family_then_the_brier_score",), ("test_the_dev_score_is_0_6_on_the_untargeted_families_and_0_4_on_the_other_five",),
           ("test_there_is_no_stop_before_the_floor_and_a_tie_win_does_not_keep_the_run_going",), ("test_the_pick_counts_the_conditions_the_gates_name",)]
 K_ORDER = [("test_the_answer_writes_the_trace_first_and_the_verdict_last_and_the_parser_takes_it_back",)]
 K_PARSE = [("test_the_parser_refuses_an_answer_without_a_trace_or_with_an_overlong_one_or_with_another_key",)]
@@ -1194,16 +1914,173 @@ K_RPILOT = [("test_the_pilot_run_starts_from_the_seed_and_records_its_last_evalu
 K_PICKRUNS = [("test_the_pick_reads_the_seed_and_pilot_runs_and_gives_run_4_its_flags",), ("test_the_pick_refuses_runs_that_did_not_end_cleanly_in_their_own_mode",)]
 K_SHAPEP = [("test_the_pick_refuses_a_pilot_that_is_not_the_rulings_shape",)]
 K_PICKCMD = [("test_the_pick_command_exits_0_with_the_flags_3_on_a_stop_and_2_when_it_cannot_read",)]
+K_CAL = [("test_the_log_score_clips_p_to_the_floor_and_the_ceiling",), ("test_the_calibration_knobs_of_run_4",)]
+K_CM = [("test_a_confident_miss_costs_the_cm_penalty_in_the_calibration_term_and_nowhere_else",), ("test_the_cm_penalty_reaches_the_p_tokens_and_never_the_verdict_tokens",)]
+K_RCFG = [("test_the_reward_config_holds_the_ceiling_above_the_floor_below_1_and_the_penalty_at_most_0",)]
+K_CISPO = [("test_the_rl_loss_is_cispo_with_the_same_datum_fields",)]
+K_NUM = [("test_the_numerics_diagnostic_reads_the_sampled_tokens_of_each_sequence",)]
+K_NUMSTEP = [("test_the_first_rl_step_records_the_numerics_in_the_run_state_and_no_later_step_does",)]
+K_WAIT = [("test_no_sdk_call_has_a_timeout_or_retry_of_c2s_own",)]
+K_GTOK = [("test_the_run4_guide_is_at_most_130_tokens_in_5_to_7_flat_lines",)]
+K_GUIDE = [("test_every_c2_prompt_ends_with_the_run4_guide_and_not_the_task_files_guide",), ("test_the_run4_guide_says_the_answer_the_targets_write_in_their_order_and_the_net_causal_rules",)]
+K_SFT = [("test_stage1_is_one_full_pass_over_the_train_items_at_the_ruled_rate",), ("test_stage1_takes_its_own_replay_count_and_rl_steps_take_the_shapes",)]
+K_REPLAY = [("test_the_replay_rule_holds_the_committed_config_and_every_shape",), ("test_run_4_takes_the_winners_shape_and_its_kl_coefficient",)]
+K_UNCLEAR = [("test_rl_batches_hold_unclear_items_at_the_configured_share_rounded_half_up",)]
+K_FULLDEV = [("test_every_dev_evaluation_is_the_whole_dev_set",), ("test_the_counts_of_run_4",)]
+K_CAPS = [("test_the_caps_of_the_runs_are_the_rulings_and_their_parts_fit_under_them",), ("test_the_pilot_config_numbers_are_the_rulings_and_its_bookings_are_its_own",), ("test_the_three_bookings_before_run_4_stay_inside_the_pilot_budget",)]
+K_DEVSCORE = [("test_the_dev_score_is_0_6_on_the_untargeted_families_and_0_4_on_the_other_five",)]
+K_FREE14 = [("test_the_free_tier_is_one_exact_id_behind_the_config_flag_and_the_caps_hold_shadow_dollars",)]
+K_FREEDIR = [("test_a_free_runs_folder_holds_shadow_dollars_and_no_money_field_c1s_gate_reads",)]
+K_FREEARGS = [("test_the_free_tier_flags_are_refused_outside_their_run",)]
+K_THROTTLE = [("test_the_throttle_watch_stops_on_the_window_mean_or_the_logged_backoff_and_counts_the_sdks_retry_lines",)]
+K_RETAIN = [("test_the_retention_keeps_the_top_two_feasible_the_latest_and_the_pinned_and_deletes_only_the_runs_own",)]
+K_NUMCHK = [("test_the_inline_numerics_check_compares_the_samplers_free_and_paid_log_probabilities",)]
+K_TRACEW = [("test_the_trace_value_tokens_take_a_quarter_of_the_decision_advantage",), ("test_an_rl_step_gives_the_trace_tokens_the_configured_share_of_the_decision_advantage",)]
+K_SFTGRID = [("test_the_stage1_leak_prior_stops_at_the_ceiling",)]
+K_TEMP = [("test_the_dev_temperature_diagnostic_is_fitted_on_the_untargeted_items_and_changes_nothing_else",)]
+K_SEEDS = [("test_two_rl_seeds_record_their_picks_and_one_checkpoint_is_picked_across_them",)]
+K_TIE = [("test_the_pick_takes_a_real_gain_in_the_dev_score_and_ties_go_to_the_lowest_family_then_the_brier_score",)]
 MUT4 = {
+    # addendum 2 (Carbon tinker-run4-dr2-1): the free tier (item 14)
+    "free_tier_takes_a_suffix": ("c2_train", 'return t.get("allow_free_tier") is True and t["base_model"] == FREE_TIER_MODEL', 'return t.get("allow_free_tier") is True and t["base_model"].lower().endswith(":free")', K_FREE14),
+    "free_tier_ignores_the_flag": ("c2_train", 'return t.get("allow_free_tier") is True and t["base_model"] == FREE_TIER_MODEL', 'return t["base_model"] == FREE_TIER_MODEL', K_FREE14),
+    "free_tier_flag_is_truthy": ("c2_train", 'return t.get("allow_free_tier") is True and t["base_model"] == FREE_TIER_MODEL', 'return bool(t.get("allow_free_tier")) and t["base_model"] == FREE_TIER_MODEL', K_FREE14),
+    "use_free_tier_without_the_flag": ("c2_train", 'if cfg["train"].get("allow_free_tier") is not True:\n        raise ValueError("--free-tier needs', 'if False:\n        raise ValueError("--free-tier needs', K_FREE14),
+    "the_free_id_is_metered_at_its_own_price": ("c2_train", 'return c1.price_for(SHADOW_PRICE_MODEL if free_tier(cfg) else cfg["train"]["base_model"])', 'return c1.price_for(cfg["train"]["base_model"])', K_FREE14),
+    "build_meters_at_the_free_price": ("c2_train", 'price = meter_price(cfg)                                                 # (on the free id', 'price = c1.price_for(t["base_model"])                                                 # (on the free id', K_FREE14),
+    "shadow_keeps_the_money": ("c2_train", "                out[k] = 0.0\n", "                out[k] = v\n", K_FREEDIR),
+    "shadow_skips_nested": ("c2_train", "out[k] = shadow_record(v)", "out[k] = v", K_FREEDIR),
+    "shadow_writer_passes_raw": ("c2_train", "self.inner.write(shadow_record(rec))", "self.inner.write(rec)", K_FREEDIR),
+    "free_close_books_the_shadow": ("c2_train", '"mode": "c2", "metered_spent_usd": 0.0,', '"mode": "c2", "metered_spent_usd": run_meter.spent,', K_FREEDIR),
+    "free_flags_allow_paid": ("c2_train", 'if args.paid:\n        out.append("--free-tier and --paid', 'if False:\n        out.append("--free-tier and --paid', K_FREEARGS),
+    "free_flags_skip_the_c1_state": ("c2_train", "if not _tinker_paths(args.c1_checkpoint):", "if False:", K_FREEARGS),
+    "two_seed_flags_pass_without_free": ("c2_train", "if defer or seeds is not None or rl is not None:\n            out.append", "if False:\n            out.append", K_FREEARGS),
+    "defer_without_its_stage1": ("c2_train", "if defer and (rl is None or not _tinker_paths(args.stage1_state, args.stage1_sampler)):", "if defer and rl is None:", K_FREEARGS),
+    # the throttle stop (item 15)
+    "throttle_window_mean_at_the_limit": ("c2_train", "if len(last) == self.window and sum(last) / self.window > self.max_mean:", "if len(last) == self.window and sum(last) / self.window >= self.max_mean:", K_THROTTLE),
+    "throttle_any_slow_step": ("c2_train", "if len(last) == self.window and sum(last) / self.window > self.max_mean:", "if max(last) > self.max_mean:", K_THROTTLE),
+    "throttle_ignores_backoff": ("c2_train", "if self.backoff_s > self.max_backoff:\n            raise ThrottleStop", "if False:\n            raise ThrottleStop", K_THROTTLE),
+    "backoff_log_counts_nothing": ("c2_train", "self.watch.backoff_s += float(m.group(1))", "pass", K_THROTTLE),
+    "backoff_log_misses_the_base_client": ("c2_train", 'BACKOFF_LOGGERS = ("tinker._base_client", "tinker.lib.retry_handler")', 'BACKOFF_LOGGERS = ("tinker.lib.retry_handler",)', K_THROTTLE),
+    "detach_keeps_the_handler": ("c2_train", "        lg.removeHandler(h)\n", "        pass\n", K_THROTTLE),
+    "exit_throttle_is_the_cost_cap": ("c2_train", "EXIT_THROTTLE = 6", "EXIT_THROTTLE = 3", K_THROTTLE),
+    # checkpoint retention and the preflight (item 16)
+    "retention_keeps_every_feasible": ("c2_train", "while left and len(top) < self.keep_top:", "while left:", K_RETAIN),
+    "retention_keeps_the_infeasible": ("c2_train", 'self.keys[p]["feasible"] == 3]', 'self.keys[p]["feasible"] >= 0]', K_RETAIN),
+    "retention_drops_the_latest": ("c2_train", "| ({self.own[-1]} if self.own else set())", "| set()", K_RETAIN),
+    "retention_drops_the_pinned": ("c2_train", "| {p for p in pinned if p}", "| set()", K_RETAIN),
+    "retention_keeps_the_worst": ("c2_train", "if self.sel.beats(self.keys[p], self.keys[best]):", "if self.sel.beats(self.keys[best], self.keys[p]):", K_RETAIN),
+    "retention_failure_ends_the_run": ("c2_train", "                self.failed.append(p)\n", "                raise\n", K_RETAIN),
+    "org_count_at_the_limit_refused": ("c2_train", "if count > limit:", "if count >= limit:", K_RETAIN),
+    "org_count_unknown_passes": ("c2_train", 'if isinstance(count, bool) or not isinstance(count, int) or count < 0:\n        return "the organisation', 'if False:\n        return "the organisation', K_RETAIN),
+    # the inline numerics check (item 17)
+    "numerics_sampler_bar_loose": ("c2_train", "ok_a, ok_b = n > 0 and a <= NUMERICS_SAMPLER_BAR,", "ok_a, ok_b = n > 0 and a <= NUMERICS_SAMPLER_BAR + 0.05,", K_NUMCHK),
+    "numerics_parity_reads_the_sampler": ("c2_train", "b = max([b] + [abs(x - y) for x, y in zip(free_lp, paid_lp)])", "b = max([b] + [abs(x - y) for x, y in zip(s.logprobs, paid_lp)])", K_NUMCHK),
+    "numerics_items_not_stage1_order": ("c2_train", "return _batch_order(train, seed, -1)[:n]", "return train[:n]", K_NUMCHK),
+    "numerics_passes_on_nothing": ("c2_train", "ok_a, ok_b = n > 0 and", "ok_a, ok_b = n >= 0 and", K_NUMCHK),
+    # the trace weight (item 19)
+    "trace_weight_ignored": ("c2_train", "(trace_weight * d if tm else d)", "(d if tm else d)", K_TRACEW),
+    "trace_weight_on_the_p_tokens": ("c2_train", "[[c if m else (trace_weight * d", "[[trace_weight * c if m else (trace_weight * d", K_TRACEW),
+    "trace_mask_is_the_whole_answer": ("c2_train", "span = rw.trace_char_span(text)\n", "span = (0, len(text))\n", K_TRACEW),
+    "trace_span_takes_the_quotes": ("c2_reward", "return None if m is None else m.span(1)", "return None if m is None else (m.start(1) - 1, m.end(1) + 1)", K_TRACEW),
+    "rl_step_ignores_the_trace_weight": ("c2_train", 'adv = factored_advantages(decs, cals, masks, tmasks, t["trace_adv_weight"])', "adv = factored_advantages(decs, cals, masks)", K_TRACEW),
+    "the_trace_weight_is_1": ("c2_config", '"trace_adv_weight": 0.25', '"trace_adv_weight": 1.0', K_TRACEW),
+    # the SFT grid (item 20)
+    "sft_leak_grid_back_to_0_95": ("c2_reward", "SFT_P_FAIL_LEAK = (0.65, 0.70, 0.75, 0.80, 0.85, 0.90)", "SFT_P_FAIL_LEAK = (0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)", K_SFTGRID),
+    # the dev temperature diagnostic (item 22)
+    "temperature_fit_on_every_family": ("c2_train", 'and r["family"] in UNTARGETED_DEV and r["p_leak"] is not None]', 'and r["p_leak"] is not None]', K_TEMP),
+    "temperature_not_clamped": ("c2_train", "tc = max(1.0, best)", "tc = best", K_TEMP),
+    "temperature_scales_the_wrong_way": ("c2_train", "math.exp(-math.log(q / (1.0 - q)) / temp))", "math.exp(-math.log(q / (1.0 - q)) * temp))", K_TEMP),
+    # two RL seeds (item 24)
+    "seed_pick_takes_the_last": ("c2_train", "if a is not None and (b is None or sel.beats(a, b)):", "if a is not None:", K_SEEDS),
+    "seed_pick_counts_a_missing_brier_as_0": ("c2_train", '"brier": math.inf if k.get("brier") is None else k["brier"]}', '"brier": 0.0 if k.get("brier") is None else k["brier"]}', K_SEEDS),
+    "seed_run_any_exit": ("c2_train", 'if f.get("exit_code") != 0 or f.get("mode") != "run4"', 'if f.get("mode") != "run4"', K_SEEDS),
+    "seed_run_not_free": ("c2_train", ' or f.get("free_tier") is not True:\n        return "it is not', ':\n        return "it is not', K_SEEDS),
+    "deferred_pick_kept_after_rollback": ("c2_train", '"pick": r["pick"] if same else None', '"pick": r["pick"]', K_SEEDS),
+    "seed_runs_read_the_loser": ("c2_train", "    w = recs[win]\n", "    w = recs[1 - win]\n", K_SEEDS),
+    "rl_seed_ignored": ("c2_train", 'return t["seed"] if t.get("rl_seed") is None else t["rl_seed"]', 'return t["seed"]', K_SEEDS),
+    "seed_runs_skip_the_reference": ("c2_train", 'ref = final_eval(ctx, "reference_stage1", w["stage1"]["sampler"], ctx.meters["stage1"], None)', 'ref = None', K_SEEDS),
+    # Carbon tinker-run4-neon-fixes ruling: the reward (Q2/Q5)
+    "the_ceiling_is_one_minus_the_floor": ("c2_reward", "p = min(max(p_leak, cfg.cal_floor), cfg.cal_ceil)", "p = min(max(p_leak, cfg.cal_floor), 1.0 - cfg.cal_floor)", K_CAL),
+    "there_is_no_ceiling": ("c2_reward", "p = min(max(p_leak, cfg.cal_floor), cfg.cal_ceil)", "p = min(max(p_leak, cfg.cal_floor), 1.0 - 1e-9)", K_CAL),
+    "the_cm_penalty_is_gone": ("c2_reward", 'cm = cfg.cm_penalty if (verdict == "PASS" and truth == "LEAK" and p_leak < cfg.confident_miss_p_below) else 0.0', "cm = 0.0", K_CM),
+    "the_cm_penalty_at_the_threshold": ("c2_reward", "p_leak < cfg.confident_miss_p_below) else 0.0", "p_leak <= cfg.confident_miss_p_below) else 0.0", K_CM),
+    "the_cm_penalty_on_any_verdict": ("c2_reward", 'cm = cfg.cm_penalty if (verdict == "PASS" and truth == "LEAK"', 'cm = cfg.cm_penalty if (truth == "LEAK"', K_CM),
+    "the_cm_penalty_on_a_clean_pass": ("c2_reward", 'cm = cfg.cm_penalty if (verdict == "PASS" and truth == "LEAK"', 'cm = cfg.cm_penalty if (verdict == "PASS"', K_CM),
+    "the_cm_penalty_is_doubled": ("c2_reward", "+ cfg.cal_scale * log_score(p_leak, truth, cfg) + cm", "+ cfg.cal_scale * log_score(p_leak, truth, cfg) + 2 * cm", K_CM),
+    "the_cm_penalty_moves_to_the_decision": ("c2_reward", "    d = decision_payoff(parsed[\"verdict\"], truth, cfg)\n", "    d = decision_payoff(parsed[\"verdict\"], truth, cfg) + (cfg.cm_penalty if parsed[\"verdict\"] == \"PASS\" and truth == \"LEAK\" and parsed[\"p_leak\"] < cfg.confident_miss_p_below else 0.0)\n", K_CM),
+    "the_ceiling_check_is_gone": ("c2_reward", 'if not raw["cal_floor"] < raw["cal_ceil"] < 1:', "if False:", K_RCFG),
+    "the_ceiling_may_be_1": ("c2_reward", 'if not raw["cal_floor"] < raw["cal_ceil"] < 1:', 'if not raw["cal_floor"] < raw["cal_ceil"] <= 1:', K_RCFG),
+    "the_penalty_may_be_positive": ("c2_reward", 'if raw["cm_penalty"] > 0:', "if False:", K_RCFG),
+    "the_penalty_of_0_is_refused": ("c2_reward", 'if raw["cm_penalty"] > 0:', 'if raw["cm_penalty"] >= 0:', K_RCFG),
+    # Carbon tinker-run4-doc-review-1 (D3/D4, D11)
+    "the_rl_loss_is_importance_sampling": ("c2_config", '"loss_fn": "cispo",', '"loss_fn": "importance_sampling",', K_CISPO),
+    "the_numerics_read_the_prompt_positions": ("c2_train", "zip(list(tr)[-len(s):], s)", "zip(list(tr)[:len(s)], s)", K_NUM),
+    "the_numerics_sign_is_flipped": ("c2_train", "d = [float(a) - float(b) for a, b in", "d = [float(b) - float(a) for a, b in", K_NUM),
+    "the_numerics_take_the_largest_ratio": ("c2_train", "p99 = ratios[max(0, math.ceil(0.99 * len(ratios)) - 1)]", "p99 = ratios[-1]", K_NUM),
+    "the_numerics_are_not_capped": ("c2_train", "ratios.append(math.exp(min(sum(d), 50.0)))", "ratios.append(math.exp(min(sum(d), 700.0)))", K_NUM),
+    "the_numerics_flag_ignores_the_ratio": ("c2_train", "top > NUMERICS_TOKEN_DELTA_FLAG or p99 > NUMERICS_SEQ_RATIO_FLAG", "top > NUMERICS_TOKEN_DELTA_FLAG", K_NUM),
+    "the_numerics_on_every_step": ("c2_train", "        if step == 0 and ctx.state is not None:", "        if ctx.state is not None:", K_NUMSTEP),
+    "the_numerics_are_never_recorded": ("c2_train", '            ctx.state["numerics_first_rl_step"] = numerics_diagnostic(', '            _ = numerics_diagnostic(', K_NUMSTEP),
+    "a_30_second_wait_on_forward_backward": ("c2_train", "out = fb.result(timeout=c1.RESULT_TIMEOUT_S)", "out = fb.result(timeout=30)", K_WAIT),
+    # the guide (Q1)
+    "the_fake_codec_reads_the_task_files_guide": ("c2_train", '        text = build_prompt(item) if "question" in item', '        text = tasks().build_prompt(item) if "question" in item', K_GUIDE),
+    "the_guide_drops_the_unused_line_rule": ("c2_train", '"A cancelled shift or unused line is PASS.\\n"', '"A cancelled shift is PASS.\\n"', K_GUIDE),
+    "the_guide_drops_the_abstain_rule": ("c2_train", '    "ABSTAIN if a binding, horizon or window is not shown.\\n"\n', "", K_GUIDE),
+    "the_guide_puts_the_verdict_first": ("c2_train", """'Reply in JSON: trace, evidence (leaky line or ""), p_leak, verdict.\\n'""", """'Reply in JSON: verdict, trace, evidence (leaky line or ""), p_leak.\\n'""", K_GUIDE),
+    "the_guide_is_the_long_one": ("c2_train", '    "p_leak below 0.20 only if surely causal.")', '    "p_leak below 0.20 only if surely causal. Judge the net effect on the used output: a forward shift cancelled before use, or an unused line, is PASS.")', K_GUIDE + K_GTOK),
+    "the_guide_token_cap_is_150": ("c2_train", "RUN4_GUIDE_MAX_TOKENS = 130", "RUN4_GUIDE_MAX_TOKENS = 150", K_GTOK),
+    # Stage 1 and the replay (Q4)
+    "stage1_takes_the_rl_replay": ("c2_train", '        rep = replay_batch(ctx, 1000 + steps, t["sft_replay_per_step"])', '        rep = replay_batch(ctx, 1000 + steps, t["replay_per_step"])', K_SFT),
+    "the_replay_rule_is_reversed": ("c2_train", '(pf["replay_big"] if t["prompts_per_step"] == pf["prompts_big"] else pf["replay_small"])', '(pf["replay_small"] if t["prompts_per_step"] == pf["prompts_big"] else pf["replay_big"])', K_REPLAY),
+    "the_replay_rule_is_gone": ("c2_train", 'if t["replay_per_step"] != (pf["replay_big"]', 'if False and t["replay_per_step"] != (pf["replay_big"]', K_REPLAY),
+    "run_4_replay_is_swapped": ("c2_train", '"replay_per_step": pf["replay_big"] if big else pf["replay_small"]}', '"replay_per_step": pf["replay_small"] if big else pf["replay_big"]}', K_REPLAY),
+    "the_pilot_keeps_the_committed_replay": ("c2_train", ',\n                            replay_per_step=pf["replay_big"] if big else pf["replay_small"])', ')', K_REPLAY + K_MODE),
+    "the_pilot_record_drops_the_replay": ("c2_train", '"replay_per_step": t["replay_per_step"], "group_size"', '"group_size"', K_RPILOT),
+    # the UNCLEAR share (Q6)
+    "the_unclear_count_rounds_down": ("c2_train", '* k + Decimal("0.5")).to_integral_value', '* k + Decimal("0")).to_integral_value', K_UNCLEAR),
+    "the_unclear_count_rounds_half_down": ("c2_train", '* k + Decimal("0.5")).to_integral_value(rounding="ROUND_FLOOR")', '* k + Decimal("0.5")).to_integral_value(rounding="ROUND_CEILING") - 1', K_UNCLEAR),
+    "the_unclear_share_is_ignored": ("c2_train", "    if share > 0 and unclear and clear:", "    if False:", K_UNCLEAR),
+    "the_unclear_items_come_from_the_clear_walk": ("c2_train", '_cycle(unclear, rl_seed(t), step, n_u, "unclear")', '_cycle(clear, t["seed"], step, n_u, "unclear")', K_UNCLEAR),
+    "the_clear_part_is_drawn_from_every_item": ("c2_train", 'return _cycle(clear, rl_seed(t), step, k - n_u)', 'return _cycle(ctx.train, t["seed"], step, k - n_u)', K_UNCLEAR),
+    "the_share_may_be_1": ("c2_train", 'if not 0 <= t["unclear_share"] < 1:', 'if not 0 <= t["unclear_share"] <= 1:', K_UNCLEAR),
+    # the checkpoint pick (Q3)
+    "the_weights_are_the_plain_macro": ("c2_train", "DEV_UNTARGETED_WEIGHT = 0.60 ", "DEV_UNTARGETED_WEIGHT = 0.375 ", K_DEVSCORE),
+    "the_weights_are_even": ("c2_train", "DEV_UNTARGETED_WEIGHT = 0.60 ", "DEV_UNTARGETED_WEIGHT = 0.5 ", K_DEVSCORE),
+    "the_other_families_take_the_untargeted_weight": ("c2_train", "(1.0 - DEV_UNTARGETED_WEIGHT) * targeted", "DEV_UNTARGETED_WEIGHT * targeted", K_DEVSCORE),
+    "the_other_families_include_the_untargeted": ("c2_train", 'targeted = _mean([v["balanced_accuracy"] for f, v in fams.items() if f not in UNTARGETED_DEV])', 'targeted = _mean([v["balanced_accuracy"] for f, v in fams.items()])', K_DEVSCORE),
+    "the_pick_ranks_by_the_macro": ("c2_train", '        if abs(a["dev_ba_score"] - b["dev_ba_score"]) > self.min_delta:\n            return a["dev_ba_score"] > b["dev_ba_score"]', '        if abs(a["macro_ba"] - b["macro_ba"]) > self.min_delta:\n            return a["macro_ba"] > b["macro_ba"]', K_DEVSCORE),
+    "the_tie_break_prefers_the_lower_minimum": ("c2_train", 'return a["min_ba"] > b["min_ba"]', 'return a["min_ba"] < b["min_ba"]', K_TIE),
+    "the_tie_break_skips_the_minimum": ("c2_train", 'if a["min_ba"] != b["min_ba"]:', "if False:", K_TIE),
+    "the_tie_break_reads_the_untargeted_families": ("c2_train", 'if a["min_ba"] != b["min_ba"]:\n            return a["min_ba"] > b["min_ba"]', 'if a["untargeted_ba"] != b["untargeted_ba"]:\n            return a["untargeted_ba"] > b["untargeted_ba"]', K_TIE),
+    "the_real_gain_reads_the_macro": ("c2_train", 'key["dev_ba_score"] > self.best["dev_ba_score"] + self.min_delta', 'key["macro_ba"] > self.best["macro_ba"] + self.min_delta', K_PICK),
+    "the_minimum_skips_a_missing_figure": ("c2_train", 'min(low) if low and len(low) == len(bas) else -1.0', 'min(low) if low else -1.0', K_DEVSCORE),
+    # the committed numbers (c2_config.json: Q3, Q4, Q6, Q8)
+    "the_seed_cap_is_1_35": ("c2_config", '"total": 1.9,', '"total": 1.35,', K_CAPS),
+    "the_small_pilot_cap_is_2_35": ("c2_config", '"total": 2.5,', '"total": 2.35,', K_CAPS),
+    "the_big_pilot_cap_is_3_07": ("c2_config", '"total": 3.25,', '"total": 3.07,', K_CAPS),
+    "the_run_4_cap_is_17": ("c2_config", '"total": 19.0,', '"total": 17.0,', K_CAPS),
+    "the_rl_arm_eats_the_reserve": ("c2_config", '"rl_arm": 16.84,', '"rl_arm": 17.34,', K_CAPS),
+    "the_seed_stage1_cap_is_the_old": ("c2_config", '"stage1_sft": 1.649,', '"stage1_sft": 1.09,', K_CAPS),
+    "the_pilot_budget_is_6_85": ("c2_config", '"budget_usd": 7.65,', '"budget_usd": 6.85,', K_CAPS),
+    "the_unclear_share_is_0": ("c2_config", '"unclear_share": 0.18,', '"unclear_share": 0.0,', K_UNCLEAR),
+    "the_unclear_share_is_0_2": ("c2_config", '"unclear_share": 0.18,', '"unclear_share": 0.15,', K_UNCLEAR),
+    "the_dev_slice_is_240": ("c2_config", '"dev_n": 760,', '"dev_n": 240,', K_FULLDEV),
+    "the_dev_unclear_slice_is_48": ("c2_config", '"dev_unclear_n": 120,', '"dev_unclear_n": 48,', K_FULLDEV),
+    "stage1_takes_2400": ("c2_config", '"sft_examples": 3400,', '"sft_examples": 2400,', K_SFT),
+    "stage1_rate_is_3e_05": ("c2_config", '"lr_sft": 4.5e-05,', '"lr_sft": 3e-05,', K_SFT),
+    "the_big_replay_is_6": ("c2_config", '"replay_big": 9,', '"replay_big": 6,', K_REPLAY),
+    "the_ceiling_is_0_95": ("c2_config", '"cal_ceil": 0.9,', '"cal_ceil": 0.95,', K_CAL),
+    "the_penalty_is_0": ("c2_config", '"cm_penalty": -1.0,', '"cm_penalty": 0.0,', K_CAL),
     "p_mask_counts_the_token_after_the_number": ("c2_train", "out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)", "out.append(pos <= span[1] and pos + len(t) > span[0] and len(t) > 0)", K_MASK),
     "p_mask_counts_the_token_before_the_number": ("c2_train", "out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)", "out.append(pos < span[1] and pos + len(t) >= span[0] and len(t) > 0)", K_MASK),
     "p_mask_marks_nothing_for_an_empty_token_wrongly": ("c2_train", "out.append(pos < span[1] and pos + len(t) > span[0] and len(t) > 0)", "out.append(pos < span[1] and pos + len(t) > span[0])", K_MASK),
-    "factored_swaps_the_two_terms": ("c2_train", "return [[c if m else d for m in mask] for d, c, mask in zip(da, ca, masks)]", "return [[d if m else c for m in mask] for d, c, mask in zip(da, ca, masks)]", K_FACT),
+    "factored_swaps_the_two_terms": ("c2_train", "[[c if m else (trace_weight * d if tm else d) for m, tm in zip(mask, tmask)]", "[[d if m else (trace_weight * c if tm else c) for m, tm in zip(mask, tmask)]", K_FACT),
     "factored_centres_calibration_on_the_decision": ("c2_train", "da, ca = group_advantages(dec), group_advantages(cal)", "da, ca = group_advantages(dec), group_advantages(dec)", K_FACT),
     "factored_does_not_centre": ("c2_train", "da, ca = group_advantages(dec), group_advantages(cal)", "da, ca = list(dec), list(cal)", K_FACT),
     "p_span_takes_an_escaped_p_in_the_evidence": ("c2_reward", 'if m.start() == 0 or text[m.start() - 1] != "\\\\":', 'if True:', K_MASK),
     "pick_prefers_fewer_feasible_conditions": ("c2_train", 'return a["feasible"] > b["feasible"]', 'return a["feasible"] < b["feasible"]', K_PICK),
-    "pick_takes_any_macro_gain": ("c2_train", 'if abs(a["macro_ba"] - b["macro_ba"]) > self.min_delta:', 'if abs(a["macro_ba"] - b["macro_ba"]) > 0:', K_PICK),
+    "pick_takes_any_score_gain": ("c2_train", 'if abs(a["dev_ba_score"] - b["dev_ba_score"]) > self.min_delta:', 'if abs(a["dev_ba_score"] - b["dev_ba_score"]) > 0:', K_PICK),
     "stop_before_the_floor": ("c2_train", "return self.bad >= self.patience and step >= self.floor", "return self.bad >= self.patience or step >= self.floor", K_PICK),
     "confident_miss_at_the_gate_is_feasible": ("c2_train", 'cm < g["confident_miss_max"]', 'cm <= g["confident_miss_max"]', K_PICK),
     "a_pick_won_on_the_brier_score_restarts_the_count": ("c2_train", "self.bad = 0 if real else self.bad + 1", "self.bad = 0", K_PICK),
@@ -1252,7 +2129,7 @@ MUT4 = {
     "the_control_rule_binds_without_a_control": ("c2_train", 'if "control" in arms and t["prompts_per_step"] * t["rl_max_steps"]', 'if t["prompts_per_step"] * t["rl_max_steps"]', [("test_the_arms_of_the_config_are_checked_and_a_dropped_control_arm_holds_no_money",)]),
     "arms_may_lack_the_rl_arm": ("c2_train", 'and all(a in ("rl", "control") for a in arms) and "rl" in arms)', 'and all(a in ("rl", "control") for a in arms))', [("test_the_arms_of_the_config_are_checked_and_a_dropped_control_arm_holds_no_money",)]),
     "the_budget_answer_drops_the_trace": ("c2_train", 'target["evidence"], target.get("trace", ""))', 'target["evidence"])', [("test_the_budget_answer_counts_the_trace_and_is_never_shorter_than_the_target",)]),
-    "the_paid_booking_is_23": ("c2_train", "PAID_TOTAL_CAP = 17.0", "PAID_TOTAL_CAP = 23.0", [("test_the_committed_config_is_run_4s_one_arm_17_dollar_plan",)]),
+    "the_paid_booking_is_17": ("c2_train", "PAID_TOTAL_CAP = 19.0", "PAID_TOTAL_CAP = 17.0", [("test_the_committed_config_is_run_4s_one_arm_19_dollar_plan",)]),
     "the_answer_order_is_changed": ("c2_reward", 'ANSWER_ORDER = ("trace", "evidence", "p_leak", "verdict")', 'ANSWER_ORDER = ("evidence", "trace", "p_leak", "verdict")', K_ORDER),
     "the_answer_is_written_verdict_first": ("c2_reward", '{"trace": trace, "evidence": evidence, "p_leak": round(float(p_leak), 3), "verdict": verdict}', '{"verdict": verdict, "trace": trace, "evidence": evidence, "p_leak": round(float(p_leak), 3)}', K_ORDER),
     "the_trace_has_no_length_cap": ("c2_reward", "if not isinstance(tr, str) or not _clean_evidence(tr, cfg.trace_max_chars):", "if not isinstance(tr, str):", K_PARSE),
@@ -1303,7 +2180,7 @@ MUT4 = {
     # the seed and pilot modes of c2_train.py, and the read-only pick of c2_pilot.py (the coordinator's decision 1)
     "the_seed_books_a_pilots_caps": ("c2_train", 'caps = pf["seed_caps"]', 'caps = pf["small_caps"]', K_MODE),
     "the_pilot_caps_are_swapped": ("c2_train", 'caps = pf["big_caps" if big else "small_caps"]', 'caps = pf["small_caps" if big else "big_caps"]', K_MODE),
-    "a_pilot_may_stop_early": ("c2_train", ', rl_max_steps=n, no_stop_before_step=n)', ', rl_max_steps=n)', K_MODE),
+    "a_pilot_may_stop_early": ("c2_train", ', rl_max_steps=n, no_stop_before_step=n,', ', rl_max_steps=n,', K_MODE),
     "the_pilot_steps_ignore_the_flag": ("c2_train", 'n = pf["rl_steps"] if rl_steps is None else rl_steps', 'n = pf["rl_steps"]', K_MODE),
     "the_pilot_steps_refuse_the_maximum": ("c2_train", '1 <= n <= cfg["train"]["rl_max_steps"]', '1 <= n < cfg["train"]["rl_max_steps"]', K_MODE),
     "the_pilot_steps_take_zero": ("c2_train", '1 <= n <= cfg["train"]["rl_max_steps"]', '0 <= n <= cfg["train"]["rl_max_steps"]', K_MODEREF),
@@ -1314,7 +2191,7 @@ MUT4 = {
     "run_4_takes_pilot_flags": ("c2_train", 'if mode == "run4":\n        if lr_rl is not None or rl_steps is not None:', 'if mode == "run4":\n        if False:', K_MODEREF),
     "the_seed_takes_pilot_flags": ("c2_train", 'if mode == "seed":\n        if lr_rl is not None or rl_steps is not None:', 'if mode == "seed":\n        if False:', K_MODEREF),
     "the_mode_edits_the_committed_config": ("c2_train", 'out = json.loads(json.dumps(cfg))\n    if mode == "seed"', 'out = cfg\n    if mode == "seed"', K_MODE),
-    "stage1_flags_pass_outside_a_pilot": ("c2_train", 'if args.mode != "pilot" and given:', 'if False and given:', K_MODEREF),
+    "stage1_flags_pass_outside_a_pilot": ("c2_train", 'if args.mode != "pilot" and given and', 'if False and given and', K_MODEREF),
     "a_paid_pilot_needs_one_tinker_path": ("c2_train", 'and not all(isinstance(x, str) and x.startswith("tinker://")', 'and not any(isinstance(x, str) and x.startswith("tinker://")', K_MODEREF),
     "an_unpaid_pilot_needs_tinker_paths": ("c2_train", 'if args.paid and args.mode == "pilot" and not all(', 'if args.mode == "pilot" and not all(', K_MODEREF),
     "the_seed_fit_drops_its_checks": ("c2_train", 'need = est["stage1_with_reference_eval"] + est["seed_extra"]', 'need = est["stage1_with_reference_eval"]', K_FITS),
@@ -1372,19 +2249,29 @@ def _run_killers(me, killers):
     return None
 
 
+def _apply_mutant(monkeypatch, file, old, new):
+    """A code mutant replaces the module's global of this file; a `c2_config` mutant (a committed number edited in c2_config.json's text) replaces the test's CFG, PF and G."""
+    me = sys.modules[__name__]
+    if file == "c2_config":
+        text = (GYM / "c2_config.json").read_text(encoding="utf-8")
+        assert text.count(old) == 1, old
+        cfg = json.loads(text.replace(old, new, 1))
+        for name, v in (("CFG", cfg), ("PF", cfg["pilot"]), ("G", cfg["gates"])):
+            monkeypatch.setattr(me, name, v)
+    else:
+        monkeypatch.setattr(me, _GLOBAL_OF[file], _mutant(file, old, new))
+    return me
+
+
 @pytest.mark.parametrize("mid", sorted(MUT4))
 def test_each_run4_mutant_is_killed(mid, monkeypatch):
     file, old, new, killers = MUT4[mid]
-    mod = _mutant(file, old, new)
-    me = sys.modules[__name__]
-    monkeypatch.setattr(me, _GLOBAL_OF[file], mod)
+    me = _apply_mutant(monkeypatch, file, old, new)
     assert _run_killers(me, killers) is not None, f"mutant {mid} survived"
 
 
 @pytest.mark.parametrize("mid", sorted(MUT4))
 def test_a_no_op_edit_of_each_run4_mutant_site_survives_every_killer(mid, monkeypatch):
     file, old, new, killers = MUT4[mid]
-    mod = _mutant(file, old, old)
-    me = sys.modules[__name__]
-    monkeypatch.setattr(me, _GLOBAL_OF[file], mod)
+    me = _apply_mutant(monkeypatch, file, old, old)
     assert _run_killers(me, killers) is None

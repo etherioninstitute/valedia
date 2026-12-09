@@ -5,7 +5,7 @@ the rules of the trainer are tests in tests/tools/test_tinker_gym_c2.py; the num
               mixed with C1 replay items. Saves the Stage-1 state and sampler: the KL reference and the control's start.
     Stage 2   GRPO. Per step: sample G answers for each of P prompts, grade them with c2_reward, advantage = reward minus
               the group mean, a per-token KL leash to the Stage-1 reference (the cookbook's `incorporate_kl_penalty`
-              formula), `forward_backward(loss_fn="importance_sampling")` + `optim_step`, plus a small replay
+              formula), `forward_backward(loss_fn=train.loss_fn)` (run 4: "cispo") + `optim_step`, plus a small replay
               cross-entropy step. Dev-set early stopping; the best dev point is the arm's result.
     Control   the same start (Stage 1), the same train items, weighted cross-entropy on the same Stage-1 targets (`sft_target`: the right verdict and evidence, a p_leak from the
               verdict's grid by a hash of the item id; NOT the oracle answer's 0.97 / 0.03 / 0.5) (no RL).
@@ -37,10 +37,12 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -123,6 +125,30 @@ def tasks():
     return _TASKS
 
 
+# The answer guide every C2 prompt of run 4 ends with (Carbon tinker-run4-neon-fixes ruling Q1; made terse by Carbon tinker-run4-doc-review-1, D10: at most RUN4_GUIDE_MAX_TOKENS tokens of the run's own tokenizer, 5 to 7
+# flat lines). It replaces c2_tasks.PROMPT_GUIDE at prompt-build time, here, so that c2_tasks.py (whose last commit seeds the generator) and the held-out pin (the sha256 of the locked file's bytes: item content, never a
+# rendered prompt) do not move. It keeps that guide's first two sentences word for word, names the four keys in the order the Stage-1 targets write them (`c2_reward.ANSWER_ORDER`), the evidence rule, the three verdicts,
+# the net causal effect rule, the ABSTAIN rule and the p_leak floor of a PASS. The 130-token cap leaves no room for the trace's literal form `<target>|<op>|<net_lag_or_?>` and its 64-character cap, nor "p_leak: 0 to 1"
+# (the shortest guide holding them as well measured 142 tokens): those three are taught by every Stage-1 target and enforced by the grader. Measured with the Inkling-2-Mini tokenizer (tinker_cookbook get_tokenizer,
+# what `_TinkerCodec` uses): RUN4_GUIDE_TOKENS. Call-1 replay items (kalshi_traps) are rendered by C1's own codec and never read it.
+RUN4_GUIDE_MAX_TOKENS = 130
+RUN4_GUIDE_TOKENS = 128                  # (measured offline with the real tokenizer on this exact text; a test holds the text to its sha256 so an edit cannot keep this figure)
+RUN4_PROMPT_GUIDE = (
+    "You audit backtest code for look-ahead bias.\n"
+    "A decision is made at the close of bar t and may use only information that was available then; fills and labels follow the same rule.\n"
+    'Reply in JSON: trace, evidence (leaky line or ""), p_leak, verdict.\n'
+    "verdict: PASS, FAIL_LEAK or ABSTAIN, by net effect on the used output.\n"
+    "A cancelled shift or unused line is PASS.\n"
+    "ABSTAIN if a binding, horizon or window is not shown.\n"
+    "p_leak below 0.20 only if surely causal.")
+
+
+def build_prompt(item: dict) -> str:
+    """What the model reads for a C2 item: its question (the code and the question, c2_tasks.question_text) and `RUN4_PROMPT_GUIDE`. Every C2 prompt of the trainer is built here (both codecs: Stage 1, RL, the dev, held-out and frozen
+    evaluations, the token estimates and the size checks)."""
+    return item["question"] + "\n\n" + RUN4_PROMPT_GUIDE                       # (the same text as c2_tasks.build_prompt's own form, the guide being run 4's; not an f-string: an f-string site here would be a message site for the escape guard)
+
+
 EXIT_OK, EXIT_ERROR, EXIT_REFUSED, EXIT_COST_CAP, EXIT_PARTIAL = c1.EXIT_OK, c1.EXIT_ERROR, c1.EXIT_REFUSED, c1.EXIT_COST_CAP, c1.EXIT_PARTIAL
 EXIT_GATE_STOP = 5                       # C2 only (C1 has no such code): the run was stopped by a quality gate after money moved; the close line books the spend (exit 4 or 1 wins when that line's backup, pin or write fails)
 
@@ -134,8 +160,212 @@ CONFIG_PATH = HERE / "c2_config.json"
 _SCHEMA_PATH = HERE / "c2_config.json"                 # the committed file the types are read from (never swapped, unlike CONFIG_PATH in tests)
 PLAN_PATH = HERE / "c2_plan.md"
 MICRO_DOLLAR = Decimal("0.000001")                       # the arm caps and the reserve must leave this much of the total over: float rounding (about 1e-12) can never matter
-PAID_TOTAL_CAP = 17.0                                   # a paid run books exactly this (run 4's booking, down from run 3's 23: Carbon's ruling 2; inside the room the owner's total leaves, and inside one run's ceiling), never another
+PAID_TOTAL_CAP = 19.0                                   # a paid run books exactly this (run 4's booking: 23 in run 3, 17 after Carbon's ruling 2, 19 after Carbon tinker-run4-neon-fixes ruling Q8; inside the room the owner's total leaves, and inside one run's ceiling), never another
 CONFIG_IN_REPO = "tools/tinker_gym/c2_config.json"
+
+# The free tier (Carbon tinker-run4-dr2-1, ruling R1): `--free-tier` runs C2 on this one id, an exact string (never a suffix match), and only when the committed config says train.allow_free_tier true; `c1.is_paid` is not changed. The free id
+# books nothing in the spend ledger (C1's own rule: `c1.reserve_spend` refuses a free model; a free run writes its zero close line to free_log.jsonl in its run folder, as C1's free runs do). Every token is still priced at the paid rates of
+# SHADOW_PRICE_MODEL, and the run's caps hold those shadow dollars exactly as a paid run's caps hold real ones; the run folder writes them as shadow_usd / shadow_spent_usd, with usd and spent_usd at 0.0 (C1's folder gate reads those two names).
+FREE_TIER_MODEL = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+SHADOW_PRICE_MODEL = c1.PAID_MODEL
+EXIT_THROTTLE = 6                        # C2 only: a free-tier stage was throttled (the step-time or backoff limit of `free_tier`) and stopped cleanly, its state saved; nothing relaunches on the paid id (the lead decides)
+
+
+def free_tier(cfg: dict) -> bool:
+    """Whether `cfg` runs on the free id: train.allow_free_tier is exactly true and the base model is exactly FREE_TIER_MODEL."""
+    t = cfg["train"]
+    return t.get("allow_free_tier") is True and t["base_model"] == FREE_TIER_MODEL
+
+
+def use_free_tier(cfg: dict) -> dict:
+    """`cfg` with FREE_TIER_MODEL as its base model (a copy; the committed config is never edited). A ValueError unless train.allow_free_tier is exactly true."""
+    if cfg["train"].get("allow_free_tier") is not True:
+        raise ValueError("--free-tier needs train.allow_free_tier true in the committed config")
+    out = json.loads(json.dumps(cfg))
+    out["train"]["base_model"] = FREE_TIER_MODEL
+    return out
+
+
+def meter_price(cfg: dict):
+    """The price row the meters charge: the base model's own, or on the free id the paid rates of SHADOW_PRICE_MODEL (the shadow dollars the caps hold)."""
+    return c1.price_for(SHADOW_PRICE_MODEL if free_tier(cfg) else cfg["train"]["base_model"])
+
+
+SHADOW_FIELDS = ("usd", "spent_usd")            # the money fields C1's folder gate reads in metrics.jsonl and final.json (c1.RUN_FOLDER_MONEY_FIELDS), at any depth
+
+
+def shadow_record(obj):
+    """A free run's record: every SHADOW_FIELDS value, at any depth, set to 0.0 and kept beside it as shadow_<name> (a free run moved no money; the shadow figure is what the paid id would have cost)."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in SHADOW_FIELDS:
+                out["shadow_" + k] = v
+                out[k] = 0.0
+            else:
+                out[k] = shadow_record(v)
+        return out
+    if isinstance(obj, list):
+        return [shadow_record(v) for v in obj]
+    return obj
+
+
+class ShadowWriter:
+    """The metrics writer of a free run: each line through `shadow_record`."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def write(self, rec: dict) -> None:
+        self.inner.write(shadow_record(rec))
+
+    def close(self) -> None:
+        self.inner.close()
+
+
+def free_close_record(run_id: str, run_meter, caps: dict, started: str, code: int) -> dict:
+    """A free run's close line (free_log.jsonl in its run folder, never the spend ledger): zero metered and recorded dollars, and the shadow dollars beside them."""
+    return {"event": "close", "run_id": run_id, "model": FREE_TIER_MODEL, "token": None, "mode": "c2", "metered_spent_usd": 0.0, "unmetered_reserve_usd": 0.0,
+            "recorded_usd": 0.0, "shadow_metered_usd": run_meter.spent, "shadow_price_model": SHADOW_PRICE_MODEL, "checkpoints": run_meter.checkpoints, "checkpoint_usd": 0.0,
+            "cap_usd": caps["total"], "started_at": started, "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "exit_code": code, "status": "closed"}
+
+
+class ThrottleStop(Exception):
+    """A free-tier stage stopped by the throttle limits; `saved` is the state saved at the stop (None when none could be saved)."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason, self.saved = reason, None
+
+
+class ThrottleWatch:
+    """The free tier's throttle limits (Carbon tinker-run4-dr2-1 R1, the lead's change): a stage stops when its steps average more than `max_mean_step_s` over the last `step_window` steps, or when the SDK's logged retry backoff totals more
+    than `max_backoff_s`. Checked after each step (`note_step` raises ThrottleStop); the backoff is added by `BackoffLog` from the SDK's own retry log lines and only read here."""
+
+    def __init__(self, ft: dict):
+        self.max_mean, self.window, self.max_backoff = float(ft["max_mean_step_s"]), int(ft["step_window"]), float(ft["max_backoff_s"])
+        self.steps: list[float] = []
+        self.backoff_s = 0.0
+
+    def note_step(self, seconds: float) -> None:
+        self.steps.append(float(seconds))
+        last = self.steps[-self.window:]
+        if len(last) == self.window and sum(last) / self.window > self.max_mean:
+            raise ThrottleStop(f"the free id averaged {sum(last) / self.window:.1f} s a step over the last {self.window:d} steps (limit {self.max_mean:g} s)")
+        if self.backoff_s > self.max_backoff:
+            raise ThrottleStop(f"the SDK's retry backoff totals {self.backoff_s:.0f} s (limit {self.max_backoff:g} s)")
+
+    def record(self) -> dict:
+        return {"steps": len(self.steps), "last_window_mean_s": (sum(self.steps[-self.window:]) / len(self.steps[-self.window:])) if self.steps else None, "backoff_s": self.backoff_s}
+
+
+_BACKOFF = re.compile(r"Retrying (?:request to \S+ )?in ([0-9]+(?:\.[0-9]+)?) ?s")
+BACKOFF_LOGGERS = ("tinker._base_client", "tinker.lib.retry_handler")       # the SDK loggers that log each retry's sleep at DEBUG ("Retrying request to %s in %f seconds", "Retrying in %.2fs"); the 429 sleeps of tinker.lib.api_future_impl log nothing, the step-time limit sees them
+
+
+class BackoffLog(logging.Handler):
+    """Adds each retry sleep the SDK logs to a ThrottleWatch. A record at WARNING or above still reaches the last-resort handler when nothing else would show it."""
+
+    def __init__(self, watch: ThrottleWatch):
+        super().__init__(logging.DEBUG)
+        self.watch = watch
+
+    def emit(self, record) -> None:
+        try:
+            m = _BACKOFF.search(record.getMessage())
+            if m:
+                self.watch.backoff_s += float(m.group(1))
+            if record.levelno >= logging.WARNING and not logging.getLogger().handlers and logging.lastResort is not None:
+                logging.lastResort.handle(record)
+        except Exception:  # noqa: BLE001 - a log line never ends the run
+            pass
+
+
+def attach_backoff_log(watch: ThrottleWatch) -> list:
+    """Hooks BackoffLog onto BACKOFF_LOGGERS (at DEBUG); returns what `detach_backoff_log` undoes."""
+    h, held = BackoffLog(watch), []
+    for name in BACKOFF_LOGGERS:
+        lg = logging.getLogger(name)
+        held.append((lg, lg.level, h))
+        lg.addHandler(h)
+        lg.setLevel(logging.DEBUG)
+    return held
+
+
+def detach_backoff_log(held: list) -> None:
+    for lg, level, h in held:
+        lg.removeHandler(h)
+        lg.setLevel(level)
+
+
+def throttle_save(ctx, trainer, meter, name: str) -> str | None:
+    """The state saved when a throttle stop ends a stage (charged as every checkpoint is); None when the save cannot be paid for or fails."""
+    try:
+        meter.charge_checkpoint("save_state")
+        return trainer.save_state(name)
+    except Exception as exc:  # noqa: BLE001 - the stop itself is the result
+        log.warning("throttle stop: the state could not be saved: %s", type(exc).__name__)
+        return None
+
+
+def org_checkpoint_problem(count, limit: int, total: int = 100) -> str | None:
+    """The preflight of the checkpoint count (Carbon tinker-run4-dr2-1 R1/R7, the lead's change): refused above `limit` of the organisation's `total` checkpoints, or when the count is unknown."""
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return "the organisation's checkpoint count could not be read: refused until it can"
+    if count > limit:
+        return f"the organisation holds {count:d}/{total:d} checkpoints, above {limit:d}/{total:d}: free some (never another run's final) before a C2 run"
+    return None
+
+
+class SamplerRetention:
+    """The run's own intermediate samplers (Carbon tinker-run4-dr2-1 R1/R7, the lead's change): after each dev evaluation it keeps the `keep_top` best fully feasible ones (all three conditions, DevSelector's order), the latest one and every
+    sampler the run still points at (`pinned`: the pick, the sampler in use), and deletes the rest. It only ever deletes a path this run's own `save_sampler` returned (`saved`): never a C1 state, a Stage-1 sampler, another run's checkpoint
+    or a final."""
+
+    def __init__(self, delete, keep_top: int, g: dict, min_delta: float):
+        self.delete, self.keep_top = delete, int(keep_top)
+        self.sel = DevSelector(1, min_delta, 0, g)
+        self.own: list[str] = []
+        self.keys: dict[str, dict] = {}
+        self.deleted: list[str] = []
+        self.failed: list[str] = []
+
+    def saved(self, path: str) -> None:
+        if path not in self.own:
+            self.own.append(path)
+
+    def scored(self, path: str, key: dict) -> None:
+        self.keys[path] = key
+
+    def keep(self, pinned) -> set:
+        left = [p for p in self.own if p in self.keys and self.keys[p]["feasible"] == 3]
+        top = []
+        while left and len(top) < self.keep_top:
+            best = left[0]
+            for p in left[1:]:
+                if self.sel.beats(self.keys[p], self.keys[best]):
+                    best = p
+            top.append(best)
+            left.remove(best)
+        return set(top) | ({self.own[-1]} if self.own else set()) | {p for p in pinned if p}
+
+    def prune(self, pinned) -> list[str]:
+        keep, gone = self.keep(pinned), []
+        for p in list(self.own):
+            if p in keep:
+                continue
+            self.own.remove(p)
+            try:
+                self.delete(p)
+                self.deleted.append(p)
+                gone.append(p)
+            except Exception as exc:  # noqa: BLE001 - a sampler that could not be deleted costs storage, never the run
+                self.failed.append(p)
+                log.warning("a dominated sampler could not be deleted: %s", type(exc).__name__)
+        return gone
+
+    def record(self) -> dict:
+        return {"kept": list(self.own), "deleted": list(self.deleted), "delete_failed": list(self.failed)}
 
 
 def _leaf_problem(v, ref) -> str | None:
@@ -195,7 +425,7 @@ _R_LEN = "a length of generated data; the committed ones are at most 2,500 point
 _CONFIG_RANGES = {
     "reward.correct": (0, 10, _R_PAY), "reward.miss": (-100, 0, _R_PAY), "reward.false_alarm": (-100, 0, _R_PAY), "reward.abstain_unclear": (-10, 10, _R_PAY),
     "reward.abstain_clear": (-100, 0, _R_PAY), "reward.unclear_commit_fail_leak": (-100, 0, _R_PAY), "reward.unclear_commit_pass": (-100, 0, _R_PAY),
-    "reward.cal_offset": (-10, 10, _R_PAY), "reward.cal_scale": (0, 10, _R_PAY), "reward.cal_tilt": (0, 10, _R_PAY), "reward.cal_floor": (0, 0.5, _R_FRAC),
+    "reward.cal_offset": (-10, 10, _R_PAY), "reward.cal_scale": (0, 10, _R_PAY), "reward.cal_tilt": (0, 10, _R_PAY), "reward.cal_floor": (0, 0.5, _R_FRAC), "reward.cal_ceil": (0, 1, _R_FRAC), "reward.cm_penalty": (-100, 0, _R_PAY),
     "reward.confident_miss_p_below": (0, 1, _R_FRAC), "reward.evidence_bonus": (0, 10, _R_PAY),
     "reward.evidence_max_chars": (1, 10000, "a length of evidence text in characters"), "reward.evidence_max_slack_chars": (0, 10000, "a length of evidence text in characters"),
     "reward.schema_violation": (-100, 100, _R_PAY), "reward.max_answer_bytes": (16, 1000000, "a size of one answer in bytes; one megabyte is already absurd for a verdict"),
@@ -211,6 +441,9 @@ _CONFIG_RANGES = {
     "train.adam_beta1": (0, 1, _R_FRAC), "train.adam_beta2": (0, 1, _R_FRAC), "train.adam_eps": (0, 0.001, "the Adam epsilon"),
     "train.sft_examples": (1, 1000000, _R_COUNT), "train.sft_batch": (1, 10000, "a batch of items"), "train.group_size": (2, 1000, "samples per prompt"),
     "train.prompts_per_step": (1, 10000, "prompts per RL step"), "train.rl_max_steps": (1, 100000, _R_COUNT), "train.replay_per_step": (0, 10000, "replay items per step"),
+    "train.sft_replay_per_step": (0, 10000, "replay items per Stage-1 step"), "train.trace_adv_weight": (0, 1, _R_FRAC), "train.keep_top_samplers": (1, 100, "a number of samplers kept"),
+    "train.rl_seed": (0, 2 ** 63, _R_SEED), "free_tier.max_mean_step_s": (1, 86400, "seconds a step"), "free_tier.step_window": (1, 1000, "a number of steps"), "free_tier.max_backoff_s": (1, 86400, "seconds of retry backoff"),
+    "preflight.max_org_checkpoints": (0, 100000, "a number of checkpoints"), "preflight.org_checkpoint_limit": (1, 100000, "a number of checkpoints"), "train.unclear_share": (0, 1, _R_FRAC + "; check_config refuses 1"),
     "train.kl_coef": (0, 10, "the KL coefficient; check_config refuses 10 and above"), "train.max_tokens": (1, 100000, "completion tokens per sample"),
     "train.temperature": (0.01, 5, "a sampling temperature"), "train.eval_every": (1, 100000, _R_COUNT), "train.dev_n": (1, 100000, _R_COUNT), "train.dev_unclear_n": (0, 100000, _R_COUNT), "train.no_stop_before_step": (0, 100000, _R_COUNT), "train.stage1_gate_n": (1, 100000, _R_COUNT), "train.stage1_dev_ba_min": (0, 1, _R_FRAC), "train.stage1_min_valid_rate": (0, 1, _R_FRAC),
     "train.early_stop_patience": (1, 1000, "evaluations without improvement"), "train.early_stop_min_delta": (0, 100, _R_PAY),
@@ -238,7 +471,7 @@ _CONFIG_RANGES = {
     "collapse.consecutive_evals": (1, 100, "evaluations in a row"), "collapse.call1_ba_single_min": (0, 1, _R_FRAC), "collapse.baseline_free_from_step": (0, 100000, "an RL step number"),
     "pilot.lr_rl_grid": (0, 0.1, "a learning rate (each item of the list)"),
     "pilot.rl_steps": (1, 1000, _R_COUNT), "pilot.lr_rl_big_batch_from": (0, 0.1, "a learning rate"),
-    "pilot.prompts_big": (1, 10000, "prompts per RL step"), "pilot.prompts_small": (1, 10000, "prompts per RL step"), "pilot.call1_ba_min": (0, 1, _R_FRAC),
+    "pilot.prompts_big": (1, 10000, "prompts per RL step"), "pilot.prompts_small": (1, 10000, "prompts per RL step"), "pilot.replay_big": (0, 10000, "replay items per RL step"), "pilot.replay_small": (0, 10000, "replay items per RL step"), "pilot.call1_ba_min": (0, 1, _R_FRAC),
     "pilot.valid_json_min": (0, 1, _R_FRAC), "pilot.groups_kept_min": (0, 10000, _R_COUNT), "pilot.groups_probe": (1, 10000, _R_COUNT),
     "pilot.kl_lo": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.kl_hi": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.dev_cm_max": (0, 1, _R_FRAC),
     "pilot.budget_usd": (0, 100, _R_USD), "pilot.lr_sft_max_exclusive": (0, 0.1, "a learning rate"), "pilot.lr_rl_max_exclusive": (0, 0.1, "a learning rate"),
@@ -346,7 +579,9 @@ def check_config(cfg: dict) -> None:
         raise ValueError("c2_config.json heldout_pin.sha256 must be a 64-character lowercase hex hash")
     if not cfg.get("preflight", {}).get("c1_checkpoint_min_hours_left", 0) > 0:
         raise ValueError("preflight.c1_checkpoint_min_hours_left must be above 0")
-    pr, cp = c1.price_for(t["base_model"]), cfg["price_usd_per_mtok"]
+    pr, cp = c1.price_for(cfg["train"]["base_model"]), cfg["price_usd_per_mtok"]
+    if free_tier(cfg) and [cp[k] for k in ("prefill", "cached", "sample", "train")] == [getattr(meter_price(cfg), k) for k in ("prefill", "cached", "sample", "train")]:
+        pr = meter_price(cfg)                                                   # (a --free-tier run keeps the committed paid row: the shadow rates its caps hold; the free id's own row is zero)
     if (cp["prefill"], cp["cached"], cp["sample"], cp["train"]) != (pr.prefill, pr.cached, pr.sample, pr.train):
         raise ValueError("price_usd_per_mtok does not match C1's price table for the model")
     if t["group_size"] < 2:
@@ -360,6 +595,17 @@ def check_config(cfg: dict) -> None:
     pf = cfg["pilot"]
     if t["prompts_per_step"] != (pf["prompts_big"] if t["lr_rl"] >= pf["lr_rl_big_batch_from"] else pf["prompts_small"]):
         raise ValueError(f"prompts_per_step {_n(t['prompts_per_step'])} breaks the batch rule: {_n(pf['prompts_big'])} when lr_rl >= {_n(pf['lr_rl_big_batch_from'])}, else {_n(pf['prompts_small'])}")
+    if t["replay_per_step"] != (pf["replay_big"] if t["prompts_per_step"] == pf["prompts_big"] else pf["replay_small"]):          # (Carbon tinker-run4-neon-fixes ruling Q4: 9 of 48 as 6 of 32, the same replay share in both shapes)
+        raise ValueError(f"replay_per_step {_n(t['replay_per_step'])} breaks the replay rule: {_n(pf['replay_big'])} with {_n(pf['prompts_big'])} prompts per step, else {_n(pf['replay_small'])}")
+    if not 0 <= t["unclear_share"] < 1:
+        raise ValueError("train.unclear_share must be at least 0 and below 1 (the UNCLEAR share of an RL prompt batch)")
+    if not 0 <= t["trace_adv_weight"] <= 1:
+        raise ValueError("train.trace_adv_weight must be from 0 to 1 (the share of the decision advantage the trace tokens take)")
+    if not isinstance(t["allow_free_tier"], bool) or t["keep_top_samplers"] < 1 or t["rl_seed"] is not None and not (isinstance(t["rl_seed"], int) and not isinstance(t["rl_seed"], bool)):
+        raise ValueError("train.allow_free_tier is true or false, train.keep_top_samplers at least 1, train.rl_seed null or a whole number")
+    ft = cfg["free_tier"]
+    if not (ft["max_mean_step_s"] > 0 and ft["step_window"] >= 1 and ft["max_backoff_s"] > 0 and 0 <= cfg["preflight"]["max_org_checkpoints"] <= cfg["preflight"]["org_checkpoint_limit"]):
+        raise ValueError("free_tier limits must be above 0 and preflight.max_org_checkpoints at most preflight.org_checkpoint_limit")
     if not (0 < t["lr_sft"] < pf["lr_sft_max_exclusive"] and 0 < t["lr_rl"] < pf["lr_rl_max_exclusive"]):
         raise ValueError("lr_sft or lr_rl is at or above the pilot ceiling (lr_sft_max_exclusive, lr_rl_max_exclusive)")
     if sum(exact(pf[f"{k}_caps"]["total"]) for k in ("seed", "small", "big")) > exact(pf["budget_usd"]):      # (the three bookings before run 4 hold the closed ledger under its stop after the pilots)
@@ -377,10 +623,12 @@ def run4_kl_coef(winner_kl: float, cfg: dict) -> float:
 
 
 def run4_shape(cfg: dict, lr_rl: float) -> dict:
-    """Run 4's RL shape for a winning rate (ruling R5): the batch rule's prompts per step, and `run4_steps_big` steps with the big batch, `run4_steps_small` with the small one (80 x 48 at 3e-05, 120 x 32 at 1.5e-05)."""
+    """Run 4's RL shape for a winning rate (ruling R5): the batch rule's prompts per step, and `run4_steps_big` steps with the big batch, `run4_steps_small` with the small one (80 x 48 at 3e-05, 120 x 32 at 1.5e-05), and the replay rule's
+    replay items per step (Carbon tinker-run4-neon-fixes ruling Q4: `replay_big` 9 with the big batch, `replay_small` 6 with the small one)."""
     pf = cfg["pilot"]
     big = lr_rl >= pf["lr_rl_big_batch_from"]
-    return {"lr_rl": lr_rl, "prompts_per_step": pf["prompts_big"] if big else pf["prompts_small"], "rl_max_steps": pf["run4_steps_big"] if big else pf["run4_steps_small"]}
+    return {"lr_rl": lr_rl, "prompts_per_step": pf["prompts_big"] if big else pf["prompts_small"], "rl_max_steps": pf["run4_steps_big"] if big else pf["run4_steps_small"],
+            "replay_per_step": pf["replay_big"] if big else pf["replay_small"]}
 
 
 def apply_pilot_pick(cfg: dict, lr_rl: float | None, winner_kl: float | None) -> dict:
@@ -400,6 +648,7 @@ def apply_pilot_pick(cfg: dict, lr_rl: float | None, winner_kl: float | None) ->
 
 
 MODES = ("run4", "seed", "pilot")
+RUN_SHAPE_KEYS = ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef", "unclear_share", "dev_n", "dev_unclear_n", "sft_examples", "lr_sft", "trace_adv_weight", "rl_seed")      # what final.json records of the run's shape (`state["shape"]`)
 
 
 def apply_mode(cfg: dict, mode: str, lr_rl: float | None = None, rl_steps: int | None = None, pick: bool = False) -> dict:
@@ -427,7 +676,8 @@ def apply_mode(cfg: dict, mode: str, lr_rl: float | None = None, rl_steps: int |
         if not (isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= cfg["train"]["rl_max_steps"]):
             raise ValueError("--rl-steps must be a whole number from 1 to train.rl_max_steps")
         big = lr_rl >= pf["lr_rl_big_batch_from"]
-        out["train"].update(lr_rl=lr_rl, prompts_per_step=pf["prompts_big"] if big else pf["prompts_small"], rl_max_steps=n, no_stop_before_step=n)
+        out["train"].update(lr_rl=lr_rl, prompts_per_step=pf["prompts_big"] if big else pf["prompts_small"], rl_max_steps=n, no_stop_before_step=n,
+                            replay_per_step=pf["replay_big"] if big else pf["replay_small"])
         caps = pf["big_caps" if big else "small_caps"]
     out["arms"] = ["rl"]
     out["caps_usd"].update(total=caps["total"], stage1_sft=caps["stage1_sft"], rl_arm=caps["rl_arm"], control_arm=0.0, unmetered_reserve=caps["unmetered_reserve"])
@@ -448,7 +698,7 @@ def open_booking_problem(ledger: Path) -> str | None:
 def mode_arg_problems(args) -> list[str]:
     """The refusals of the mode flags beside `apply_mode`'s: a paid pilot names the seed's Stage-1 state and sampler (tinker://, from the seed's final.json); a seed or run 4 takes neither."""
     out, given = [], [x for x in (args.stage1_state, args.stage1_sampler) if x is not None]
-    if args.mode != "pilot" and given:
+    if args.mode != "pilot" and given and not getattr(args, "defer_heldout", False):
         out.append("--stage1-state and --stage1-sampler are for --mode pilot")
     if args.paid and args.mode == "pilot" and not all(isinstance(x, str) and x.startswith("tinker://") for x in (args.stage1_state, args.stage1_sampler)):
         out.append("--mode pilot --paid needs --stage1-state and --stage1-sampler tinker://... (the seed's final.json)")
@@ -628,13 +878,28 @@ def p_token_mask(token_texts: list[str]) -> list[bool]:
     return out
 
 
-def factored_advantages(dec: list[float], cal: list[float], masks: list[list[bool]]) -> list[list[float]]:
+def trace_token_mask(token_texts: list[str]) -> list[bool]:
+    """Which sampled tokens carry the VALUE of the "trace" key (the characters between its quotes, `rw.trace_char_span`); all False when the answer has no trace value."""
+    text = "".join(token_texts)
+    span = rw.trace_char_span(text)
+    if span is None or span[0] == span[1]:
+        return [False] * len(token_texts)
+    out, pos = [], 0
+    for t in token_texts:
+        out.append(len(t) > 0 and pos < span[1] and pos + len(t) > span[0])
+        pos += len(t)
+    return out
+
+
+def factored_advantages(dec: list[float], cal: list[float], masks: list[list[bool]], trace_masks: list[list[bool]] | None = None, trace_weight: float = 1.0) -> list[list[float]]:
     """The factored GRPO advantage of one group: the decision term (the verdict, the trace and the evidence) is centred on its group mean and the calibration term on its own; a token that carries the p_leak number gets the calibration advantage
-    only, every other token the decision advantage only. So the p digits are credited by the strictly proper score and the verdict and trace tokens by the decision payoff, and neither is blamed for the other's luck."""
-    if not (len(dec) == len(cal) == len(masks)):
+    only, every other token the decision advantage only. So the p digits are credited by the strictly proper score and the verdict and trace tokens by the decision payoff, and neither is blamed for the other's luck. The tokens of the trace's
+    value (`trace_masks`) take `trace_weight` x the decision advantage (Carbon tinker-run4-dr2-1 R3: train.trace_adv_weight 0.25); a rollout with no masks (a schema violation) takes its whole decision advantage on every token."""
+    tms = trace_masks if trace_masks is not None else [[False] * len(m) for m in masks]
+    if not (len(dec) == len(cal) == len(masks) == len(tms)) or any(len(a) != len(b) for a, b in zip(masks, tms)):
         raise ValueError("decision terms, calibration terms and masks must line up")
     da, ca = group_advantages(dec), group_advantages(cal)
-    return [[c if m else d for m in mask] for d, c, mask in zip(da, ca, masks)]
+    return [[c if m else (trace_weight * d if tm else d) for m, tm in zip(mask, tmask)] for d, c, mask, tmask in zip(da, ca, masks, tms)]
 
 
 def rl_datum(prompt: list[int], sampled: list[int], sampled_lps: list[float], token_adv: list[float]) -> dict:
@@ -649,6 +914,40 @@ def rl_datum(prompt: list[int], sampled: list[int], sampled_lps: list[float], to
     if not len(d["tokens"]) == len(d["target_tokens"]) == len(d["logprobs"]) == len(d["advantages"]):
         raise ValueError("datum fields differ in length")
     return d
+
+
+NUMERICS_TOKEN_DELTA_FLAG = 0.15                 # Carbon tinker-run4-doc-review-1 D3/D4: a max |token log-prob delta| above this (nats) or a 99th-percentile sequence ratio above the next is flagged in the record (recorded, not acted on)
+NUMERICS_SEQ_RATIO_FLAG = 1.20
+
+
+def numerics_diagnostic(sampler_lps: list, trainer_lps) -> dict:
+    """Trainer-vs-sampler numerics of one RL step's batch: for each sequence, the trainer's log-probability of each sampled token (the last len(sampled) entries of what forward_backward returned for its datum) minus the
+    sampler's; the largest |delta| over every token and the 99th percentile (nearest rank) over sequences of exp(sum of the deltas), the importance ratio of the whole sequence (capped at exp(50) so the record stays finite).
+    `{"available": False}` when the trainer returned no per-datum log-probabilities, or not one per sequence, or a non-finite one."""
+    if not trainer_lps or len(trainer_lps) != len(sampler_lps):
+        return {"available": False}
+    deltas, ratios = [], []
+    for s, tr in zip(sampler_lps, trainer_lps):
+        if not s or tr is None or len(tr) < len(s):
+            return {"available": False}
+        d = [float(a) - float(b) for a, b in zip(list(tr)[-len(s):], s)]
+        if not all(math.isfinite(x) for x in d):
+            return {"available": False}
+        deltas.extend(abs(x) for x in d)
+        ratios.append(math.exp(min(sum(d), 50.0)))
+    ratios.sort()
+    p99 = ratios[max(0, math.ceil(0.99 * len(ratios)) - 1)]
+    top = max(deltas)
+    return {"available": True, "sequences": len(ratios), "tokens": len(deltas), "max_abs_token_logprob_delta": top, "p99_seq_ratio": p99,
+            "flagged": top > NUMERICS_TOKEN_DELTA_FLAG or p99 > NUMERICS_SEQ_RATIO_FLAG}
+
+
+def _per_datum_logprobs(out) -> list | None:
+    """The per-datum `logprobs` of a forward_backward result (`loss_fn_outputs`), as lists of floats; None when the result has none."""
+    try:
+        return [[float(x) for x in o["logprobs"].to_torch().flatten().tolist()] for o in out.loss_fn_outputs]
+    except Exception:                                              # (a diagnostic: a result without them leaves the record unavailable and the run as it was)
+        return None
 
 
 def sft_datum(prompt: list[int], answer: list[int], weight: float = 1.0) -> dict:
@@ -681,7 +980,8 @@ class EarlyStopper:
         return self.bad >= self.patience
 
 
-UNTARGETED_DEV = ("gradient_central", "cumulative_share", "qcut_bucket")      # the dev families that no held-out family is near: the tie-break of the checkpoint pick
+UNTARGETED_DEV = ("gradient_central", "cumulative_share", "qcut_bucket")      # the dev families that no held-out family is near: weighted up in the checkpoint pick
+DEV_UNTARGETED_WEIGHT = 0.60             # the checkpoint pick's dev score: this weight on the macro balanced accuracy of the untargeted dev families, the rest on the other dev families (Carbon tinker-run4-neon-fixes ruling Q3)
 
 
 def dev_slice(dev: list[dict], n: int, n_unclear: int) -> list[dict]:
@@ -707,8 +1007,9 @@ def _mean(xs: list) -> float | None:
 
 
 def dev_pick_key(m: dict, g: dict) -> dict:
-    """What the checkpoint pick compares in a dev evaluation's metrics: how many of the three feasibility conditions hold (the confident-miss rate, the ECE, the abstention pair: the gates' own thresholds), the macro balanced accuracy (the mean of the
-    families' own), the balanced accuracy on the untargeted dev families, and the Brier score."""
+    """What the checkpoint pick compares in a dev evaluation's metrics (Carbon tinker-run4-neon-fixes ruling Q3): how many of the three feasibility conditions hold (the confident-miss rate, the ECE, the abstention pair: the gates' own
+    thresholds), the dev score `dev_ba_score` = DEV_UNTARGETED_WEIGHT x the macro balanced accuracy of the UNTARGETED_DEV families + (1 - DEV_UNTARGETED_WEIGHT) x that of the other dev families with clear items (-1 when either group has
+    none), the lowest balanced accuracy of a dev family (`min_ba`), and the Brier score. `macro_ba` (the plain mean over the families, what the collapse watch's macro drop reads) and `untargeted_ba` are recorded beside them."""
     def num(x):
         return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
     cm, e = m.get("confident_miss_rate"), m.get("ece")
@@ -719,14 +1020,17 @@ def dev_pick_key(m: dict, g: dict) -> dict:
     bas = [f["balanced_accuracy"] for f in fams.values()]
     macro = _mean(bas)
     untargeted = _mean([fams[f]["balanced_accuracy"] for f in UNTARGETED_DEV if f in fams])
+    targeted = _mean([v["balanced_accuracy"] for f, v in fams.items() if f not in UNTARGETED_DEV])
+    score = DEV_UNTARGETED_WEIGHT * untargeted + (1.0 - DEV_UNTARGETED_WEIGHT) * targeted if untargeted is not None and targeted is not None else None
+    low = [b for b in bas if num(b)]
     brier = m.get("brier")
-    return {"feasible": sum(ok), "macro_ba": -1.0 if macro is None else macro, "untargeted_ba": -1.0 if untargeted is None else untargeted,
-            "brier": math.inf if not num(brier) else brier}
+    return {"feasible": sum(ok), "dev_ba_score": -1.0 if score is None else score, "min_ba": min(low) if low and len(low) == len(bas) else -1.0,
+            "macro_ba": -1.0 if macro is None else macro, "untargeted_ba": -1.0 if untargeted is None else untargeted, "brier": math.inf if not num(brier) else brier}
 
 
 class DevSelector:
-    """The checkpoint pick of the RL arm, lexicographic: (1) more of the three feasibility conditions (confident misses, ECE, abstention) hold; (2) a higher macro balanced accuracy, by more than `min_delta`; (3) within `min_delta` of it, a higher balanced
-    accuracy on the untargeted dev families; (4) a lower Brier score. `update` returns True for a new best. The run stops when `patience` evaluations in a row were not a new best AND the step is at least `floor`: no stop before it."""
+    """The checkpoint pick of the RL arm, lexicographic (Carbon tinker-run4-neon-fixes ruling Q3): (1) more of the three feasibility conditions (confident misses, ECE, abstention) hold; (2) a higher dev score (`dev_ba_score`: 0.60 on the untargeted
+    families, 0.40 on the others), by more than `min_delta`; (3) within `min_delta` of it, a higher lowest family balanced accuracy (`min_ba`); (4) a lower Brier score. `update` returns True for a new best. The run stops when `patience` evaluations in a row were not a new best AND the step is at least `floor`: no stop before it."""
 
     def __init__(self, patience: int, min_delta: float, floor: int, g: dict):
         self.patience, self.min_delta, self.floor, self.g = int(patience), float(min_delta), int(floor), g
@@ -736,14 +1040,14 @@ class DevSelector:
     def beats(self, a: dict, b: dict) -> bool:
         if a["feasible"] != b["feasible"]:
             return a["feasible"] > b["feasible"]
-        if abs(a["macro_ba"] - b["macro_ba"]) > self.min_delta:
-            return a["macro_ba"] > b["macro_ba"]
-        if a["untargeted_ba"] != b["untargeted_ba"]:
-            return a["untargeted_ba"] > b["untargeted_ba"]
+        if abs(a["dev_ba_score"] - b["dev_ba_score"]) > self.min_delta:
+            return a["dev_ba_score"] > b["dev_ba_score"]
+        if a["min_ba"] != b["min_ba"]:
+            return a["min_ba"] > b["min_ba"]
         return a["brier"] < b["brier"]
 
     def update(self, m: dict, step: int) -> bool:
-        """True when this evaluation is the new pick. The patience counter restarts only for a real gain (more conditions feasible, or a macro balanced accuracy higher by more than `min_delta`): a pick won on the untargeted families or on the Brier score alone
+        """True when this evaluation is the new pick. The patience counter restarts only for a real gain (more conditions feasible, or a dev score higher by more than `min_delta`): a pick won on the lowest family or on the Brier score alone
         moves the pick and does not keep the run going."""
         key = dev_pick_key(m, self.g)
         if self.best is None:
@@ -752,7 +1056,7 @@ class DevSelector:
         if not self.beats(key, self.best):
             self.bad += 1
             return False
-        real = key["feasible"] > self.best["feasible"] or (key["feasible"] == self.best["feasible"] and key["macro_ba"] > self.best["macro_ba"] + self.min_delta)
+        real = key["feasible"] > self.best["feasible"] or (key["feasible"] == self.best["feasible"] and key["dev_ba_score"] > self.best["dev_ba_score"] + self.min_delta)
         self.best, self.best_step = key, step
         self.bad = 0 if real else self.bad + 1
         return True
@@ -913,6 +1217,56 @@ def eval_metrics(rows: list[dict], miss_p_below: float) -> dict:
     return out
 
 
+TEMPERATURE_GRID = tuple(math.exp(math.log(0.25) + i * (math.log(16.0) / 240)) for i in range(241))      # 0.25 .. 4, log-spaced: where the dev diagnostic's NLL fit looks for T
+
+
+def _scaled_p(p: float, temp: float) -> float:
+    q = min(max(p, 1e-6), 1.0 - 1e-6)
+    return 1.0 / (1.0 + math.exp(-math.log(q / (1.0 - q)) / temp))
+
+
+def temperature_diagnostic(rows: list[dict], miss_p_below: float) -> dict:
+    """Carbon tinker-run4-dr2-1 R5, a DIAGNOSTIC only: the temperature T that minimises the log loss of sigma(logit(p_leak) / T) on the untargeted dev families' clear items with a p_leak (grid TEMPERATURE_GRID), and the dev ECE, Brier score and
+    confident-miss rate (`eval_metrics`) with every p_leak scaled at T clamped to at least 1 (T >= 1 only moves p toward 0.5, so it never adds a confident miss). Nothing here changes an answer, the pick or a held-out score."""
+    fit = [(r["p_leak"], 1.0 if r["truth"] == "LEAK" else 0.0) for r in rows
+           if r["truth"] in ("LEAK", "CLEAN") and r["family"] in UNTARGETED_DEV and r["p_leak"] is not None]
+    if not fit:
+        return {"n_fit": 0, "T": None, "T_clamped": None, "ece": None, "brier": None, "confident_miss_rate": None}
+
+    def nll(temp):
+        return -math.fsum(math.log(q) if y else math.log(1.0 - q) for q, y in ((min(max(_scaled_p(p, temp), 1e-12), 1 - 1e-12), y) for p, y in fit)) / len(fit)
+    best = min(TEMPERATURE_GRID, key=nll)
+    tc = max(1.0, best)
+    m = eval_metrics([{**r, "p_leak": None if r["p_leak"] is None else _scaled_p(r["p_leak"], tc)} for r in rows], miss_p_below)
+    return {"n_fit": len(fit), "T": best, "T_clamped": tc, "ece": m["ece"], "brier": m["brier"], "confident_miss_rate": m["confident_miss_rate"]}
+
+
+NUMERICS_SAMPLER_BAR, NUMERICS_PARITY_BAR = 0.15, 0.05          # Carbon tinker-run4-dr2-1 R7: nats per token, sampler vs compute_logprobs on the free id; free id vs paid id
+
+
+def numerics_check_items(train: list[dict], seed: int, n: int = 10) -> list[dict]:
+    """The first `n` Stage-1 items (Stage 1's own order, `_batch_order(train, seed, -1)`): what `inline_numerics_check` samples."""
+    return _batch_order(train, seed, -1)[:n]
+
+
+def inline_numerics_check(free_sampler, paid_sampler, prompts: list, max_tokens: int, temperature: float = 1.0) -> dict:
+    """Carbon tinker-run4-dr2-1 R7, built for the lead to run (its paid half is about $0.005 under a $0.10 cap; nothing in this file calls it): one sample per prompt from the free id with its log-probabilities, then compute_logprobs of the same
+    tokens on the free id (a) and on the paid id (b). Passes when max |sampler - free compute| <= NUMERICS_SAMPLER_BAR and max |free - paid compute| <= NUMERICS_PARITY_BAR."""
+    a = b = 0.0
+    n = 0
+    for p in prompts:
+        s = free_sampler.submit(p, 1, max_tokens, temperature).result()[0]
+        if not s.tokens or len(s.logprobs) != len(s.tokens):
+            continue
+        free_lp = free_sampler.logprobs(p + s.tokens, len(s.tokens)).result()
+        paid_lp = paid_sampler.logprobs(p + s.tokens, len(s.tokens)).result()
+        a = max([a] + [abs(x - y) for x, y in zip(s.logprobs, free_lp)])
+        b = max([b] + [abs(x - y) for x, y in zip(free_lp, paid_lp)])
+        n += 1
+    ok_a, ok_b = n > 0 and a <= NUMERICS_SAMPLER_BAR, n > 0 and b <= NUMERICS_PARITY_BAR
+    return {"items": n, "sampler_vs_compute_max_abs": a, "free_vs_paid_max_abs": b, "sampler_ok": ok_a, "parity_ok": ok_b, "passed": ok_a and ok_b}
+
+
 def best_constant_rewards(items: list[dict], rcfg, p_grid) -> dict:
     """The strongest constant policy on `items`: every (verdict, p_leak) of {PASS, FAIL_LEAK, ABSTAIN} x `p_grid` answered to every
     item without evidence, graded by the real grader. Returns {"name", "mean", "rewards": {id: reward}, "means": {name: mean}}."""
@@ -1071,7 +1425,7 @@ class FakeCodec:
         self.burst = None                                           # a one-off multiplier for the NEXT prompt encoded, then back to `inflate`
 
     def encode_prompt(self, item: dict) -> list:
-        text = tasks().build_prompt(item) if "question" in item and item.get("family") != "kalshi_traps" else str(item.get("question"))
+        text = build_prompt(item) if "question" in item and item.get("family") != "kalshi_traps" else str(item.get("question"))
         factor, self.burst = (self.burst or self.inflate), None
         return [256 + (i % 7) for i in range(max(2, int(len(text) / c1.CHARS_PER_TOKEN_ESTIMATE)) * factor)]
 
@@ -1158,6 +1512,7 @@ class FakeTrainer:
     def __init__(self, backend):
         self.b = backend
         self.state_saves, self.sampler_saves = [], []
+        self.last_logprobs = None
 
     def step(self, datums: list, loss_fn: str, lr: float, *, beta1: float, beta2: float, eps: float) -> dict:
         self.b.call_log.append(("step", loss_fn))
@@ -1166,6 +1521,7 @@ class FakeTrainer:
         if self.b.interrupt_step_at == len(self.b.steps) + 1:
             raise KeyboardInterrupt()
         self.b.steps.append({"loss_fn": loss_fn, "lr": lr, "adam": {"beta1": beta1, "beta2": beta2, "eps": eps}, "n": len(datums), "datums": datums})
+        self.last_logprobs = [[x + self.b.trainer_lp_shift for x in d["logprobs"]] for d in datums] if loss_fn != "cross_entropy" else None      # (the trainer's log-probability of each target, as forward_backward returns it per datum)
         if self.b.burst_on_step and len(self.b.steps) == self.b.burst_on_step[0]:
             self.b._codec.burst = self.b.burst_on_step[1]
         if loss_fn != "cross_entropy" and datums:
@@ -1205,6 +1561,7 @@ class FakeBackend:
         self.trainer = None
         self.network_calls = 0
         self.ref_shift = 0.0
+        self.trainer_lp_shift = 0.0                                    # what the fake trainer's log-probability of each sampled token is above the sampler's (the first-step numerics diagnostic reads it)
         self.closed = None
         self.started_from: list = []
         self.checkpoint_calls: list = []
@@ -1217,6 +1574,8 @@ class FakeBackend:
         self._when_calls = 0
         self.valid_only_for = valid_only_for                           # sampler-path prefixes: a sampler whose path starts with none of them answers in no format at all (a check that asks the wrong sampler shows)
         self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
+        self.org_checkpoints = 10                                       # what the organisation's checkpoint count reads (the free-tier preflight)
+        self.deleted: list = []                                         # the checkpoints the run deleted (its own dominated samplers)
 
     def codec(self, model: str) -> FakeCodec:
         self.codec_calls += 1                                       # the real one loads a tokenizer: a paid run refused at a start check, by a provenance scan or at the checkpoint preflight must not get here (an estimate refusal does: it needs the prompt lengths)
@@ -1254,6 +1613,12 @@ class FakeBackend:
         self.call_log.append(("close", status))
         self.closed = status
 
+    def org_checkpoint_count(self):
+        return self.org_checkpoints                                     # (not in call_log: the refusal tests read that log for the paid start checks)
+
+    def delete_checkpoint(self, path: str) -> None:
+        self.deleted.append(path)
+
 
 class TinkerC2Backend:
     """The only place a real Tinker object is made. `checkpoint_status` makes one read-only REST call before `open`; `codec` imports the cookbook (no network); `open` and everything after it use the network."""
@@ -1279,6 +1644,31 @@ class TinkerC2Backend:
     def open(self) -> None:
         import tinker
         self._service = tinker.ServiceClient(display_name="c2-gym")      # a generic session name; no user_metadata
+
+    def org_checkpoint_count(self):
+        """READ-ONLY: the organisation's checkpoint count, `RestClient.list_user_checkpoints` (tinker/lib/public_interfaces/rest_client.py:1021; its cursor's total_count, else the pages counted). None when it cannot be read."""
+        import tinker
+        try:
+            rest = tinker.RestClient()
+            resp = rest.list_user_checkpoints(limit=100, offset=0).result(timeout=c1.RESULT_TIMEOUT_S)
+            total = getattr(getattr(resp, "cursor", None), "total_count", None)
+            if isinstance(total, int) and not isinstance(total, bool):
+                return total
+            n, page = 0, resp
+            while page.checkpoints:
+                n += len(page.checkpoints)
+                if len(page.checkpoints) < 100:
+                    break
+                page = rest.list_user_checkpoints(limit=100, offset=n).result(timeout=c1.RESULT_TIMEOUT_S)
+            return n
+        except Exception as exc:  # noqa: BLE001 - an unknown count is a refusal (org_checkpoint_problem)
+            log.warning("the checkpoint count could not be read: %s", type(exc).__name__)
+            return None
+
+    def delete_checkpoint(self, path: str) -> None:
+        """Deletes ONE of this run's own samplers (SamplerRetention only passes paths this run's save_sampler returned): `RestClient.delete_checkpoint_from_tinker_path` (rest_client.py:650)."""
+        import tinker
+        tinker.RestClient().delete_checkpoint_from_tinker_path(path).result(timeout=c1.RESULT_TIMEOUT_S)
 
     def trainer_from_state(self, state_path: str, ttl_seconds: int):
         tc = self._service.create_training_client_from_state(state_path).result(timeout=c1.RESULT_TIMEOUT_S)
@@ -1314,7 +1704,7 @@ class _TinkerCodec:
         self._c1 = c1.CookbookCodec(model)
 
     def encode_prompt(self, item: dict) -> list:
-        mi = self.renderer.build_generation_prompt([{"role": "user", "content": tasks().build_prompt(item)}], effort=self.effort)
+        mi = self.renderer.build_generation_prompt([{"role": "user", "content": build_prompt(item)}], effort=self.effort)
         return [t for ch in mi.chunks for t in ch.tokens]
 
     def encode_answer(self, text: str) -> list:
@@ -1375,6 +1765,7 @@ class _TinkerTrainer:
         opt = self.tc.optim_step(tinker.AdamParams(learning_rate=lr, beta1=beta1, beta2=beta2, eps=eps))
         out = fb.result(timeout=c1.RESULT_TIMEOUT_S)
         opt.result(timeout=c1.RESULT_TIMEOUT_S)
+        self.last_logprobs = _per_datum_logprobs(out) if loss_fn != "cross_entropy" else None      # (the same call's per-datum log-probabilities: no extra paid call)
         return dict(getattr(out, "metrics", None) or {})
 
     def save_state(self, name: str) -> str:
@@ -1437,6 +1828,8 @@ class Ctx:
     state: dict = field(default_factory=dict)
     c1_slices: dict | None = None
     c1_renders: Any = None
+    throttle: Any = None                 # a ThrottleWatch on the free id (None on the paid id and in a dry run without --free-tier)
+    retention: Any = None                # the run's SamplerRetention
 
     def prompt(self, item: dict) -> list:
         return self.codec.encode_prompt(item)
@@ -1553,7 +1946,7 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
             a = ctx.codec.encode_answer(sft_target(it))
             datums.append(sft_datum(p, a))
             toks += len(p) + len(a)
-        rep = replay_batch(ctx, 1000 + steps, t["replay_per_step"])
+        rep = replay_batch(ctx, 1000 + steps, t["sft_replay_per_step"])
         rep_d = []
         for it in rep:
             d, n = ctx.codec.replay_datum(it)
@@ -1565,8 +1958,16 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
             log.warning("stage 1: cost cap reached: %s", _exc_text(exc))
             ctx.state["stage1_stop"] = "cost_cap_reached"
             break
+        began = time.monotonic()
         c1.check_step_metrics(trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t)))      # (a non-finite metric of ANY step ends the run, as the RL step's does)
         steps += 1
+        if getattr(ctx, "throttle", None) is not None:                                # the free id's throttle limits: a clean stop, the state saved
+            try:
+                ctx.throttle.note_step(time.monotonic() - began)
+            except ThrottleStop as exc:
+                exc.saved = throttle_save(ctx, trainer, meter, f"c2-stage1-throttle-step{steps:04d}")
+                ctx.state["throttle"] = {"stage": "stage1", "step": steps, "reason": exc.reason, "saved_state": exc.saved, **ctx.throttle.record()}
+                raise
         ctx.writer.write({"kind": "stage1_step", "step": steps, "n": len(datums), "replay": len(rep_d), "tokens": toks,
                           "spent_usd": meter.spent})
     if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap
@@ -1580,9 +1981,43 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
     return {"state": state, "sampler": sampler, "steps": steps}
 
 
+def _cycle(items: list[dict], seed: int, step: int, k: int, tag: str = "") -> list[dict]:
+    """`k` items of `items` for `step`: a walk through shuffled passes over them (`_batch_order`, one order per pass, by the seed), `k` items a step, the step's items following the last step's; a pass that runs out goes on into the next one."""
+    if k <= 0:
+        return []
+    n = len(items)
+    out, pos = [], step * k
+    while len(out) < k:
+        epoch, start = divmod(pos, n)
+        order = _batch_order(items, seed if not tag else f"{seed}/{tag}", epoch)
+        take = order[start:start + k - len(out)]
+        out += take
+        pos += len(take)
+    return out
+
+
+def unclear_count(share: float, k: int) -> int:
+    """How many of a step's `k` C2 prompts are UNCLEAR items at `share` (Carbon tinker-run4-neon-fixes ruling Q6): share x k rounded half up, in exact decimal arithmetic (0.15: 7 of 48, 5 of 32)."""
+    return int((Decimal(repr(float(share))) * k + Decimal("0.5")).to_integral_value(rounding="ROUND_FLOOR"))
+
+
+def rl_seed(t: dict) -> int:
+    """The seed of the RL prompt order: train.rl_seed (`--rl-seed`: two RL seeds of run 4 on the free id, Carbon tinker-run4-dr2-1 R1), else train.seed (Stage 1 always walks by train.seed)."""
+    return t["seed"] if t.get("rl_seed") is None else t["rl_seed"]
+
+
 def _rl_prompts(ctx: Ctx, step: int, k: int) -> list[dict]:
+    """The `k` train prompts of RL step `step`, deterministic by train.seed. With `train.unclear_share` above 0 (and train items of both kinds), `unclear_count` of them are UNCLEAR items, walked through on their own shuffled passes, and the rest
+    are the clear items, walked through the same way (Carbon tinker-run4-neon-fixes ruling Q6: UNCLEAR is 11.8% of train, 14.3% of the held-out set); the UNCLEAR items come last in the batch. With a share of 0 it is the plain walk over all
+    train items of run 3 (`_batch_order` passes over the whole train set)."""
     t = ctx.cfg["train"]
-    order = _batch_order(ctx.train, t["seed"], step * k // max(1, len(ctx.train)))
+    share = t.get("unclear_share", 0.0)
+    unclear = [i for i in ctx.train if i["truth"] == "UNCLEAR"]
+    clear = [i for i in ctx.train if i["truth"] != "UNCLEAR"]
+    if share > 0 and unclear and clear:
+        n_u = unclear_count(share, k)
+        return _cycle(clear, rl_seed(t), step, k - n_u) + _cycle(unclear, rl_seed(t), step, n_u, "unclear")
+    order = _batch_order(ctx.train, rl_seed(t), step * k // max(1, len(ctx.train)))
     start = (step * k) % len(order)
     batch = (order + order)[start:start + k]
     return batch
@@ -1637,6 +2072,8 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                 phase = "sampler_save"
                 meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve)
                 sampler_path = trainer.save_sampler(f"c2-rl-step{step:04d}")
+                if getattr(ctx, "retention", None) is not None:
+                    ctx.retention.saved(sampler_path)
                 sampler = ctx.backend.sampler(sampler_path)
             if at_eval:
                 phase = "dev_eval"
@@ -1664,7 +2101,12 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                 history.append({"step": step, "dev_mean_reward": None if score != score else score, "improved": improved,
                                 "spent_usd": meter.spent})
                 ctx.writer.write({"kind": "dev_eval", "step": step, "metrics": res["metrics"], "improved": improved, "collapse_flags": flagged,
-                                  "best_step": stopper.best_step, "spent_usd": meter.spent})
+                                  "best_step": stopper.best_step, "spent_usd": meter.spent,
+                                  "temperature": temperature_diagnostic(res["rows"], ctx.rcfg.confident_miss_p_below)})      # (Carbon tinker-run4-dr2-1 R5: a diagnostic only; the pick reads res["metrics"])
+                if getattr(ctx, "retention", None) is not None:                              # the run's own dominated samplers go (a flagged evaluation is never a pick: its sampler is not scored)
+                    if not flagged:
+                        ctx.retention.scored(sampler_path, dev_pick_key(res["metrics"], ctx.cfg["gates"]))
+                    ctx.retention.prune({best["sampler"], sampler_path})
                 if watch.tripped:
                     best, rolled = rollback_target(best, None if stopper.best is None else stopper.best["feasible"], stage1_start)
                     stop = "collapse"
@@ -1677,15 +2119,23 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                 stop = "max_steps"
                 break
             phase = "rl_step"
+            began = time.monotonic()
             watch.note_step(rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve).get("kl_policy_ref"))
             steps += 1
+            if getattr(ctx, "throttle", None) is not None:                                # the free id's throttle limits: a clean stop, the state saved
+                ctx.throttle.note_step(time.monotonic() - began)
     except c1.CostCapReached as exc:
         log.warning("RL arm: cost cap reached in %s: %s", phase, _exc_text(exc))
         stop = "cost_cap_reached"
+    except ThrottleStop as exc:
+        exc.saved = throttle_save(ctx, trainer, meter, f"c2-rl-throttle-step{steps:04d}")
+        ctx.state["throttle"] = {"stage": "rl", "step": steps, "reason": exc.reason, "saved_state": exc.saved, "best": best, **ctx.throttle.record()}
+        raise
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
             "stopper_best_step": stopper.best_step, "pick": pick_record(stopper.best), "cap_in": phase if stop == "cost_cap_reached" else None,
             "collapse": {"tripped": watch.tripped, "log": watch.log, "rolled_back_to": rolled},
-            "last_dev": last_dev, "kl_last_window": _mean(watch.kls[-int(ctx.cfg["collapse"]["kl_rise_window"]):])}
+            "last_dev": last_dev, "kl_last_window": _mean(watch.kls[-int(ctx.cfg["collapse"]["kl_rise_window"]):]),
+            "samplers": ctx.retention.record() if getattr(ctx, "retention", None) is not None else None}
 
 
 def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj: dict, meter, step: int, reserve: float = 0.0) -> dict:
@@ -1701,7 +2151,7 @@ def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj:
     groups = []
     for it, p, fut in futs:
         seqs = fut.result()
-        rewards, decs, cals, masks = [], [], [], []
+        rewards, decs, cals, masks, tmasks = [], [], [], [], []
         for s in seqs:
             text, clean = ctx.codec.decode(s.tokens)
             g = grade_text(ctx, text, it, clean)
@@ -1709,11 +2159,12 @@ def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj:
             decs.append(g["decision"] + g["evidence"])                       # the verdict, the trace and the evidence tokens are credited by this
             cals.append(g["calibration"])                                    # the p_leak digits by this one
             masks.append(p_token_mask([ctx.codec.token_text(x) for x in s.tokens]) if g["valid"] else [False] * len(s.tokens))
-        groups.append((it, p, seqs, rewards, decs, cals, masks))
+            tmasks.append(trace_token_mask([ctx.codec.token_text(x) for x in s.tokens]) if g["valid"] else [False] * len(s.tokens))
+        groups.append((it, p, seqs, rewards, decs, cals, masks, tmasks))
     seq_prompts, seq_tokens, seq_lps, seq_adv, rew_all, kept_groups = [], [], [], [], [], 0
-    for it, p, seqs, rewards, decs, cals, masks in groups:
+    for it, p, seqs, rewards, decs, cals, masks, tmasks in groups:
         rew_all.extend(rewards)
-        adv = factored_advantages(decs, cals, masks)
+        adv = factored_advantages(decs, cals, masks, tmasks, t["trace_adv_weight"])
         if all(a == 0.0 for row in adv for a in row):
             continue                                                # nothing to learn from this group (as the cookbook loop)
         kept_groups += 1
@@ -1736,6 +2187,8 @@ def rl_step(ctx: Ctx, trainer, ref, sampler, batch: list[dict], rep: list, proj:
         datums = [rl_datum(p, s, lp, a) for p, s, lp, a in zip(seq_prompts, seq_tokens, seq_lps, tok_adv)]
         out = trainer.step(datums, t["loss_fn"], t["lr_rl"], **_adam(t))
         c1.check_step_metrics(out) if out else None
+        if step == 0 and ctx.state is not None:                    # the first RL step: the trainer-vs-sampler numerics diagnostic, from what that step returned (no extra call, no booking)
+            ctx.state["numerics_first_rl_step"] = numerics_diagnostic(seq_lps, getattr(trainer, "last_logprobs", None))
         metrics.update({"kl_policy_ref": avg, "sequences": len(datums), "optim": out})
     if rep:
         rd = [ctx.codec.replay_datum(i)[0] for i in rep]
@@ -1928,10 +2381,52 @@ def run_pilot(ctx: Ctx, result: dict) -> dict:
             result["stopped_in"] = r.get("cap_in")
             raise c1.CostCapReached("the pilot hit its cap: the run ends")
         t, last = ctx.cfg["train"], r["last_dev"] or {}
-        result["pilot"] = {"lr_rl": t["lr_rl"], "batch": t["prompts_per_step"], "group_size": t["group_size"], "planned_steps": t["rl_max_steps"], "steps": r["steps"], "stop": r["stop"], "call1_ba": last.get("call1_ba"), "valid_json": last.get("valid_rate"),
+        result["pilot"] = {"lr_rl": t["lr_rl"], "batch": t["prompts_per_step"], "replay_per_step": t["replay_per_step"], "group_size": t["group_size"], "planned_steps": t["rl_max_steps"], "steps": r["steps"], "stop": r["stop"], "call1_ba": last.get("call1_ba"), "valid_json": last.get("valid_rate"),
                            "kl": r["kl_last_window"], "metrics": last, "collapse": r["collapse"]}
     except c1.CostCapReached:
         result["stopped_at"] = "rl"
+        raise
+    return result
+
+
+def run_rl_seed(ctx: Ctx, result: dict) -> dict:
+    """`--free-tier --defer-heldout`: one RL seed of run 4 (Carbon tinker-run4-dr2-1 R1), the RL arm in run 4's shape from the shared Stage 1 (`ctx.state["stage1_from"]`) with train.rl_seed. It records its pick (`result["deferred"]`: the
+    sampler a final evaluation would read and its DevSelector key) and evaluates nothing on the held-out set: the items are never loaded."""
+    s1 = dict(ctx.state["stage1_from"])
+    result["stage1"] = s1
+    try:
+        r = run_rl(ctx, s1)
+        result["arms"]["rl"] = {**r, "final": None}
+        if r["stop"] == "cost_cap_reached":
+            result["stopped_in"] = r.get("cap_in")
+            raise c1.CostCapReached("the RL seed hit its cap: the run ends")
+        same = r["best"]["step"] == r["stopper_best_step"]                     # (after a collapse roll-back to Stage 1 the pick key is not the sampler's: no key, the seed loses the cross-seed pick)
+        result["deferred"] = {"rl_seed": rl_seed(ctx.cfg["train"]), "stage1": s1, "sampler": r["best"]["sampler"], "step": r["best"]["step"],
+                              "pick": r["pick"] if same else None, "steps": r["steps"], "stop": r["stop"]}
+    except c1.CostCapReached:
+        result["stopped_at"] = "rl"
+        raise
+    return result
+
+
+def run_seed_runs_heldout(ctx: Ctx, result: dict) -> dict:
+    """`--free-tier --seed-runs A,B`: the dev pick takes ONE checkpoint across the two seed runs (`pick_across_seeds`, DevSelector's order on the keys they recorded), then the single held-out read: the reference evaluation of their shared
+    Stage-1 sampler and the final evaluation of the winner, with the gates."""
+    recs = ctx.state["seed_runs"]
+    t = ctx.cfg["train"]
+    win = pick_across_seeds(recs, ctx.cfg["gates"], t["early_stop_min_delta"])
+    w = recs[win]
+    result["seed_pick"] = {"runs": [{k: r.get(k) for k in ("run_id", "rl_seed", "sampler", "step", "pick")} for r in recs], "winner": w["run_id"], "sampler": w["sampler"]}
+    result["stage1"] = w["stage1"]
+    stage = "reference_eval"
+    try:
+        ref = final_eval(ctx, "reference_stage1", w["stage1"]["sampler"], ctx.meters["stage1"], None)
+        result["reference"] = ref
+        stage = "rl_final_eval"
+        result["arms"]["rl"] = {"from_seed_run": w["run_id"], "best": {"step": w["step"], "sampler": w["sampler"]}, "final": None}
+        result["arms"]["rl"]["final"] = final_eval(ctx, "rl", w["sampler"], ctx.meters["rl"], ref)
+    except c1.CostCapReached:
+        result["stopped_at"] = stage                                        # (the held-out read's stage: reference_eval or rl_final_eval)
         raise
     return result
 
@@ -1948,6 +2443,10 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
         return run_seed(ctx, c1_state, result)
     if mode == "pilot":
         return run_pilot(ctx, result)
+    if ctx.state.get("defer_heldout"):
+        return run_rl_seed(ctx, result)
+    if ctx.state.get("seed_runs"):
+        return run_seed_runs_heldout(ctx, result)
     stage = "stage1"
     try:
         s1 = run_stage1(ctx, c1_state)
@@ -2013,7 +2512,7 @@ def _text_problem(item: dict, keys: tuple[str, ...]) -> str | None:
 
 def _audit_item_problem(item: dict) -> str | None:
     """Why an audit item (train, dev or held-out) cannot be used, or None: every field the prompt, the grader and the evaluation read has the
-    kind they rely on (c2_reward reads `truth` and `leaky_line` (`.strip()`) and, for the causal trace, `code` and `detector`, c2_tasks.build_prompt reads `question`, the run reads
+    kind they rely on (c2_reward reads `truth` and `leaky_line` (`.strip()`) and, for the causal trace, `code` and `detector`, build_prompt reads `question`, the run reads
     `id`, `split`, `template` and `family`)."""
     why = _text_problem(item, ("id", "split", "template", "family", "question", "code", "detector"))
     if why:
@@ -2128,7 +2627,7 @@ def worst_case_costs(cfg: dict, data: dict, codec, c1s: dict) -> dict:
     s1, n = _Replay(), 0                                        # (the arm's own two saves are inside the hold-back `reserve`, as the run charges them)
     for i in range(0, len(items), t["sft_batch"]):
         toks = sum(len(ctx.prompt(it)) + len(codec.encode_answer(sft_target(it))) for it in items[i:i + t["sft_batch"]])
-        toks += sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, 1000 + n, t["replay_per_step"]))
+        toks += sum(codec.replay_datum(it)[1] for it in replay_batch(ctx, 1000 + n, t["sft_replay_per_step"]))
         s1.charge(meter.project(train=toks), reserve1)
         n += 1
     stage1 = s1.spent
@@ -2197,7 +2696,7 @@ def estimate(cfg: dict, data: dict, codec, call1: dict | None = None, mean_promp
     mt = t["max_tokens"]
     ans = cfg["token_estimates"]["completion"]
     out = {"mean_prompt_tokens": mean_prompt}
-    out["stage1"] = (price(train=t["sft_examples"] * (mean_prompt + ans) + (t["sft_examples"] // t["sft_batch"] + 1) * t["replay_per_step"] * rep_len)
+    out["stage1"] = (price(train=t["sft_examples"] * (mean_prompt + ans) + (t["sft_examples"] // t["sft_batch"] + 1) * t["sft_replay_per_step"] * rep_len)
                      + 2 * ck)
     seqs = t["prompts_per_step"] * t["group_size"]
     cached = (t["group_size"] - 1) * t["prompts_per_step"] * mean_prompt * p["cached"] / 1e6       # the other samples' prompts: cache hits
@@ -2277,6 +2776,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--rl-steps", type=int, default=None, help="--mode pilot: its RL steps (default pilot.rl_steps), no stop before the last")
     ap.add_argument("--stage1-state", default=None, help="--mode pilot: the seed's Stage-1 state (tinker://...; the seed's final.json seed.stage1_state); needed with --paid")
     ap.add_argument("--stage1-sampler", default=None, help="--mode pilot: the seed's Stage-1 sampler (tinker://...; final.json seed.stage1_sampler); needed with --paid")
+    ap.add_argument("--free-tier", action="store_true", help="a real run on the free id (FREE_TIER_MODEL; needs train.allow_free_tier true): real Tinker calls, nothing booked, the caps held in shadow dollars at the paid rates; exit 6 on a throttle stop")
+    ap.add_argument("--rl-seed", type=int, default=None, help="--free-tier run 4 with --defer-heldout: the seed of the RL prompt order (two RL seeds of run 4)")
+    ap.add_argument("--defer-heldout", action="store_true", help="--free-tier run 4: the RL arm from --stage1-state / --stage1-sampler with --rl-seed, the pick recorded, no held-out item loaded; --seed-runs reads the held-out set once")
+    ap.add_argument("--seed-runs", default=None, help="--free-tier run 4: two --defer-heldout run ids (A,B); the dev pick takes ONE checkpoint across them, then the single held-out read (reference and final evaluation)")
     return ap
 
 
@@ -2286,7 +2789,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "code": {"git_head": (prov or {}).get("git_head"), "files": (prov or {}).get("files"), "sha256": (prov or {}).get("sha256")},
             "arms": list(cfg["arms"]),
             "mode": getattr(args, "mode", "run4"), "stage1_from": None if getattr(args, "mode", "run4") != "pilot" else {"state": getattr(args, "stage1_state", None), "sampler": getattr(args, "stage1_sampler", None)},
-            "pilot_pick": None if getattr(args, "pilot_winner", None) is None else {"winner_lr_rl": args.pilot_winner, "winner_kl": args.pilot_kl, **{k: cfg["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "kl_coef")}},
+            "pilot_pick": None if getattr(args, "pilot_winner", None) is None else {"winner_lr_rl": args.pilot_winner, "winner_kl": args.pilot_kl, **{k: cfg["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef")}},
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "run4": cfg["run4"], "collapse": cfg["collapse"], "caps_usd": cfg["caps_usd"],
             "caps": {"cost_cap_usd": cfg["caps_usd"]["total"], "unmetered_reserve_usd": cfg["caps_usd"]["unmetered_reserve"]},      # C1's shape (close_evidence reads it), beside C2's own caps_usd
@@ -2296,7 +2799,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
 def build_meters(cfg: dict):
     """The run's CostMeter (cap = total minus the unmetered reserve) and one GuardedMeter per phase (stage1, rl, control)."""
     caps, t = cfg["caps_usd"], cfg["train"]
-    price = c1.price_for(t["base_model"])
+    price = meter_price(cfg)                                                 # (on the free id: the paid rates, so the caps hold shadow dollars)
     run_meter = c1.CostMeter(price, caps["total"] - caps["unmetered_reserve"], sink=None, checkpoint_usd=t["checkpoint_usd"],
                              max_checkpoints=caps["max_checkpoints"])
     meters = {name: GuardedMeter(run_meter, c1.CostMeter(price, cap, checkpoint_usd=t["checkpoint_usd"]))
@@ -2308,6 +2811,11 @@ def make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, stat
     ctx = Ctx(cfg=cfg, backend=backend, codec=codec, run_meter=run_meter, meters=meters, writer=writer, run_dir=run_dir,
               train=data["train"], dev=data["dev"], heldout=data["heldout"], replay=data["replay"],
               rcfg=rw.reward_config(cfg["reward"]), state=state)
+    if free_tier(cfg):
+        ctx.throttle = ThrottleWatch(cfg["free_tier"])
+    delete = getattr(backend, "delete_checkpoint", None)
+    if delete is not None:
+        ctx.retention = SamplerRetention(delete, cfg["train"]["keep_top_samplers"], cfg["gates"], cfg["train"]["early_stop_min_delta"])
     _setup_c1_slices(ctx, cfg, backend, cfg["train"]["base_model"], c1s)
     return ctx
 
@@ -2334,6 +2842,101 @@ def _setup_c1_slices(ctx: Ctx, cfg: dict, backend, model: str, c1s: dict | None 
     c1s = c1s or build_c1_call1(cfg, ctx.codec)
     ctx.c1_slices, ctx.c1_renders = c1s["slices"], c1s["renders"]
     ctx.state["call1_cost"] = ctx.run_meter.project(prefill=c1s["tokens"], sample=c1s["n"])   # the slack is final_eval_cost's
+
+
+def _tinker_paths(*xs) -> bool:
+    return all(isinstance(x, str) and x[:9] == "tinker://" for x in xs)
+
+
+def free_tier_arg_problems(args) -> list[str]:
+    """The refusals of --free-tier and of the two-seed flags (Carbon tinker-run4-dr2-1 R1): the free id is a real run (a C1 state, a run id, the committed config); --rl-seed, --defer-heldout and --seed-runs are --free-tier run 4 only."""
+    out, free = [], getattr(args, "free_tier", False)
+    defer, seeds, rl = getattr(args, "defer_heldout", False), getattr(args, "seed_runs", None), getattr(args, "rl_seed", None)
+    if not free:
+        if defer or seeds is not None or rl is not None:
+            out.append("--rl-seed, --defer-heldout and --seed-runs are for --free-tier run 4 (two RL seeds on the free id)")
+        return out
+    if args.paid:
+        out.append("--free-tier and --paid are two different runs: give one (a paid relaunch is the lead's decision)")
+    if args.spend_ledger:
+        out.append("a free-tier run books nothing: --spend-ledger is refused")
+    if args.out_dir:
+        out.append("--out-dir is for a dry run: a free-tier run's folder is in the runs folder")
+    if not _tinker_paths(args.c1_checkpoint):
+        out.append("--free-tier needs --c1-checkpoint tinker://... (the C1 state path)")
+    if not args.run_id:
+        out.append("--free-tier needs an explicit --run-id")
+    if args.mode == "pilot" and not _tinker_paths(args.stage1_state, args.stage1_sampler):
+        out.append("--mode pilot --free-tier needs --stage1-state and --stage1-sampler tinker://... (the seed's final.json)")
+    if (defer or seeds is not None) and args.mode != "run4":
+        out.append("--defer-heldout and --seed-runs are for run 4")
+    if defer and seeds is not None:
+        out.append("--defer-heldout runs one RL seed; --seed-runs reads two finished ones: give one")
+    if defer and (rl is None or not _tinker_paths(args.stage1_state, args.stage1_sampler)):
+        out.append("--defer-heldout needs --rl-seed and --stage1-state / --stage1-sampler tinker://... (the Stage 1 both seeds start from)")
+    if rl is not None and not defer:
+        out.append("--rl-seed is for --defer-heldout")
+    if rl is not None and not 0 <= rl < 2 ** 63:
+        out.append("--rl-seed is a whole number from 0 to 2**63 - 1")
+    if seeds is not None and (args.stage1_state is not None or args.stage1_sampler is not None):
+        out.append("--seed-runs takes the Stage 1 the two seed runs recorded: --stage1-state and --stage1-sampler are refused")
+    return out
+
+
+def seed_run_problem(f) -> str | None:
+    """Why a final.json is not a finished seed of the two-seed run 4 (exit 0, --free-tier, --defer-heldout, a recorded pick), or None."""
+    if not isinstance(f, dict):
+        return "its final.json is no object"
+    if f.get("exit_code") != 0 or f.get("mode") != "run4" or f.get("defer_heldout") is not True or f.get("free_tier") is not True:
+        return "it is not a --free-tier --defer-heldout run 4 that ended with exit 0"
+    d = f.get("deferred")
+    if not (isinstance(d, dict) and isinstance(d.get("sampler"), str) and d["sampler"] and isinstance(d.get("stage1"), dict)
+            and isinstance(d["stage1"].get("sampler"), str) and isinstance(d.get("rl_seed"), int) and not isinstance(d.get("rl_seed"), bool)):
+        return "its final.json records no pick (deferred.sampler, .stage1, .rl_seed)"
+    return None
+
+
+def read_seed_runs(root: Path, spec: str) -> tuple[list | None, str | None]:
+    """The two seed runs --seed-runs names (READ-ONLY: their final.json): ([record, record], None), or (None, the one refusal)."""
+    ids = spec.split(",")
+    if len(ids) != 2 or len({i.casefold() for i in ids}) != 2:
+        return None, "--seed-runs names exactly two different run ids (A,B)"
+    recs = []
+    for rid in ids:
+        try:
+            d = c1.c0().checked_subdir(root, rid)
+            f = json.loads((d / "final.json").read_text(encoding="utf-8"))
+        except (ValueError, RuntimeError, OSError) as exc:
+            return None, f"--seed-runs: run {_n(rid)} cannot be read ({_exc_text(exc, 120)})"
+        why = seed_run_problem(f)
+        if why:
+            return None, f"--seed-runs: run {_n(rid)}: {why}"
+        recs.append({"run_id": rid, **f["deferred"]})
+    if recs[0]["stage1"] != recs[1]["stage1"]:
+        return None, "--seed-runs: the two runs did not start from the same Stage 1"
+    if recs[0]["rl_seed"] == recs[1]["rl_seed"]:
+        return None, "--seed-runs: the two runs have the same RL seed"
+    return recs, None
+
+
+def seed_runs_problem(root: Path, spec: str) -> str | None:
+    """Why --seed-runs cannot be used (read_seed_runs' refusal), or None."""
+    return read_seed_runs(root, spec)[1]
+
+
+def pick_across_seeds(recs: list[dict], g: dict, min_delta: float) -> int:
+    """The index of the seed run whose pick wins DevSelector's own order (feasibility, the dev score by more than `min_delta`, the lowest family, the Brier score; a run with no pick key loses; a full tie goes to the first)."""
+    sel = DevSelector(1, min_delta, 0, g)
+
+    def key(r):
+        k = r.get("pick")
+        return None if not isinstance(k, dict) else {**k, "brier": math.inf if k.get("brier") is None else k["brier"]}
+    win = 0
+    for i in range(1, len(recs)):
+        a, b = key(recs[i]), key(recs[win])
+        if a is not None and (b is None or sel.beats(a, b)):
+            win = i
+    return win
 
 
 def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path | None = None,
@@ -2369,6 +2972,11 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         problems += paid_config_problems(args.config, cfg)
         prov = code_provenance()
         problems += prov["problems"]
+    problems += free_tier_arg_problems(args)
+    if getattr(args, "free_tier", False):                        # the free id: the committed config, byte for byte, and the code provenance, as a paid run
+        problems.extend(paid_config_problems(args.config, cfg))
+        prov = code_provenance()
+        problems.extend(prov["problems"])
     try:                                                         # a seed or a pilot: its own shape and booking, from the committed config's own numbers (after the committed file itself was checked)
         cfg = apply_mode(cfg, args.mode, args.lr_rl, args.rl_steps, pick=args.pilot_winner is not None or args.pilot_kl is not None)
     except (ValueError, KeyError) as exc:
@@ -2381,8 +2989,19 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     problems += mode_arg_problems(args)
     if not c1.is_paid(cfg["train"]["base_model"]):
         problems.append("the base model is not a paid model id the guard knows")
+    if getattr(args, "free_tier", False):                        # (after the paid id's own check: the committed config names the paid id)
+        try:
+            cfg = use_free_tier(cfg)
+            if args.rl_seed is not None:
+                cfg["train"]["rl_seed"] = args.rl_seed
+            check_config(cfg)
+        except (ValueError, KeyError) as exc:
+            problems.append(_exc_text(exc, 240))
     try:
-        data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=args.mode == "run4")
+        if getattr(args, "defer_heldout", False):                # one RL seed of the two-seed run 4: the held-out file is hashed, never loaded (the --seed-runs step reads it once)
+            data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=False)
+        else:
+            data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=args.mode == "run4")
     except (ValueError, OSError, KeyError) as exc:
         _say(f"refused: {_exc_text(exc)}")
         return EXIT_REFUSED
@@ -2420,6 +3039,21 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                     problems.append(f"run id {args.run_id} is already in the spend ledger: an id is never reused")      # (args.run_id: validated by checked_subdir just above)
             except (ValueError, RuntimeError, OSError) as exc:         # OSError: e.g. an unsearchable runs folder (C1 exits 2 there too)
                 problems.append(_exc_text(exc))
+    if getattr(args, "free_tier", False) and args.run_id:          # a free run's folder: in the runs folder, a new name (nothing is booked: the ledger is not read)
+        root = c1.RUNS_DIR if runs_dir is None else Path(runs_dir)
+        try:
+            run_dir = c1.c0().checked_subdir(root, args.run_id)
+            if args.run_id.casefold() in {f.casefold() for f in c1.KNOWN_RUNS_FILES}:
+                problems.append(f"run id {args.run_id} is a file name of the runs folder")       # (args.run_id: validated by checked_subdir just above)
+            if run_dir.exists():
+                problems.append(f"run folder {args.run_id} already exists")      # (the free run's folder name: validated by checked_subdir just above)
+        except (ValueError, RuntimeError, OSError) as exc:
+            problems.append(_exc_text(exc))
+        if args.seed_runs is not None:
+            why = seed_runs_problem(root, args.seed_runs)
+            if why:
+                problems.append(why)
+            args.seed_run_recs = None if why else read_seed_runs(root, args.seed_runs)[0]
     if not args.paid and args.out_dir:
         runs_root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
         # (scan_links=False, the two-reading answer: C1's default also lists the runs folder to follow the links in it, and a dry run never opens that folder)
@@ -2436,6 +3070,9 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
     if args.paid:
         backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
         return _run_guarded(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, ledger, prov)
+    if getattr(args, "free_tier", False):                        # the free id: real calls, no ledger (nothing is booked), the run folder in the runs folder
+        backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
+        return _run_guarded(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, None, prov)
     # a dry run: a fake client, a temporary folder, no ledger, no runs folder, and the network blocked
     backend = backend or FakeBackend(skill=args.skill)
     own = not args.out_dir
@@ -2498,13 +3135,23 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     model = t["base_model"]
     run_meter, meters = build_meters(cfg)
     writer = None
-    state: dict[str, Any] = {"run_id": run_id, "paid": bool(args.paid), "status": "started", "arms": list(arms), "mode": getattr(args, "mode", "run4")}
+    state: dict[str, Any] = {"run_id": run_id, "paid": bool(args.paid), "status": "started", "arms": list(arms), "mode": getattr(args, "mode", "run4"),
+                             "shape": {k: t[k] for k in RUN_SHAPE_KEYS}}           # (the RL shape the run used, replay included: final.json carries it whatever the ending)
     if state["mode"] == "pilot":
         state["stage1_from"] = {"state": getattr(args, "stage1_state", None) or "fake://stage1-state", "sampler": getattr(args, "stage1_sampler", None) or "fake://stage1-sampler"}
+    free = getattr(args, "free_tier", False)
+    if free:                                                        # the free id (Carbon tinker-run4-dr2-1 R1): nothing booked, the caps in shadow dollars
+        state.update({"paid": False, "free_tier": True, "base_model": model, "shadow_price_model": SHADOW_PRICE_MODEL})
+        if getattr(args, "defer_heldout", False):
+            state["defer_heldout"] = True
+            state["stage1_from"] = {"state": args.stage1_state, "sampler": args.stage1_sampler}
+        if getattr(args, "seed_runs", None) is not None:
+            state["seed_runs"] = getattr(args, "seed_run_recs", None)
     args.c2_state = state                                           # (`_run_guarded` reads `ledger_partial` from it)
     code, token, reserved, started = EXIT_ERROR, None, False, datetime.now(timezone.utc).isoformat(timespec="seconds")
     result: dict = {}
     interrupted = False
+    backoff_held = None
     try:
         if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache
             prov = code_provenance()
@@ -2529,6 +3176,21 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 raise _Stop()
             why = checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
             if why:                                                 # before the reservation: nothing booked, nothing created
+                state["status"] = _safe_line(f"refused: {why}")
+                _say(state["status"])
+                code = EXIT_REFUSED
+                raise _Stop()
+        if free:                                                    # the free id: the paid start checks that need no ledger (provenance, the C1 checkpoint's life)
+            prov = code_provenance()
+            why = "; ".join(prov["problems"]) or checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
+            if why:
+                state["status"] = _safe_line(f"refused: {why}")
+                _say(state["status"])
+                code = EXIT_REFUSED
+                raise _Stop()
+        if args.paid or free:                                       # the organisation's checkpoint count, read-only (Carbon tinker-run4-dr2-1 R1/R7, the lead's change): refused above preflight.max_org_checkpoints
+            why = org_checkpoint_problem(backend.org_checkpoint_count(), cfg["preflight"]["max_org_checkpoints"], cfg["preflight"]["org_checkpoint_limit"])
+            if why:
                 state["status"] = _safe_line(f"refused: {why}")
                 _say(state["status"])
                 code = EXIT_REFUSED
@@ -2604,13 +3266,19 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         else:
             run_dir.mkdir(parents=True, exist_ok=True)
         writer = c1.MetricsWriter(run_dir / "metrics.jsonl")
+        if free:                                                    # every money field of the folder at 0.0, the shadow dollars beside it (C1's folder gate reads usd and spent_usd)
+            writer = ShadowWriter(writer)
         run_meter.sink = writer.write
         # (the arm meters have no sink: every charge goes through GuardedMeter to the run meter too, so each cost is ONE line, which C1's close_evidence sums)
         prereg = _prereg(args, cfg, data, est, c1_state, run_id, prov)
         (run_dir / "prereg.json").write_text(json.dumps(prereg, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
         state["prereg_sha256"] = c1.sha256_file(run_dir / "prereg.json")
+        if free:                                                    # the run's own record of its model, which C1's folder gate reads (`_c0_status`): a train.log naming only the free id vouches for the files written after the open
+            (run_dir / "train.log").write_text("run " + run_id + " mode=c2-free model=" + model + "\n", encoding="utf-8")
         backend.open()
         ctx = make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state, c1s)
+        if getattr(ctx, "throttle", None) is not None:                                # the SDK's retry sleeps, counted toward the throttle limit
+            backoff_held = attach_backoff_log(ctx.throttle)
         run_all(ctx, c1_state, tuple(arms), result)                  # any cap hit raises through to the handler below
         code = EXIT_OK
         state["status"] = "done"
@@ -2623,6 +3291,10 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         state["status"], code = "cost cap reached", EXIT_COST_CAP         # (set first: nothing the messages below do changes the ending)
         _out("cost cap reached")
         log.warning("cost cap reached: %s", _exc_text(exc))
+    except ThrottleStop as exc:                                      # the free id was throttled: a clean stop, the state saved, one line; NO paid relaunch (the lead decides)
+        state.setdefault("throttle", {"reason": exc.reason, "saved_state": exc.saved})
+        state["status"], code = _safe_line(f"stopped: the free tier was throttled ({_exc_text(exc, 180)}); its state is saved (final.json names it); nothing relaunches on the paid id (the lead decides)"), EXIT_THROTTLE
+        _say(state["status"])
     except BaseException as exc:  # noqa: BLE001
         state["status"] = f"error: {_exc_text(exc, 200)}"
         log.error("run failed: %s", _exc_text(exc, 300))
@@ -2671,12 +3343,19 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                     else:                                            # the ledger is as it was: the close line is not in it
                         state["ledger_failed"], state["status"], code = True, "INVALID_LEDGER", EXIT_ERROR
                         _say("the spend ledger CLOSE line could not be written: " + _exc_text(exc, 120))
+            if free and writer is not None:                         # a free run's zero close line, in its own folder (C1's free runs do the same); never the spend ledger
+                try:
+                    c1.append_free_log(run_dir / "free_log.jsonl", free_close_record(run_id, run_meter, caps, started, code))
+                except Exception as exc:  # noqa: BLE001
+                    _say("the free run's close line was not written: " + _exc_text(exc, 120))
             if writer is not None:                                   # a refusal before the reservation wrote no folder at all
                 final = _final(run_dir, args, state, result, run_meter, meters, code, caps["unmetered_reserve"])
                 _out(json.dumps({k: final.get(k) for k in ("status", "paid", "spent_usd", "verdict", "exit_code")}))
         except Exception as exc:  # noqa: BLE001
             code = EXIT_ERROR
             _say("writing the final report failed: " + _exc_text(exc, 200))
+        if backoff_held is not None:
+            detach_backoff_log(backoff_held)
         try:
             if writer is not None:                                   # `backend.open()` is called only after `writer` is made, which on a paid run is past the reservation
                 try:
@@ -2716,6 +3395,9 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
     prereg_path = run_dir / "prereg.json"
     if state.get("ledger_failed"):
         final["verdict"] = "INVALID: ledger write failed"
+    elif code == EXIT_THROTTLE:                               # a clean stop of the free id: the state it saved, no gate verdict
+        final["stage1"], final["throttle"] = result.get("stage1"), state.get("throttle")
+        final["verdict"] = "STOPPED: the free tier was throttled; no gate verdict counts; nothing relaunches on the paid id (the lead decides) [stopped by the throttle limit]"
     elif code not in (EXIT_OK, EXIT_COST_CAP, EXIT_GATE_STOP):
         final["verdict"] = "INVALID: run errored or refused"
         final["stage1"], final["reference"] = result.get("stage1"), result.get("reference")
@@ -2732,7 +3414,8 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
         final["final_evals"] = {k: v["final"] for k, v in done.items()}
         final["stopped_at"], final["stopped_in"] = result.get("stopped_at"), result.get("stopped_in")
         final["seed"], final["pilot"] = result.get("seed"), result.get("pilot")              # (--mode seed / pilot: what c2_pilot.py reads; None in run 4)
-        prefix = "DRY RUN (fake client): no gate means anything. " if not args.paid else ""
+        final["deferred"], final["seed_pick"] = result.get("deferred"), result.get("seed_pick")        # (the two RL seeds of run 4 on the free id: each seed's pick, then the pick across them)
+        prefix = "DRY RUN (fake client): no gate means anything. " if not (args.paid or state.get("free_tier")) else ""
         if code == EXIT_GATE_STOP:
             final["verdict"] = (f"{prefix}STOPPED by the Stage-1 format gate: its answer format was not learned (valid rate "
                                 f"{_n((result.get('stage1_gate') or {}).get('valid_rate'))}); no reference evaluation, no RL step and no final evaluation was run; no gate verdict counts [stopped by a quality gate]")
@@ -2741,6 +3424,8 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
             stage = _n(result["stopped_at"]) if result.get("stopped_at") else "an unknown stage"          # (stage and arm names are the run's own words; escaped anyway: this line is printed)
             final["verdict"] = (f"{prefix}COST CAP in {stage}: finished {', '.join(_n(f) for f in finished) or 'nothing'}; "
                                 f"no gate verdict counts [stopped at a cost cap]")
+        elif state.get("defer_heldout"):
+            final["verdict"] = prefix + "RL SEED done (held-out deferred): --seed-runs picks ONE checkpoint across the two seeds and reads the held-out set once"
         elif state.get("mode") in ("seed", "pilot"):
             final["verdict"] = prefix + ("SEED done: c2_pilot.py judges it" if state["mode"] == "seed" else "PILOT done: c2_pilot.py judges it") + " (no gate verdict: the held-out items were not loaded, only the file's hash was checked)"
         else:
@@ -2748,6 +3433,8 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
             rl, ctl = passed.get("rl"), passed.get("control")
             final["verdict"] = prefix + ("RL " + ("PASS" if rl else "FAIL" if rl is not None else "not run") + "; control " +
                                          ("PASS" if ctl else "FAIL" if ctl is not None else "not run"))
+    if state.get("free_tier"):                                # the free id moved no money: the folder's money fields at 0.0, the shadow dollars beside them
+        final = shadow_record(final)
     c1.write_json(run_dir / "final.json", final)
     return final
 
