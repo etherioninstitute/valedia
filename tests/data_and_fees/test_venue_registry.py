@@ -140,7 +140,8 @@ def test_kalshi_fee_at_large_sizes_is_not_a_cent_high(reg, count, price, expecte
 # Post: a Decimal price prices exactly like the same float price. Invariant: no TypeError escapes.
 @pytest.mark.parametrize("price", [None, True, np.bool_(True), "0.5", [0.5], object(), math.nan, math.inf, -math.inf,
                                    Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), 0, 1, 0.0, 1.0, -0.5, 1.5,
-                                   Decimal("0"), Decimal("1"), Decimal("-0.5")])
+                                   Decimal("0"), Decimal("1"), Decimal("-0.5"),
+                                   Decimal("1E+2000"), 10**1300])   # too wide to put on a tick
 def test_kalshi_refuses_non_real_bool_non_finite_or_out_of_range_price(reg, price):
     reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
     with pytest.raises(ValueError, match="price"):
@@ -154,11 +155,11 @@ def test_kalshi_accepts_a_python_float_or_decimal_price(reg, price):
     assert (fee.commission, fee.bps) == (1.75, pytest.approx(1.75 / 50 * 1e4))
 
 
-def test_kalshi_decimal_price_uses_its_exact_value(reg):
+@pytest.mark.parametrize("price", [Decimal("0.1000000001"), Decimal("0.30005"), Decimal("0.200000000000000001")])
+def test_kalshi_refuses_a_decimal_price_off_the_tick(reg, price):
     reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
-    fee = reg.fee_for("kalshi", "event_contract", "taker", quantity=10000, price=Decimal("0.1000000001"),
-                      series_ticker="Q")
-    assert fee.commission == 63.01                                  # 63.000000056 rounds up
+    with pytest.raises(ValueError, match="decimal places"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=10000, price=price, series_ticker="Q")
 
 
 # Neon round 2, finding 5: Decimal prices beyond MAX_DECIMAL_PLACES refuse, so no precision limit can
@@ -169,13 +170,6 @@ def test_kalshi_refuses_a_decimal_price_with_too_many_places(reg, price):
     reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
     with pytest.raises(ValueError, match="price"):
         reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price, series_ticker="Q")
-
-
-def test_kalshi_prices_a_decimal_price_at_the_place_limit_exactly(reg):
-    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
-    price = Decimal("0.200000000000000001")                         # 18 places
-    fee = reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price, series_ticker="Q")
-    assert fee.commission == 1.13                                   # 1.12000000000000000420 rounds up
 
 
 # Neon round 2, finding 6.2: a price too large for a float refuses with ValueError, not OverflowError.
@@ -695,3 +689,89 @@ def test_non_kalshi_venues_match_main_exactly(reg, case):
     got = _diff_outcome(reg, case)
     print(f"DIFF {case[0]} {case[1]} {case[2]} {case[3]!r} {case[4]!r} -> {got!r}")
     assert got == case[5] and type(got) is type(case[5])
+
+
+# ---- Guard: a Kalshi price is a 0.0001 tick (kalshi_tick_price) ------------------------------------------
+# State: one price. Transitions: one lookup. Values: every cent c*0.01 and every NO price 1 - c*0.01 as
+#   floats, the verifier's 1 - 0.7 and 1 - 0.32, floats just inside and outside FLOAT_TICK_TOLERANCE,
+#   Decimals on and off the tick; counts 1, 100, 625, 10000; taker 0.07 and maker 0.0175.
+# Pre: a float within 1e-12 of a tick snaps; anything else off the tick refuses (ValueError, no rounding).
+# Post: the fee equals the fee at the Decimal tick price. Invariant: float arithmetic never moves a cent.
+def _float_prices():
+    rows = [(1 - 0.7, "0.30"), (1 - 0.32, "0.68")]
+    for c in range(1, 100):
+        rows.append((c * 0.01, f"0.{c:02d}"))
+        rows.append((1 - c * 0.01, f"0.{100 - c:02d}"))
+    return rows
+
+
+@pytest.mark.parametrize("count", [1, 100, 625, 10000])
+def test_kalshi_float_arithmetic_price_prices_like_its_decimal_tick(reg, count):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    reg.register_kalshi_series({"ticker": "MK", "fee_type": "quadratic_with_maker_fees"}, [],
+                               effective_from="2026-01-01T00:00:00Z")
+    wrong = []
+    for price, written in _float_prices():
+        for ticker, liquidity, coef in (("Q", "taker", "0.07"), ("MK", "maker", "0.0175")):
+            got = reg.fee_for("kalshi", "event_contract", liquidity, quantity=count, price=price,
+                              series_ticker=ticker).commission
+            by_decimal = reg.fee_for("kalshi", "event_contract", liquidity, quantity=count,
+                                     price=Decimal(written), series_ticker=ticker).commission
+            if not got == by_decimal == _exact_kalshi_fee(coef, count, written):
+                wrong.append((ticker, repr(price), got, by_decimal))
+    assert wrong == []
+
+
+def test_kalshi_verifiers_no_prices_are_not_a_cent_high(reg):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    reg.register_kalshi_series({"ticker": "MK", "fee_type": "quadratic_with_maker_fees"}, [],
+                               effective_from="2026-01-01T00:00:00Z")
+    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=1 - 0.7,
+                       series_ticker="Q").commission == 1.47
+    assert reg.fee_for("kalshi", "event_contract", "maker", quantity=625, price=1 - 0.32,
+                       series_ticker="MK").commission == 2.38
+
+
+@pytest.mark.parametrize("price", [0.30000000001, 0.3 + 2e-12, 0.30005, 0.12345, 1e-5])
+def test_kalshi_refuses_a_float_price_off_the_tick(reg, price):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    with pytest.raises(ValueError, match="decimal places"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price, series_ticker="Q")
+
+
+def test_kalshi_float_price_within_the_tolerance_snaps(reg):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    for price in (0.3 + 5e-13, 0.3 - 5e-13):
+        assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price,
+                           series_ticker="Q").commission == 1.47
+
+
+@pytest.mark.parametrize("price", [1e-13, 1 - 1e-13])
+def test_kalshi_float_price_that_snaps_to_zero_or_one_refuses(reg, price):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    with pytest.raises(ValueError, match="strictly between 0 and 1"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price, series_ticker="Q")
+
+
+# ---- Guard: a date-only lookup whose day window runs past datetime's range refuses ------------------------
+@pytest.mark.parametrize("as_of", [date.max, "9999-12-31", date.min, "0001-01-01"])
+def test_kalshi_date_only_lookup_at_the_ends_of_the_calendar_refuses(reg, as_of):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    with pytest.raises(UnverifiedFeeError):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5, as_of=as_of, series_ticker="Q")
+
+
+# ---- Guard: the Kalshi round trip takes only a Python int, float or Decimal notional ----------------------
+@pytest.mark.parametrize("notional", [object(), complex(50, 0), [50], "50", True, np.float64(50.0), b"50"])
+def test_kalshi_round_trip_refuses_a_notional_of_another_type(reg, notional):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    with pytest.raises(ValueError, match="notional"):
+        reg.round_trip_cost_bps("kalshi", "event_contract", notional, quantity=100, price=0.5,
+                                as_of="2026-02-01T00:00:00Z", series_ticker="Q")
+
+
+@pytest.mark.parametrize("notional", [50, 50.0, Decimal("50")])
+def test_kalshi_round_trip_accepts_a_python_int_float_or_decimal_notional(reg, notional):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    assert reg.round_trip_cost_bps("kalshi", "event_contract", notional, quantity=100, price=0.5,
+                                   as_of="2026-02-01T00:00:00Z", series_ticker="Q") == pytest.approx(700)

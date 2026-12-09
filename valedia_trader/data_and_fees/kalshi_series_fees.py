@@ -12,7 +12,8 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import (
-    ROUND_CEILING, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, localcontext,
+    ROUND_CEILING, ROUND_HALF_EVEN, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow,
+    localcontext,
 )
 from sys import float_info
 from typing import NamedTuple
@@ -34,7 +35,12 @@ _FEE_TYPES = ("quadratic", "quadratic_with_maker_fees", "quadratic_with_combo_ma
 _MAX_FILL_NUMBER = Decimal(str(float_info.max))
 _CENT = Decimal("0.01")
 _NEW_YORK = ZoneInfo("America/New_York")
-MAX_DECIMAL_PLACES = 18      # a Decimal price, count, fee or coefficient may carry at most this many places
+MAX_DECIMAL_PLACES = 18      # a Decimal count, fee or coefficient may carry at most this many places
+PRICE_TICK = Decimal("0.0001")   # Kalshi prices sit on a tick of at most 4 decimal places
+# A float price snaps to its tick only within this distance. Float arithmetic such as 1 - 0.7 is off by
+# about 1e-16; a price written with more places (0.30000000001) is not a rounding error and refuses.
+FLOAT_TICK_TOLERANCE = Decimal("1e-12")
+_PRICE_REFUSAL = "the Kalshi fee needs a Python int, float or Decimal price, finite and strictly between 0 and 1"
 _COEF_CONTEXT = Context(prec=60)
 _SUB_MICROSECOND = re.compile(r"[.,]\d{7}")   # any fraction past 6 digits, basic or extended ISO
 
@@ -153,9 +159,15 @@ def resolve_series_fees(series: Mapping, fee_changes: Sequence[Mapping], *, as_o
         # in New York.
         instants = list(by_time) + ([baseline] if documented_baseline else [])
         for zone in (timezone.utc, _NEW_YORK):
-            start = datetime.combine(day, time.min, tzinfo=zone)
-            end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone)
-            hit = next((t for t in sorted(instants) if start <= t < end), None)
+            try:
+                start = datetime.combine(day, time.min, tzinfo=zone)
+                end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone)
+                hit = next((t for t in sorted(instants) if start <= t < end), None)
+            except (OverflowError, ValueError):     # the window runs past datetime's range (year 1 or 9999)
+                raise UnverifiedFeeError(
+                    f"date-only Kalshi fee lookup for {ticker} on {day.isoformat()} is outside the supported "
+                    "date range; give a time with a UTC offset"
+                ) from None
             if hit is not None:
                 raise UnverifiedFeeError(
                     f"date-only Kalshi fee lookup for {ticker} on {day.isoformat()} is ambiguous: a fee "
@@ -225,6 +237,37 @@ def round_up_cent(amount: float) -> float:
     return legacy.load("kalshi_fee_map").round_up_cent(amount)
 
 
+# Guard: a Kalshi price is a tick price.
+# State: one price. Transitions: none (pure). Values: Python int, float and Decimal; numpy and other types;
+#   non-finite; outside (0, 1); floats within and beyond FLOAT_TICK_TOLERANCE of a tick; Decimals on and
+#   off the tick. Pre: exact Python int, float or Decimal, finite, in (0, 1). A float within
+#   FLOAT_TICK_TOLERANCE of a 0.0001 tick snaps to it; an int or Decimal must already be on the tick.
+#   Refusal: ValueError, never rounding. Post: a Decimal with exactly 4 places in (0, 1).
+#   Invariant: a NO price computed as 1 - YES prices exactly like the decimal NO price.
+def kalshi_tick_price(price) -> Decimal:
+    """The Kalshi price as its exact 0.0001 tick (a float from 1 - 0.7 becomes 0.3000).
+
+    Only Python int, float and Decimal are accepted. A float more than FLOAT_TICK_TOLERANCE from a tick,
+    and an int or Decimal with more than 4 decimal places, refuse with ValueError.
+    """
+    if type(price) not in (int, float, Decimal):
+        raise ValueError(_PRICE_REFUSAL)
+    # Own context: exact for any float in (0, 1), and free of a caller's Inexact trap.
+    with localcontext(Context(prec=1200)):
+        exact = Decimal(price)                  # exact for int, float and Decimal alike
+        if not exact.is_finite() or not 0 < exact < 1:
+            raise ValueError(_PRICE_REFUSAL)
+        tick = exact.quantize(PRICE_TICK, rounding=ROUND_HALF_EVEN)
+        if type(price) is float:
+            if abs(exact - tick) > FLOAT_TICK_TOLERANCE:
+                raise ValueError(f"Kalshi price {price!r} is not a 0.0001 tick: at most 4 decimal places")
+        elif exact != tick:
+            raise ValueError(f"Kalshi price {price} has more than 4 decimal places (0.0001 tick)")
+        if not 0 < tick < 1:
+            raise ValueError(_PRICE_REFUSAL)
+    return tick
+
+
 def _fill_decimal(value: int | float | Decimal) -> Decimal:
     if type(value) not in (int, float, Decimal):
         raise ValueError("invalid Kalshi fill or coefficient: expected a number")
@@ -262,8 +305,9 @@ def fill_fee_mismatch(coefficients: FeeCoefficients, fills: Iterable[tuple[float
     """Check (price, count, is_taker, fee_cost) fills belonging to one order.
 
     Report a difference above $0.0101, or any fee on a zero-rate maker fill. Counts are whole
-    contracts and fees are never negative. A Decimal input may carry at most MAX_DECIMAL_PLACES decimal
-    places, and a sum that cannot be held exactly refuses (ValueError) rather than round. Round up to the
+    contracts and fees are never negative. A price is a 0.0001 tick (kalshi_tick_price: a float within
+    FLOAT_TICK_TOLERANCE snaps, more places refuse). Another Decimal input may carry at most
+    MAX_DECIMAL_PLACES decimal places, and a sum that cannot be held exactly refuses (ValueError) rather than round. Round up to the
     cent once per order, after summing unrounded fill fees. Confirm this partial-fill rounding against a
     real multi-fill order before live use.
     """
@@ -283,7 +327,11 @@ def fill_fee_mismatch(coefficients: FeeCoefficients, fills: Iterable[tuple[float
     try:
         with localcontext(exact):
             for price, count, is_taker, fee_cost in rows:
-                p, n, fee = map(_fill_decimal, (price, count, fee_cost))
+                try:
+                    p = kalshi_tick_price(price)
+                except ValueError as exc:
+                    raise ValueError(f"invalid Kalshi fill for fee check: {exc}") from None
+                n, fee = _fill_decimal(count), _fill_decimal(fee_cost)
                 if (not 0 < p < 1 or n <= 0 or n != n.to_integral_value() or fee < 0
                         or not isinstance(is_taker, bool)):
                     raise ValueError("invalid Kalshi fill for fee check")

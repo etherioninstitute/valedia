@@ -32,7 +32,7 @@ import numpy as np
 import pandas as pd
 
 from valedia_trader.data_and_fees.kalshi_series_fees import (
-    MAX_DECIMAL_PLACES, UnverifiedFeeError, resolve_series_fees, utc_instant, validate_series_record,
+    UnverifiedFeeError, kalshi_tick_price, resolve_series_fees, utc_instant, validate_series_record,
 )
 
 __all__ = ["VenueRegistry", "FeeBreakdown", "UnverifiedFeeError", "PreCloseAction", "REFRESH_PLAN",
@@ -151,28 +151,12 @@ def _whole_contracts(quantity) -> bool:
 
 
 def _kalshi_price(price) -> Decimal:
-    """A dollar price strictly between 0 and 1 as the decimal it was written as (0.1, not its binary value).
+    """A dollar price strictly between 0 and 1 as its exact 0.0001 tick (kalshi_tick_price).
 
     Only Python int, float and Decimal are accepted, as in fill_fee_mismatch; numpy scalars, strings and
-    other Real subclasses refuse with ValueError."""
-    refusal = "the Kalshi fee needs a Python int, float or Decimal price, finite and strictly between 0 and 1"
-    if type(price) is Decimal:
-        exact = price
-    elif type(price) in (int, float):           # exact types only: a numpy float32 0.1 is 0.100000001...
-        try:
-            as_float = float(price)
-        except OverflowError:
-            raise ValueError(refusal) from None
-        if not math.isfinite(as_float):
-            raise ValueError(refusal)
-        exact = Decimal(str(as_float))
-    else:
-        raise ValueError(refusal)
-    if not exact.is_finite() or not 0 < exact < 1:
-        raise ValueError(refusal)
-    if exact.as_tuple().exponent < -MAX_DECIMAL_PLACES and isinstance(price, Decimal):
-        raise ValueError(f"the Kalshi fee needs a price with at most {MAX_DECIMAL_PLACES} decimal places")
-    return exact
+    other Real subclasses refuse with ValueError. A float within 1e-12 of a tick snaps to it (1 - 0.7 is
+    0.3000); any other price with more than 4 decimal places refuses."""
+    return kalshi_tick_price(price)
 
 
 def _kalshi_fee(rate: float, count: Decimal, price: Decimal) -> float:
@@ -314,7 +298,7 @@ class VenueRegistry:
         needs `quantity`. Every venue but Kalshi runs exactly main's code. Kalshi event contracts need a
         registered `series_ticker`, a whole positive number of contracts (int or float, never a bool) and
         a dollar price in (0, 1) given as a Python int, float or Decimal (numpy scalars refuse: a float32
-        0.1 is not 0.1). A date-only `as_of` on a day a fee change takes effect refuses. For Kalshi, the
+        0.1 is not 0.1) on a 0.0001 tick; a float within 1e-12 of a tick snaps to it (1 - 0.7 is 0.3000). A date-only `as_of` on a day a fee change takes effect refuses. For Kalshi, the
         breakdown date records the lookup date."""
         if liquidity not in ("maker", "taker"):
             raise ValueError("liquidity must be 'maker' or 'taker'")
@@ -373,6 +357,8 @@ class VenueRegistry:
                          price=price, as_of=as_of, series_ticker=series_ticker)
         if venue != "kalshi":                   # every other venue keeps main's base unchanged
             base = notional if notional else (quantity or 0.0) * (price or 0.0)
+        elif notional is not None and type(notional) not in (int, float, Decimal):
+            raise ValueError("round trip needs a finite, positive notional given as a Python int, float or Decimal")
         elif notional:
             try:
                 base = float(notional)

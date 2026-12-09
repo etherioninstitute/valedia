@@ -5,6 +5,7 @@ from decimal import Decimal
 import pandas as pd
 import pytest
 
+from valedia_trader.data_and_fees import kalshi_series_fees
 from valedia_trader.data_and_fees.kalshi_series_fees import (
     FeeCoefficients, UnverifiedFeeError, fill_fee_mismatch, resolve_series_fees, utc_instant, validate_series_record,
 )
@@ -597,18 +598,27 @@ def test_decimal_coefficient_beyond_the_place_limit_refuses():
 
 
 def test_decimal_inputs_at_the_place_limit_are_exact():
-    # 0.07 x 100 x p(1-p) with p = 0.200000000000000001 is 1.1200000000000000042, so the order fee is 1.13.
-    fills = [(Decimal("0.200000000000000001"), 100, True, Decimal("1.12"))]
-    assert not fill_fee_mismatch(FeeCoefficients(0, 0.07), fills)            # |1.12 - 1.13| = 0.01
-    assert fill_fee_mismatch(FeeCoefficients(0, 0.07), [fills[0][:3] + (Decimal("1.1198"),)])
+    # A fee at the 18-place limit is exact: 0.07 x 100 x 0.2 x 0.8 = 1.12, so 1.12 - 0.0101 sits on the line.
+    fills = [(Decimal("0.2"), 100, True, Decimal("1.109900000000000000"))]
+    assert not fill_fee_mismatch(FeeCoefficients(0, 0.07), fills)
+    assert fill_fee_mismatch(FeeCoefficients(0, 0.07), [fills[0][:3] + (Decimal("1.109899999999999999"),)])
 
 
-def test_fee_sum_that_cannot_be_held_exactly_refuses_instead_of_rounding():
+def test_fee_sum_that_cannot_be_held_exactly_refuses_instead_of_rounding(monkeypatch):
     # Float inputs only: 2.5e615 from the taker leg plus about 2.5e-647 from the maker leg needs over 1024
     # digits, so an exact sum is impossible and the check refuses rather than drop the small term.
+    # Prices are now 4-place ticks, which keeps every valid sum under 1024 digits; the trap stays as a
+    # second guard, so reach it by letting the price through unsnapped.
     coefficients = FeeCoefficients(5e-324, 1e308)
+    monkeypatch.setattr(kalshi_series_fees, "kalshi_tick_price", Decimal)
     with pytest.raises(ValueError, match="cannot be computed exactly"):
         fill_fee_mismatch(coefficients, [(0.5, 1e308, True, 0), (5e-324, 1, False, 0)])
+    monkeypatch.undo()
+    # With the guard in place, the tiny price snaps to 0 and refuses as a price.
+    with pytest.raises(ValueError, match="strictly between 0 and 1"):
+        fill_fee_mismatch(coefficients, [(0.5, 1e308, True, 0), (5e-324, 1, False, 0)])
+    # The widest valid sum (about 948 digits) is exact.
+    assert fill_fee_mismatch(coefficients, [(0.5, 1e308, True, 0), (0.0001, 1, False, 0)])
 
 
 @pytest.mark.parametrize("fills", [bytearray(b""), memoryview(b""), bytearray(b"abcd")])
@@ -750,3 +760,54 @@ def test_known_limits_are_documented():
     import valedia_trader.data_and_fees.kalshi_series_fees as module
     for phrase in ("4e15 contracts", "9e13", "documented baseline"):
         assert phrase in module.__doc__
+
+
+# ---- Guard: fill prices are 0.0001 ticks (the same table as the registry) ---------------------------------
+def _float_prices():
+    rows = [(1 - 0.7, "0.30"), (1 - 0.32, "0.68")]
+    for c in range(1, 100):
+        rows.append((c * 0.01, f"0.{c:02d}"))
+        rows.append((1 - c * 0.01, f"0.{100 - c:02d}"))
+    return rows
+
+
+@pytest.mark.parametrize("count", [1, 100, 625, 10000])
+def test_fill_check_prices_float_arithmetic_like_its_decimal_tick(count):
+    # The check allows 0.0101, so pin the theoretical fee T from both sides: T +- 0.0101 passes and
+    # T +- 0.0102 is a mismatch. That holds only if the check's own cent is exactly T.
+    wrong = []
+    for price, written in _float_prices():
+        for is_taker, coef, coefficients in ((True, "0.07", FeeCoefficients(0.0, 0.07)),
+                                             (False, "0.0175", FeeCoefficients(0.0175, 0.07))):
+            p = Decimal(written)
+            fee = (Decimal(coef) * count * p * (1 - p)).quantize(Decimal("0.01"), rounding="ROUND_CEILING")
+            for paid, mismatch in ((fee + Decimal("0.0101"), False), (fee - Decimal("0.0101"), False),
+                                   (fee + Decimal("0.0102"), True), (fee - Decimal("0.0102"), True)):
+                if paid < 0:
+                    continue
+                for given in (price, p):
+                    if fill_fee_mismatch(coefficients, [(given, count, is_taker, paid)]) != mismatch:
+                        wrong.append((repr(given), count, is_taker, paid))
+    assert wrong == []
+
+
+def test_fill_check_verifiers_no_prices():
+    assert not fill_fee_mismatch(FeeCoefficients(0.0, 0.07), [(1 - 0.7, 100, True, Decimal("1.4599"))])
+    assert fill_fee_mismatch(FeeCoefficients(0.0, 0.07), [(1 - 0.7, 100, True, Decimal("1.4598"))])
+    assert not fill_fee_mismatch(FeeCoefficients(0.0175, 0.07), [(1 - 0.32, 625, False, Decimal("2.3699"))])
+    assert fill_fee_mismatch(FeeCoefficients(0.0175, 0.07), [(1 - 0.32, 625, False, Decimal("2.3698"))])
+
+
+@pytest.mark.parametrize("price", [0.30000000001, Decimal("0.30005"), 0.3 + 2e-12, Decimal("0.1000000001")])
+def test_fill_check_refuses_a_price_off_the_tick(price):
+    with pytest.raises(ValueError, match="decimal places"):
+        fill_fee_mismatch(FeeCoefficients(0.0, 0.07), [(price, 100, True, Decimal("1.47"))])
+
+
+# ---- Guard: a date-only lookup at the ends of the calendar refuses, never crashes -------------------------
+@pytest.mark.parametrize("as_of", [date.max, "9999-12-31", date.min, "0001-01-01"])
+@pytest.mark.parametrize("history", [[], [change(scheduled_ts="2026-01-01T00:00:00Z", fee_type="quadratic",
+                                                 fee_multiplier=1)]], ids=["no-change", "one-change"])
+def test_date_only_lookup_at_the_ends_of_the_calendar_refuses(as_of, history):
+    with pytest.raises(UnverifiedFeeError):
+        resolve(as_of=as_of, changes=history, effective_from="2026-01-01T00:00:00Z")
