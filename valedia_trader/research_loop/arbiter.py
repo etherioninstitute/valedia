@@ -12,8 +12,19 @@ templates:
   na-kxfed.pdf refuse too.
 - Names and codes (tickers, source names, settlement_bounds_type, early_close_condition, terms-URL segments) must be
   printable ASCII after NFKC, so an accented source name or a curly apostrophe in an early-close condition refuses.
-- Titles, labels and rules are compared after NFKC and must write numbers in ASCII digits only, so a spelled-out
-  number ("one", "half"), an uppercase Roman-numeral-like word ("DC", "MILD") or any other numeral refuses.
+- Titles and labels must be printable ASCII after NFKC, so "São Paulo high" or "Zürich" refuses.
+- Labels follow a closed grammar: one comparator (above, below, at least, at most, more than, less than; or the
+  suffixes or above, or below), the market's own strike as a plain decimal with no unit or the rule's own unit
+  (%, bps or a leading $), or for date contracts one rule deadline phrase and the market's own date as
+  2026-11-12 or November 12, 2026. Everything else refuses: "No", "", "Over 5%", "5 percent or less",
+  "No more than 5", "Above 66 degrees", "Above 100 points", "Before 11/12/2026", "between 5 and 6" (the rules
+  are single-threshold), and units such as °F, °C or ¢, which are not ASCII.
+- Market titles use a closed vocabulary: the series title's own words, comparator words, month and weekday names,
+  a few function words, "?" and the date separators "-" and ","; a number only when it is the market's own
+  expiry year, month or day, or its close year. So "Highest temperature in Central Park tomorrow?" refuses unless
+  the series title holds every one of those words, and "S&P 500 index close?" or "CPI over 12 months?" refuses
+  outright (a symbol, and a number that is not the market's own date).
+- URLs with a query string or fragment refuse (a path over 512 characters refuses with its URL, below).
 - Any text field longer than 512 characters refuses.
 """
 
@@ -115,32 +126,48 @@ def _text(value: object) -> str | None:
     return " ".join(value.casefold().split()) if isinstance(value, str) else None
 
 
-# Numbers in titles, labels and rules must be ASCII digits: words and Roman numerals could stand for any strike.
-_SPELLED_NUMBER = re.compile(
-    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen"
-    r"|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million"
-    r"|billion|trillion|half|quarter)\b", re.IGNORECASE)
-_ROMAN_NUMERAL = re.compile(
-    r"\b[IVXLCDM]{2,}\b"
-    r"|(?<![A-Za-z])(?:\$\s*[IVXLCDM]|[IVXLCDM]\s*(?:%|(?i:degrees|bps|percent|points)))(?![A-Za-z])")
-
-
-def _other_numeral(char: str) -> bool:
-    return unicodedata.category(char)[0] == "N" and not "0" <= char <= "9"
-
-
-def _compared_text(value: object) -> str | None:
-    """A title, label or rule as compared: NFKC, case folded, spaces collapsed. None (review) when a number is
-    written in anything but ASCII digits, before or after NFKC: other scripts' digits, superscripts, fullwidth
-    digits, Roman numerals, or words."""
+def _compared_text(value: object, *, rule: bool = False) -> str | None:
+    """A title or label as compared: printable ASCII after NFKC (no control or format character, so no bidi or
+    zero-width trick), case folded, spaces collapsed; None (review) otherwise. Titles and labels then face a closed
+    grammar. A rule (rule=True) is only NFKC-normalised: rules are fixed templates whose text, apart from the one
+    masked slot, must be identical across the pair, so line breaks and non-ASCII letters are allowed there.
+    Either way numbers must be ASCII digits, since NFKC would turn a superscript or fullwidth 5 into a plain 5."""
     if not isinstance(value, str):
         return None
-    text = unicodedata.normalize("NFKC", value)
-    if any(_other_numeral(char) for char in value) or any(_other_numeral(char) for char in text):
+    if any(unicodedata.category(char)[0] == "N" and not "0" <= char <= "9" for char in value):
         return None
-    if _SPELLED_NUMBER.search(text) or _ROMAN_NUMERAL.search(text):
-        return None
-    return " ".join(text.casefold().split())
+    # A rule's format characters need no check here: no template, metric or allowlisted secondary holds one.
+    text = unicodedata.normalize("NFKC", value) if rule else _ascii_name(value)
+    return None if text is None else " ".join(text.casefold().split())
+
+
+_MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+                "november", "december")
+_TITLE_WORDS = frozenset((
+    # function words
+    "the", "in", "on", "by", "of", "at", "for", "will", "be", "is", "a", "an", "and", "or", "to", "than", "?",
+    # comparator words, and the date separators inside 2026-11-12 and May 1, 2026
+    "above", "below", "least", "most", "more", "less", "between", "before", "after", "-", ",",
+    # month and weekday names
+    *_MONTH_NAMES, *(month[:3] for month in _MONTH_NAMES), "sept",
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+    "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
+))
+_TITLE_TOKEN = re.compile(r"[a-z]+|[0-9]+|[^a-z0-9\s]")
+
+
+def _title_in_vocabulary(title: str, series_title: str, numbers: frozenset[int]) -> bool:
+    """Every token of the (ASCII, case-folded) title is a word of the series title, a closed-list word, or a
+    number that is one of this market's own date components. The series title lends words only: its numbers and
+    symbols (the 500 and & of "S&P 500") are not in the vocabulary."""
+    series_tokens = {token for token in _TITLE_TOKEN.findall(series_title) if token.isalpha()}
+    for token in _TITLE_TOKEN.findall(title):
+        if token in series_tokens or token in _TITLE_WORDS:
+            continue
+        if token.isdigit() and len(token) <= 4 and int(token) in numbers:
+            continue
+        return False
+    return True
 
 
 def _nonblank(value: object) -> str | None:
@@ -228,7 +255,7 @@ def _sources(series: _Row) -> set[tuple[str, str]] | None:
         name, url = _nonblank(source["name"]), _https_url(source["url"])
         if name is None or _ascii_name(name) is None or _placeholder_name(name) or url is None:
             return None
-        out.add((name, url))
+        out.add((_ascii_name(name), url))  # compared after NFKC
     return out
 
 
@@ -237,6 +264,9 @@ def _https_url(value: object) -> str | None:
     # Whitespace, control and invisible format characters (e.g. U+200B) can make two URLs look identical.
     if not url or any(ord(char) < 33 or char.isspace() or unicodedata.category(char) in ("Cc", "Cf")
                       for char in url):
+        return None
+    # A query string or fragment can select other content behind the same address.
+    if "?" in url or "#" in url:
         return None
     try:
         parts = urlsplit(url)
@@ -258,17 +288,42 @@ def _terms_url(value: object) -> str | None:
     segments = [segment for segment in path.split("/") if segment]
     if not segments or any(_ascii_name(segment) is None for segment in segments):
         return None
-    if re.search(r"(?:^|/)n/a(?:[/.]|$)", path.casefold()):
+    if _placeholder_path(path):
         return None
-    # Every contiguous run of segments (t/b/d.pdf, to/be/determined.pdf), with and without the last extension.
-    for start in range(len(segments)):
-        for end in range(start, len(segments)):
-            run = segments[start:end + 1]
-            if _placeholder_name("/".join(run)) or _placeholder_name("/".join([*run[:-1], run[-1].rsplit(".", 1)[0]])):
-                return None
-            if len("/".join(run)) > 4 * _LONGEST_PLACEHOLDER:
-                break
     return url
+
+
+def _placeholder_path(path: str) -> bool:
+    """The placeholder test over a whole decoded path, in linear time and with no cap on separators. Every
+    character that is not a letter or digit is dropped (after NFKC, and again with compatibility characters
+    dropped, as in _placeholder_name). A listed name must then start where a segment
+    starts, and end where a segment or its stem ends (t-----/b/d.pdf, to.../be/determined.pdf, n.../o/n/e.pdf),
+    or end at a separator with more of the path after it (n/a-26/terms.pdf). A segment with no name refuses."""
+    # Segments are already printable ASCII after NFKC, so no look-alike letter can remain to be mapped.
+    plain = "".join(char for char in path if unicodedata.normalize("NFKC", char) == char)
+    for variant in (path, plain):
+        text = unicodedata.normalize("NFKC", variant).casefold()
+        squashed, starts, whole_ends, word_ends = "", [], set(), set()
+        for segment in filter(None, text.split("/")):
+            stem = segment.rsplit(".", 1)[0]
+            if not _SEPARATORS.sub("", stem):
+                return True  # a segment with no name: "-", ".pdf"
+            starts.append(len(squashed))
+            for piece in _SEPARATORS.split(stem):
+                squashed += piece
+                word_ends.add(len(squashed))
+            whole_ends.add(len(squashed))
+            squashed += _SEPARATORS.sub("", segment[len(stem):])
+            whole_ends.add(len(squashed))
+        word_ends |= whole_ends
+        for start in starts:
+            for end in range(start + 1, min(start + _LONGEST_PLACEHOLDER, len(squashed)) + 1):
+                word = squashed[start:end]
+                if end in whole_ends and word in _PLACEHOLDER_WHOLE:
+                    return True
+                if end in word_ends and end < len(squashed) and word in _PLACEHOLDER_NAMES:
+                    return True
+    return False
 
 
 def _terms_gate(left: _Row, right: _Row, hashes: tuple[str | None, str | None]) -> Verdict | None:
@@ -379,7 +434,8 @@ class _Rule(NamedTuple):
 
 
 def _parse_rule(market: _Row, value: Decimal | date, kind: str) -> _Rule | None:
-    primary, secondary = _compared_text(market.get("rules_primary")), _compared_text(market.get("rules_secondary"))
+    primary = _compared_text(market.get("rules_primary"), rule=True)
+    secondary = _compared_text(market.get("rules_secondary"), rule=True)
     if not primary or secondary is None:
         return None
     slots = _spans(primary, value)
@@ -413,12 +469,28 @@ def _subject_label(title: str, value: date, dateless: str, phrase: str) -> str |
 
 
 _LABEL_FIELDS = ("subtitle", "yes_sub_title", "no_sub_title")
-_DIGIT = re.compile(r"\d")
-# A label that carries the strike is one of these, with the rule's own comparator and one of its metric's units.
+# The closed label grammar: one comparator and the market's own strike, or one deadline phrase and its own date.
+_LABEL_PREFIXES = {"above": "greater", "more than": "greater", "below": "less", "less than": "less",
+                   "at least": "greater_or_equal", "at most": "less_or_equal"}
+_LABEL_SUFFIXES = {"or above": "greater_or_equal", "or below": "less_or_equal"}
+_LABEL_NUMBER = r"(?P<currency>\$)?(?P<number>-?[0-9]+(?:\.[0-9]+)?)(?P<unit>%| ?bps)?"
 _STRIKE_LABELS = (
-    (re.compile(rf"(?P<phrase>[a-z ]+) {_THRESHOLD}"), _TEMPLATES[0].comparators),
-    (re.compile(rf"{_THRESHOLD} (?P<phrase>[a-z ]+)"), _TEMPLATES[1].comparators),
+    (re.compile(rf"(?P<phrase>{'|'.join(_LABEL_PREFIXES)}) {_LABEL_NUMBER}"), _LABEL_PREFIXES),
+    (re.compile(rf"{_LABEL_NUMBER} (?P<phrase>{'|'.join(_LABEL_SUFFIXES)})"), _LABEL_SUFFIXES),
 )
+_DATE_LABEL = re.compile(
+    rf"(?P<phrase>{'|'.join(sorted(_TEMPLATES[3].comparators, key=len, reverse=True))})"
+    r" (?P<iso>[0-9]{4}-[0-9]{2}-[0-9]{2}"
+    rf"|(?P<month>{'|'.join(_MONTH_NAMES)}) (?P<day>[0-9]{{1,2}}), (?P<year>[0-9]{{4}}))")
+
+
+def _label_date(match: re.Match[str]) -> date | None:
+    try:
+        if match["month"]:
+            return date(int(match["year"]), _MONTH_NAMES.index(match["month"]) + 1, int(match["day"]))
+        return date.fromisoformat(match["iso"])
+    except ValueError:
+        return None
 
 
 _UNIT_ALIASES = {"percent": "%"}
@@ -428,38 +500,46 @@ _NEGATION = {"greater": "less_or_equal", "less_or_equal": "greater", "greater_or
 
 
 def _label(text: str, value: Decimal | date, rule: _Rule, negated: bool = False) -> str | None:
-    """A label as compared across the pair: number-free text as written, or an allowlisted label whose only
-    number is this market's own slot, masked. None when it is neither. A label with the slot states the rule's
-    comparator in the rule's unit (or no unit); a negated (No-side) label states the opposite comparator."""
-    if not _DIGIT.search(text):
-        return text
-    slots = _spans(text, value)
-    if len(slots) != 1:
-        return None
-    # The templates hold no digit, so a label with any number besides its own slot cannot match.
-    masked = _mask(text, slots[0], value)
+    """A label (ASCII, case folded) as compared across the pair, with its number or date masked; None unless it
+    fully matches the closed grammar with this market's own strike or date. It states the rule's comparator in the
+    rule's unit or no unit; a negated (No-side) label states the opposite comparator."""
     wanted = _NEGATION[rule.comparator] if negated else rule.comparator
     if isinstance(value, date):
-        phrase = masked.removesuffix(" <date>")
-        if negated:
-            return masked if masked != phrase and _TEMPLATES[3].comparators.get(phrase) == wanted else None
-        return masked if masked == f"{rule.phrase} <date>" else None
+        match = _DATE_LABEL.fullmatch(text)
+        if match is None or _label_date(match) != value:
+            return None
+        phrase = match["phrase"]
+        agrees = _TEMPLATES[3].comparators[phrase] == wanted if negated else phrase == rule.phrase
+        return f"{phrase} <date>" if agrees else None
     for pattern, comparators in _STRIKE_LABELS:
-        match = pattern.fullmatch(masked)
-        if match and comparators.get(match["phrase"]) == wanted:
-            unit = (match["currency"] or match["unit"] or "").strip()
-            if _UNIT_ALIASES.get(unit, unit) in ("", rule.unit):
-                return masked
+        match = pattern.fullmatch(text)
+        if match is None:
+            continue
+        unit = "$" if match["currency"] else (match["unit"] or "").strip()
+        if comparators[match["phrase"]] != wanted or Decimal(match["number"]) != value or unit not in ("", rule.unit):
+            return None
+        return f"{text[:match.start('number')]}<strike>{text[match.end('number'):]}"
     return None
 
 
+def _title_numbers(market: _Row) -> frozenset[int]:
+    """The numbers a title may name: its own expiry year, month and day, and its close year."""
+    expected, close = _expiration(market.get("expected_expiration_time")), _expiration(market.get("close_time"))
+    if expected is None or close is None:
+        return frozenset()
+    return frozenset((expected.year, expected.month, expected.day, close.year))
+
+
 def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_value: Decimal | date,
-                  rule: _Rule) -> bool:
+                  rule: _Rule, series_title: str | None) -> bool:
     left_title, right_title = _compared_text(left.get("title")), _compared_text(right.get("title"))
-    if not left_title or not right_title:
+    if not left_title or not right_title or not series_title:
         return False
     # The placeholder test reads the title as written: NFKC alone would turn N/Aᵀᴹ into n/atm.
     if _placeholder_name(left.get("title")) or _placeholder_name(right.get("title")):
+        return False
+    if not all(_title_in_vocabulary(title, series_title, _title_numbers(market))
+               for market, title in ((left, left_title), (right, right_title))):
         return False
     if rule.occurrence is not None:
         dateless = _DATELESS_TITLE[rule.occurrence]
@@ -492,7 +572,7 @@ def _mask_collision_gate(left: _Row, right: _Row) -> Verdict | None:
     # Supplied text that already holds a slot token would compare equal to a masked value.
     for field in _MASKED_FIELDS:
         for market in (left, right):
-            text = _compared_text(market.get(field))
+            text = _compared_text(market.get(field), rule=True)
             if text is not None and any(token in text for token in _MASK_TOKENS):
                 return Verdict("UNPARSED_NEEDS_REVIEW", "G2", f"The {field} contains a reserved slot token")
     return None
@@ -516,9 +596,10 @@ def _identity_gate(left: _Row, right: _Row, left_series: _Row, right_series: _Ro
     identity = (*event, *market_series, *series, *titles)
     if any(_nonblank(value) is None for value in identity):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Missing or placeholder event, series or series title identity")
-    # Titles may hold non-ASCII text; tickers may not.
     if any(_ascii_name(value) is None for value in (*event, *market_series, *series)):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "A ticker is not printable ASCII")
+    if any(_ascii_name(series_row.get("title")) is None for series_row in (left_series, right_series)):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "A series title is not printable ASCII")
     if any(_placeholder_name(value) for value in identity):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Missing or placeholder event, series or series title identity")
     if (event[0] != event[1] or market_series[0] != market_series[1] or series[0] != series[1]
@@ -565,7 +646,11 @@ def _early_close_gate(left: _Row, right: _Row) -> Verdict | None:
         return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
     if any(_ascii_name(market.get("early_close_condition")) is None for market in (left, right)):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "The early-close condition is not printable ASCII")
-    if any(flag and _placeholder_name(condition) for flag, condition in zip(flags, conditions)):
+    # Compared after NFKC, so the same text in fullwidth letters is the same condition.
+    conditions = tuple(_text(_ascii_name(market.get("early_close_condition"))) for market in (left, right))
+    # The placeholder test reads the condition as written (N/A™ is N/A; NFKC alone would make it n/atm).
+    if any(flag and _placeholder_name(market.get("early_close_condition"))
+           for flag, market in zip(flags, (left, right))):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
     if flags[0] != flags[1] or conditions[0] != conditions[1]:
         return Verdict("DIFFERENT_TERMS", "G4", "Early-close flags or conditions differ")
@@ -584,7 +669,20 @@ def compare_terms(
     left_pdf_sha256: str | None = None,
     right_pdf_sha256: str | None = None,
 ) -> Verdict:
-    """Compare supplied evidence only, returning the first failing gate."""
+    """Compare supplied evidence only, returning the first failing gate. Symmetric by construction: the pair is
+    compared in both orders, and when the two verdicts differ the result is a review with an order-free reason."""
+    forward = _compare_once(left_market, right_market, left_series, right_series, pair_kind,
+                            left_pdf_sha256, right_pdf_sha256)
+    backward = _compare_once(right_market, left_market, right_series, left_series, pair_kind,
+                             right_pdf_sha256, left_pdf_sha256)
+    if forward == backward:
+        return forward
+    return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "Verdict depends on market order")
+
+
+def _compare_once(left_market: _Row, right_market: _Row, left_series: _Row, right_series: _Row, pair_kind: str,
+                  left_pdf_sha256: str | None, right_pdf_sha256: str | None) -> Verdict:
+    """One ordered comparison; compare_terms runs it both ways."""
     try:
         if type(pair_kind) is not str or pair_kind not in ("strike", "date"):
             return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "Unsupported pair kind")
@@ -724,7 +822,8 @@ def _compare(left_market: _Row, right_market: _Row, left_series: _Row, right_ser
         if left_times[0].time() != right_times[0].time():
             return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Expected UTC deadline clock times differ")
 
-    if not _same_subject(left_market, right_market, left_value, right_value, left_rule):
+    if not _same_subject(left_market, right_market, left_value, right_value, left_rule,
+                         _compared_text(left_series.get("title"))):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Market titles or subject labels do not establish the same subject")
     early_close = _early_close_gate(left_market, right_market)
     if early_close is not None:
