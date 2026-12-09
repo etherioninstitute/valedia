@@ -1384,13 +1384,17 @@ def test_one_placeholder_test_covers_every_field(name):
 
 
 @pytest.mark.parametrize("path", ["/n.a", "/t.b.d", "/T.B.D.", "/terms/n.a", "/terms/t.b.d/x.pdf", "/TODO",
-                                  "/terms/todo.pdf", "/n_a", "/terms/N.A.pdf", "/to-do"])
+                                  "/terms/todo.pdf", "/n_a", "/terms/N.A.pdf", "/to-do", "/terms/tbd-26.pdf",
+                                  "/terms/test.pdf",
+                                  # "n.a" then a separator reads as a leading placeholder: a false review, accepted.
+                                  "/terms/n.a.t.o"])
 def test_terms_url_placeholder_segments_refuse_after_dropping_punctuation(path):
     series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
     assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
 
 
-@pytest.mark.parametrize("path", ["/terms/kxfed.pdf", "/terms/nato.pdf", "/terms/n.a.t.o", "/terms/v1.2/kxfed"])
+@pytest.mark.parametrize("path", ["/terms/kxfed.pdf", "/terms/nato.pdf", "/terms/nato-2026.pdf", "/terms/v1.2/kxfed",
+                                  "/terms/testing.pdf"])
 def test_terms_url_real_segments_still_pass(path):
     series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
     assert _fed(*NEON_N4_GOOD, series, series) == SAME_VERDICT
@@ -1450,7 +1454,9 @@ def test_placeholder_identity_on_both_sides_is_reviewed(field, value):
 
 
 def test_real_identity_values_near_placeholders_still_pair():
-    for event, ticker, title in (("KXNATO-26", "KXNATO", "NATO summit"), ("KXTODAY-26", "KXTODAY", "Today")):
+    for event, ticker, title in (("KXNATO-26", "KXNATO", "NATO summit"), ("KXTODAY-26", "KXTODAY", "Today"),
+                                 ("KXTEST2026-26", "KXTEST2026", "Testing Fed"), ("KXFED-26", "KXFED", "Test-26 Fed"),
+                                 ("KXFED-26", "KXFED", "Fed rate, São Paulo edition")):
         left, right = strike(event_ticker=event, series_ticker=ticker), strike(68, event_ticker=event,
                                                                                series_ticker=ticker)
         series = SERIES | {"ticker": ticker, "title": title}
@@ -1477,3 +1483,68 @@ def test_str_subclass_pdf_hash_is_reviewed(hostile):
     plain = compare_terms(strike(), strike(68), SERIES, SERIES, "strike",
                           left_pdf_sha256="A" * 64, right_pdf_sha256="a" * 64)
     check(plain, SAME)
+
+
+# Round 8: the clock check compares the whole time, and placeholder spellings the verifier found.
+def test_date_pair_clock_differs_by_minutes_only_is_reviewed():
+    left = deadline(12)  # expected 23:00Z, latest 23:59Z
+    right = deadline(20, expected_expiration_time="2026-11-20T23:30:00Z", latest_expiration_time="2026-11-21T00:29:00Z")
+    assert compare_terms(left, right, DATE_SERIES, DATE_SERIES, "date") == (
+        "UNPARSED_NEEDS_REVIEW", "G4", "Expected UTC deadline clock times differ")
+    assert compare_terms(right, left, DATE_SERIES, DATE_SERIES, "date") == (
+        "UNPARSED_NEEDS_REVIEW", "G4", "Expected UTC deadline clock times differ")
+
+
+VERIFIER_PLACEHOLDERS = ["Ｎ/Ａ", "Н/А", "N/A-26", "TBD-26", "0", "x", "xxx", "test", "sample", "dummy", "undefined",
+                         "pending"]
+NON_ASCII_TICKER = ("UNPARSED_NEEDS_REVIEW", "G1", "A ticker holds a non-ASCII letter")
+
+
+@pytest.mark.parametrize("value", VERIFIER_PLACEHOLDERS)
+@pytest.mark.parametrize("field", ["event_ticker", "series_ticker", "series ticker", "series title"])
+def test_verifier_placeholder_spellings_are_reviewed_per_identity_field(field, value):
+    if field == "series title" and value == "Н/А":
+        pytest.skip("titles may hold non-ASCII text; the Cyrillic look-alike is refused on tickers only")
+    if field == "event_ticker":
+        left, right, series = strike(event_ticker=value), strike(68, event_ticker=value), SERIES
+    elif field == "series title":
+        left, right, series = strike(), strike(68), SERIES | {"title": value}
+    else:  # the two series tickers agree, so only the placeholder or ASCII test can refuse them
+        left, right = strike(series_ticker=value), strike(68, series_ticker=value)
+        series = SERIES | {"ticker": value}
+    expected = NON_ASCII_TICKER if value == "Н/А" else IDENTITY_PLACEHOLDER
+    assert compare_terms(left, right, series, series, "strike") == expected
+
+
+@pytest.mark.parametrize("value", VERIFIER_PLACEHOLDERS)
+def test_verifier_placeholder_spellings_are_placeholders_in_every_other_field(value):
+    from valedia_trader.research_loop.arbiter import _placeholder_name
+    assert _placeholder_name(value) is (value != "Н/А")
+    good = NEON_N4_GOOD
+    if value != "Н/А":
+        bounds = [market | {"settlement_bounds_type": value} for market in good]
+        assert _fed(*bounds)[:2] == ("UNPARSED_NEEDS_REVIEW", "G4")
+        early = [market | {"can_close_early": True, "early_close_condition": value} for market in good]
+        assert _fed(*early)[:2] == ("UNPARSED_NEEDS_REVIEW", "G4")
+        series = NEON_FED_SERIES | {"settlement_sources": [{"name": value, "url": "https://www.federalreserve.gov/x"}]}
+        assert _fed(*good, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+
+
+@pytest.mark.parametrize(("value", "placeholder"), [
+    ("Ｎ/Ａ", True), ("ＴＢＤ", True), ("N/A-26", True), ("TBD-26", True), ("n.a.-26", True), ("TODO: fill in", True),
+    ("None of these", True), ("Test", True), ("Test-26", False), ("Testing", False), ("Pending review", False),
+    ("x-ray", False), ("0-0", False), ("KXNATO-26", False), ("NATO", False), ("Nantucket", False), ("TBDX", False),
+    ("Kxtest2026", False), ("N", False), ("", True), ("   ", True),
+])
+def test_placeholder_name_whole_and_leading_word_rules(value, placeholder):
+    from valedia_trader.research_loop.arbiter import _placeholder_name
+    assert _placeholder_name(value) is placeholder
+
+
+@pytest.mark.parametrize("ticker", ["KXFЕD", "KXFED-26Ａ", "KXΦED"])
+def test_ticker_with_a_non_ascii_letter_is_reviewed(ticker):
+    left, right = strike(series_ticker=ticker), strike(68, series_ticker=ticker)
+    series = SERIES | {"ticker": ticker}
+    assert compare_terms(left, right, series, series, "strike") == NON_ASCII_TICKER
+    event = strike(event_ticker=ticker), strike(68, event_ticker=ticker)
+    assert compare_terms(*event, SERIES, SERIES, "strike") == NON_ASCII_TICKER

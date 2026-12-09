@@ -113,6 +113,9 @@ _PLACEHOLDER_NAMES = frozenset((
     "", "na", "nan", "none", "null", "nil", "tbd", "tba", "tbc", "unknown", "placeholder",
     "notapplicable", "notavailable", "tobedetermined", "tobeannounced", "tobeconfirmed", "todo", "example",
 ))
+# Words that are placeholders only as the whole value: "Test" is one, "Testing Fed" and KXTEST2026 are not.
+_PLACEHOLDER_WHOLE = _PLACEHOLDER_NAMES | {"test", "sample", "dummy", "undefined", "pending", "xxx", "x", "0"}
+_SEPARATORS = re.compile(r"[\W_]+")
 # Names reserved for documentation, testing or private networks never host real contract terms.
 _RESERVED_TLDS = frozenset(("test", "invalid", "local", "localdomain", "internal", "lan", "home", "arpa", "onion"))
 # Any label, not only the top one: example.io, example.co.uk and localhost.localdomain are not real hosts.
@@ -123,8 +126,14 @@ _HOST_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
 
 
 def _placeholder_name(value: str) -> bool:
-    """The one placeholder test: case, spaces, dots and other punctuation dropped (so N/A, n.a, t.b.d, TODO)."""
-    return re.sub(r"[\W_]+", "", value.casefold()) in _PLACEHOLDER_NAMES
+    """The one placeholder test, after NFKC (fullwidth N/A) and case folding, with spaces, dots and other
+    punctuation dropped: a listed name as the whole value (N/A, n.a, t.b.d, TODO, test), or a listed name
+    followed by a separator and more (N/A-26, TBD-26)."""
+    text = unicodedata.normalize("NFKC", value).casefold()
+    if _SEPARATORS.sub("", text) in _PLACEHOLDER_WHOLE:
+        return True
+    return any(_SEPARATORS.sub("", text[:separator.start()]) in _PLACEHOLDER_NAMES - {""}
+               for separator in _SEPARATORS.finditer(text) if separator.end() < len(text))
 
 
 def _real_host(host: str) -> bool:
@@ -428,6 +437,9 @@ def _identity_gate(left: _Row, right: _Row, left_series: _Row, right_series: _Ro
     identity = (*event, *market_series, *series, *titles)
     if any(_nonblank(value) is None or _placeholder_name(value) for value in identity):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Missing or placeholder event, series or series title identity")
+    # Kalshi tickers are ASCII; a look-alike letter (Cyrillic Н/А) would slip past the placeholder list.
+    if any(not char.isascii() and char.isalpha() for value in (*event, *market_series, *series) for char in value):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "A ticker holds a non-ASCII letter")
     if (event[0] != event[1] or market_series[0] != market_series[1] or series[0] != series[1]
             or titles[0] != titles[1] or market_series[0] != series[0]):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Markets are not from one event of the supplied series")
