@@ -35,8 +35,9 @@ BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
 USER_AGENT = "market-data-reader/1.0"
 PRICE_KEYS = ("open", "high", "low", "close", "mean", "previous")
 BOOK_KEYS = ("open", "high", "low", "close")
-MARKET_KEYS = ("ticker", "event_ticker", "title", "subtitle", "yes_sub_title", "strike_type", "floor_strike", "cap_strike",
-               "open_time", "close_time", "settlement_ts", "status", "result", "expiration_value",
+MARKET_KEYS = ("ticker", "event_ticker", "series_ticker", "title", "subtitle", "yes_sub_title", "no_sub_title",
+               "strike_type", "floor_strike", "cap_strike", "open_time", "close_time", "settlement_ts", "status",
+               "result", "expiration_value",
                "rules_primary", "rules_secondary", "can_close_early", "early_close_condition",
                "expected_expiration_time", "latest_expiration_time", "functional_strike", "custom_strike", "market_type")
 MARKET_RECORD_KEYS = ("ticker", "market_type", "status", "result", "settlement_value_dollars", "settlement_ts")

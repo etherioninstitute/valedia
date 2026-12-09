@@ -3,14 +3,19 @@ from itertools import product
 
 import pytest
 
-from valedia_trader.research_loop.arbiter import compare_terms
+from valedia_trader.research_loop.arbiter import compare_terms as arbiter_compare_terms
 from valedia_trader.venues.kalshi_data import normalize_market
 
 
 TERMS_URL = "https://kalshi.com/terms/KXHIGHNY.pdf"
 NOAA = {"name": "NOAA", "url": "https://www.weather.gov/"}
 STATION = {"name": "Central Park Station", "url": "https://www.ncei.noaa.gov/"}
-SERIES = {"ticker": "KXHIGHNY", "settlement_sources": [NOAA, STATION], "contract_terms_url": TERMS_URL}
+SERIES = {"ticker": "KXHIGHNY", "title": "Highest temperature in NYC", "settlement_sources": [NOAA, STATION],
+          "contract_terms_url": TERMS_URL}
+LEAGUE = {"name": "League official results", "url": "https://www.nba.com/"}
+DATE_SERIES = {"ticker": "KXDETWIN", "title": "Detroit home win", "settlement_sources": [LEAGUE],
+               "contract_terms_url": "https://kalshi.com/terms/KXDETWIN.pdf"}
+STRIKE_TITLE = "Highest temperature in Central Park tomorrow?"
 HASH = "a1" * 32
 OTHER_HASH = "2b" * 32
 REVIEW = "UNPARSED_NEEDS_REVIEW"
@@ -23,8 +28,8 @@ def strike(value=66, rule=None, *, strike_type="greater", **overrides):
     upper = strike_type in ("less", "less_or_equal")
     functional = overrides.get("functional_strike", value)
     return normalize_market({
-        "ticker": f"KXHIGHNY-26NOV11-T{value}", "event_ticker": "KXHIGHNY-26NOV11",
-        "title": f"Highest temperature in New York above {value} degrees?",
+        "ticker": f"KXHIGHNY-26NOV11-T{value}", "event_ticker": "KXHIGHNY-26NOV11", "series_ticker": "KXHIGHNY",
+        "title": STRIKE_TITLE,
         "status": "finalized", "result": "yes", "volume_fp": "12.00",
         "floor_strike": None if upper else functional, "cap_strike": functional if upper else None,
         "functional_strike": str(value), "strike_type": strike_type,
@@ -40,7 +45,7 @@ def strike(value=66, rule=None, *, strike_type="greater", **overrides):
 def deadline(day=12, wording="before", date_text=None, **overrides):
     date_text = date_text or f"2026-11-{day:02}"
     return normalize_market({
-        "ticker": f"KXDETWIN-26NOV{day:02}-DET", "event_ticker": f"KXDETWIN-26NOV{day:02}",
+        "ticker": f"KXDETWIN-26NOV{day:02}-DET", "event_ticker": "KXDETWIN-26NOV", "series_ticker": "KXDETWIN",
         "title": f"Will Detroit win a home game {wording} {date_text}?",
         "market_type": "binary", "strike_type": "less", "rules_secondary": "",
         "rules_primary": f"If Detroit wins a home game {wording} {date_text}, the market resolves to Yes.",
@@ -52,13 +57,26 @@ def deadline(day=12, wording="before", date_text=None, **overrides):
     }, "live")
 
 
+def compare_terms(left_market, right_market, left_series, right_series, pair_kind, *,
+                  left_pdf_sha256=None, right_pdf_sha256=None):
+    """The arbiter, called in both orders: every test in this file also checks that the whole Verdict,
+    reason included, does not depend on which market is passed first."""
+    forward = arbiter_compare_terms(left_market, right_market, left_series, right_series, pair_kind,
+                                    left_pdf_sha256=left_pdf_sha256, right_pdf_sha256=right_pdf_sha256)
+    backward = arbiter_compare_terms(right_market, left_market, right_series, left_series, pair_kind,
+                                     left_pdf_sha256=right_pdf_sha256, right_pdf_sha256=left_pdf_sha256)
+    assert forward == backward, (forward, backward)
+    return forward
+
+
 def check(result, status, gate=None):
     assert (result.status, result.gate) == (status, gate), result
     assert bool(result.reason) == (status != SAME)
 
 
 def pair(left, right, status=SAME, gate=None, kind="strike"):
-    check(compare_terms(left, right, SERIES, SERIES, kind), status, gate)
+    series = DATE_SERIES if kind == "date" else SERIES
+    check(compare_terms(left, right, series, series, kind), status, gate)
 
 
 @pytest.mark.parametrize(("left", "right", "hashes", "status"), [
@@ -133,7 +151,7 @@ def test_strike_templates_map_full_comparators_on_both_markets(wording, strike_t
             predicate = "is " + predicate
         subject = "the federal funds rate" if " bps " in wording else "the Central Park high"
         return strike(n, f"If {subject} {predicate}, then this market will resolve to Yes.",
-                      strike_type=kind, title=f"Threshold for {subject}: {n}?")
+                      strike_type=kind, title=f"Threshold for {subject}?")
 
     opposite_inclusivity = (strike_type.removesuffix("_or_equal") if strike_type.endswith("_or_equal")
                             else strike_type + "_or_equal")
@@ -205,7 +223,7 @@ def test_g2_numeric_spellings_are_exact_decimal_slots(left_number, right_number,
 def test_g2_currency_and_percent_units_stay_in_the_template(subject, wording, kind):
     def row(n, text=wording):
         return strike(n, f"If {subject} is {text.format(n=n)}, the market resolves to Yes.",
-                      strike_type=kind, title=f"Threshold for {subject}: {n}?")
+                      strike_type=kind, title=f"Threshold for {subject}?")
 
     pair(row(66), row(68))
     pair(row(66), row(68, wording.replace("$", "").replace("%", "")), DIFFERENT, "G2")
@@ -416,21 +434,28 @@ def test_verdict_is_order_independent_over_market_and_series_variants():
     date_variants = [deadline(12), deadline(20), deadline(20, "after", strike_type="greater"),
                      deadline(22, title=None), deadline(24, latest_expiration_time=None),
                      deadline(26, open_time="2026-11-02T14:00:00Z"), deadline(28, rules_secondary="<date>"), []]
-    terms_variants = [(SERIES, None), (SERIES, HASH), (SERIES, OTHER_HASH),
-                      (SERIES | {"settlement_sources": [NOAA]}, HASH),
-                      (SERIES | {"contract_terms_url": None}, HASH),
-                      (SERIES | {"contract_terms_url": None}, None),
-                      (SERIES | {"contract_terms_url": "https://example.com/terms.pdf"}, None),
-                      (SERIES | {"settlement_sources": [dict(NOAA, name="TBD"), STATION]}, OTHER_HASH),
-                      (None, HASH)]
-    for kind, markets in (("strike", strike_variants), ("date", date_variants)):
-        inputs = list(product(markets, terms_variants))
+    strike_variants += [strike(84, title="Other title?"), strike(86, event_ticker="KXHIGHNY-26NOV12"),
+                        strike(88, yes_sub_title="Above 88"), strike(90, no_sub_title="Below 90"),
+                        strike(92, floor_strike=10 ** 5000)]
+    date_variants += [deadline(30, custom_strike={"Team": "Lions"}), deadline(13, yes_sub_title="Before 2026-11-13"),
+                      deadline(14, no_sub_title="After 2026-11-14"), deadline(15, series_ticker="KXOTHER")]
+
+    def terms_variants(series):
+        return [(series, None), (series, HASH), (series, OTHER_HASH),
+                (series | {"settlement_sources": [NOAA]}, HASH),
+                (series | {"contract_terms_url": None}, HASH),
+                (series | {"contract_terms_url": None}, None),
+                (series | {"contract_terms_url": "https://example.com/terms.pdf"}, None),
+                (series | {"contract_terms_url": "https://kalshi.com/tbd"}, None),
+                (series | {"settlement_sources": [dict(NOAA, name="TBD"), STATION]}, OTHER_HASH),
+                (series | {"title": "Another series"}, None), (None, HASH)]
+
+    for kind, markets, series in (("strike", strike_variants, SERIES), ("date", date_variants, DATE_SERIES)):
+        inputs = list(product(markets, terms_variants(series)))
         for (left, (left_series, left_hash)), (right, (right_series, right_hash)) in product(inputs, repeat=2):
-            assert compare_terms(
-                left, right, left_series, right_series, kind, left_pdf_sha256=left_hash, right_pdf_sha256=right_hash,
-            ) == compare_terms(
-                right, left, right_series, left_series, kind, left_pdf_sha256=right_hash, right_pdf_sha256=left_hash,
-            )
+            # The wrapper calls both orders and asserts the whole Verdicts are equal.
+            compare_terms(left, right, left_series, right_series, kind,
+                          left_pdf_sha256=left_hash, right_pdf_sha256=right_hash)
 
 
 # ---- Market schedule: open_time and close_time must be the same UTC instants on both markets.
@@ -630,7 +655,8 @@ def test_g5_unreadable_nested_values_are_reviewed(kind):
 
 
 # ---- G2: a supplied text that already holds a slot token is reviewed.
-@pytest.mark.parametrize("field", ["title", "subtitle", "yes_sub_title", "rules_primary", "rules_secondary"])
+@pytest.mark.parametrize("field", ["title", "subtitle", "yes_sub_title", "no_sub_title", "rules_primary",
+                                   "rules_secondary"])
 @pytest.mark.parametrize("token", ["<strike>", "<date>", "<STRIKE>", "<Date>"])
 @pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("kind", ["strike", "date"])
@@ -658,7 +684,7 @@ def test_g4_title_with_the_strike_twice_is_reviewed():
     pair(right, left, REVIEW, "G4")
 
 
-@pytest.mark.parametrize("field", ["subtitle", "yes_sub_title"])
+@pytest.mark.parametrize("field", ["subtitle", "yes_sub_title", "no_sub_title"])
 def test_g4_label_with_the_strike_twice_is_reviewed(field):
     pair(strike(**{field: "Above 66 or 66"}), strike(68, **{field: "Above 68 or 66"}), REVIEW, "G4")
     pair(strike(68, **{field: "Above 68 or 66"}), strike(**{field: "Above 66 or 66"}), REVIEW, "G4")
@@ -668,7 +694,7 @@ def test_g4_label_with_the_strike_twice_is_reviewed(field):
 def test_g2_rule_with_the_strike_twice_is_reviewed():
     def row(n):
         return strike(n, f"If the S&P 500 index is above {n} points, the market resolves to Yes.",
-                      title=f"S&P 500 index above {n}?")
+                      title="S&P 500 index close?")
 
     pair(row(600), row(700))
     pair(row(500), row(700), REVIEW, "G2")
@@ -678,13 +704,370 @@ def test_g2_rule_with_the_strike_twice_is_reviewed():
 def test_number_tokens_after_a_hyphen_are_not_slots():
     def nasdaq(n):
         return strike(n, f"If the Nasdaq-100 index is above {n} points, the market resolves to Yes.",
-                      title=f"Nasdaq-100 index above {n}?")
+                      title="Nasdaq-100 index close?", yes_sub_title=f"Above {n} points")
 
-    def doubled_minus(n):
-        return strike(n, title=f"Highest temperature in New York above -{n} degrees?", functional_strike=n)
-
-    # "100" inside "Nasdaq-100" is part of a name, so a strike of 100 still has exactly one slot.
+    # "100" inside "Nasdaq-100" is part of a name: the title does not name the strike of 100.
     pair(nasdaq(100), nasdaq(200))
-    # A negative strike grounds once; a doubled minus ("--3.5") grounds neither 3.5 nor -3.5.
-    pair(strike("-3.5", functional_strike="-3.5"), strike("-2.5", functional_strike="-2.5"))
-    pair(doubled_minus("-3.5"), doubled_minus("-2.5"), REVIEW, "G4")
+    # A negative strike grounds once in the rule and once in its label.
+    pair(strike("-3.5", functional_strike="-3.5", yes_sub_title="Above -3.5"),
+         strike("-2.5", functional_strike="-2.5", yes_sub_title="Above -2.5"))
+
+
+# ---- Round 4: counterexamples from the off-family review, verbatim, then with event identity added.
+IDENTITY = {"event_ticker": "KXEVENT-26", "series_ticker": "KXEVENT"}
+IDENTITY_SERIES = {"ticker": "KXEVENT", "title": "Event series"}
+
+FED_SERIES = {
+    "settlement_sources": [{"name": "Federal Reserve", "url": "https://www.federalreserve.gov/monetarypolicy"}],
+    "contract_terms_url": "https://kalshi-public-docs.s3.amazonaws.com/contract_terms/FED.pdf",
+}
+
+
+def fed_cut(month, day, *, cut, floor, cap):
+    """Review finding 1: a rate-cut date ladder whose rungs also carry different strike fields."""
+    date_text = f"{month} {day}, 2026"
+    number = {"May": 5, "June": 6}[month]
+    return {
+        "title": f"Will the Federal Reserve announce a rate cut before {date_text}?", "subtitle": "",
+        "yes_sub_title": f"Before {date_text}",
+        "rules_primary": f"If the Federal Reserve announces a rate cut before {date_text}, the market resolves to Yes.",
+        "rules_secondary": "", "strike_type": "less", "market_type": "binary",
+        "functional_strike": cut, "custom_strike": {"cut_bps": cut} if cut is not None else None,
+        "floor_strike": floor, "cap_strike": cap,
+        "open_time": "2026-01-01T00:00:00Z", "close_time": "2026-04-30T23:59:00Z",
+        "expected_expiration_time": f"2026-{number:02}-0{day}T04:00:00Z",
+        "latest_expiration_time": f"2026-{number:02}-15T04:00:00Z",
+        "can_close_early": True, "early_close_condition": "This market closes early if the event occurs.",
+    }
+
+
+def test_review_finding_1_date_pairs_hold_every_strike_field_equal():
+    left, right = fed_cut("May", 1, cut="25", floor=25, cap=50), fed_cut("June", 1, cut="50", floor=50, cap=100)
+    check(compare_terms(left, right, FED_SERIES, FED_SERIES, "date"), REVIEW, "G1")
+    series = FED_SERIES | IDENTITY_SERIES
+    left, right = left | IDENTITY, right | IDENTITY
+    result = compare_terms(left, right, series, series, "date")
+    check(result, REVIEW, "G2")
+    assert result.reason == "Date markets carry differing strike fields"
+    # The same ladder with no strike fields, or identical ones, is a pair of rungs.
+    clean = {"functional_strike": None, "custom_strike": None, "floor_strike": None, "cap_strike": None}
+    check(compare_terms(left | clean, right | clean, series, series, "date"), SAME)
+    for team in ({"Team": "Detroit Lions"}, {"Asset": "BTC"}):
+        check(compare_terms(left | clean | {"custom_strike": team}, right | clean | {"custom_strike": team},
+                            series, series, "date"), SAME)
+    for field, other in (("functional_strike", "50"), ("custom_strike", {"Team": "Detroit Pistons"}),
+                         ("floor_strike", 50), ("cap_strike", 100), ("custom_strike", {"Asset": "ETH"})):
+        check(compare_terms(left | clean, right | clean | {field: other}, series, series, "date"), REVIEW, "G2")
+
+
+CPI_SERIES = {
+    "settlement_sources": [{"name": "Bureau of Labor Statistics", "url": "https://www.bls.gov/cpi"}],
+    "contract_terms_url": "https://kalshi-public-docs.s3.amazonaws.com/contract_terms/CPI.pdf",
+}
+
+
+def cpi(n, **changes):
+    """Review finding 2: a CPI threshold market; the horizon lives in the title or subtitle."""
+    return {
+        "title": f"What will the {n} month CPI inflation rate be?", "subtitle": "", "yes_sub_title": f"Above {n}%",
+        "rules_primary": f"If the CPI inflation rate is above {n}%, the market resolves to Yes.",
+        "rules_secondary": "", "strike_type": "greater", "market_type": "binary",
+        "functional_strike": str(n), "custom_strike": None, "floor_strike": n, "cap_strike": None,
+        "open_time": "2026-01-01T00:00:00Z", "close_time": "2026-04-10T12:29:00Z",
+        "expected_expiration_time": "2026-04-10T12:30:00Z", "latest_expiration_time": "2026-04-17T12:30:00Z",
+        "can_close_early": False, "early_close_condition": "", **changes,
+    }
+
+
+@pytest.mark.parametrize(("left_changes", "right_changes"), [
+    ({}, {}),                                                                       # variant 2A: horizon in title
+    ({"title": "Will the CPI inflation rate be above 3%?", "subtitle": "Over 3 years"},
+     {"title": "Will the CPI inflation rate be above 6%?", "subtitle": "Over 6 years"}),   # variant 2B
+])
+def test_review_finding_2_strike_titles_are_never_masked(left_changes, right_changes):
+    left, right = cpi(3, **left_changes), cpi(6, **right_changes)
+    check(compare_terms(left, right, CPI_SERIES, CPI_SERIES, "strike"), REVIEW, "G1")
+    series = CPI_SERIES | IDENTITY_SERIES
+    check(compare_terms(left | IDENTITY, right | IDENTITY, series, series, "strike"), REVIEW, "G4")
+
+
+@pytest.mark.parametrize(("field", "left_label", "right_label"), [
+    ("subtitle", "Over 3 years", "Over 6 years"),
+    ("subtitle", "Excluding top 3 days", "Excluding top 6 days"),
+    ("subtitle", "At 3:30 EST", "At 6:30 EST"),
+    ("subtitle", "On 3/15/2026", "On 6/15/2026"),
+    ("yes_sub_title", "Below 3%", "Below 6%"),                  # contradicts the "above" rule
+    ("yes_sub_title", "Above 3 degrees", "Above 6 degrees"),    # a unit the CPI metric never uses
+    ("yes_sub_title", "Above 3% over 12 months", "Above 6% over 12 months"),
+    ("yes_sub_title", "Above 3%", "Above 3%"),                  # the right label names the wrong rung
+    ("no_sub_title", "Above 3% in 3 months", "Above 6% in 6 months"),
+    ("no_sub_title", "Lions", "Pistons"),
+])
+def test_strike_labels_hold_only_their_own_slot_in_an_allowlisted_template(field, left_label, right_label):
+    series = CPI_SERIES | IDENTITY_SERIES
+    title = {"title": "What will the CPI inflation rate be?"}
+    left, right = cpi(3, **title) | IDENTITY, cpi(6, **title) | IDENTITY
+    check(compare_terms(left, right, series, series, "strike"), SAME)
+    check(compare_terms(left | {field: left_label}, right | {field: right_label}, series, series, "strike"),
+          REVIEW, "G4")
+
+
+@pytest.mark.parametrize("label", ["Above {n}%", "Above {n}", "Above {n} percent", "More than {n}%", "Over {n}%",
+                                   "Greater than {n}%"])
+@pytest.mark.parametrize("field", ["subtitle", "yes_sub_title", "no_sub_title"])
+def test_strike_labels_in_an_allowlisted_template_still_pair(label, field):
+    series = CPI_SERIES | IDENTITY_SERIES
+    title = {"title": "What will the CPI inflation rate be?", "yes_sub_title": None}
+    left = cpi(3, **title) | IDENTITY | {field: label.format(n=3)}
+    right = cpi(6, **title) | IDENTITY | {field: label.format(n=6)}
+    check(compare_terms(left, right, series, series, "strike"), SAME)
+
+
+def test_strike_title_may_not_name_either_strike():
+    series = CPI_SERIES | IDENTITY_SERIES
+    for title in ("Will CPI beat 3?", "Will CPI beat 6?", "CPI: 3 or 6?"):
+        left, right = cpi(3, title=title) | IDENTITY, cpi(6, title=title) | IDENTITY
+        check(compare_terms(left, right, series, series, "strike"), REVIEW, "G4")
+    left, right = cpi(3, title="CPI over 12 months?") | IDENTITY, cpi(6, title="CPI over 12 months?") | IDENTITY
+    check(compare_terms(left, right, series, series, "strike"), SAME)
+
+
+@pytest.mark.parametrize(("field", "left_label", "right_label"), [
+    ("subtitle", "After 2026-11-12", "After 2026-11-20"),         # contradicts the "before" rule
+    ("yes_sub_title", "Before 2026-11-12 at 3pm", "Before 2026-11-20 at 3pm"),
+    ("yes_sub_title", "Before 2026-11-13", "Before 2026-11-21"),  # not this market's own date
+    ("no_sub_title", "Lions do not win a home game before 2026-11-12",
+     "Pistons do not win a home game before 2026-11-20"),
+    ("no_sub_title", "Lions", "Pistons"),
+    ("yes_sub_title", "Before May", "Before June"),
+])
+def test_date_labels_hold_only_their_own_date_in_the_rule_phrase(field, left_label, right_label):
+    pair(deadline() | {field: "Before 2026-11-12"}, deadline(20) | {field: "Before 2026-11-20"}, kind="date")
+    pair(deadline() | {field: left_label}, deadline(20) | {field: right_label}, REVIEW, "G4", "date")
+
+
+def detroit(day_text, number, **changes):
+    """Review finding 3: two series that share wording but not identity, with stub terms metadata."""
+    return {
+        "title": f"Will Detroit win a home game before {day_text}?", "subtitle": "",
+        "yes_sub_title": f"Before {day_text}", "no_sub_title": f"Lions do not win a home game before {day_text}",
+        "rules_primary": f"If Detroit wins a home game before {day_text}, the market resolves to Yes.",
+        "rules_secondary": "Use the league's official results.", "strike_type": "less", "market_type": "binary",
+        "functional_strike": None, "custom_strike": None, "floor_strike": None, "cap_strike": None,
+        "open_time": "2026-01-01T00:00:00Z", "close_time": "2026-04-30T23:59:00Z",
+        "expected_expiration_time": f"2026-{number:02}-01T04:00:00Z",
+        "latest_expiration_time": f"2026-{number:02}-15T04:00:00Z",
+        "can_close_early": True, "early_close_condition": "TBD", **changes,
+    }
+
+
+def test_review_finding_3_stub_metadata_is_reviewed():
+    lions = {"ticker": "KXDETLIONS", "title": "Detroit Lions Home Win",
+             "settlement_sources": [{"name": "ESPN", "url": "https://www.espn.com"}],
+             "contract_terms_url": "https://kalshi.com/tbd"}
+    pistons = lions | {"ticker": "KXDETPISTONS", "title": "Detroit Pistons Home Win"}
+    left = detroit("May 1, 2026", 5, no_sub_title=None)
+    right = detroit("June 1, 2026", 6, no_sub_title=None)
+    check(compare_terms(left, right, lions, pistons, "date"), REVIEW, "G1")
+    # Each stub alone is enough, once the rest of the pair is a clean ladder of one event.
+    good = lions | {"contract_terms_url": "https://kalshi.com/terms/KXDETLIONS.pdf"}
+    ids = {"event_ticker": "KXDETLIONS-26", "series_ticker": "KXDETLIONS"}
+    clean_close = {"early_close_condition": "This market closes early if the event occurs."}
+    left, right = left | ids | clean_close, right | ids | clean_close
+    check(compare_terms(left, right, good, good, "date"), SAME)
+    check(compare_terms(left, right, good, pistons | {"contract_terms_url": good["contract_terms_url"]}, "date"),
+          REVIEW, "G1")
+    check(compare_terms(left, right, good, good | {"title": "Detroit Pistons Home Win"}, "date"), REVIEW, "G1")
+    for url in ("https://kalshi.com/tbd", "https://kalshi.com", "https://kalshi.com/"):
+        stub = good | {"contract_terms_url": url}
+        check(compare_terms(left, right, stub, stub, "date"), REVIEW, "G1")
+    tbd = {"early_close_condition": "TBD"}
+    check(compare_terms(left | tbd, right | tbd, good, good, "date"), REVIEW, "G4")
+    check(compare_terms(left | {"no_sub_title": "Lions do not win a home game before May 1, 2026"},
+                        right | {"no_sub_title": "Pistons do not win a home game before June 1, 2026"},
+                        good, good, "date"), REVIEW, "G4")
+
+
+@pytest.mark.parametrize(("changes", "both_sides"), [
+    ({"event_ticker": None}, REVIEW), ({"event_ticker": ""}, REVIEW), ({"event_ticker": 7}, REVIEW),
+    ({"event_ticker": "KXHIGHNY-26NOV12"}, SAME),       # one other event, shared by both rungs
+    ({"series_ticker": None}, REVIEW), ({"series_ticker": "  "}, REVIEW),
+    ({"series_ticker": "KXHIGHCHI"}, REVIEW),          # both markets disagree with the series rows
+])
+def test_g1_markets_must_share_one_event_and_series(changes, both_sides):
+    pair(strike(), strike(68) | changes, REVIEW, "G1")
+    pair(strike() | changes, strike(68) | changes, both_sides, None if both_sides == SAME else "G1")
+
+
+@pytest.mark.parametrize(("changes", "both_sides"), [
+    ({"ticker": None}, REVIEW), ({"ticker": ""}, REVIEW), ({"ticker": "KXHIGHCHI"}, REVIEW),
+    ({"title": None}, REVIEW), ({"title": " "}, REVIEW), ({"title": 123}, REVIEW),
+    ({"title": "Highest temperature in Chicago"}, SAME),   # the series title is free text, only held equal
+])
+def test_g1_series_rows_must_match_each_other_and_the_markets(changes, both_sides):
+    check(compare_terms(strike(), strike(68), SERIES, SERIES | changes, "strike"), REVIEW, "G1")
+    check(compare_terms(strike(), strike(68), SERIES | changes, SERIES | changes, "strike"),
+          both_sides, None if both_sides == SAME else "G1")
+    # Case and spacing in the series title are not a difference.
+    loud = SERIES | {"title": "  HIGHEST temperature in   NYC "}
+    check(compare_terms(strike(), strike(68), SERIES, loud, "strike"), SAME)
+
+
+@pytest.mark.parametrize("url", [
+    "https://kalshi.com", "https://kalshi.com/", "https://kalshi.com//", "https://kalshi.com/tbd",
+    "https://kalshi.com/TBD.pdf", "https://kalshi.com/terms/placeholder", "https://kalshi.com/terms/n/a",
+    "https://kalshi.com/n/a.pdf", "https://kalshi.com/none", "https://kalshi.com/todo/terms.pdf",
+    "https://kalshi.com/example.pdf", "https://kalshi.com/terms/%74bd.pdf", "https://kalshi.com/terms/-",
+    "https://kalshi.com/terms/.pdf", "https://kalshi.com/N%2FA",
+])
+def test_g1_terms_url_needs_a_document_path(url):
+    series = SERIES | {"contract_terms_url": url}
+    check(compare_terms(strike(), strike(68), series, series, "strike"), REVIEW, "G1")
+
+
+def test_g1_settlement_source_may_be_a_site_root():
+    root = SERIES | {"settlement_sources": [dict(NOAA, url="https://www.weather.gov"), STATION]}
+    check(compare_terms(strike(), strike(68), root, root, "strike"), SAME)
+
+
+@pytest.mark.parametrize("condition", ["TBD", "N/A", "none", "-", "Unknown", "To be determined"])
+@pytest.mark.parametrize("kind", ["strike", "date"])
+def test_g4_placeholder_early_close_condition_is_reviewed(condition, kind):
+    left, right = (strike(), strike(68)) if kind == "strike" else (deadline(), deadline(20))
+    closes = {"can_close_early": True, "early_close_condition": condition}
+    pair(left | closes, right | closes, REVIEW, "G4", kind)
+
+
+def test_review_finding_4_mask_reason_does_not_depend_on_order():
+    left, right = {"rules_primary": "<strike>"}, {"title": "<strike>"}
+    result = compare_terms(left, right, {}, {}, "strike")
+    assert result == ("UNPARSED_NEEDS_REVIEW", "G2", "The title contains a reserved slot token")
+
+
+def test_review_finding_5_huge_integers_are_unreadable_numbers_not_crashes():
+    left, right = strike(66, floor_strike=999), strike(68, floor_strike=10 ** 5000)
+    result = compare_terms(left, right, SERIES, SERIES, "strike")
+    assert result == ("UNPARSED_NEEDS_REVIEW", "G4", "Strike bounds disagree with the active threshold")
+    pair(strike(66, functional_strike=10 ** 5000), strike(68), REVIEW, "G2")
+
+
+class RaisingEq(str):
+    def __eq__(self, other):
+        raise RuntimeError("no comparison")
+
+    __hash__ = str.__hash__
+
+
+class RaisingClass(dict):
+    @property
+    def __class__(self):
+        raise RuntimeError("no class")
+
+
+@pytest.mark.parametrize("kind", [RaisingEq("strike"), type("Kind", (str,), {})("strike"), b"strike", None, 1])
+def test_review_finding_6_pair_kind_must_be_exactly_a_str(kind):
+    check(compare_terms(strike(), strike(68), SERIES, SERIES, kind), REVIEW, "G5")
+
+
+def test_review_finding_6_a_row_whose_class_raises_is_reviewed():
+    result = compare_terms(RaisingClass(strike()), strike(68), SERIES, SERIES, "strike")
+    assert result == ("UNPARSED_NEEDS_REVIEW", "G5", "A market or series row cannot be read")
+
+
+@pytest.mark.parametrize("value", [IterRaisesList(["x"]), CasefoldRaisesStr("x"), ("x",), {"a": object()},
+                                   {("tuple", "key"): 1}, {1.5: [set()]}])
+def test_g5_snapshots_accept_only_plain_values(value):
+    for field in ("title", "custom_strike", "subtitle"):
+        result = compare_terms(strike(), strike(68) | {field: value}, SERIES, SERIES, "strike")
+        assert result == ("UNPARSED_NEEDS_REVIEW", "G5", "A market or series row cannot be read")
+    cyclic = []
+    cyclic.append(cyclic)
+    result = compare_terms(strike(), strike(68) | {"custom_strike": cyclic}, SERIES, SERIES, "strike")
+    assert result == ("UNPARSED_NEEDS_REVIEW", "G5", "A market or series row cannot be read")
+
+
+# ---- Property: random pairs from field pools. The Verdict never depends on order (the wrapper checks
+# every call), never raises, and SAME only when every non-ladder field the arbiter reads is the same.
+FUZZ_MARKET_POOL = {
+    "title": [STRIKE_TITLE, "Other title?", "Highest temperature in Central Park above 66?", None],
+    "subtitle": [None, "", "Over 3 years", "Above 66", "Above 68"],
+    "yes_sub_title": [None, "Above 66", "Above 68", "Below 66", "Above 66 degrees", "Lions"],
+    "no_sub_title": [None, "Above 66", "Above 68", "Pistons"],
+    "event_ticker": ["KXHIGHNY-26NOV11", "KXHIGHNY-26NOV12", None],
+    "series_ticker": ["KXHIGHNY", "KXHIGHCHI", None],
+    "custom_strike": [None, {"High": "66"}, {"High": "68"}, {"Team": "Lions"}],
+    "floor_strike": [None, 66, 68, 10 ** 5000],
+    "cap_strike": [None, 66, 68],
+    "open_time": [OPEN_TIME, "2026-11-01T15:00:00Z", None],
+    "close_time": ["2026-11-12T06:00:00Z", "2026-11-12T07:00:00Z"],
+    "rules_secondary": ["Use the final daily report.", "", "Record <strike>."],
+    "can_close_early": [False, True],
+    "early_close_condition": ["", "TBD", "Closes when the final report is published."],
+    "strike_type": ["greater", "greater_or_equal", "less"],
+    "market_type": ["binary", "scalar"],
+}
+FUZZ_SERIES_POOL = {
+    "ticker": ["KXHIGHNY", "KXHIGHCHI"],
+    "title": ["Highest temperature in NYC", "Highest temperature in Chicago"],
+    "contract_terms_url": [TERMS_URL, "https://kalshi.com/tbd", "https://kalshi.com/terms/other.pdf"],
+    "settlement_sources": [[NOAA, STATION], [NOAA], [dict(NOAA, name="TBD")]],
+}
+# What may differ between two rungs that settle on the same terms.
+STRIKE_LADDER = {"functional_strike", "floor_strike", "cap_strike", "rules_primary", "subtitle", "yes_sub_title",
+                 "no_sub_title"}
+DATE_LADDER = {"rules_primary", "title", "subtitle", "yes_sub_title", "no_sub_title", "expected_expiration_time",
+               "latest_expiration_time"}
+READ_FIELDS = ("event_ticker", "series_ticker", "title", "subtitle", "yes_sub_title", "no_sub_title",
+               "rules_primary", "rules_secondary", "strike_type", "market_type", "functional_strike",
+               "custom_strike", "floor_strike", "cap_strike", "open_time", "close_time",
+               "expected_expiration_time", "latest_expiration_time", "can_close_early", "early_close_condition")
+
+
+def _normal(value):
+    return " ".join(value.casefold().split()) if isinstance(value, str) else value
+
+
+def _mutate(rng, row, pool):
+    """Change up to three fields, each to a pool value, the row's own value, or (labels) its own date label."""
+    out = dict(row)
+    for field in rng.sample(sorted(pool), rng.randint(0, 3)):
+        choices = pool[field] + [row.get(field)]
+        if field in ("subtitle", "yes_sub_title", "no_sub_title") and row.get("expected_expiration_time"):
+            choices.append(f"Before {row['expected_expiration_time'][:10]}")
+        out[field] = rng.choice(choices)
+    return out
+
+
+@pytest.mark.parametrize("kind", ["strike", "date"])
+def test_fuzz_order_independence_and_same_terms_invariant(kind):
+    import random
+    rng = random.Random(20261208 + (kind == "date"))
+    base = (strike(66), strike(68)) if kind == "strike" else (deadline(12), deadline(20))
+    base_series = SERIES if kind == "strike" else DATE_SERIES
+    ladder = STRIKE_LADDER if kind == "strike" else DATE_LADDER
+    same = 0
+    for _ in range(1500):
+        left = _mutate(rng, base[0], FUZZ_MARKET_POOL)
+        right = left if rng.random() < 0.15 else _mutate(rng, base[1], FUZZ_MARKET_POOL)
+        left_series = _mutate(rng, base_series, FUZZ_SERIES_POOL)
+        right_series = left_series if rng.random() < 0.6 else _mutate(rng, base_series, FUZZ_SERIES_POOL)
+        result = compare_terms(left, right, left_series, right_series, kind)
+        if result.status == SAME:
+            same += 1
+            for field in READ_FIELDS:
+                if field not in ladder:
+                    assert _normal(left.get(field)) == _normal(right.get(field)), (field, left, right)
+            assert {k: _normal(v) for k, v in left_series.items()} == {k: _normal(v) for k, v in right_series.items()}
+    assert same > 0
+
+
+def test_g5_deeply_nested_values_are_reviewed():
+    def nest(depth):
+        value = "Lions"
+        for _ in range(depth):
+            value = {"Team": value}
+        return value
+
+    shallow, deep = {"custom_strike": nest(3)}, {"custom_strike": nest(20)}
+    pair(deadline() | shallow, deadline(20) | shallow, kind="date")
+    pair(deadline() | deep, deadline(20) | deep, REVIEW, "G5", "date")

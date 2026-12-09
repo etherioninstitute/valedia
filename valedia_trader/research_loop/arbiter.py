@@ -8,7 +8,7 @@ from decimal import Decimal
 import re
 import unicodedata
 from typing import Literal, NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 __all__ = ["Verdict", "compare_terms"]
 
@@ -140,14 +140,14 @@ def _sources(series: _Row) -> set[tuple[str, str]] | None:
     for source in sources:
         if not isinstance(source, Mapping) or source.keys() != {"name", "url"}:
             return None
-        name, url = _nonblank(source["name"]), _terms_url(source["url"])
+        name, url = _nonblank(source["name"]), _https_url(source["url"])
         if name is None or _placeholder_name(name) or url is None:
             return None
         out.add((name, url))
     return out
 
 
-def _terms_url(value: object) -> str | None:
+def _https_url(value: object) -> str | None:
     url = _nonblank(value)
     # Whitespace, control and invisible format characters (e.g. U+200B) can make two URLs look identical.
     if not url or any(ord(char) < 33 or char.isspace() or unicodedata.category(char) in ("Cc", "Cf")
@@ -162,6 +162,23 @@ def _terms_url(value: object) -> str | None:
     except ValueError:
         pass
     return None
+
+
+_PLACEHOLDER_SEGMENTS = _PLACEHOLDER_NAMES | {"todo", "example"}
+
+
+def _terms_url(value: object) -> str | None:
+    """An HTTPS URL on a real host whose path names a document: not the site root, no placeholder segment."""
+    url = _https_url(value)
+    if url is None:
+        return None
+    path = unquote(urlsplit(url).path).casefold()
+    segments = [segment for segment in path.split("/") if segment]
+    if not segments or re.search(r"(?:^|/)n/a(?:[/.]|$)", path):
+        return None
+    if any(re.sub(r"[\W_]+", "", segment.rsplit(".", 1)[0]) in _PLACEHOLDER_SEGMENTS for segment in segments):
+        return None
+    return url
 
 
 def _terms_gate(left: _Row, right: _Row, hashes: tuple[str | None, str | None]) -> Verdict | None:
@@ -188,7 +205,10 @@ def _terms_gate(left: _Row, right: _Row, hashes: tuple[str | None, str | None]) 
 def _decimal(value: object) -> Decimal | None:
     if type(value) not in (str, int, float, Decimal):
         return None
-    spelling = str(value).strip()
+    try:
+        spelling = str(value).strip()
+    except ValueError:
+        return None
     return Decimal(spelling.replace(",", "")) if re.fullmatch(_NUMBER, spelling) else None
 
 
@@ -263,6 +283,7 @@ class _Rule(NamedTuple):
     comparator: str
     phrase: str
     occurrence: str | None
+    metric: str | None
 
 
 def _parse_rule(market: _Row, value: Decimal | date, kind: str) -> _Rule | None:
@@ -282,23 +303,50 @@ def _parse_rule(market: _Row, value: Decimal | date, kind: str) -> _Rule | None:
                 if unit not in _METRIC_UNITS[fields["metric"]]:
                     continue
             if phrase in template.comparators:
-                return _Rule(masked, secondary, template.comparators[phrase], phrase, fields.get("occurrence"))
+                return _Rule(masked, secondary, template.comparators[phrase], phrase, fields.get("occurrence"),
+                             fields.get("metric"))
     return None
 
 
-def _subject_label(title: str, value: Decimal | date, dateless: str | None, phrase: str) -> str | None:
+def _subject_label(title: str, value: date, dateless: str, phrase: str) -> str | None:
+    """A date title: the allowlisted occurrence alone, or followed by the rule's phrase and this market's date."""
+    if title == dateless:
+        return title
     slots = _spans(title, value)
-    if dateless is not None:
-        if title == dateless:
-            return title
-        if len(slots) != 1:
-            return None
-        masked = _mask(title, slots[0], value)
-        dated_title = f"{dateless.removesuffix('?')} {phrase} <date>?"
-        return masked if masked == dated_title else None
     if len(slots) != 1:
         return None
-    return _mask(title, slots[0], value)
+    masked = _mask(title, slots[0], value)
+    return masked if masked == f"{dateless.removesuffix('?')} {phrase} <date>?" else None
+
+
+_LABEL_FIELDS = ("subtitle", "yes_sub_title", "no_sub_title")
+_DIGIT = re.compile(r"\d")
+# A label that carries the strike is one of these, with the rule's own comparator and one of its metric's units.
+_STRIKE_LABELS = (
+    (re.compile(rf"(?P<phrase>[a-z ]+) {_THRESHOLD}"), _TEMPLATES[0].comparators),
+    (re.compile(rf"{_THRESHOLD} (?P<phrase>[a-z ]+)"), _TEMPLATES[1].comparators),
+)
+
+
+def _label(text: str, value: Decimal | date, rule: _Rule) -> str | None:
+    """A label as compared across the pair: number-free text as written, or an allowlisted label whose only
+    number is this market's own slot, masked. None when it is neither."""
+    if not _DIGIT.search(text):
+        return text
+    slots = _spans(text, value)
+    if len(slots) != 1:
+        return None
+    # The templates hold no digit, so a label with any number besides its own slot cannot match.
+    masked = _mask(text, slots[0], value)
+    if isinstance(value, date):
+        return masked if masked == f"{rule.phrase} <date>" else None
+    for pattern, comparators in _STRIKE_LABELS:
+        match = pattern.fullmatch(masked)
+        if match and comparators.get(match["phrase"]) == rule.comparator:
+            unit = (match["currency"] or match["unit"] or "").strip()
+            if unit in _METRIC_UNITS[rule.metric]:
+                return masked
+    return None
 
 
 def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_value: Decimal | date,
@@ -306,25 +354,22 @@ def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_val
     left_title, right_title = _text(left.get("title")), _text(right.get("title"))
     if not left_title or not right_title:
         return False
-    dateless = _DATELESS_TITLE[rule.occurrence] if rule.occurrence is not None else None
-    left_label = _subject_label(left_title, left_value, dateless, rule.phrase)
-    right_label = _subject_label(right_title, right_value, dateless, rule.phrase)
-    if left_label is None or left_label != right_label:
+    if rule.occurrence is not None:
+        dateless = _DATELESS_TITLE[rule.occurrence]
+        left_label = _subject_label(left_title, left_value, dateless, rule.phrase)
+        right_label = _subject_label(right_title, right_value, dateless, rule.phrase)
+        if left_label is None or left_label != right_label:
+            return False
+    # A strike title is never masked: it must be the same text and name neither strike.
+    elif left_title != right_title or _spans(left_title, left_value) or _spans(left_title, right_value):
         return False
-    # Other supplied labels must agree too, after masking at most one copy of the slot.
-    for field in ("subtitle", "yes_sub_title"):
+    for field in _LABEL_FIELDS:
         labels = []
         for market, value in ((left, left_value), (right, right_value)):
             supplied = market.get(field)
-            label = _text(supplied)
-            if supplied is not None and label is None:
+            label = None if supplied is None else _text(supplied)
+            if supplied is not None and (label is None or (label := _label(label, value, rule)) is None):
                 return False
-            if label is not None:
-                slots = _spans(label, value)
-                if len(slots) > 1:
-                    return False
-                if slots:
-                    label = _mask(label, slots[0], value)
             labels.append(label)
         if labels[0] != labels[1]:
             return False
@@ -332,13 +377,13 @@ def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_val
 
 
 _MASK_TOKENS = ("<strike>", "<date>")
-_MASKED_FIELDS = ("title", "subtitle", "yes_sub_title", "rules_primary", "rules_secondary")
+_MASKED_FIELDS = ("title", "subtitle", "yes_sub_title", "no_sub_title", "rules_primary", "rules_secondary")
 
 
 def _mask_collision_gate(left: _Row, right: _Row) -> Verdict | None:
     # Supplied text that already holds a slot token would compare equal to a masked value.
-    for market in (left, right):
-        for field in _MASKED_FIELDS:
+    for field in _MASKED_FIELDS:
+        for market in (left, right):
             text = _text(market.get(field))
             if text is not None and any(token in text for token in _MASK_TOKENS):
                 return Verdict("UNPARSED_NEEDS_REVIEW", "G2", f"The {field} contains a reserved slot token")
@@ -355,13 +400,26 @@ def _schedule_gate(left: _Row, right: _Row) -> Verdict | None:
     return None
 
 
+def _identity_gate(left: _Row, right: _Row, left_series: _Row, right_series: _Row) -> Verdict | None:
+    event = left.get("event_ticker"), right.get("event_ticker")
+    market_series = left.get("series_ticker"), right.get("series_ticker")
+    series = left_series.get("ticker"), right_series.get("ticker")
+    titles = _text(left_series.get("title")), _text(right_series.get("title"))
+    if any(_nonblank(value) is None for value in (*event, *market_series, *series, *titles)):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Missing event, series or series title identity")
+    if (event[0] != event[1] or market_series[0] != market_series[1] or series[0] != series[1]
+            or titles[0] != titles[1] or market_series[0] != series[0]):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Markets are not from one event of the supplied series")
+    return None
+
+
 def _early_close_gate(left: _Row, right: _Row) -> Verdict | None:
     flags = left.get("can_close_early"), right.get("can_close_early")
     conditions = _text(left.get("early_close_condition")), _text(right.get("early_close_condition"))
     if any(type(flag) is not bool for flag in flags):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or invalid early-close flag")
-    if None in conditions or any(flag and not condition for flag, condition in zip(flags, conditions)):
-        return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing early-close condition")
+    if None in conditions or any(flag and _placeholder_name(condition) for flag, condition in zip(flags, conditions)):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
     if flags[0] != flags[1] or conditions[0] != conditions[1]:
         return Verdict("DIFFERENT_TERMS", "G4", "Early-close flags or conditions differ")
     if not flags[0] and conditions[0]:
@@ -380,13 +438,13 @@ def compare_terms(
     right_pdf_sha256: str | None = None,
 ) -> Verdict:
     """Compare supplied evidence only, returning the first failing gate."""
-    if pair_kind not in ("strike", "date"):
-        return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "Unsupported pair kind")
-    rows = (left_market, right_market, left_series, right_series)
-    if any(not isinstance(row, Mapping) for row in rows):
-        return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "A market or series row is missing or not a mapping")
     try:
-        # Read every field once through the row's own get(); the gates then see only plain dicts.
+        if type(pair_kind) is not str or pair_kind not in ("strike", "date"):
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "Unsupported pair kind")
+        rows = (left_market, right_market, left_series, right_series)
+        if any(not isinstance(row, Mapping) for row in rows):
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "A market or series row is missing or not a mapping")
+        # Read every field once through the row's own get(), as plain JSON values; the gates see only those.
         left_market, right_market = (_snapshot(row, _MARKET_FIELDS) for row in rows[:2])
         left_series, right_series = (_snapshot(row, _SERIES_FIELDS) for row in rows[2:])
     except Exception:
@@ -395,20 +453,38 @@ def compare_terms(
         return _compare(left_market, right_market, left_series, right_series, pair_kind,
                         (left_pdf_sha256, right_pdf_sha256))
     except Exception:
-        # A nested value that misbehaves (a broken list, mapping or str subclass) is doubt, not a crash.
+        # Defence in depth: snapshots hold only plain values, so no gate is expected to raise.
         return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "A supplied value cannot be read")
 
 
 _MARKET_FIELDS = (
-    "title", "subtitle", "yes_sub_title", "rules_primary", "rules_secondary", "strike_type", "market_type",
-    "functional_strike", "custom_strike", "floor_strike", "cap_strike", "open_time", "close_time",
-    "expected_expiration_time", "latest_expiration_time", "can_close_early", "early_close_condition",
+    "event_ticker", "series_ticker", "title", "subtitle", "yes_sub_title", "no_sub_title", "rules_primary",
+    "rules_secondary", "strike_type", "market_type", "functional_strike", "custom_strike", "floor_strike",
+    "cap_strike", "open_time", "close_time", "expected_expiration_time", "latest_expiration_time",
+    "can_close_early", "early_close_condition",
 )
-_SERIES_FIELDS = ("settlement_sources", "contract_terms_url")
+_SERIES_FIELDS = ("ticker", "title", "settlement_sources", "contract_terms_url")
+_STRIKE_FIELDS = ("functional_strike", "custom_strike", "floor_strike", "cap_strike")
+_PLAIN_SCALARS = (str, int, float, bool, type(None), Decimal)
+
+
+def _plain(value: object, depth: int = 0) -> object:
+    """A copy built only from exact JSON-like builtins; anything else (a subclass, a cycle) raises."""
+    if depth > 16:
+        raise ValueError("value nests too deeply")
+    if type(value) in _PLAIN_SCALARS:
+        return value
+    if type(value) is list:
+        return [_plain(item, depth + 1) for item in value]
+    if type(value) is dict:
+        if any(type(key) not in _PLAIN_SCALARS for key in value):
+            raise TypeError("mapping key is not a plain scalar")
+        return {key: _plain(item, depth + 1) for key, item in value.items()}
+    raise TypeError("value is not plain JSON")
 
 
 def _snapshot(row: _Row, fields: tuple[str, ...]) -> dict[str, object]:
-    return {field: row.get(field) for field in fields}
+    return {field: _plain(row.get(field)) for field in fields}
 
 
 def _compare(left_market: _Row, right_market: _Row, left_series: _Row, right_series: _Row, pair_kind: str,
@@ -416,6 +492,9 @@ def _compare(left_market: _Row, right_market: _Row, left_series: _Row, right_ser
     for gate in (_mask_collision_gate, _schedule_gate):
         if (verdict := gate(left_market, right_market)) is not None:
             return verdict
+    identity = _identity_gate(left_market, right_market, left_series, right_series)
+    if identity is not None:
+        return identity
     terms = _terms_gate(left_series, right_series, hashes)
     if terms is not None:
         return terms
@@ -427,6 +506,9 @@ def _compare(left_market: _Row, right_market: _Row, left_series: _Row, right_ser
         # The expected expiry anchors the normal deadline. Latest is a backstop, not
         # alternative evidence for the date. Both the rule and title use this UTC day.
         left_value, right_value = left_times[0].date(), right_times[0].date()
+        # The date is the only ladder slot: any strike field could name another team, asset or size.
+        if any(left_market.get(field) != right_market.get(field) for field in _STRIKE_FIELDS):
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G2", "Date markets carry differing strike fields")
     else:
         left_value, right_value = _strike_value(left_market), _strike_value(right_market)
         if left_value is None or right_value is None:
@@ -457,8 +539,9 @@ def _compare(left_market: _Row, right_market: _Row, left_series: _Row, right_ser
     if left_times is None or right_times is None:
         return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or invalid expiry metadata")
     if pair_kind == "strike":
-        if not (_bounds_agree(left_market, left_rule.comparator, left_value)
-                and _bounds_agree(right_market, right_rule.comparator, right_value)):
+        bounds = (_bounds_agree(left_market, left_rule.comparator, left_value),
+                  _bounds_agree(right_market, right_rule.comparator, right_value))
+        if not all(bounds):
             return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Strike bounds disagree with the active threshold")
         if left_times != right_times:
             return Verdict("DIFFERENT_TERMS", "G4", "Strike expiration times differ")

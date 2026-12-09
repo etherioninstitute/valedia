@@ -276,7 +276,9 @@ def test_series_keeps_settlement_sources_and_terms_url_as_sent():
 
 @pytest.mark.parametrize("tier", ["live", "historical"])
 def test_normalized_market_keeps_rule_fields_as_sent_or_none(tier):
-    fields = {"rules_primary": "If the high is above 66, the market resolves to Yes.",
+    fields = {"event_ticker": "KXHIGHNY-26NOV11", "series_ticker": "KXHIGHNY", "title": "Highest temperature in NYC?",
+              "subtitle": "", "yes_sub_title": "Above 66", "no_sub_title": "Above 66", "open_time": "2026-11-11T14:00:00Z",
+              "rules_primary": "If the high is above 66, the market resolves to Yes.",
               "rules_secondary": "", "can_close_early": False, "early_close_condition": "",
               "expected_expiration_time": "2026-11-12T15:00:00Z", "latest_expiration_time": "2026-11-12T16:00:00Z",
               "functional_strike": "66.0", "custom_strike": {"High": "66"}, "strike_type": "greater",
