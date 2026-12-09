@@ -722,7 +722,7 @@ def test_number_tokens_after_a_hyphen_are_not_slots():
 # ---- Round 4: counterexamples from the off-family review, verbatim, then with event identity added.
 IDENTITY = {"event_ticker": "KXEVENT-26", "series_ticker": "KXEVENT"}
 IDENTITY_SERIES = {"ticker": "KXEVENT",
-                   "title": "Event series: what CPI inflation rate; Federal Reserve announce rate cut"}
+                   "title": "Event series: what month CPI inflation rate; Federal Reserve announce rate cut"}
 
 FED_SERIES = {
     "settlement_sources": [{"name": "Federal Reserve", "url": "https://www.federalreserve.gov/monetarypolicy"}],
@@ -788,8 +788,8 @@ def cpi(n, **changes):
 
 @pytest.mark.parametrize(("left_changes", "right_changes"), [
     ({}, {}),                                                                       # variant 2A: horizon in title
-    ({"title": "Will the CPI inflation rate be above 3%?", "subtitle": "Over 3 years"},
-     {"title": "Will the CPI inflation rate be above 6%?", "subtitle": "Over 6 years"}),   # variant 2B
+    # Round 12: titles inside the vocabulary and no subtitle, so only the strike-title rule can refuse them.
+    ({"title": "Will the CPI inflation rate be 3?"}, {"title": "Will the CPI inflation rate be 6?"}),  # variant 2B
 ])
 def test_review_finding_2_strike_titles_are_never_masked(left_changes, right_changes):
     left, right = cpi(3, **left_changes), cpi(6, **right_changes)
@@ -820,10 +820,11 @@ def test_strike_labels_hold_only_their_own_slot_in_an_allowlisted_template(field
 
 
 @pytest.mark.parametrize(("field", "label"), [
-    *product(["subtitle", "yes_sub_title"], ["Above {n}%", "Above {n}", "More than {n}%", "  MORE  THAN {n}% ",
+    # Round 12: a % rule needs the % in its label, so "Above {n}" and "{n} or below" now review.
+    *product(["subtitle", "yes_sub_title"], ["Above {n}%", "More than {n}%", "  MORE  THAN {n}% ",
                                              "\uff21\uff42\uff4f\uff56\uff45 {n}%"]),  # fullwidth: NFKC first
     # The No side states the opposite of the rule's "above".
-    *product(["no_sub_title"], ["At most {n}%", "{n} or below", "{n}% or below"]),
+    *product(["no_sub_title"], ["At most {n}%", "{n}% or below"]),
 ])
 def test_strike_labels_in_an_allowlisted_template_still_pair(field, label):
     series = CPI_SERIES | IDENTITY_SERIES
@@ -835,14 +836,16 @@ def test_strike_labels_in_an_allowlisted_template_still_pair(field, label):
 
 def test_strike_title_may_not_name_either_strike():
     series = CPI_SERIES | IDENTITY_SERIES
-    for title in ("Will CPI beat 3?", "Will CPI beat 6?", "CPI: 3 or 6?"):
+    # Round 12: in-vocabulary titles, so only the strike-title rule refuses them.
+    for title in ("Will the CPI inflation rate be 3?", "Will the CPI inflation rate be 6?",
+                  "CPI inflation rate 3 or 6?"):
         left, right = cpi(3, title=title) | IDENTITY, cpi(6, title=title) | IDENTITY
         check(compare_terms(left, right, series, series, "strike"), REVIEW, "G4")
     # Round 11: a title may name only its own date numbers, so "CPI over 12 months?" now reviews too.
     for title in ("CPI over 12 months?", "CPI inflation rate in 2025?"):
         left, right = cpi(3, title=title) | IDENTITY, cpi(6, title=title) | IDENTITY
         check(compare_terms(left, right, series, series, "strike"), REVIEW, "G4")
-    title = "CPI inflation rate in April 2026?"
+    title = "CPI inflation rate in April?"
     left, right = cpi(3, title=title) | IDENTITY, cpi(6, title=title) | IDENTITY
     check(compare_terms(left, right, series, series, "strike"), SAME)
 
@@ -1321,7 +1324,7 @@ def test_neon_n3_label_unit_and_no_side_contradictions_are_reviewed():
 
 
 @pytest.mark.parametrize(("label", "same"), [
-    ("above {n}%", True), ("above {n}", True), ("above {n} percent", False), ("above {n} bps", False),
+    ("above {n}%", True), ("above {n}", False), ("above {n} percent", False), ("above {n} bps", False),
     ("above {n} points", False), ("above {n} percentage points", False), ("above ${n}", False),
     ("above {n} degrees", False), ("at least {n}%", False), ("{n}% or more", False), ("below {n}%", False),
 ])
@@ -1334,7 +1337,7 @@ def test_label_unit_and_comparator_match_the_rule(label, same):
 
 @pytest.mark.parametrize(("label", "same"), [
     # Round 11: the closed grammar keeps "at most" and "or below"; other wordings, "No" and "" review.
-    ("at most {n}%", True), ("{n}% or below", True), ("{n} or below", True), ("{n}% or less", False),
+    ("at most {n}%", True), ("{n}% or below", True), ("{n} or below", False), ("{n}% or less", False),
     ("no more than {n} percent", False), ("at or below {n}%", False), ("above {n}%", False), ("below {n}%", False),
     ("at least {n}%", False), ("at most {n} bps", False), ("No", False), ("", False),
 ])
@@ -1393,7 +1396,7 @@ def test_one_placeholder_test_covers_every_field(name):
     assert _fed(*early) == ("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
     bounds = [market | {"settlement_bounds_type": name} for market in good]
     assert _fed(*bounds) == ("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
-    series = NEON_FED_SERIES | {"settlement_sources": [{"name": name, "url": "https://www.federalreserve.gov/x"}]}
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": name, "url": "https://www.federalreserve.gov/policy"}]}
     assert _fed(*good, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
 
 
@@ -1420,7 +1423,7 @@ def test_real_settlement_bounds_type_still_pairs(bounds):
 
 
 @pytest.mark.parametrize(("rule_unit", "label", "same"), [
-    (" percent", "above {n}%", True), (" percent", "above {n} percent", False), (" percent", "above {n}", True),
+    (" percent", "above {n}%", True), (" percent", "above {n} percent", False), (" percent", "above {n}", False),
     (" percent", "above {n} bps", False), (" percent", "above {n} percentage points", False),
     (" bps", "above {n} bps", True), (" bps", "above {n}%", False),
     ("", "above {n}", True), ("", "above {n}%", False),  # a unitless rule leaves the label's unit unstated
@@ -1579,7 +1582,7 @@ def assert_refused_in_every_name_field(value):
     assert _fed(*early) == (("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
                             if ascii_text else
                             ("UNPARSED_NEEDS_REVIEW", "G1", "The early-close condition is not printable ASCII"))
-    series = NEON_FED_SERIES | {"settlement_sources": [{"name": value, "url": "https://www.federalreserve.gov/x"}]}
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": value, "url": "https://www.federalreserve.gov/policy"}]}
     assert _fed(*good, series, series) == ("UNPARSED_NEEDS_REVIEW", "G1", "Missing or unrecognized settlement sources")
     for path in (f"/terms/{value}", f"/terms/{value}/kxfed.pdf", f"/{value}.pdf"):
         series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
@@ -1699,7 +1702,7 @@ def test_control_and_format_characters_refuse_names(value):
     left, right = strike(series_ticker=value), strike(68, series_ticker=value)
     series = SERIES | {"ticker": value}
     assert compare_terms(left, right, series, series, "strike") == NON_ASCII_TICKER
-    series = NEON_FED_SERIES | {"settlement_sources": [{"name": value, "url": "https://www.federalreserve.gov/x"}]}
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": value, "url": "https://www.federalreserve.gov/policy"}]}
     assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
 
 
@@ -1743,11 +1746,15 @@ def test_look_alike_numbers_in_labels_are_reviewed(label):
         assert _fed(left, right)[:2] == ("UNPARSED_NEEDS_REVIEW", "G4"), field
 
 
-@pytest.mark.parametrize("title", ["Fed above ６%?", "Fed above six?", "Super Bowl LX Fed", "Fed in Ⅻ", "Fed at ²"])
+@pytest.mark.parametrize("title", ["Federal funds rate ６?", "Federal funds rate six?", "Super Bowl LX rate",
+                                   "Federal funds rate in Ⅻ", "Federal funds rate at ²", "Federal funds rate vi"])
 def test_look_alike_numbers_in_titles_are_reviewed(title):
+    # Round 12: the series title lends every word, so only the number rules refuse these titles.
+    series = NEON_FED_SERIES | {"title": "Federal Funds Rate decision six Super Bowl LX vi"}
     left, right = _neon_fed(5, "above 5%", None) | {"title": title}, _neon_fed(6, "above 6%", None) | {"title": title}
-    assert _fed(left, right) == ("UNPARSED_NEEDS_REVIEW", "G4",
-                                 "Market titles or subject labels do not establish the same subject")
+    assert _fed(left, right, series, series) == SUBJECT_REVIEW
+    plain = (market | {"title": "Super Bowl rate decision"} for market in NEON_N4_GOOD)
+    assert _fed(*plain, series, series) == SAME_VERDICT
 
 
 @pytest.mark.parametrize("rule", ["If the federal funds rate is above {n}% in Ⅱ, the market resolves to yes.",
@@ -1765,8 +1772,8 @@ def test_superscript_strike_in_the_rule_is_reviewed():
 
 @pytest.mark.parametrize(("field", "value"), [
     ("title", "Federal funds rate decision in December"), ("title", "Will the federal funds rate be"),
-    ("title", "Federal funds rate, June 2026"), ("title", "Ｆｅｄｅｒａｌ funds rate decision"),
-    ("title", "Federal funds rate decision on Wednesday, June 17?"), ("subtitle", "Above {n}%"),
+    ("title", "Federal funds rate, June decision"), ("title", "Ｆｅｄｅｒａｌ funds rate decision"),
+    ("title", "Federal funds rate decision on Wednesday?"), ("subtitle", "Above {n}%"),
 ])
 def test_ordinary_titles_and_labels_still_pair(field, value):
     # Round 11: "São Paulo high", "Zürich" (not ASCII), "Fed decision, mid-year" and "Seasonal mix" (words outside
@@ -1815,7 +1822,8 @@ def test_text_fields_longer_than_512_characters_are_reviewed():
     assert len(ok_title) <= 512
     left, right = (market | {"title": ok_title} for market in NEON_N4_GOOD)
     assert _fed(left, right) == SAME_VERDICT
-    series = NEON_FED_SERIES | {"settlement_sources": [{"name": "Fed" * 200, "url": "https://www.federalreserve.gov/x"}]}
+    long_name = {"name": "Fed" * 200, "url": "https://www.federalreserve.gov/policy"}
+    series = NEON_FED_SERIES | {"settlement_sources": [long_name]}
     assert _fed(*NEON_N4_GOOD, series, series) == TOO_LONG
     left = NEON_N4_GOOD[0] | {"custom_strike": {"k" * 513: 5}}
     assert _fed(left, NEON_N4_GOOD[1]) == TOO_LONG
@@ -1832,8 +1840,10 @@ def test_placeholder_name_is_linear(value):
     assert time.perf_counter() - started < 0.1
 
 
-@pytest.mark.parametrize("url", ["https://www.federalreserve.gov/x​", "https://www.federalreserve.gov/x‮",
-                                 "https://www.federalreserve.gov/x\x7f", "https://www.federalreserve.gov/x\x85"])
+@pytest.mark.parametrize("url", ["https://www.federalreserve.gov/policy​",
+                                 "https://www.federalreserve.gov/policy‮",
+                                 "https://www.federalreserve.gov/policy\x7f",
+                                 "https://www.federalreserve.gov/policy\x85"])
 def test_source_url_with_a_control_or_format_character_is_reviewed(url):
     # Source URLs get no segment allowlist, so the URL check itself must refuse Cc and Cf characters.
     series = NEON_FED_SERIES | {"settlement_sources": [{"name": "Federal Reserve", "url": url}]}
@@ -1917,16 +1927,17 @@ def test_series_title_lends_words_but_not_numbers_or_symbols():
         assert (_fed(left, right, series, series) == SAME_VERDICT) is same, title
 
 
-def test_title_numbers_are_the_markets_own_date_or_close_year():
-    for title in ("Federal funds rate decision on June 17, 2026?", "Federal funds rate decision 2026-06-17"):
+def test_strike_titles_hold_no_number_and_date_titles_only_their_own_date():
+    """Round 12: a strike title carries no number at all, its own date included (round 11 allowed the date)."""
+    for title in ("Federal funds rate decision on June 17, 2026?", "Federal funds rate decision 2026-06-17",
+                  "Federal funds rate decision 2026"):
         left, right = (market | {"title": title} for market in NEON_N4_GOOD)
-        assert _fed(left, right) == SAME_VERDICT, title
-    # 2025 is the close year only.
-    left, right = (market | {"title": "Federal funds rate decision 2025", "close_time": "2025-12-31T18:00:00Z"}
-                   for market in NEON_N4_GOOD)
-    assert _fed(left, right) == SAME_VERDICT
-    left, right = (market | {"title": "Federal funds rate decision 2025"} for market in NEON_N4_GOOD)
-    assert _fed(left, right) == SUBJECT_REVIEW
+        assert _fed(left, right) == SUBJECT_REVIEW, title
+    # A date title keeps its own date, in either fixed format, and nothing else.
+    pair(deadline(12), deadline(20), kind="date")
+    pair(deadline(12, date_text="November 12, 2026"), deadline(20, date_text="November 20, 2026"), kind="date")
+    pair(deadline(12, title="Will Detroit win a home game before 2026-11-12 2026?"), deadline(20), REVIEW, "G4",
+         "date")
 
 
 # Each label is written with the market's own strike where it has {n}; the same text on both sides proves nothing.
@@ -1946,10 +1957,8 @@ def test_labels_outside_the_closed_grammar_are_reviewed(field, label):
 
 
 @pytest.mark.parametrize(("phrase", "strike_type", "yes_labels", "no_labels"), [
-    ("above", "greater", ["above {n}%", "more than {n}%", "above {n}", "Above {n}.0%"],
-     ["at most {n}%", "{n}% or below", "{n} or below"]),
-    ("at least", "greater_or_equal", ["at least {n}%", "{n}% or above", "{n} or above"],
-     ["below {n}%", "less than {n}%", "below {n}"]),
+    ("above", "greater", ["above {n}%", "more than {n}%", "Above {n}.0%"], ["at most {n}%", "{n}% or below"]),
+    ("at least", "greater_or_equal", ["at least {n}%", "{n}% or above"], ["below {n}%", "less than {n}%"]),
 ])
 def test_closed_label_grammar_states_the_rule_comparator(phrase, strike_type, yes_labels, no_labels):
     def market(n, field, label):
@@ -2061,13 +2070,19 @@ def test_rules_refuse_format_characters_and_the_mask_reads_non_ascii_text():
     assert _fed(left, right) == ("UNPARSED_NEEDS_REVIEW", "G2", "The title contains a reserved slot token")
 
 
-def test_strike_title_may_not_name_a_strike_that_is_also_a_date_number():
-    # The vocabulary admits 12 (the expiry day), so only the strike-title rule refuses a title naming strike 12.
-    for title in ("Highest temperature in Central Park on November 12?", "Highest temperature in Central Park 12?"):
-        pair(strike(12, title=title), strike(14, title=title), REVIEW, "G4")
-        pair(strike(10, title=title), strike(12, title=title), REVIEW, "G4")
-    title = "Highest temperature in Central Park 2026?"
-    pair(strike(12, title=title), strike(14, title=title))
+def _fed_strike(n, title):
+    return _neon_fed(n, f"above {n}%", None) | {"title": title}
+
+
+def test_strike_titles_naming_their_strikes_are_reviewed_in_vocabulary():
+    """Round 12 item 4: strikes 6 and 17, expiry June 17, titles inside the vocabulary. Unmasked, the two titles
+    differ; masked (mutant T6) they agree, so only the no-number rule and unmasked comparison stop them."""
+    pair_titles = (("Federal funds rate 6?", "Federal funds rate 17?"), ("Federal funds rate 17?",) * 2,
+                   ("Federal funds rate 6?",) * 2, ("Federal funds rate decision 17",) * 2)
+    for left_title, right_title in pair_titles:
+        assert _fed(_fed_strike(6, left_title), _fed_strike(17, right_title)) == SUBJECT_REVIEW, left_title
+    assert _fed(_fed_strike(6, "Federal funds rate decision"), _fed_strike(17, "Federal funds rate decision")) == (
+        SAME_VERDICT)
 
 
 def test_placeholder_market_title_is_reviewed_even_with_words_from_the_series_title():
@@ -2080,3 +2095,114 @@ def test_placeholder_market_title_is_reviewed_even_with_words_from_the_series_ti
         assert (_fed(left, right, series, series) == SAME_VERDICT) is same, title
         if not same:
             assert _fed(left, right, series, series) == SUBJECT_REVIEW, title
+
+
+# Round 12: titles tokenised on spaces and punctuation only; strike titles name no number; exact label units;
+# URL paths decoded and tokenised; source names compared after casefold.
+def _may_fed(n, title):
+    return _neon_fed(n, None, None) | {
+        "title": title, "close_time": "2026-05-17T18:00:00Z", "expected_expiration_time": "2026-05-17T18:00:00Z",
+        "latest_expiration_time": "2026-05-24T18:00:00Z"}
+
+
+def test_title_tokens_that_mix_digits_and_letters_are_reviewed():
+    series = NEON_FED_SERIES | {"title": "Fed rate pct decision"}
+    assert _fed(_may_fed(5, "Fed above 5pct?"), _may_fed(6, "Fed above 5pct?"), series, series) == SUBJECT_REVIEW
+    for title in ("Federal funds rate above 6a?", "Will the federal funds rate be 6or more?"):
+        left, right = (market | {"title": title} for market in NEON_N4_GOOD)
+        assert _fed(left, right) == SUBJECT_REVIEW, title
+
+
+def test_a_digit_glued_to_any_vocabulary_word_is_reviewed():
+    from valedia_trader.research_loop.arbiter import _TITLE_WORDS
+    import random
+    rng = random.Random(1212)
+    words = sorted(word for word in _TITLE_WORDS if word.isalpha()) + ["federal", "funds", "rate", "decision"]
+    series = NEON_FED_SERIES | {"title": "Federal Funds Rate decision " + " ".join(words)}
+    for word in words:
+        digit = str(rng.randrange(10))
+        for glued in (f"{word}{digit}", f"{digit}{word}"):
+            left, right = (market | {"title": f"Federal funds rate {glued}"} for market in NEON_N4_GOOD)
+            assert _fed(left, right, series, series) == SUBJECT_REVIEW, glued
+            date_title = f"Will Detroit win a home game before 2026-11-12 {glued}?"
+            date_series = DATE_SERIES | {"title": f"Detroit home game win {' '.join(words)}"}
+            left, right = deadline(12, title=date_title), deadline(20, title=date_title.replace("11-12", "11-20"))
+            check(compare_terms(left, right, date_series, date_series, "date"), REVIEW, "G4")
+
+
+STRIKE_TITLE_SERIES = NEON_FED_SERIES | {
+    "title": "Fed Federal Funds Rate decision below above at most least more less over under cut hike not bps "
+             "six dozen second vi lx mid"}
+
+
+@pytest.mark.parametrize("title", [
+    "Will the federal funds rate be below 17?", "Federal funds rate above 17?", "Federal funds rate at most 2026?",
+    "Fed rate not above?", "Fed rate cut?", "Fed rate above 17 bps?", "Federal funds rate 17", "Fed rate hike",
+    "Fed rate over", "Fed rate under", "Fed rate more", "Fed rate less", "Fed rate at least", "Fed rate below",
+    "Fed rate six", "Fed rate dozen", "Fed rate second", "Fed rate vi", "Fed rate lx", "Fed rate mid",
+])
+def test_strike_titles_name_no_number_and_no_comparator(title):
+    left, right = (market | {"title": title} for market in NEON_N4_GOOD)
+    assert _fed(left, right, STRIKE_TITLE_SERIES, STRIKE_TITLE_SERIES) == SUBJECT_REVIEW
+    plain = (market | {"title": "Fed rate decision"} for market in NEON_N4_GOOD)
+    assert _fed(*plain, STRIKE_TITLE_SERIES, STRIKE_TITLE_SERIES) == SAME_VERDICT
+
+
+@pytest.mark.parametrize(("field", "label", "same"), [
+    ("yes_sub_title", "above ${n}", True), ("no_sub_title", "at most ${n}", True),
+    ("no_sub_title", "${n} or below", True),
+    # The verifier's labels, written with each market's own strike so only the unit rule can refuse them.
+    ("yes_sub_title", "above ${n}%", False), ("yes_sub_title", "above ${n} bps", False),
+    ("no_sub_title", "at most ${n}bps", False), ("no_sub_title", "${n}% or below", False),
+    ("yes_sub_title", "above {n}", False), ("yes_sub_title", "above {n}%", False),
+])
+def test_label_unit_is_exactly_the_rule_unit(field, label, same):
+    def row(n):
+        rule = f"If the Bitcoin price is above ${n}, the market resolves to Yes."
+        return strike(n, rule, **{field: label.format(n=n)})
+
+    if same:
+        pair(row(5), row(6))
+    else:
+        pair(row(5), row(6), REVIEW, "G4")
+
+
+@pytest.mark.parametrize("path", [
+    "/terms/kxfed-tbd.pdf", "/terms/kxfed_TBD.pdf", "/terms/kxfed-placeholder.pdf", "/terms/%3Fdoc%3DTBD",
+    "/terms/kxfed.pdf%23N%2FA", "/terms/kxfed.pdf%3F", "/terms/kxfed%2Dn%2Fa.pdf", "/terms/kxfed-n-a.pdf",
+])
+def test_terms_url_tokens_and_encoded_queries_are_reviewed(path):
+    series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
+    assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1"), path
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.federalreserve.gov/N/A", "https://www.federalreserve.gov/t-----/b/d.pdf",
+    "https://www.federalreserve.gov/monetarypolicy-tbd", "https://www.federalreserve.gov/policy%3Fq%3D1",
+    "https://www.federalreserve.gov/policy%23top", "https://www.federalreserve.gov/-/policy",
+])
+def test_source_url_paths_face_the_same_placeholder_test(url):
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": "Federal Reserve", "url": url}]}
+    assert _fed(*NEON_N4_GOOD, series, series) == (
+        "UNPARSED_NEEDS_REVIEW", "G1", "Missing or unrecognized settlement sources"), url
+
+
+def test_real_terms_and_source_urls_still_pass():
+    for terms in ("https://kalshi.com/terms/kxfed.pdf",
+                  "https://kalshi-public-docs.s3.amazonaws.com/contract_terms/FED.pdf"):
+        series = NEON_FED_SERIES | {"contract_terms_url": terms}
+        assert _fed(*NEON_N4_GOOD, series, series) == SAME_VERDICT, terms
+    for source in (NOAA, STATION, LEAGUE, *FED_SERIES["settlement_sources"], *CPI_SERIES["settlement_sources"],
+                   *NEON_SEC_SERIES["settlement_sources"], {"name": "ESPN", "url": "https://www.espn.com"}):
+        series = NEON_FED_SERIES | {"settlement_sources": [source]}
+        assert _fed(*NEON_N4_GOOD, series, series) == SAME_VERDICT, source
+
+
+def test_source_names_differing_only_in_case_are_reviewed():
+    sources = NEON_FED_SERIES["settlement_sources"]
+    loud = NEON_FED_SERIES | {"settlement_sources": [dict(sources[0], name="FEDERAL RESERVE")]}
+    assert _fed(*NEON_N4_GOOD, NEON_FED_SERIES, loud) == (
+        "UNPARSED_NEEDS_REVIEW", "G1", "Settlement source names differ only in case")
+    other = NEON_FED_SERIES | {"settlement_sources": [dict(sources[0], name="FEDERAL RESERVE BANK")]}
+    assert _fed(*NEON_N4_GOOD, NEON_FED_SERIES, other) == (
+        "DIFFERENT_TERMS", "G1", "Settlement source sets differ")

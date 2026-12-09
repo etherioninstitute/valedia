@@ -8,23 +8,30 @@ later task, and until then real rows also end in review.
 The placeholder and text rules trade some false reviews for safety, and will be revisited with the real-wording
 templates:
 - Placeholders: a leading listed word, or a whole-value word such as "0" or "test", sends the pair to review, so
-  real values such as the title "None of the above", the source "NA Weather" or the URL segments /docs/0.9/ and
-  na-kxfed.pdf refuse too.
-- Names and codes (tickers, source names, settlement_bounds_type, early_close_condition, terms-URL segments) must be
+  real values such as the title "None of the above" or the source "NA Weather" refuse too. In a URL path every
+  letter-and-digit token, and every run of adjacent tokens, is tested, so real paths such as /docs/0.9/,
+  na-kxfed.pdf, /v1.0/terms.pdf, /rules/example/kxfed.pdf or /no/ne.pdf refuse.
+- Names and codes (tickers, source names, settlement_bounds_type, early_close_condition, URL path segments) must be
   printable ASCII after NFKC, so an accented source name or a curly apostrophe in an early-close condition refuses.
+  Source names that differ only in case refuse rather than count as different sources.
 - Titles and labels must be printable ASCII after NFKC, so "São Paulo high" or "Zürich" refuses.
 - Labels follow a closed grammar: one comparator (above, below, at least, at most, more than, less than; or the
-  suffixes or above, or below), the market's own strike as a plain decimal with no unit or the rule's own unit
-  (%, bps or a leading $), or for date contracts one rule deadline phrase and the market's own date as
-  2026-11-12 or November 12, 2026. Everything else refuses: "No", "", "Over 5%", "5 percent or less",
-  "No more than 5", "Above 66 degrees", "Above 100 points", "Before 11/12/2026", "between 5 and 6" (the rules
-  are single-threshold), and units such as °F, °C or ¢, which are not ASCII.
-- Market titles use a closed vocabulary: the series title's own words, comparator words, month and weekday names,
-  a few function words, "?" and the date separators "-" and ","; a number only when it is the market's own
-  expiry year, month or day, or its close year. So "Highest temperature in Central Park tomorrow?" refuses unless
-  the series title holds every one of those words, and "S&P 500 index close?" or "CPI over 12 months?" refuses
-  outright (a symbol, and a number that is not the market's own date).
-- URLs with a query string or fragment refuse (a path over 512 characters refuses with its URL, below).
+  suffixes or above, or below), the market's own strike as a plain decimal in exactly the rule's unit (a leading
+  $, or a % or bps suffix; no unit for a rule in degrees, points or no unit), or for date contracts one rule
+  deadline phrase and the market's own date as 2026-11-12 or November 12, 2026. Everything else refuses: "No",
+  "", "Over 5%", "Above 5" under a % rule, "5 percent or less", "No more than 5", "Above 66 degrees",
+  "Before 11/12/2026", "between 5 and 6" (the rules are single-threshold), and units such as °F, °C or ¢, which
+  are not ASCII.
+- Market titles use a closed vocabulary: the series title's own words, month and weekday names, a few function
+  words, "?" and the date separators "-" and ","; tokens split on spaces and punctuation only, and one that mixes
+  digits and letters ("5pct") refuses. A strike title holds no digit, no comparator word (above, below, least,
+  most, more, less, over, under, cut, hike, not), no number word ("six", "dozen", "second") and no word made only
+  of Roman-numeral letters ("vi", "lx", but also "mid", "mix", "civil", "i"); a date title's numbers must be its
+  own date in its template. So "Highest temperature in Central Park tomorrow?" refuses unless the series title
+  holds every one of those words, and "S&P 500 index close?", "CPI over 12 months?", "Fed decision, mid-year" or
+  "Fed rate cut?" refuse outright.
+- URLs with a query string or fragment, plain or percent-encoded, refuse (a path over 512 characters refuses with
+  its URL, below).
 - Any text field longer than 512 characters refuses.
 """
 
@@ -146,27 +153,46 @@ _MONTH_NAMES = ("january", "february", "march", "april", "may", "june", "july", 
 _TITLE_WORDS = frozenset((
     # function words
     "the", "in", "on", "by", "of", "at", "for", "will", "be", "is", "a", "an", "and", "or", "to", "than", "?",
-    # comparator words, and the date separators inside 2026-11-12 and May 1, 2026
-    "above", "below", "least", "most", "more", "less", "between", "before", "after", "-", ",",
+    # date-title words, and the date separators inside 2026-11-12 and May 1, 2026
+    "between", "before", "after", "-", ",",
     # month and weekday names
     *_MONTH_NAMES, *(month[:3] for month in _MONTH_NAMES), "sept",
     "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
     "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
 ))
-_TITLE_TOKEN = re.compile(r"[a-z]+|[0-9]+|[^a-z0-9\s]")
+# Titles split on whitespace and punctuation only, so "5pct", "6a" and "6or" stay one token each.
+_TITLE_TOKEN = re.compile(r"[a-z0-9]+|[^a-z0-9\s]")
+# A strike title names no threshold: no digit, no comparator word, no number word, no Roman numeral.
+_STRIKE_TITLE_WORDS = frozenset((
+    "above", "below", "least", "most", "more", "less", "over", "under", "cut", "hike", "not",
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
+    "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion", "trillion",
+    "dozen", "half", "quarter", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+    "ninth", "tenth",
+))
+_ROMAN = re.compile(r"[ivxlcdm]+")
 
 
-def _title_in_vocabulary(title: str, series_title: str, numbers: frozenset[int]) -> bool:
+def _strike_title_names_a_number(title: str) -> bool:
+    """A digit, a comparator or number word, or a Roman-numeral-only word (vi, lx; also mid, mix) in a title."""
+    return bool(re.search(r"[0-9]", title)) or any(
+        token in _STRIKE_TITLE_WORDS or _ROMAN.fullmatch(token) for token in _TITLE_TOKEN.findall(title))
+
+
+def _title_in_vocabulary(title: str, series_title: str) -> bool:
     """Every token of the (ASCII, case-folded) title is a word of the series title, a closed-list word, or a
-    number that is one of this market's own date components. The series title lends words only: its numbers and
-    symbols (the 500 and & of "S&P 500") are not in the vocabulary."""
+    number. A token that mixes digits and letters refuses. The series title lends words only: its numbers and
+    symbols (the 500 and & of "S&P 500") are not in the vocabulary. Numbers are then checked by kind: a strike
+    title holds none, and a date title must match its template with the market's own date."""
     series_tokens = {token for token in _TITLE_TOKEN.findall(series_title) if token.isalpha()}
     for token in _TITLE_TOKEN.findall(title):
-        if token in series_tokens or token in _TITLE_WORDS:
+        if token.isdigit():
             continue
-        if token.isdigit() and len(token) <= 4 and int(token) in numbers:
-            continue
-        return False
+        if any(char.isdigit() for char in token):
+            return False
+        if token not in series_tokens and token not in _TITLE_WORDS:
+            return False
     return True
 
 
@@ -255,6 +281,8 @@ def _sources(series: _Row) -> set[tuple[str, str]] | None:
         name, url = _nonblank(source["name"]), _https_url(source["url"])
         if name is None or _ascii_name(name) is None or _placeholder_name(name) or url is None:
             return None
+        if not _clean_path(url, document=False):
+            return None
         out.add((_ascii_name(name), url))  # compared after NFKC
     return out
 
@@ -280,48 +308,48 @@ def _https_url(value: object) -> str | None:
 
 
 def _terms_url(value: object) -> str | None:
-    """An HTTPS URL on a real host whose path names a document: not the site root, no placeholder segment."""
+    """An HTTPS URL on a real host whose path names a document: not the site root, no placeholder token."""
     url = _https_url(value)
-    if url is None:
-        return None
+    return url if url is not None and _clean_path(url, document=True) else None
+
+
+def _clean_path(url: str, *, document: bool) -> bool:
+    """The URL path, percent-decoded first: no "?" or "#" (an encoded query or fragment), printable ASCII
+    segments after NFKC, and no placeholder token or run of tokens. A terms document needs a path; a source URL
+    may be a site root."""
     path = unquote(urlsplit(url).path)
+    if "?" in path or "#" in path:
+        return False
     segments = [segment for segment in path.split("/") if segment]
-    if not segments or any(_ascii_name(segment) is None for segment in segments):
-        return None
-    if _placeholder_path(path):
-        return None
-    return url
+    if (document and not segments) or any(_ascii_name(segment) is None for segment in segments):
+        return False
+    return not _placeholder_path(path)
+
+
+_PATH_TOKEN = re.compile(r"[0-9a-z]+")
 
 
 def _placeholder_path(path: str) -> bool:
-    """The placeholder test over a whole decoded path, in linear time and with no cap on separators. Every
-    character that is not a letter or digit is dropped (after NFKC, and again with compatibility characters
-    dropped, as in _placeholder_name). A listed name must then start where a segment
-    starts, and end where a segment or its stem ends (t-----/b/d.pdf, to.../be/determined.pdf, n.../o/n/e.pdf),
-    or end at a separator with more of the path after it (n/a-26/terms.pdf). A segment with no name refuses."""
+    """The placeholder test over a whole decoded path, in linear time. The path is split into letter-and-digit
+    tokens on every other character (after NFKC, and again with compatibility characters dropped, as in
+    _placeholder_name); every token and every contiguous run of tokens is tested against the placeholder list:
+    kxfed-tbd.pdf, t-----/b/d.pdf, to.../be/determined.pdf, n.../o/n/e.pdf. A segment with no name ("-", ".pdf")
+    refuses too."""
     # Segments are already printable ASCII after NFKC, so no look-alike letter can remain to be mapped.
     plain = "".join(char for char in path if unicodedata.normalize("NFKC", char) == char)
     for variant in (path, plain):
         text = unicodedata.normalize("NFKC", variant).casefold()
-        squashed, starts, whole_ends, word_ends = "", [], set(), set()
-        for segment in filter(None, text.split("/")):
-            stem = segment.rsplit(".", 1)[0]
-            if not _SEPARATORS.sub("", stem):
-                return True  # a segment with no name: "-", ".pdf"
-            starts.append(len(squashed))
-            for piece in _SEPARATORS.split(stem):
-                squashed += piece
-                word_ends.add(len(squashed))
-            whole_ends.add(len(squashed))
-            squashed += _SEPARATORS.sub("", segment[len(stem):])
-            whole_ends.add(len(squashed))
-        word_ends |= whole_ends
-        for start in starts:
-            for end in range(start + 1, min(start + _LONGEST_PLACEHOLDER, len(squashed)) + 1):
-                word = squashed[start:end]
-                if end in whole_ends and word in _PLACEHOLDER_WHOLE:
-                    return True
-                if end in word_ends and end < len(squashed) and word in _PLACEHOLDER_NAMES:
+        if any(not _PATH_TOKEN.search(segment.rsplit(".", 1)[0]) for segment in filter(None, text.split("/"))):
+            return True
+        tokens = _PATH_TOKEN.findall(text)
+        for start in range(len(tokens)):
+            run = ""
+            # A run longer than the longest placeholder cannot be one, so the scan stays linear.
+            for token in tokens[start:]:
+                run += token
+                if len(run) > _LONGEST_PLACEHOLDER:
+                    break
+                if run in _PLACEHOLDER_WHOLE:
                     return True
     return False
 
@@ -330,6 +358,10 @@ def _terms_gate(left: _Row, right: _Row, hashes: tuple[str | None, str | None]) 
     left_sources, right_sources = _sources(left), _sources(right)
     sources_known = left_sources is not None and right_sources is not None
     if sources_known and left_sources != right_sources:
+        # Names that differ only in case are not evidence of a different source, nor of the same one.
+        folded = [{(name.casefold(), url) for name, url in sources} for sources in (left_sources, right_sources)]
+        if folded[0] == folded[1]:
+            return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Settlement source names differ only in case")
         return Verdict("DIFFERENT_TERMS", "G1", "Settlement source sets differ")
     # Exact str only: a str subclass could override lower() and fake equal hashes.
     if any(h is not None and (type(h) is not str or not re.fullmatch(r"[0-9a-fA-F]{64}", h)) for h in hashes):
@@ -515,19 +547,16 @@ def _label(text: str, value: Decimal | date, rule: _Rule, negated: bool = False)
         match = pattern.fullmatch(text)
         if match is None:
             continue
+        # The unit is exactly the rule's: "$" with no suffix, "%" or "bps" with no "$". A rule unit the grammar
+        # cannot write (degrees, points) takes a label with no unit.
+        if match["currency"] and match["unit"]:
+            return None
         unit = "$" if match["currency"] else (match["unit"] or "").strip()
-        if comparators[match["phrase"]] != wanted or Decimal(match["number"]) != value or unit not in ("", rule.unit):
+        expected = rule.unit if rule.unit in ("$", "%", "bps") else ""
+        if comparators[match["phrase"]] != wanted or Decimal(match["number"]) != value or unit != expected:
             return None
         return f"{text[:match.start('number')]}<strike>{text[match.end('number'):]}"
     return None
-
-
-def _title_numbers(market: _Row) -> frozenset[int]:
-    """The numbers a title may name: its own expiry year, month and day, and its close year."""
-    expected, close = _expiration(market.get("expected_expiration_time")), _expiration(market.get("close_time"))
-    if expected is None or close is None:
-        return frozenset()
-    return frozenset((expected.year, expected.month, expected.day, close.year))
 
 
 def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_value: Decimal | date,
@@ -538,8 +567,7 @@ def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_val
     # The placeholder test reads the title as written: NFKC alone would turn N/Aᵀᴹ into n/atm.
     if _placeholder_name(left.get("title")) or _placeholder_name(right.get("title")):
         return False
-    if not all(_title_in_vocabulary(title, series_title, _title_numbers(market))
-               for market, title in ((left, left_title), (right, right_title))):
+    if not (_title_in_vocabulary(left_title, series_title) and _title_in_vocabulary(right_title, series_title)):
         return False
     if rule.occurrence is not None:
         dateless = _DATELESS_TITLE[rule.occurrence]
@@ -547,8 +575,8 @@ def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_val
         right_label = _subject_label(right_title, right_value, dateless, rule.phrase)
         if left_label is None or left_label != right_label:
             return False
-    # A strike title is never masked: it must be the same text and name neither strike.
-    elif left_title != right_title or _spans(left_title, left_value) or _spans(left_title, right_value):
+    # A strike title is never masked: it must be the same text and name no number, so it names no strike.
+    elif left_title != right_title or _strike_title_names_a_number(left_title):
         return False
     for field in _LABEL_FIELDS:
         labels = []
