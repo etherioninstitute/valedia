@@ -1934,6 +1934,50 @@ def test_a_state_path_is_traced_to_the_model_its_own_run_recorded():
         _records_case(Path(tmp))
 
 
+def test_the_records_vouch_for_a_model_only_from_unlinked_files_that_all_agree():
+    """The pre-launch round's item 2 (the verifier's V07, V08, V33): a train.log alone that names two models vouches for neither; a prereg.json whose train.log also names another model vouches for nothing; a linked
+    checkpoint_path.txt or prereg.json is not read (it names nothing, it vouches for nothing). Two-way: the same files, real and agreeing, vouch."""
+    import tempfile
+    free, paid = TR.FREE_TIER_MODEL, TR.c1.PAID_MODEL
+    with tempfile.TemporaryDirectory(prefix="c2r4-recs-") as tmp:
+        tmp = Path(tmp)
+        root = tmp / "runs"
+        root.mkdir()
+
+        def folder(name, model=None, log=None, ckpt=None):
+            d = root / name
+            d.mkdir()
+            if model is not None:
+                (d / "prereg.json").write_text(json.dumps({"base_model": model}), encoding="utf-8")
+            if log is not None:
+                (d / "train.log").write_text(log, encoding="utf-8")
+            if ckpt is not None:
+                (d / "checkpoint_path.txt").write_text(ckpt + "\n", encoding="utf-8")
+            return d
+        m = lambda p: TR.records_model(root, p)
+        both = f"run a mode=free model={free}\nrun b mode=paid model={paid}\n"
+        folder("c1-log-mixed", None, both, ckpt="tinker://logmixed/weights/final")
+        folder("c1-pre-mixed", free, both, ckpt="tinker://premixed/weights/final")
+        folder("c1-log-one", None, f"run a mode=free model={free}\n", ckpt="tinker://logone/weights/final")
+        folder("c1-pre-agrees", free, f"run a mode=free model={free}\n", ckpt="tinker://preagrees/weights/final")
+        assert TR.folder_model(root / "c1-log-mixed") is None and m("tinker://logmixed/weights/final") is None
+        assert TR.folder_model(root / "c1-pre-mixed") is None and m("tinker://premixed/weights/final") is None
+        assert m("tinker://logone/weights/final") == free and m("tinker://preagrees/weights/final") == free          # (two-way)
+        real = tmp / "real-files"
+        real.mkdir()
+        (real / "ckpt.txt").write_text("tinker://linkedfile/weights/final\n", encoding="utf-8")
+        (real / "prereg.json").write_text(json.dumps({"base_model": free}), encoding="utf-8")
+        d = folder("c1-linked-ckpt", free, f"run a mode=free model={free}\n")
+        (d / "checkpoint_path.txt").symlink_to(real / "ckpt.txt")
+        d = folder("c1-linked-prereg", None, None, ckpt="tinker://linkedprereg/weights/final")
+        (d / "prereg.json").symlink_to(real / "prereg.json")
+        assert m("tinker://linkedfile/weights/final") is None
+        assert TR.folder_model(d) is None and m("tinker://linkedprereg/weights/final") is None
+        (d / "prereg.json").unlink()
+        (d / "prereg.json").write_text(json.dumps({"base_model": free}), encoding="utf-8")
+        assert m("tinker://linkedprereg/weights/final") == free                                          # (two-way: the same prereg, a real file)
+
+
 def test_a_run_loads_only_paths_trained_on_its_own_model():
     """Finding 1 (the blocker): before the session opens, every path the run loads must hold the run's own model: a free run from a paid state, a paid run from a free state, and a path whose model cannot be told are refused; a client
     that would serve another model than the run's is refused; matching paths pass."""
@@ -2029,8 +2073,8 @@ def test_the_throttle_limits_hold_in_evaluations_and_saves_and_a_given_up_call_i
     assert TR.as_throttle_stop(free, ts) is None and TR.as_throttle_stop(paid, ts) is None                 # (a ThrottleStop the caller caught is kept by the caller)
 
 
-def _stage1_ctx(throttle, tick, save_tick=0.0, fail_at=None, n=16, batch=2):
-    """A Stage-1 context on a fake trainer whose steps take `tick` seconds of a fake clock (and saves `save_tick`); `fail_at`: the step that raises TimeoutError. Returns (ctx, trainer, clock)."""
+def _stage1_ctx(throttle, tick, save_tick=0.0, fail_at=None, n=16, batch=2, sampler_tick=None):
+    """A Stage-1 context on a fake trainer whose steps take `tick` seconds of a fake clock (and saves `save_tick`, the sampler's save `sampler_tick` when given); `fail_at`: the step that raises TimeoutError. Returns (ctx, trainer, clock)."""
     clock = [0.0]
 
     class Trainer:
@@ -2050,7 +2094,7 @@ def _stage1_ctx(throttle, tick, save_tick=0.0, fail_at=None, n=16, batch=2):
             return f"fake://state/{name}"
 
         def save_sampler(self, name):
-            clock[0] += save_tick
+            clock[0] += save_tick if sampler_tick is None else sampler_tick
             return f"fake://sampler/{name}"
     tr = Trainer()
     meter = _ns(charge=lambda *a, **k: None, charge_checkpoint=lambda *a, **k: None, spent=0.0)
@@ -2082,6 +2126,10 @@ def test_a_slow_stage1_alone_stops_in_stage1_with_its_state_saved():
     ctx, tr, clock = _stage1_ctx(TR.ThrottleWatch(_FT()), 10.0, save_tick=500.0)
     with pytest.raises(TR.ThrottleStop, match="in stage1_save_state"):
         _stage1_with_clock(ctx, clock)
+    ctx, tr, clock = _stage1_ctx(TR.ThrottleWatch(_FT()), 10.0, sampler_tick=500.0)                 # (the sampler's save alone is slow)
+    with pytest.raises(TR.ThrottleStop, match="in stage1_save_sampler"):
+        _stage1_with_clock(ctx, clock)
+    assert ctx.state["throttle"]["stage"] == "stage1" and ctx.state["throttle"]["saved_state"] == "fake://state/c2-stage1-throttle-step0008"
     ctx, tr, clock = _stage1_ctx(None, 100.0)
     assert _stage1_with_clock(ctx, clock)["steps"] == 8
     ctx, tr, clock = _stage1_ctx(None, 10.0, fail_at=3)
@@ -2110,6 +2158,51 @@ def test_an_evaluation_window_slower_than_the_limit_is_a_throttle_stop():
         run(TR.ThrottleWatch(_FT()), 32)                                                                # (32 x 20 s = 640 s in one window)
     assert e.value.where == "dev_eval"
     assert run(None, 32)["metrics"] == {"n": 64}
+    del items[24:]
+    with pytest.raises(TR.ThrottleStop, match="in dev_eval"):
+        run(TR.ThrottleWatch(_FT()), 32)                                                                # (24 answers, all in the last window, which no full window checks: 480 s)
+    assert run(None, 32)["metrics"] == {"n": 24}
+    for exc in (TimeoutError("never came"), type("E429", (Exception,), {"status_code": 429})()):
+        def stuck(prompt, n, max_tokens, temp, item=None, _exc=exc, **kw):
+            def result():
+                raise _exc
+            return _ns(result=result)
+        ctx = _ns(cfg=_cfg(), prompt=lambda it: [1], codec=_ns(decode=lambda toks: ("t", True)), rcfg=_ns(confident_miss_p_below=0.2), throttle=TR.ThrottleWatch(_FT()))
+        with pytest.raises(TR.ThrottleStop, match="gave up") as e:
+            TR.evaluate(ctx, _ns(submit=stuck), items, _ns(charge=lambda *a, **k: None), 0.0, "reference_stage1_heldout_eval", 32)
+        assert e.value.where == "reference_stage1_heldout_eval" and e.value.__cause__ is exc            # (a given-up call is a throttle stop named for the evaluation it stopped)
+        ctx.throttle = None
+        with pytest.raises(type(exc)):
+            TR.evaluate(ctx, _ns(submit=stuck), items, _ns(charge=lambda *a, **k: None), 0.0, "reference_stage1_heldout_eval", 32)
+    with pytest.raises(TR.c1.CostCapReached):                                                           # (a cap passes through unchanged on a free run)
+        TR.evaluate(_ns(cfg=_cfg(), prompt=lambda it: [1], codec=_ns(), throttle=TR.ThrottleWatch(_FT())), _ns(submit=submit), items, _ns(charge=lambda *a, **k: (_ for _ in ()).throw(TR.c1.CostCapReached("cap"))), 0.0, "dev_eval", 32)
+
+
+def test_the_call1_evaluation_holds_the_throttle_limits_and_names_a_given_up_call():
+    """Finding 2 and the pre-launch round's item 3: C1's Call-1 evaluation is checked against the throttle limits when it ends (a slice that took longer than 5 x 90 s stops a free run, in call1_eval), and a call it gave up on is a
+    throttle stop named call1_eval. Two-way: 400 s passes, and a paid run never stops on the clock and keeps the timeout an error."""
+    clock = [0.0]
+
+    def run(throttle, seconds=0.0, exc=None):
+        def evaluate_slices(slices, scorer, renders, meter, reserve_usd=0.0):
+            clock[0] += seconds
+            if exc is not None:
+                raise exc
+            return {"slices": {TR.c1.SLICE_B: {"balanced_accuracy": 0.9}}}
+        ctx = _ns(backend=_ns(scorer=lambda p: object()), c1_slices={TR.c1.SLICE_B: []}, c1_renders={}, throttle=throttle)
+        with _Patch(TR.c1, evaluate_slices=evaluate_slices), _Patch(TR.time, monotonic=lambda: clock[0]):
+            return TR.call1_heldout_ba(ctx, "fake://sampler/x", None, 0.0)
+    assert run(TR.ThrottleWatch(_FT()), 400.0) == 0.9 and run(None, 900.0) == 0.9
+    with pytest.raises(TR.ThrottleStop, match="in call1_eval") as e:
+        run(TR.ThrottleWatch(_FT()), 500.0)
+    assert e.value.where == "call1_eval"
+    with pytest.raises(TR.ThrottleStop, match="gave up") as e:
+        run(TR.ThrottleWatch(_FT()), exc=TimeoutError("never came"))
+    assert e.value.where == "call1_eval"
+    with pytest.raises(TimeoutError):
+        run(None, exc=TimeoutError("never came"))
+    with pytest.raises(ValueError):
+        run(TR.ThrottleWatch(_FT()), exc=ValueError("not a throttle"))
 
 
 def _seed_runs_case(tmp):
@@ -2160,7 +2253,7 @@ def test_the_held_out_read_record_is_written_once_and_whole():
             TR.write_heldout_read(p, {"run_id": "c2-b"})
         assert json.loads(p.read_text()) == {"run_id": "c2-a"} and sorted(x.name for x in Path(tmp).iterdir()) == [p.name, "runs"]
     src = _source(TR)
-    assert src.count("write_heldout_read(heldout_read_path(root, cfg[\"heldout_pin\"][\"sha256\"]), rec)") == 1 and src.count("if free_read and os.path.lexists(heldout_read_path(root, cfg[\"heldout_pin\"][\"sha256\"])):") == 1
+    assert src.count("write_heldout_read(path, {\"run_id\": run_id,") == 1 and src.count("path = heldout_read_path(run_dir.parent, cfg[\"heldout_pin\"][\"sha256\"])") == 1 and src.count("if free_read and os.path.lexists(heldout_read_path(root, cfg[\"heldout_pin\"][\"sha256\"])):") == 1
 
 
 def test_the_trace_value_is_found_in_compact_json_and_any_whitespace():
@@ -2259,11 +2352,12 @@ K_TRACEW = [("test_the_trace_value_tokens_take_a_quarter_of_the_decision_advanta
 K_SFTGRID = [("test_the_stage1_leak_prior_stops_at_the_ceiling",)]
 K_TEMP = [("test_the_dev_temperature_diagnostic_is_fitted_on_the_untargeted_items_and_changes_nothing_else",)]
 K_SEEDS = [("test_two_rl_seeds_record_their_picks_and_one_checkpoint_is_picked_across_them",)]
-K_BIND = [("test_a_state_path_is_traced_to_the_model_its_own_run_recorded",), ("test_a_run_loads_only_paths_trained_on_its_own_model",)]
+K_BIND = [("test_a_state_path_is_traced_to_the_model_its_own_run_recorded",), ("test_a_run_loads_only_paths_trained_on_its_own_model",), ("test_the_records_vouch_for_a_model_only_from_unlinked_files_that_all_agree",)]
 K_BINDCLIENT = [("test_the_tinker_client_names_the_runs_model_and_refuses_a_trainer_on_another",)]
 K_THRCALL = [("test_the_throttle_limits_hold_in_evaluations_and_saves_and_a_given_up_call_is_a_throttle_stop",)]
 K_S1THR = [("test_a_slow_stage1_alone_stops_in_stage1_with_its_state_saved",)]
 K_EVALTHR = [("test_an_evaluation_window_slower_than_the_limit_is_a_throttle_stop",)]
+K_CALL1THR = [("test_the_call1_evaluation_holds_the_throttle_limits_and_names_a_given_up_call",)]
 K_SEEDSAME = [("test_the_two_seed_runs_share_one_shape_config_and_code",)]
 K_HREC = [("test_the_held_out_read_record_is_written_once_and_whole",)]
 K_TRACEC = [("test_the_trace_value_is_found_in_compact_json_and_any_whitespace",)]
@@ -2567,6 +2661,9 @@ MUT4 = {
     "binding_records_vouch_with_any_model": ("c2_train", "    return models.pop() if len(models) == 1 else None", "    return (models - {None}).pop() if models - {None} else None", K_BIND),
     "binding_records_ignore_the_train_log": ("c2_train", "return pre if isinstance(pre, str) and pre and logged <= {pre} else None", "return pre if isinstance(pre, str) and pre else None", K_BIND),
     "binding_records_skip_checkpoint_path": ("c2_train", '        return path in [x.strip() for x in _run_file_text(folder / "checkpoint_path.txt").splitlines()]', "        return False", K_BIND),
+    "binding_log_only_any_model": ("c2_train", "return next(iter(logged)) if len(logged) == 1 else None", "return next(iter(sorted(logged))) if logged else None", K_BIND),
+    "binding_prereg_with_a_mixed_log": ("c2_train", "and logged <= {pre} else None", "and (not logged or pre in logged) else None", K_BIND),
+    "binding_linked_run_files_read": ("c2_train", "if path.is_symlink() or not path.is_file() or", "if not path.is_file() or", K_BIND),
     "binding_records_follow_links": ("c2_train", "if d.is_symlink() or not d.is_dir() or not _folder_names_path(d, path):", "if not d.is_dir() or not _folder_names_path(d, path):", K_BIND),
     "binding_records_skip_final_json": ("c2_train", '        if path in _strings(json.loads(_run_file_text(folder / "final.json"))):', "        if False:", K_BIND),
     "binding_unknown_model_passes": ("c2_train", '        if got is None:\n            return f"{_n(what)}', '        if False:\n            return f"{_n(what)}', K_BIND),
@@ -2591,8 +2688,16 @@ MUT4 = {
     "stage1_stop_saves_nothing": ("c2_train", '        stop.saved = throttle_save(ctx, trainer, meter, f"c2-stage1-throttle-step{steps:04d}")', "        stop.saved = None", K_S1THR),
     "stage1_stop_named_rl": ("c2_train", '        ctx.state["throttle"] = {"stage": "stage1", "step": steps, "reason": stop.reason', '        ctx.state["throttle"] = {"stage": "rl", "step": steps, "reason": stop.reason', K_S1THR),
     "stage1_save_unchecked": ("c2_train", '        throttle_check(ctx, "stage1_save_state", began)', "        pass", K_S1THR),
-    "eval_window_unchecked": ("c2_train", "            throttle_check(ctx, call, began)                       # a free run's evaluation", "            pass                       # a free run's evaluation", K_EVALTHR),
-    "eval_clock_never_restarts": ("c2_train", "            began = time.monotonic()\n    drain()\n    throttle_check(ctx, call, began)", "    drain()\n    throttle_check(ctx, call, began)", K_EVALTHR),
+    "stage1_sampler_save_unchecked": ("c2_train", '        throttle_check(ctx, "stage1_save_sampler", began)', "        pass", K_S1THR),
+    "eval_window_unchecked": ("c2_train", "                throttle_check(ctx, call, began)                   # a free run's evaluation", "                pass                   # a free run's evaluation", K_EVALTHR),
+    "eval_clock_never_restarts": ("c2_train", "                began = time.monotonic()\n        drain()\n    except Exception as exc:", "        drain()\n    except Exception as exc:", K_EVALTHR),
+    "eval_last_window_unchecked": ("c2_train", "    throttle_check(ctx, call, began)\n    m = eval_metrics", "    m = eval_metrics", K_EVALTHR),
+    "eval_given_up_is_an_error": ("c2_train", "        stop = as_throttle_stop(ctx, exc, call)\n        if stop is None:", "        stop = None\n        if stop is None:", K_EVALTHR),
+    "eval_given_up_unnamed": ("c2_train", "        stop = as_throttle_stop(ctx, exc, call)", "        stop = as_throttle_stop(ctx, exc)", K_EVALTHR),
+    "a_given_up_stop_names_no_piece": ("c2_train", "        stop.where = where\n        return stop", "        return stop", K_EVALTHR + K_CALL1THR),
+    "call1_unchecked": ("c2_train", '    throttle_check(ctx, "call1_eval", began)', "    pass", K_CALL1THR),
+    "call1_given_up_is_an_error": ("c2_train", '        stop = as_throttle_stop(ctx, exc, "call1_eval")\n        if stop is None:', "        stop = None\n        if stop is None:", K_CALL1THR),
+    "call1_given_up_unnamed": ("c2_train", '        stop = as_throttle_stop(ctx, exc, "call1_eval")', "        stop = as_throttle_stop(ctx, exc)", K_CALL1THR),
     "seed_runs_shape_unchecked": ("c2_train", '(("shape", "run shape (final.json shape, the RL seed aside)"), ', "(", K_SEEDSAME),
     "seed_runs_config_unchecked": ("c2_train", '("config_sha256", "config hash (prereg.json config_sha256)"), ', "", K_SEEDSAME),
     "seed_runs_code_unchecked": ("c2_train", ', ("code", "code version (prereg.json code.git_head and code.sha256)")', "", K_SEEDSAME),

@@ -412,12 +412,15 @@ def is_throttle_error(exc: BaseException) -> bool:
     return False
 
 
-def as_throttle_stop(ctx, exc: BaseException) -> "ThrottleStop | None":
-    """On a free run (`ctx.throttle`): a new ThrottleStop for a call the free id gave up on (`is_throttle_error`); else None (the exception stays what it is; a ThrottleStop the caller caught is kept by the caller)."""
+def as_throttle_stop(ctx, exc: BaseException, where: str | None = None) -> "ThrottleStop | None":
+    """On a free run (`ctx.throttle`): a new ThrottleStop for a call the free id gave up on (`is_throttle_error`), `where` naming the piece of work it stopped in; else None (the exception stays what it is; a ThrottleStop the caller
+    caught is kept by the caller)."""
     if getattr(ctx, "throttle", None) is None:
         return None
     if is_throttle_error(exc):
-        return ThrottleStop(f"a call of the free id gave up ({type(exc).__name__})")
+        stop = ThrottleStop(f"a call of the free id gave up ({type(exc).__name__})")
+        stop.where = where
+        return stop
     return None
 
 
@@ -2025,16 +2028,22 @@ def evaluate(ctx: Ctx, sampler, items: list[dict], meter, reserve: float, call: 
             rows.append({"id": it["id"], "truth": it["truth"], "family": it["family"], "verdict": g["verdict"],
                          "p_leak": g["p_leak"], "reward": g["reward"]})
     began = time.monotonic()
-    for it in items:
-        prompt = ctx.prompt(it)
-        meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)
-        kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}
-        pending.append((it, sampler.submit(prompt, 1, t["max_tokens"], t["heldout_temperature"], item=it, **kw)))
-        if len(pending) >= window:
-            drain()
-            throttle_check(ctx, call, began)                       # a free run's evaluation, window by window, under the throttle limits
-            began = time.monotonic()
-    drain()
+    try:
+        for it in items:
+            prompt = ctx.prompt(it)
+            meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)
+            kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}
+            pending.append((it, sampler.submit(prompt, 1, t["max_tokens"], t["heldout_temperature"], item=it, **kw)))
+            if len(pending) >= window:
+                drain()
+                throttle_check(ctx, call, began)                   # a free run's evaluation, window by window, under the throttle limits
+                began = time.monotonic()
+        drain()
+    except Exception as exc:                                        # a call the free id gave up on is a throttle stop IN this evaluation (CostCapReached and every other error pass through unchanged)
+        stop = as_throttle_stop(ctx, exc, call)
+        if stop is None:
+            raise
+        raise stop from exc
     throttle_check(ctx, call, began)
     m = eval_metrics(rows, ctx.rcfg.confident_miss_p_below)
     return {"metrics": m, "rows": rows}
@@ -2044,8 +2053,14 @@ def call1_heldout_ba(ctx: Ctx, sampler_path: str, meter, reserve: float) -> floa
     """C1's own held-out Call-1 slice (b, both families), through C1's `evaluate_slices` and scorer: the no-forgetting gate.
     Evaluation only: nothing from C1's eval split is ever trained on."""
     began = time.monotonic()
-    scorer = ctx.backend.scorer(sampler_path)
-    res = c1.evaluate_slices({c1.SLICE_B: ctx.c1_slices[c1.SLICE_B]}, scorer, ctx.c1_renders, meter, reserve_usd=reserve)
+    try:
+        scorer = ctx.backend.scorer(sampler_path)
+        res = c1.evaluate_slices({c1.SLICE_B: ctx.c1_slices[c1.SLICE_B]}, scorer, ctx.c1_renders, meter, reserve_usd=reserve)
+    except Exception as exc:                                        # (as in `evaluate`: a given-up call is a throttle stop in call1_eval; every other error passes through)
+        stop = as_throttle_stop(ctx, exc, "call1_eval")
+        if stop is None:
+            raise
+        raise stop from exc
     throttle_check(ctx, "call1_eval", began)
     return float(res["slices"][c1.SLICE_B]["balanced_accuracy"])
 
@@ -3194,7 +3209,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             check_config(cfg)
         except (ValueError, KeyError) as exc:
             problems.append(_exc_text(exc, 240))
-    free_read = getattr(args, "free_tier", False) and args.mode == "run4" and not getattr(args, "defer_heldout", False)       # a free run that reads the held-out set (--seed-runs, or a one-seed run 4): once, behind its one-shot record (below)
+    free_read = getattr(args, "free_tier", False) and args.mode == "run4" and not getattr(args, "defer_heldout", False)       # a free run that reads the held-out set (--seed-runs, or a one-seed run 4): once, behind its one-shot record (`_run`)
     try:
         if getattr(args, "defer_heldout", False) or free_read:   # one RL seed of the two-seed run 4: the held-out file is hashed, never loaded (the --seed-runs step reads it once); a free reader loads the items only after its record is written
             data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=False)
@@ -3271,19 +3286,7 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
         return _run_guarded(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, ledger, prov)
     if getattr(args, "free_tier", False):                        # the free id: real calls, no ledger (nothing is booked), the run folder in the runs folder
-        if free_read:                                            # the one-shot record, written before the held-out items are read; any later free reader is refused while it exists
-            rec = {"run_id": args.run_id, "heldout_sha256": cfg["heldout_pin"]["sha256"], "seed_runs": args.seed_runs, "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-            try:
-                write_heldout_read(heldout_read_path(root, cfg["heldout_pin"]["sha256"]), rec)
-            except OSError as exc:                               # (FileExistsError: another reader wrote it first)
-                _say(f"refused: the held-out-read record cannot be written ({_exc_text(exc, 160)}): the held-out set is not read")
-                return EXIT_REFUSED
-            try:
-                data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=True)
-            except (ValueError, OSError, KeyError) as exc:
-                _say(f"refused: {_exc_text(exc)}")
-                return EXIT_REFUSED
-        backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
+        backend = backend or TinkerC2Backend(cfg["train"]["base_model"])         # (a free reader's one-shot record is written in `_run`, after every refusal of the start checks)
         return _run_guarded(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, None, prov)
     # a dry run: a fake client, a temporary folder, no ledger, no runs folder, and the network blocked
     backend = backend or FakeBackend(skill=args.skill)
@@ -3364,6 +3367,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
     result: dict = {}
     interrupted = False
     backoff_held = None
+    heldout_rec, opened = None, False                               # a free reader's one-shot held-out-read record, once this run wrote it; whether the session was opened
     try:
         if args.paid:                                               # the cheap checks first: nothing below touches a tokenizer or the cache
             prov = code_provenance()
@@ -3401,9 +3405,9 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 _say(state["status"])
                 code = EXIT_REFUSED
                 raise _Stop()
-        if free:                                                    # the free id: the paid start checks that need no ledger (provenance, the C1 checkpoint's life)
+        if free:                                                    # the free id: the paid start checks that need no ledger (provenance, the C1 checkpoint's life; a --seed-runs pick never loads the C1 state, so its life is not asked)
             prov = code_provenance()
-            why = "; ".join(prov["problems"]) or checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"])
+            why = "; ".join(prov["problems"]) or (None if getattr(args, "seed_runs", None) is not None else checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"]))
             if why:
                 state["status"] = _safe_line(f"refused: {why}")
                 _say(state["status"])
@@ -3413,6 +3417,23 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             why = org_checkpoint_problem(backend.org_checkpoint_count(), cfg["preflight"]["max_org_checkpoints"], cfg["preflight"]["org_checkpoint_limit"])
             if why:
                 state["status"] = _safe_line(f"refused: {why}")
+                _say(state["status"])
+                code = EXIT_REFUSED
+                raise _Stop()
+        if free and state["mode"] == "run4" and not state.get("defer_heldout"):         # a free reader of the held-out set: its one-shot record, written at once just before the items are loaded; the size checks below need the items,
+            path = heldout_read_path(run_dir.parent, cfg["heldout_pin"]["sha256"])      # so a refusal of theirs (or any ending before the session opens) removes the record again: no held-out item has reached the model then
+            try:
+                write_heldout_read(path, {"run_id": run_id, "heldout_sha256": cfg["heldout_pin"]["sha256"], "seed_runs": getattr(args, "seed_runs", None), "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+            except OSError as exc:                                  # (FileExistsError: another reader wrote it first)
+                state["status"] = _safe_line(f"refused: the held-out-read record cannot be written ({_exc_text(exc, 160)}): the held-out set is not read")
+                _say(state["status"])
+                code = EXIT_REFUSED
+                raise _Stop()
+            heldout_rec = path
+            try:
+                data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=True)
+            except (ValueError, OSError, KeyError) as exc:
+                state["status"] = _safe_line(f"refused: {_exc_text(exc)}")
                 _say(state["status"])
                 code = EXIT_REFUSED
                 raise _Stop()
@@ -3484,6 +3505,9 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 raise _Stop()
             run_dir.parent.mkdir(parents=True, exist_ok=True)       # the run folder exists only once the money is booked
             run_dir.mkdir(exist_ok=False)
+        elif free:                                                  # a free run's folder is new, as a paid run's is (main checked the name; another run may have made it since)
+            run_dir.parent.mkdir(parents=True, exist_ok=True)
+            run_dir.mkdir(exist_ok=False)
         else:
             run_dir.mkdir(parents=True, exist_ok=True)
         writer = c1.MetricsWriter(run_dir / "metrics.jsonl")
@@ -3496,6 +3520,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         state["prereg_sha256"] = c1.sha256_file(run_dir / "prereg.json")
         if free:                                                    # the run's own record of its model, which C1's folder gate reads (`_c0_status`): a train.log naming only the free id vouches for the files written after the open
             (run_dir / "train.log").write_text("run " + run_id + " mode=c2-free model=" + model + "\n", encoding="utf-8")
+        opened = True                                               # (from here a free reader's held-out-read record stays, whatever the ending)
         backend.open()
         ctx = make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state, c1s)
         if getattr(ctx, "throttle", None) is not None:                                # the SDK's retry sleeps, counted toward the throttle limit
@@ -3537,6 +3562,11 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             raise
         code = EXIT_ERROR
     finally:
+        if heldout_rec is not None and not opened:                  # the run ended before its session opened: no held-out item reached the model, so the one read is not used up
+            try:
+                heldout_rec.unlink()
+            except OSError as exc:                                  # (the record stays: every later free reader is refused until the lead removes it)
+                _say(f"the held-out-read record could not be removed ({_exc_text(exc, 120)}): a later free reader is refused while it exists")
         try:
             if reserved:                                             # the CLOSE line: actual spend + the unmetered reserve
                 appended = False

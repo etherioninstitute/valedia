@@ -7193,13 +7193,13 @@ MUTANTS = [
     ("M17_close_line_only_on_a_clean_ending", [("            if reserved:                                             # the CLOSE line: actual spend + the unmetered reserve\n",
                                                 "            if reserved and code == EXIT_OK:\n")], ["close_line_whatever_the_ending"]),
     ("M18_evaluate_charges_after_the_call",
-     [('        meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)\n'
-       '        kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}\n'
-       '        pending.append((it, sampler.submit(prompt, 1, t["max_tokens"], t["heldout_temperature"], item=it, **kw)))\n',
-       '        kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}\n'
-       '        fut = sampler.submit(prompt, 1, t["max_tokens"], t["heldout_temperature"], item=it, **kw)\n'
-       '        meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)\n'
-       '        pending.append((it, fut))\n')], ["charge_before_call_evaluate"]),
+     [('            meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)\n'
+       '            kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}\n'
+       '            pending.append((it, sampler.submit(prompt, 1, t["max_tokens"], t["heldout_temperature"], item=it, **kw)))\n',
+       '            kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}\n'
+       '            fut = sampler.submit(prompt, 1, t["max_tokens"], t["heldout_temperature"], item=it, **kw)\n'
+       '            meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)\n'
+       '            pending.append((it, fut))\n')], ["charge_before_call_evaluate"]),
     ("M19_rl_step_charges_after_its_calls",
      [('    meter.charge("rl_step", prefill=proj["prefill"], sample=proj["sample"], train=proj["train"], reserve_usd=reserve)   # the final-eval money held back\n', ""),
       ("    groups = []\n    for it, p, fut in futs:\n",
@@ -8311,21 +8311,129 @@ def chk_the_held_out_read_record_messages_escape_untrusted_text(M, tmp, data_dir
     assert code == M.EXIT_REFUSED and "changed\\x3a\\x20a\\x20b" in err and not b.opened, err[-400:]
 
 
+def chk_a_slow_rl_save_is_a_throttle_stop(M, tmp, data_dir):
+    """The pre-launch round's item 2, end to end: an RL state save, or an RL sampler save, that alone took longer than a window of steps (500 s of a fake clock; the steps take none) stops the free run at exit 6 IN that save, named for it
+    in final.json; nothing later measures that time, so without the save's own check the run would go on."""
+    rig = Rig(sub(tmp, "rs"), data_dir, M=M)
+    for which, word in (("save_state", "rl_save_state"), ("save_sampler", "rl_save_sampler")):
+        clock = [0.0]
+        real, real_mono = getattr(M.FakeTrainer, which), M.time.monotonic
+
+        def slow(self, name, _real=real):
+            if name.startswith("c2-rl-step"):
+                clock[0] += 500.0
+            return _real(self, name)
+        setattr(M.FakeTrainer, which, slow)
+        M.time.monotonic = lambda: clock[0]
+        try:
+            code, d, err = _free_main(rig, M.FakeBackend(), run_id=f"c2-free-rs-{which}", runs=sub(tmp, f"rs-{which}") / "runs")
+        finally:
+            M.time.monotonic = real_mono
+            setattr(M.FakeTrainer, which, real)
+        assert code == M.EXIT_THROTTLE, (which, err[-400:])
+        thr = json.loads((d / "final.json").read_text())["throttle"]
+        assert thr["stage"] == "rl" and f"in {word}" in thr["reason"], (which, thr)
+
+
+def chk_a_given_up_evaluation_call_is_a_throttle_stop_named_for_its_evaluation(M, tmp, data_dir):
+    """The pre-launch round's item 3, end to end: a call the free id gave up on inside the reference evaluation (the sampler's result timed out) ends the run at exit 6, and final.json's throttle record names that evaluation."""
+    rig = Rig(sub(tmp, "ge"), data_dir, M=M)
+    real_eval = M.evaluate
+
+    def stuck_result():
+        raise TimeoutError("the sampler's result never came")
+
+    def ev(ctx, sampler, items, meter, reserve, call, *a, **k):
+        if call == "reference_stage1_heldout_eval":
+            sampler = _types.SimpleNamespace(submit=lambda *a_, **k_: _types.SimpleNamespace(result=stuck_result))
+        return real_eval(ctx, sampler, items, meter, reserve, call, *a, **k)
+    M.evaluate = ev
+    try:
+        code, d, err = _free_main(rig, M.FakeBackend(), run_id="c2-free-ge", runs=sub(tmp, "ge") / "runs")
+    finally:
+        M.evaluate = real_eval
+    assert code == M.EXIT_THROTTLE, err[-400:]
+    thr = json.loads((d / "final.json").read_text())["throttle"]
+    assert thr["stage"] == "reference_stage1_heldout_eval" and "TimeoutError" in thr["reason"] and thr["saved_state"] is None, thr
+
+
+def chk_a_refusal_never_uses_up_the_held_out_read(M, tmp, data_dir):
+    """The pre-launch round's item 1, end to end: a free reader refused at a start check (the organisation's checkpoint count, the C1 state's life) leaves NO held-out-read record; a refusal of the size checks, which need the items and
+    so come after the record, and an error before the session opens (its folder made meanwhile by another run: a free run's folder must be new) remove it again; each retry is not "already read once". A --seed-runs pick never loads the C1
+    state, so a C1 state that expires in 2 h does not refuse it; once its session opened, the record stays and a later reader is refused."""
+    from datetime import datetime, timedelta, timezone
+    rig = Rig(sub(tmp, "hk"), data_dir, M=M)
+    runs = sub(tmp, "hk-runs") / "runs"
+    rec = M.heldout_read_path(runs, rig.cfg["heldout_pin"]["sha256"])
+    soon = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=2)}
+    b = M.FakeBackend()
+    b.org_checkpoints = 99
+    code, _d, err = _free_main(rig, b, run_id="c2-hk-1", runs=runs)
+    assert code == M.EXIT_REFUSED and not rec.exists() and not b.opened, err[-300:]
+    b = M.FakeBackend()
+    b.checkpoint = soon
+    code, _d, err = _free_main(rig, b, run_id="c2-hk-2", runs=runs)
+    assert code == M.EXIT_REFUSED and "already read once" not in err and not rec.exists() and not b.opened, err[-300:]
+    real = M.answer_budget_problem
+    seen = []
+    M.answer_budget_problem = lambda *a, **k: seen.append(rec.exists()) or "the answer is too long"
+    try:
+        b = M.FakeBackend()
+        code, _d, err = _free_main(rig, b, run_id="c2-hk-3", runs=runs)
+    finally:
+        M.answer_budget_problem = real
+    assert code == M.EXIT_REFUSED and "already read once" not in err and seen == [True] and not rec.exists() and not b.opened, (seen, err[-300:])
+    taken = runs / "c2-hk-4"
+    M.answer_budget_problem = lambda *a, **k: taken.mkdir(parents=True) or None
+    try:
+        b = M.FakeBackend()
+        code, d, err = _free_main(rig, b, run_id="c2-hk-4", runs=runs)
+    finally:
+        M.answer_budget_problem = real
+    assert code == M.EXIT_ERROR and "already read once" not in err and not rec.exists() and not (d / "prereg.json").exists() and not b.opened, err[-300:]
+    s1 = ["--stage1-state", "tinker://fake/state/s1", "--stage1-sampler", "tinker://fake/sampler/s1"]
+    for n in (1, 2):
+        code, _d, err = _free_main(rig, M.FakeBackend(), "--defer-heldout", "--rl-seed", str(n), *s1, run_id=f"c2-hk-seed{n}", runs=runs)
+        assert code == M.EXIT_OK, err[-300:]
+    b = M.FakeBackend()
+    b.org_checkpoints = 99
+    code, _d, err = _free_main(rig, b, "--seed-runs", "c2-hk-seed1,c2-hk-seed2", run_id="c2-hk-pick1", runs=runs)
+    assert code == M.EXIT_REFUSED and not rec.exists() and not b.opened, err[-300:]
+    b = M.FakeBackend()
+    b.checkpoint = soon
+    code, _d, err = _free_main(rig, b, "--seed-runs", "c2-hk-seed1,c2-hk-seed2", run_id="c2-hk-pick2", runs=runs)
+    assert code == M.EXIT_OK and "already read once" not in err and rec.exists() and json.loads(rec.read_text())["run_id"] == "c2-hk-pick2" and "tinker://fake/weights/c1" not in b.checkpoint_calls, err[-300:]
+    b = M.FakeBackend()
+    code, _d, err = _free_main(rig, b, "--seed-runs", "c2-hk-seed1,c2-hk-seed2", run_id="c2-hk-pick3", runs=runs)
+    assert code == M.EXIT_REFUSED and "already read once" in err and not b.opened, err[-300:]
+
+
 SPEND_CHECKS.update({"model_binding": chk_a_run_loads_only_checkpoints_of_its_own_model, "stage1_only_throttle": chk_a_slow_stage1_alone_stops_the_free_run_in_stage1,
                      "given_up_call_throttle": chk_a_given_up_call_of_the_free_id_is_a_clean_throttle_stop, "heldout_read_once": chk_the_held_out_set_is_read_once_behind_its_record,
-                     "binding_messages_escape": chk_the_model_binding_messages_escape_untrusted_text, "heldout_read_messages_escape": chk_the_held_out_read_record_messages_escape_untrusted_text})
+                     "binding_messages_escape": chk_the_model_binding_messages_escape_untrusted_text, "heldout_read_messages_escape": chk_the_held_out_read_record_messages_escape_untrusted_text,
+                     "rl_saves_throttle": chk_a_slow_rl_save_is_a_throttle_stop, "given_up_eval_throttle": chk_a_given_up_evaluation_call_is_a_throttle_stop_named_for_its_evaluation,
+                     "heldout_record_survives_no_refusal": chk_a_refusal_never_uses_up_the_held_out_read})
 MUTANTS.extend([
     ("MB1_the_run_skips_the_model_binding", [('        if args.paid or free:                                       # the model binding', '        if False:                                       # the model binding')], ["model_binding"]),
     ("MB2_an_unknown_model_is_let_through", [('        if got is None:\n            return f"{_n(what)}', '        if False:\n            return f"{_n(what)}')], ["model_binding"]),
     ("MB3_another_model_is_let_through", [('        if got != model:\n            return f"{_n(what)}', '        if False:\n            return f"{_n(what)}')], ["model_binding"]),
     ("TS1_the_stage1_step_hook_is_off", [('            if getattr(ctx, "throttle", None) is not None:                            # Stage 1\'s steps', '            if False:                            # Stage 1\'s steps')], ["stage1_only_throttle"]),
-    ("TS2_a_given_up_call_is_an_error", [('    if is_throttle_error(exc):\n        return ThrottleStop(', '    if False:\n        return ThrottleStop(')], ["given_up_call_throttle"]),
+    ("TS2_a_given_up_call_is_an_error", [('    if is_throttle_error(exc):\n        stop = ThrottleStop(', '    if False:\n        stop = ThrottleStop(')], ["given_up_call_throttle"]),
     ("TS3_the_run_level_given_up_call_is_an_error", [('            stop = as_throttle_stop(ctx, exc)\n            if stop is None:\n                raise\n            raise stop from exc\n', '            raise\n')], ["given_up_call_throttle"]),
     ("TS4_the_stop_line_always_says_saved", [('        saved = state["throttle"].get("saved_state") is not None\n', '        saved = True\n')], ["given_up_call_throttle"]),
     ("TS5_the_rl_stop_saves_nothing", [('        thr.saved = throttle_save(ctx, trainer, meter, f"c2-rl-throttle-step{steps:04d}")', '        thr.saved = None')], ["given_up_call_throttle"]),
     ("HR1_a_second_reader_is_let_through", [('        if free_read and os.path.lexists(heldout_read_path(', '        if False and os.path.lexists(heldout_read_path(')], ["heldout_read_once"]),
-    ("HR2_no_record_is_written", [('                write_heldout_read(heldout_read_path(root, cfg["heldout_pin"]["sha256"]), rec)', '                pass')], ["heldout_read_once"]),
+    ("HR2_no_record_is_written", [('                write_heldout_read(path, {"run_id": run_id,', '                (lambda *a: None)(path, {"run_id": run_id,')], ["heldout_read_once"]),
     ("HR3_the_items_load_before_the_record", [('    free_read = getattr(args, "free_tier", False) and args.mode == "run4" and not getattr(args, "defer_heldout", False)', '    free_read = False')], ["heldout_read_once"]),
+    ("TS6_the_rl_state_save_is_unchecked", [('                        throttle_check(ctx, "rl_save_state", began)', '                        pass')], ["rl_saves_throttle"]),
+    ("TS7_the_rl_sampler_save_is_unchecked", [('                throttle_check(ctx, "rl_save_sampler", began)', '                pass')], ["rl_saves_throttle"]),
+    ("TS8_a_given_up_evaluation_call_names_no_piece", [('        stop.where = where\n        return stop', '        return stop')], ["given_up_eval_throttle"]),
+    ("TS9_a_given_up_evaluation_call_is_left_to_the_run", [('        stop = as_throttle_stop(ctx, exc, call)\n        if stop is None:', '        stop = None\n        if stop is None:')], ["given_up_eval_throttle"]),
+    ("HR4_a_refused_reader_keeps_its_record", [('        if heldout_rec is not None and not opened:', '        if False:')], ["heldout_record_survives_no_refusal"]),
+    ("HR5_the_reader_skips_its_record_and_its_items", [('        if free and state["mode"] == "run4" and not state.get("defer_heldout"):         # a free reader', '        if False:         # a free reader')], ["heldout_read_once"]),
+    ("HR6_a_seed_runs_pick_asks_the_c1_states_life", [('(None if getattr(args, "seed_runs", None) is not None else checkpoint_problem(', '(None if False else checkpoint_problem(')], ["heldout_record_survives_no_refusal"]),
+    ("HR7_a_finished_reader_removes_its_record", [('        if heldout_rec is not None and not opened:', '        if heldout_rec is not None:')], ["heldout_read_once"]),
+    ("HR8_a_free_runs_folder_may_exist", [('        elif free:                                                  # a free run\'s folder is new', '        elif False:                                                  # a free run\'s folder is new')], ["heldout_record_survives_no_refusal"]),
 ])
 
 
@@ -9150,13 +9258,16 @@ MESSAGE_SITES = {
     "main:_exc_text(exc)#4": ("kill", ["exc_text_everywhere"], ""),
     "main:_exc_text(exc)#6": ("kill", ["dry_out_dir_guard_error_escaped"], ""),
     "main:_exc_text(exc)#5": ("equiv", ["exc_text_everywhere"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site, and no spend check runs one on the fake client's hostile texts; the text is C0's checked_subdir refusal of a run id, which main prints through `_say` (`_safe_line` again)"),
-    "main:_exc_text(exc, 160)#1": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
-    "main:_exc_text(exc, 160)": ("kill", ["heldout_read_messages_escape"], ""),
-    "main:_exc_text(exc)#7": ("kill", ["heldout_read_messages_escape"], ""),
+    "main:_exc_text(exc, 160)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
     "main:_n(heldout_read_path(root, cfg['heldout_pin']['sha256']).name)": ("equiv", ["heldout_read_once"], "the record's own file name: c2_heldout_read_, 16 hex digits of the pin's sha256 and .json (letters, digits, _ and . only: nothing `_n` changes)"),
     "checkpoint_problem:_n(exp)": ("kill", ["four_more_message_sites_escape"], ""),
     "checkpoint_problem:_n(exp.isoformat(timespec='minutes'))": ("kill", ["checkpoint_min_hours_left"], ""),
     "_run:_exc_text(exc, 300)": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 160)": ("kill", ["heldout_read_messages_escape"], ""),
+    "_run:_exc_text(exc)": ("kill", ["heldout_read_messages_escape"], ""),
+    "_run:_safe_line(f'refused: the held-out-read record cannot be written ({_exc_text(exc, 160)}): the held-out set is not read')": ("equiv", ["heldout_read_messages_escape"], "`_say` applies `_safe_line` to the whole line again, and the exception text in it went through `_exc_text`"),
+    "_run:_safe_line(f'refused: {_exc_text(exc)}')": ("equiv", ["heldout_read_messages_escape"], "`_say` applies `_safe_line` to the whole line again, and the exception text in it went through `_exc_text`"),
+    "_run:_exc_text(exc, 120)": ("equiv", ["heldout_record_survives_no_refusal"], "only a free reader whose held-out-read record cannot be removed (an unlink that fails) reaches this site, and no spend check makes the unlink fail; the line goes through `_say`, which applies `_safe_line` to the whole line again"),
     "_run:_safe_line('stopped by the Stage-1 format gate: ' + gate_stop_text(result['stage1_gate']))": ("equiv", ["gate_stop_ends_with_its_own_code"], "one fixed sentence and the gate's own message (fixed words and numbers that went through `_n`); `_say` applies `_safe_line` to the whole line again, and the status is the same text"),
     "check_config:_n(t['prompts_per_step'])": ("equiv", ["config_ranges_and_keys"], "a whole number (the type and range checks of `load_config` refuse anything else before)"),
     "check_config:_n(pf['prompts_big'])": ("equiv", ["config_ranges_and_keys"], "a whole number (the type and range checks of `load_config` refuse anything else before)"),
@@ -9206,21 +9317,21 @@ MESSAGE_SITES = {
     "trainer_from_state:_n(self.model)": ("kill", ["binding_messages_escape"], ""),
     "_run:_safe_line(f'refused: {why}')#3": ("equiv", ["four_more_message_sites_escape"], "`_say` applies `_safe_line` to the whole line again, and the message is `org_checkpoint_problem`'s (fixed words and whole numbers only)"),
     "_run:_safe_line(f'refused: {why}')#1": ("equiv", ["four_more_message_sites_escape", "checkpoint_min_hours_left"], "`_say` applies `_safe_line` to the whole line again, and the status of a run refused before its folder exists is written nowhere else"),
-    "_run:_exc_text(exc)": ("kill", ["exc_text_everywhere"], ""),
-    "_run:_exc_text(exc, 160)": ("kill", ["exc_text_everywhere"], ""),
     "_run:_exc_text(exc)#1": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 160)#1": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc)#2": ("kill", ["exc_text_everywhere"], ""),
     "_run:_exc_text(exc, 200)": ("kill", ["exc_text_everywhere"], ""),
     "_run:_exc_text(exc, 300)#1": ("kill", ["exc_text_everywhere"], ""),
     "_run:_n(frame.filename)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
     "_run:_n(frame.name)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
     "_run:_exc_text(exc, 300)#2": ("kill", ["exc_text_everywhere"], ""),
-    "_run:_exc_text(exc, 120)": ("kill", ["exc_text_everywhere"], ""),
-    "_run:_exc_text(exc.cause, 120)": ("kill", ["exc_text_everywhere"], ""),
     "_run:_exc_text(exc, 120)#1": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc.cause, 120)": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 120)#2": ("kill", ["exc_text_everywhere"], ""),
     "_run:_exc_text(exc, 200)#1": ("kill", ["exc_text_everywhere"], ""),
     "_run:_exc_text(exc, 200)#2": ("kill", ["exc_text_everywhere"], ""),
-    "_run:_exc_text(exc, 120)#3": ("kill", ["exc_text_everywhere"], ""),
-    "_run:_exc_text(exc, 120)#2": ("equiv", ["exc_text_everywhere"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site, and no spend check runs one on the fake client's hostile texts; the line goes through `_say`, which applies `_safe_line` to the whole line again"),
+    "_run:_exc_text(exc, 120)#4": ("kill", ["exc_text_everywhere"], ""),
+    "_run:_exc_text(exc, 120)#3": ("equiv", ["exc_text_everywhere"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site, and no spend check runs one on the fake client's hostile texts; the line goes through `_say`, which applies `_safe_line` to the whole line again"),
     "_run:_exc_text(exc, 180)": ("equiv", ["exc_text_everywhere"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site, and no spend check runs one on the fake client's hostile texts; ThrottleStop's text is ThrottleWatch's own fixed words and numbers, and the whole line passes `_safe_line`"),
     "_run_guarded:_exc_text(exc, 200)": ("kill", ["exc_text_everywhere"], ""),
     "_final:_n(result['stopped_at'])": ("equiv", ["every_cap_phase"], "a stage or arm name of the run's own code (`stage1`, `reference_eval`, `rl`, `control`)"),
@@ -9316,7 +9427,7 @@ def test_mains_except_clauses_stay_narrow():
     assert handlers
     flat = {x for h in handlers for x in h}
     assert not flat & {None, "Exception", "BaseException", "AttributeError"}, flat                                  # (the ledger's own handlers name their errors)
-    assert sum(1 for h in handlers if set(h) == {"ValueError", "KeyError", "OSError"}) == 3                           # config load, data load, a free reader's held-out load after its record: no TypeError
+    assert sum(1 for h in handlers if set(h) == {"ValueError", "KeyError", "OSError"}) == 2                           # config load, data load (a free reader's held-out load is `_run`'s, after its record): no TypeError
     widened = src.replace("except (ValueError, KeyError, OSError) as exc:\n        _say(f\"refused: {_exc_text(exc)}\")\n        return EXIT_REFUSED\n    arms",
                           "except Exception as exc:\n        _say(f\"refused: {_exc_text(exc)}\")\n        return EXIT_REFUSED\n    arms")
     assert widened != src and "Exception" in {x for h in _main_handlers(widened) for x in h}                       # two-way: a widened handler is seen
