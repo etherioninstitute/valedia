@@ -363,8 +363,26 @@ class KalshiData:
             return {k: out[k] for k in MARKET_RECORD_KEYS} | {"tier": tier}
         raise KalshiDataError("unreachable")                                   # the loop returns or raises
 
-    def series(self, ticker: str) -> dict:
-        """A series' ticker, title, `fee_type` and `fee_multiplier` (None when the series does not say)."""
-        row = self.get_json("/series/%s" % ticker).get("series") or {}
+    def series(self, ticker: str, *, raw: bool = False) -> dict:
+        """Read a series; raw records preserve omitted and null fee fields for validation."""
+        payload = self.get_json("/series/" + urllib.parse.quote(ticker, safe=""))
+        row = payload.get("series") if isinstance(payload, dict) else None
+        if raw:
+            if not isinstance(row, dict) or row.get("ticker") != ticker:
+                raise KalshiDataError("missing or unexpected series record")
+            return row
+        row = row or {}
         return {"ticker": row.get("ticker", ticker), "title": row.get("title"), "fee_type": row.get("fee_type"),
                 "fee_multiplier": _num(row.get("fee_multiplier"))}
+
+    def fee_changes(self, ticker: str) -> list[dict]:
+        """Read a series' full fee-change history, including scheduled changes."""
+        if not isinstance(ticker, str) or not ticker.strip():
+            raise KalshiDataError("series fee changes require a nonblank ticker")
+        payload = self.get_json("/series/fee_changes", {"series_ticker": ticker, "show_historical": "true"})
+        if not isinstance(payload, dict) or payload.get("cursor"):
+            raise KalshiDataError("expected a complete series fee-change response")
+        changes = payload.get("series_fee_change_arr", payload.get("fee_changes"))
+        if not isinstance(changes, list) or any(not isinstance(change, dict) for change in changes):
+            raise KalshiDataError("missing or invalid series fee-change array")
+        return changes

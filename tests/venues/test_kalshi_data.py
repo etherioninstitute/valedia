@@ -263,6 +263,52 @@ def test_series_gives_its_fee_fields():
     assert c.series("S") == {"ticker": "S", "title": None, "fee_type": None, "fee_multiplier": None}
 
 
+@pytest.mark.parametrize("fields", [{}, {"fee_multiplier": None}, {"fee_multiplier": True}])
+def test_raw_series_keeps_fee_fields_and_escapes_the_ticker_path(fields):
+    series = {"ticker": "S/X+1", "fee_type": "quadratic"} | fields
+    c, _ = client({("/series/S%2FX%2B1", ()): {"series": series}})
+    assert c.series("S/X+1", raw=True) == series
+    assert urllib.parse.urlsplit(c.fetch.urls[0]).path.endswith("/series/S%2FX%2B1")
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"series": []}, {"series": {"ticker": "OTHER"}}])
+def test_raw_series_refuses_missing_or_unexpected_series_record(payload):
+    c, _ = client({("/series/S", ()): payload})
+    with pytest.raises(kd.KalshiDataError, match="missing or unexpected series record"):
+        c.series("S", raw=True)
+
+
+@pytest.mark.parametrize("ticker", ["", "  ", None, 123])
+def test_fee_changes_refuses_blank_or_invalid_ticker_before_transport(ticker):
+    c, _ = client({})
+    with pytest.raises(kd.KalshiDataError, match="nonblank ticker"):
+        c.fee_changes(ticker)
+    assert c.fetch.urls == []
+
+
+@pytest.mark.parametrize("array_key", ["series_fee_change_arr", "fee_changes"])
+@pytest.mark.parametrize("cursor_fields", [{}, {"cursor": ""}, {"cursor": None}])
+def test_fee_changes_requests_history_for_one_series_and_preserves_raw_fields(array_key, cursor_fields):
+    rows = [{"series_ticker": "S+X", "scheduled_ts": "2026-12-06T05:00:00Z",
+             "fee_type": "quadratic", "fee_multiplier": None}]
+    query = (("series_ticker", "S+X"), ("show_historical", "true"))
+    c, _ = client({("/series/fee_changes", query): {array_key: rows} | cursor_fields})
+    assert c.fee_changes("S+X") == rows
+    assert len(c.fetch.urls) == 1
+    assert "series_ticker=S%2BX" in c.fetch.urls[0]
+
+
+@pytest.mark.parametrize("payload", [None, [], {}, {"series_fee_change_arr": None},
+                                     {"series_fee_change_arr": {}, "fee_changes": []},
+                                     {"series_fee_change_arr": [], "cursor": "more"},
+                                     {"series_fee_change_arr": [None]}])
+def test_fee_changes_refuses_missing_malformed_or_incomplete_history(payload):
+    query = (("series_ticker", "S"), ("show_historical", "true"))
+    c, _ = client({("/series/fee_changes", query): payload})
+    with pytest.raises(kd.KalshiDataError, match="fee-change"):
+        c.fee_changes("S")
+
+
 # ---- rev 6 of the order-book loop: the Date header handed back, nothing else changed ----
 
 def test_the_date_header_is_handed_back_and_existing_callers_see_no_difference(monkeypatch):

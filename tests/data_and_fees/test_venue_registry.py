@@ -1,11 +1,12 @@
 import math
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
 
 from valedia_trader.data_and_fees.venue_registry import (REFRESH_PLAN, SEED_FEES, UnverifiedFeeError,
                                                          VenueRegistry)
+from valedia_trader.data_and_fees import venue_registry
 
 
 @pytest.fixture()
@@ -46,14 +47,166 @@ def test_seeded_fees_reproduce_the_legacy_numbers(reg):
 
 def test_kalshi_quadratic_fee_rounds_up_to_the_cent(reg):
     # src/kalshi_fee_map.py: taker round_up(0.07 * C * P * (1 - P)), maker coefficient 0.0175
-    taker = reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.50)
+    reg.register_kalshi_series({"ticker": "MAKER", "fee_type": "quadratic_with_maker_fees"}, [],
+                               effective_from="2026-01-01")
+    taker = reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.50, series_ticker="MAKER")
     assert taker.total == pytest.approx(1.75)                       # 0.07 * 100 * 0.25
-    assert reg.fee_for("kalshi", "event_contract", "maker", quantity=100, price=0.50).total == pytest.approx(0.44)
-    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=3, price=0.10).total == pytest.approx(0.02)
+    assert reg.fee_for("kalshi", "event_contract", "maker", quantity=100, price=0.50,
+                       series_ticker="MAKER").total == pytest.approx(0.44)
+    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=3, price=0.10,
+                       series_ticker="MAKER").total == pytest.approx(0.02)
     assert taker.bps == pytest.approx(1.75 / 50 * 1e4)
-    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=0, price=0.5).total == 0.0
+    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=0, price=0.5, series_ticker="MAKER").total == 0.0
     with pytest.raises(ValueError):
-        reg.fee_for("kalshi", "event_contract", "taker", quantity=10, price=1.0)
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=10, price=1.0, series_ticker="MAKER")
+    with pytest.raises(ValueError, match="finite fee"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=math.nan, price=0.5, series_ticker="MAKER")
+
+
+def test_kalshi_fees_use_series_and_trade_date_for_both_legs(reg):
+    reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [
+        {"series_ticker": "A", "scheduled_ts": "2026-06-01T12:00:00Z",
+         "fee_type": "quadratic_with_combo_maker_fees", "fee_multiplier": 2},
+    ], effective_from="2026-01-01")
+    reg.register_kalshi_series({"ticker": "B", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
+
+    def trip(ticker, as_of):
+        return reg.round_trip_cost_bps("kalshi", "event_contract", 50, quantity=100, price=0.5,
+                                       liquidity_in="maker", as_of=as_of, series_ticker=ticker)
+
+    assert trip("A", "2026-06-01") == pytest.approx(350)      # date-only means midnight UTC
+    assert trip("A", "2026-06-01T12:00:00Z") == pytest.approx(1050)
+    assert trip("B", "2026-06-01T12:00:00Z") == pytest.approx(350)
+    with pytest.raises(UnverifiedFeeError, match="no historical"):
+        trip("A", "2025-12-31")
+    with pytest.raises(UnverifiedFeeError, match="no Kalshi fee schedule"):
+        trip("UNKNOWN", "2026-06-01")
+    with pytest.raises(UnverifiedFeeError, match="no Kalshi fee schedule"):
+        reg.fee_for("kalshi", "wrong_product", "maker", quantity=100, price=0.5, series_ticker="A")
+
+
+@pytest.mark.parametrize("ticker", [None, "KXCPI", [], ""])
+def test_kalshi_cannot_use_old_persisted_venue_wide_row(reg, ticker):
+    reg._db.execute("""
+        INSERT INTO fees VALUES ('kalshi', 'event_contract', 'kalshi_quadratic',
+            0.0175, 0.07, 0.0, 0.0, 1.0, '2026-01-01', '2026-01-01', 'old seed', NULL, '2026-01-01', true)
+    """)
+    with pytest.raises(UnverifiedFeeError, match="no Kalshi fee schedule"):
+        reg.fee_for("kalshi", "event_contract", "maker", quantity=100, price=0.5, series_ticker=ticker)
+    assert "kalshi" not in set(reg.stale_fees(10, today="2026-11-10")["venue"])
+
+
+def test_kalshi_does_not_accept_generic_fee_writes(reg):
+    with pytest.raises(ValueError, match="Kalshi fees require"):
+        reg.upsert_fee("kalshi", "event_contract", "kalshi_quadratic", 0.0175, 0.07,
+                       effective_from="2026-01-01", source="old seed", as_of="2026-01-01", verified=True)
+
+
+def test_unverified_report_ignores_legacy_kalshi_rows(reg):
+    reg._db.execute("""
+        INSERT INTO fees VALUES ('kalshi', 'event_contract', 'kalshi_quadratic',
+            NULL, NULL, 0.0, 0.0, 1.0, '2026-01-01', '2026-01-01', 'old seed', NULL, '2026-01-01', false)
+    """)
+    assert ("kalshi", "event_contract") not in reg.unverified()
+
+
+def test_kalshi_load_keeps_history_and_checks_snapshot_from_observation(reg):
+    history = [{"series_ticker": "A", "scheduled_ts": "2026-06-01T12:00:00Z",
+                "fee_type": "quadratic", "fee_multiplier": 0.5}]
+    series = {"ticker": "A", "fee_type": "quadratic"}
+    reg.load_kalshi_series(series, history, observed_at="2026-06-03T15:00:00Z")
+    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
+                       as_of="2026-06-02", series_ticker="A").total == pytest.approx(0.88)
+    with pytest.raises(UnverifiedFeeError, match="no historical"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
+                    as_of="2026-05-31", series_ticker="A")
+    with pytest.raises(UnverifiedFeeError, match="disagreement"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
+                    as_of="2026-06-03T15:00:00Z", series_ticker="A")
+    reg.load_kalshi_series(series | {"fee_multiplier": 0.5}, history, observed_at="2026-06-03T15:00:00Z")
+    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
+                       as_of="2026-06-04", series_ticker="A").total == pytest.approx(0.88)
+
+
+@pytest.mark.parametrize("as_of", [date(2026, 6, 1), "2026-06-01"])
+def test_kalshi_same_day_date_only_cannot_see_snapshot_observed_after_midnight(reg, as_of):
+    series = {"ticker": "A", "fee_type": "quadratic"}
+    reg.load_kalshi_series(series, [], observed_at="2026-06-01T15:00:00Z")
+    kwargs = dict(quantity=100, price=0.5, series_ticker="A")
+    with pytest.raises(UnverifiedFeeError, match="no historical"):
+        reg.fee_for("kalshi", "event_contract", "taker", as_of=as_of, **kwargs)
+    fee = reg.fee_for("kalshi", "event_contract", "taker", as_of="2026-06-01T22:00:00-05:00", **kwargs)
+    assert fee.total == pytest.approx(1.75)
+    assert fee.as_of == date(2026, 6, 2)
+
+
+@pytest.mark.parametrize("fields,total", [({}, 1.75), ({"fee_multiplier": None}, None),
+                                          ({"fee_multiplier": "broken"}, None), ({"fee_multiplier": True}, None)])
+def test_kalshi_load_distinguishes_omitted_multiplier_from_invalid_values(reg, fields, total):
+    reg.load_kalshi_series({"ticker": "A", "fee_type": "quadratic"} | fields, [], observed_at="2026-01-01")
+    kwargs = dict(quantity=100, price=0.5, series_ticker="A")
+    if total is None:
+        with pytest.raises(UnverifiedFeeError, match="invalid Kalshi fee multiplier"):
+            reg.fee_for("kalshi", "event_contract", "taker", **kwargs)
+    else:
+        assert reg.fee_for("kalshi", "event_contract", "taker", **kwargs).total == pytest.approx(total)
+
+
+@pytest.mark.parametrize("history", [None, {}, [None]])
+def test_unusable_kalshi_refresh_refuses_to_price_from_an_earlier_snapshot(reg, history):
+    series = {"ticker": "A", "fee_type": "quadratic"}
+    reg.register_kalshi_series(series, [], effective_from="2026-01-01")
+    reg.load_kalshi_series(series, history, observed_at="2026-01-01")
+    with pytest.raises(UnverifiedFeeError, match="history|fee change"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5, series_ticker="A")
+
+
+@pytest.mark.parametrize("series", [None, 123, {}, {"ticker": None}, {"ticker": ""}, {"ticker": " "}, {"ticker": 123}])
+def test_kalshi_load_and_registration_require_a_series_dict_and_string_ticker(reg, series):
+    with pytest.raises(UnverifiedFeeError, match="missing Kalshi series ticker"):
+        reg.load_kalshi_series(series, [], observed_at="2026-01-01")
+    with pytest.raises(UnverifiedFeeError, match="missing Kalshi series ticker"):
+        reg.register_kalshi_series(series, [], effective_from="2026-01-01")
+
+
+def test_registered_kalshi_series_cannot_bypass_unknown_venue():
+    unseeded = VenueRegistry(seed=False)
+    try:
+        unseeded.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
+        with pytest.raises(KeyError, match="unknown venue 'kalshi'"):
+            unseeded.fee_for("kalshi", "event_contract", "taker", quantity=10, price=0.5, series_ticker="A")
+    finally:
+        unseeded.close()
+
+
+def test_kalshi_round_trip_uses_one_lookup_instant(reg, monkeypatch):
+    before = datetime(2026, 6, 1, 11, 59, 59, tzinfo=timezone.utc)
+    after = datetime(2026, 6, 1, 12, tzinfo=timezone.utc)
+    calls = iter((before, after))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return next(calls)
+
+    monkeypatch.setattr(venue_registry, "datetime", Clock)
+    reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [
+        {"series_ticker": "A", "scheduled_ts": "2026-06-01T12:00:00Z", "fee_type": "quadratic", "fee_multiplier": 2},
+    ], effective_from="2026-01-01")
+    assert reg.round_trip_cost_bps("kalshi", "event_contract", 50, quantity=100, price=0.5,
+                                   series_ticker="A") == pytest.approx(700)
+
+
+def test_kalshi_registration_copies_the_supplied_history(reg):
+    series = {"ticker": "A", "fee_type": "quadratic"}
+    changes = [{"series_ticker": "A", "scheduled_ts": "2026-06-01T12:00:00Z",
+                "fee_type": "quadratic", "fee_multiplier": 1}]
+    reg.register_kalshi_series(series, changes, effective_from="2026-01-01")
+    series["fee_type"] = "flat"
+    changes[0]["fee_type"] = "flat"
+    for date in ("2026-03-01", "2026-07-01"):
+        assert reg.fee_for("kalshi", "event_contract", "maker", quantity=100, price=0.5,
+                           as_of=date, series_ticker="A").total == 0.0
 
 
 def test_unknown_fees_fail_closed(reg):
@@ -91,7 +244,8 @@ def test_fee_lookups_are_point_in_time(reg):
 
 def test_staleness_report(reg):
     stale = reg.stale_fees(90, today="2026-11-10")
-    assert {"kraken", "coinbase", "alpaca", "kalshi"} <= set(stale["venue"])
+    assert {"kraken", "coinbase", "alpaca"} <= set(stale["venue"])
+    assert "kalshi" not in set(stale["venue"])
     assert reg.stale_fees(100_000, today="2026-11-10").empty
 
 

@@ -2,14 +2,16 @@
 
 Rules this module enforces:
 * A fee that is unknown or unverified blocks the trade (`UnverifiedFeeError`); it never defaults to zero.
-* Fee rows are append-only and point-in-time: a lookup "as of" a past moment only sees rows that
-  were both effective and known by then, so backtests cannot use fee changes from their future.
+* General fee rows are append-only and point-in-time: a lookup sees rows effective and known by then.
+* Kalshi fees use explicitly supplied series metadata and effective-dated history. Lookups do no I/O
+  beyond the registry and never use a venue-wide Kalshi fee row.
 * Seeded numbers are transcribed from constants the owner already curated in the legacy modules;
   every row names its source. Venues without a sourced number are present but unverified.
 """
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
@@ -18,12 +20,12 @@ import duckdb
 import exchange_calendars as xcals
 import pandas as pd
 
+from valedia_trader.data_and_fees.kalshi_series_fees import (
+    UnverifiedFeeError, resolve_series_fees, round_up_cent, utc_instant,
+)
+
 __all__ = ["VenueRegistry", "FeeBreakdown", "UnverifiedFeeError", "PreCloseAction", "REFRESH_PLAN",
            "SEED_FEES", "SEED_VENUES"]
-
-
-class UnverifiedFeeError(LookupError):
-    """No verified fee row applies. Callers must treat this as 'do not trade'."""
 
 
 @dataclass(frozen=True)
@@ -60,7 +62,6 @@ SEED_VENUES = (
     ("the_odds_api", "sportsbooks", "24x7", "UTC"),
 )
 
-_KALSHI_URL = "https://kalshi.com/docs/kalshi-fee-schedule.pdf"
 # venue, product, model, maker, taker, extra_bps, fixed, source, as_of, url, verified
 # model "bps": maker/taker in basis points of notional. "per_contract": currency per contract.
 # model "kalshi_quadratic": fee = round_up_cent(multiplier * coef * contracts * P * (1 - P)).
@@ -73,8 +74,6 @@ SEED_FEES = (
      "src/fee_engine.py:STATIC_FEES['alpaca']['commission_options']", "2026-03-13", None, True),
     ("polymarket", "event_contract", "bps", 0.0, 0.0, 0.0, 0.01,
      "src/fee_engine.py:STATIC_FEES['polymarket'] (gas 0.01)", "2026-03-13", None, True),
-    ("kalshi", "event_contract", "kalshi_quadratic", 0.0175, 0.07, 0.0, 0.0,
-     "src/kalshi_fee_map.py:MAKER_COEF/TAKER_COEF", "2026-07-07", _KALSHI_URL, True),
     ("defi_uniswap", "swap", "bps", 30.0, 30.0, 0.0, 0.50,
      "src/fee_engine.py:STATIC_FEES['defi_uniswap'] (gas estimate 0.50)", "2026-03-13", None, True),
 ) + tuple(
@@ -130,6 +129,7 @@ def _calendar(code: str):
 
 class VenueRegistry:
     def __init__(self, path: str = ":memory:", seed: bool = True) -> None:
+        self._kalshi_schedules: dict[str, tuple[dict, list[dict], datetime, bool]] = {}
         self._db = duckdb.connect(path)
         self._db.execute("""
             CREATE TABLE IF NOT EXISTS venues (venue TEXT PRIMARY KEY, asset_class TEXT, calendar TEXT, tz TEXT);
@@ -162,12 +162,34 @@ class VenueRegistry:
         return row
 
     # ------------------------------------------------------------------ fees
+    def register_kalshi_series(self, series: dict, fee_changes: list[dict], *, effective_from: date | str) -> None:
+        """Register raw fields for a baseline with an independently documented effective time."""
+        self._store_kalshi_series(series, fee_changes, effective_from, documented_baseline=True)
+
+    def load_kalshi_series(self, series: dict, fee_changes: list[dict], *, observed_at: date | str) -> None:
+        """Load an already-read raw series snapshot and fee history for this registry instance.
+
+        Use the snapshot's observation time and preserve the raw fee_multiplier key's presence.
+        A date-only lookup is at UTC midnight and cannot look ahead to a snapshot later that day.
+        """
+        self._store_kalshi_series(series, fee_changes, observed_at, documented_baseline=False)
+
+    def _store_kalshi_series(self, series: dict, fee_changes: list[dict], effective_from: date | str, *,
+                             documented_baseline: bool) -> None:
+        ticker = series.get("ticker") if isinstance(series, dict) else None
+        if not isinstance(ticker, str) or not ticker.strip():
+            raise UnverifiedFeeError("missing Kalshi series ticker")
+        baseline = utc_instant(effective_from)
+        self._kalshi_schedules[ticker] = deepcopy((series, fee_changes, baseline, documented_baseline))
+
     def upsert_fee(self, venue: str, product: str, model: str, maker: float | None, taker: float | None, *,
                    effective_from, source: str, as_of, extra_bps: float | None = 0.0, fixed: float | None = 0.0,
                    multiplier: float = 1.0, source_url: str | None = None, verified: bool = False,
                    known_at=None) -> None:
         """Append a fee row. History is never rewritten; the newest applicable row wins a lookup."""
         self._venue(venue)
+        if venue == "kalshi":
+            raise ValueError("Kalshi fees require register_kalshi_series or load_kalshi_series")
         if model not in ("bps", "per_contract", "kalshi_quadratic"):
             raise ValueError("model must be 'bps', 'per_contract' or 'kalshi_quadratic'")
         if not source or not source.strip():
@@ -193,12 +215,26 @@ class VenueRegistry:
         return row
 
     def fee_for(self, venue: str, product: str, liquidity: str, *, notional: float | None = None,
-                quantity: float | None = None, price: float | None = None, as_of=None) -> FeeBreakdown:
+                quantity: float | None = None, price: float | None = None, as_of=None,
+                series_ticker: str | None = None) -> FeeBreakdown:
         """Fee for one fill. `liquidity` is 'maker' or 'taker'. bps models need `notional`; per_contract
-        needs `quantity`; kalshi_quadratic needs `quantity` (contracts) and `price` in (0, 1)."""
+        needs `quantity`. Kalshi event contracts also need a registered `series_ticker`, contracts
+        and a dollar price in (0, 1). For Kalshi, the breakdown date records the lookup date."""
         if liquidity not in ("maker", "taker"):
             raise ValueError("liquidity must be 'maker' or 'taker'")
-        model, maker, taker, extra_bps, fixed, mult, source, row_as_of, _ = self._fee_row(venue, product, as_of)
+        if venue == "kalshi":
+            self._venue(venue)
+            if (product != "event_contract" or not isinstance(series_ticker, str)
+                    or series_ticker not in self._kalshi_schedules):
+                raise UnverifiedFeeError(f"no Kalshi fee schedule for {product}/{series_ticker}")
+            series, changes, baseline, documented_baseline = self._kalshi_schedules[series_ticker]
+            when = datetime.now(timezone.utc) if as_of is None else utc_instant(as_of)
+            maker, taker = resolve_series_fees(series, changes, as_of=when, effective_from=baseline,
+                                              documented_baseline=documented_baseline)
+            model, extra_bps, fixed, mult = "kalshi_quadratic", 0.0, 0.0, 1.0
+            source, row_as_of = f"Kalshi series {series_ticker} fee schedule", when.date()
+        else:
+            model, maker, taker, extra_bps, fixed, mult, source, row_as_of, _ = self._fee_row(venue, product, as_of)
         rate = maker if liquidity == "maker" else taker
         if model == "bps":
             if notional is None or not math.isfinite(notional) or notional < 0:
@@ -213,7 +249,13 @@ class VenueRegistry:
             if quantity is None or quantity < 0 or price is None or not 0.0 < price < 1.0:
                 raise ValueError("the Kalshi fee needs contracts and a price strictly between 0 and 1")
             raw = mult * rate * quantity * price * (1.0 - price)
-            commission, extra = math.ceil(raw * 100.0 - 1e-9) / 100.0 if raw > 0 else 0.0, fixed
+            if venue == "kalshi":
+                if not math.isfinite(raw):
+                    raise ValueError("the Kalshi fee needs a finite fee amount")
+                commission = round_up_cent(raw)
+            else:
+                commission = math.ceil(raw * 100.0 - 1e-9) / 100.0 if raw > 0 else 0.0
+            extra = fixed
             notional = quantity * price
         total = commission + extra
         bps = total / notional * 1e4 if notional and math.isfinite(notional) and notional > 0 else float("nan")
@@ -221,10 +263,14 @@ class VenueRegistry:
 
     def round_trip_cost_bps(self, venue: str, product: str, notional: float, *, liquidity_in: str = "taker",
                             liquidity_out: str = "taker", quantity: float | None = None,
-                            price: float | None = None, as_of=None) -> float:
+                            price: float | None = None, as_of=None, series_ticker: str | None = None) -> float:
         """Entry plus exit fees as basis points of notional."""
-        a = self.fee_for(venue, product, liquidity_in, notional=notional, quantity=quantity, price=price, as_of=as_of)
-        b = self.fee_for(venue, product, liquidity_out, notional=notional, quantity=quantity, price=price, as_of=as_of)
+        if venue == "kalshi" and as_of is None:
+            as_of = datetime.now(timezone.utc)
+        a = self.fee_for(venue, product, liquidity_in, notional=notional, quantity=quantity,
+                         price=price, as_of=as_of, series_ticker=series_ticker)
+        b = self.fee_for(venue, product, liquidity_out, notional=notional, quantity=quantity,
+                         price=price, as_of=as_of, series_ticker=series_ticker)
         base = notional if notional else (quantity or 0.0) * (price or 0.0)
         if base <= 0:
             raise ValueError("round trip needs a positive notional")
@@ -234,7 +280,8 @@ class VenueRegistry:
         """Verified fee rows whose source date is older than `max_age_days` (candidates for refresh)."""
         today = pd.Timestamp(today if today is not None else datetime.now(timezone.utc).date()).date()
         df = self._db.execute(
-            "SELECT venue, product, source, as_of FROM fees f WHERE verified AND known_at = (SELECT MAX(known_at) "
+            "SELECT venue, product, source, as_of FROM fees f WHERE venue <> 'kalshi' AND verified "
+            "AND known_at = (SELECT MAX(known_at) "
             "FROM fees g WHERE g.venue = f.venue AND g.product = f.product) ORDER BY venue, product").df()
         df["age_days"] = [(today - pd.Timestamp(d).date()).days for d in df["as_of"]]
         return df[df["age_days"] > max_age_days].reset_index(drop=True)
@@ -242,7 +289,8 @@ class VenueRegistry:
     def unverified(self) -> list[tuple[str, str]]:
         """(venue, product) pairs whose latest row is unverified: lookups for these fail closed."""
         rows = self._db.execute(
-            "SELECT venue, product FROM fees f WHERE known_at = (SELECT MAX(known_at) FROM fees g WHERE "
+            "SELECT venue, product FROM fees f WHERE venue <> 'kalshi' AND known_at = (SELECT MAX(known_at) "
+            "FROM fees g WHERE "
             "g.venue = f.venue AND g.product = f.product) AND NOT verified ORDER BY venue, product").fetchall()
         return [(v, p) for v, p in rows]
 
