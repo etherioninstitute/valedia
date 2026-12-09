@@ -1920,8 +1920,9 @@ def test_series_title_must_be_printable_ascii():
 
 
 def test_series_title_lends_words_but_not_numbers_or_symbols():
-    series = NEON_FED_SERIES | {"title": "Federal Funds Rate decision 525 bps & pct"}
-    for title, same in (("Federal funds rate decision bps?", True), ("Federal funds rate 525 bps?", False),
+    # Round 13: "bps" is now a strike-title word, so the lent word is "policy".
+    series = NEON_FED_SERIES | {"title": "Federal Funds Rate decision 525 policy & statement"}
+    for title, same in (("Federal funds rate policy decision?", True), ("Federal funds rate 525 policy?", False),
                         ("Federal funds rate & decision", False)):
         left, right = (market | {"title": title} for market in NEON_N4_GOOD)
         assert (_fed(left, right, series, series) == SAME_VERDICT) is same, title
@@ -2105,7 +2106,9 @@ def _may_fed(n, title):
         "latest_expiration_time": "2026-05-24T18:00:00Z"}
 
 
-def test_title_tokens_that_mix_digits_and_letters_are_reviewed():
+def test_titles_with_glued_digits_are_refused_by_the_number_rule_and_the_vocabulary():
+    """Round 13 (F3): the mixed-token check inside _title_in_vocabulary is defence in depth only. Series titles lend
+    letter-only words, so a glued token is never in the vocabulary, and a strike title refuses any digit."""
     series = NEON_FED_SERIES | {"title": "Fed rate pct decision"}
     assert _fed(_may_fed(5, "Fed above 5pct?"), _may_fed(6, "Fed above 5pct?"), series, series) == SUBJECT_REVIEW
     for title in ("Federal funds rate above 6a?", "Will the federal funds rate be 6or more?"):
@@ -2206,3 +2209,49 @@ def test_source_names_differing_only_in_case_are_reviewed():
     other = NEON_FED_SERIES | {"settlement_sources": [dict(sources[0], name="FEDERAL RESERVE BANK")]}
     assert _fed(*NEON_N4_GOOD, NEON_FED_SERIES, other) == (
         "DIFFERENT_TERMS", "G1", "Settlement source sets differ")
+
+
+# Round 13: wider strike-title words with inflections, host-label placeholders, "%" equals "percent" in rules.
+@pytest.mark.parametrize(("series_title", "title"), [
+    *((STRIKE_TITLE_SERIES["title"] + f" {word}", f"Fed rate {word}?") for word in (
+        "cuts", "lower", "no", "never", "exceeds", "hundreds", "double", "between", "cutting", "raised", "rising",
+        "dropping", "tops", "falls", "without", "percent", "points", "basis", "than", "before", "after")),
+    ("Fed rate lower than expected", "Fed rate lower than expected?"),
+    ("Fed rate not decision", "Fed rate not decision?"),
+])
+def test_strike_titles_refuse_comparator_negation_and_number_words_in_any_inflection(series_title, title):
+    series = NEON_FED_SERIES | {"title": series_title}
+    left, right = (market | {"title": title} for market in NEON_N4_GOOD)
+    assert _fed(left, right, series, series) == SUBJECT_REVIEW
+    plain = (market | {"title": "Fed rate?"} for market in NEON_N4_GOOD)
+    assert _fed(*plain, series, series) == SAME_VERDICT
+
+
+def test_title_tokenizer_keeps_glued_digits_and_letters_together():
+    from valedia_trader.research_loop.arbiter import _TITLE_TOKEN
+    assert _TITLE_TOKEN.findall("fed above 5pct, 6or 6a?") == ["fed", "above", "5pct", ",", "6or", "6a", "?"]
+
+
+@pytest.mark.parametrize("host", ["n-a.com", "todo.com", "notavailable.com", "pending.com", "sample.com",
+                                  "dummy.com", "test.com", "xxx.com", "missing.com", "unavailable.com",
+                                  "blank.com", "default.com", "unspecified.com", "kalshi-tbd.com", "docs.n.a.org"])
+def test_terms_url_host_labels_face_the_placeholder_list(host):
+    series = NEON_FED_SERIES | {"contract_terms_url": f"https://{host}/terms/kxfed.pdf"}
+    assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1"), host
+
+
+@pytest.mark.parametrize("name", ["Missing", "Unavailable", "Blank", "Unspecified"])
+def test_new_placeholder_names_are_reviewed(name):
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": name, "url": "https://www.federalreserve.gov/policy"}]}
+    assert _fed(*NEON_N4_GOOD, series, series) == (
+        "UNPARSED_NEEDS_REVIEW", "G1", "Missing or unrecognized settlement sources")
+
+
+def test_percent_and_the_percent_sign_are_one_rule_unit():
+    def market(n, unit):
+        return _neon_fed(n, f"above {n}%", None) | {
+            "rules_primary": f"If the federal funds rate is above {n}{unit}, the market resolves to yes."}
+
+    assert _fed(market(5, "%"), market(6, " percent")) == SAME_VERDICT
+    assert _fed(market(5, " percent"), market(6, " percent")) == SAME_VERDICT
+    assert _fed(market(5, "%"), market(6, " percentage points"))[:2] == ("DIFFERENT_TERMS", "G2")

@@ -10,7 +10,10 @@ templates:
 - Placeholders: a leading listed word, or a whole-value word such as "0" or "test", sends the pair to review, so
   real values such as the title "None of the above" or the source "NA Weather" refuse too. In a URL path every
   letter-and-digit token, and every run of adjacent tokens, is tested, so real paths such as /docs/0.9/,
-  na-kxfed.pdf, /v1.0/terms.pdf, /rules/example/kxfed.pdf or /no/ne.pdf refuse.
+  na-kxfed.pdf, /v1.0/terms.pdf, /rules/example/kxfed.pdf or /no/ne.pdf refuse. Host labels face the same token
+  test, so hosts such as x.com, test.com or default-docs.com refuse. "Missing", "unavailable", "blank" and
+  "unspecified" are placeholders everywhere (a source named "Missing Persons Bureau" refuses); "default" only in
+  URLs, because "default" is a real settlement_bounds_type.
 - Names and codes (tickers, source names, settlement_bounds_type, early_close_condition, URL path segments) must be
   printable ASCII after NFKC, so an accented source name or a curly apostrophe in an early-close condition refuses.
   Source names that differ only in case refuse rather than count as different sources.
@@ -24,14 +27,16 @@ templates:
   are not ASCII.
 - Market titles use a closed vocabulary: the series title's own words, month and weekday names, a few function
   words, "?" and the date separators "-" and ","; tokens split on spaces and punctuation only, and one that mixes
-  digits and letters ("5pct") refuses. A strike title holds no digit, no comparator word (above, below, least,
-  most, more, less, over, under, cut, hike, not), no number word ("six", "dozen", "second") and no word made only
-  of Roman-numeral letters ("vi", "lx", but also "mid", "mix", "civil", "i"); a date title's numbers must be its
-  own date in its template. So "Highest temperature in Central Park tomorrow?" refuses unless the series title
+  digits and letters ("5pct") refuses. A strike title holds no digit; no comparator, move, negation, unit or
+  number word, nor an inflection of one (above, than, between, cut, cuts, cutting, raise, lower, top, rise, fall,
+  not, no, never, percent, bps, point, six, dozen, hundreds, second; also "notes", "tops", "falls"); and no word
+  made only of Roman-numeral letters ("vi", "lx", but also "mid", "mix", "civil", "i"). A date title's numbers
+  must be its own date in its template. So "Highest temperature in Central Park tomorrow?" refuses unless the series title
   holds every one of those words, and "S&P 500 index close?", "CPI over 12 months?", "Fed decision, mid-year" or
   "Fed rate cut?" refuse outright.
 - URLs with a query string or fragment, plain or percent-encoded, refuse (a path over 512 characters refuses with
   its URL, below).
+- In a rule, "5 percent" and "5%" read as the same unit; "percentage points" stays a different one.
 - Any text field longer than 512 characters refuses.
 """
 
@@ -162,9 +167,17 @@ _TITLE_WORDS = frozenset((
 ))
 # Titles split on whitespace and punctuation only, so "5pct", "6a" and "6or" stay one token each.
 _TITLE_TOKEN = re.compile(r"[a-z0-9]+|[^a-z0-9\s]")
-# A strike title names no threshold: no digit, no comparator word, no number word, no Roman numeral.
+# A strike title names no threshold: no digit, no comparator, negation or number word (in any listed inflection),
+# no Roman numeral.
 _STRIKE_TITLE_WORDS = frozenset((
-    "above", "below", "least", "most", "more", "less", "over", "under", "cut", "hike", "not",
+    # comparators and moves, and the relational words a date title may use
+    "above", "below", "beneath", "least", "most", "more", "less", "fewer", "greater", "over", "under", "between",
+    "than", "before", "after", "cut", "hike", "raise", "lower", "higher", "increase", "decrease", "exceed",
+    "surpass", "top", "drop", "rise", "fall", "reach", "beat",
+    # negations
+    "not", "no", "never", "none", "neither", "nor", "without",
+    # number-like words and units
+    "double", "triple", "percent", "pct", "bps", "basis", "point",
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
     "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty",
     "fifty", "sixty", "seventy", "eighty", "ninety", "hundred", "thousand", "million", "billion", "trillion",
@@ -174,10 +187,26 @@ _STRIKE_TITLE_WORDS = frozenset((
 _ROMAN = re.compile(r"[ivxlcdm]+")
 
 
+_INFLECTIONS = ("s", "es", "d", "ed", "ing", "er", "ers")
+
+
+def _strike_word(token: str) -> bool:
+    """A listed strike-title word or an inflection of one: cuts, cutting, hikes, raised, rising, lowers, hundreds.
+    Over-broad on purpose (notes reads as not+es, nos as no+s)."""
+    bases = {token}
+    for suffix in _INFLECTIONS:
+        if token.endswith(suffix) and len(token) > len(suffix):
+            base = token[:-len(suffix)]
+            bases.update((base, base + "e"))
+            if len(base) > 1 and base[-1] == base[-2]:
+                bases.add(base[:-1])  # cutting, dropping
+    return not bases.isdisjoint(_STRIKE_TITLE_WORDS)
+
+
 def _strike_title_names_a_number(title: str) -> bool:
-    """A digit, a comparator or number word, or a Roman-numeral-only word (vi, lx; also mid, mix) in a title."""
+    """A digit, a strike-title word, or a Roman-numeral-only word (vi, lx; also mid, mix) in a title."""
     return bool(re.search(r"[0-9]", title)) or any(
-        token in _STRIKE_TITLE_WORDS or _ROMAN.fullmatch(token) for token in _TITLE_TOKEN.findall(title))
+        _strike_word(token) or _ROMAN.fullmatch(token) for token in _TITLE_TOKEN.findall(title))
 
 
 def _title_in_vocabulary(title: str, series_title: str) -> bool:
@@ -204,11 +233,14 @@ def _nonblank(value: object) -> str | None:
 _PLACEHOLDER_NAMES = frozenset((
     "", "na", "nan", "none", "null", "nil", "tbd", "tba", "tbc", "unknown", "placeholder",
     "notapplicable", "notavailable", "tobedetermined", "tobeannounced", "tobeconfirmed", "todo", "example",
+    "missing", "unavailable", "blank", "unspecified",
 ))
 # Words that are placeholders only as the whole value: "Test" is one, "Testing Fed" and KXTEST2026 are not.
 _PLACEHOLDER_WHOLE = _PLACEHOLDER_NAMES | {"test", "sample", "dummy", "undefined", "pending", "xxx", "x", "0"}
 _SEPARATORS = re.compile(r"[\W_]+")
-_LONGEST_PLACEHOLDER = max(map(len, _PLACEHOLDER_WHOLE))
+# URL hosts and paths also refuse "default"; name fields cannot, since "default" is a real settlement_bounds_type.
+_URL_PLACEHOLDERS = _PLACEHOLDER_WHOLE | {"default"}
+_LONGEST_PLACEHOLDER = max(map(len, _URL_PLACEHOLDERS))
 # Cyrillic and Greek letters that read as Latin ones; Cyrillic Н maps to N so the Russian Н/А reads as N/A.
 _CONFUSABLES = str.maketrans(
     "АВСЕНКМОРТХУавсенкмортхуΑΒΕΗΚΜΝΟΡΤΧΥαβεηκμνορτχυ",
@@ -218,7 +250,6 @@ _CONFUSABLES = str.maketrans(
 _RESERVED_TLDS = frozenset(("test", "invalid", "local", "localdomain", "internal", "lan", "home", "arpa", "onion"))
 # Any label, not only the top one: example.io, example.co.uk and localhost.localdomain are not real hosts.
 _RESERVED_LABELS = frozenset(("example", "localhost"))
-_PLACEHOLDER_LABELS = frozenset(("tbd", "tba", "tbc", "none", "null", "nil", "unknown", "placeholder"))
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _HOST_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
 
@@ -267,7 +298,8 @@ def _real_host(host: str) -> bool:
         return False
     if any(label in _RESERVED_LABELS for label in labels):
         return False
-    return not any(label in _PLACEHOLDER_LABELS for label in labels)
+    # Every label token and run of tokens faces the full placeholder list, as a path does: n-a.com, todo.com.
+    return not _placeholder_tokens(_PATH_TOKEN.findall(host.casefold()))
 
 
 def _sources(series: _Row) -> set[tuple[str, str]] | None:
@@ -341,16 +373,22 @@ def _placeholder_path(path: str) -> bool:
         text = unicodedata.normalize("NFKC", variant).casefold()
         if any(not _PATH_TOKEN.search(segment.rsplit(".", 1)[0]) for segment in filter(None, text.split("/"))):
             return True
-        tokens = _PATH_TOKEN.findall(text)
-        for start in range(len(tokens)):
-            run = ""
-            # A run longer than the longest placeholder cannot be one, so the scan stays linear.
-            for token in tokens[start:]:
-                run += token
-                if len(run) > _LONGEST_PLACEHOLDER:
-                    break
-                if run in _PLACEHOLDER_WHOLE:
-                    return True
+        if _placeholder_tokens(_PATH_TOKEN.findall(text)):
+            return True
+    return False
+
+
+def _placeholder_tokens(tokens: list[str]) -> bool:
+    """Any token, or run of adjacent tokens joined, that is on the placeholder list."""
+    for start in range(len(tokens)):
+        run = ""
+        # A run longer than the longest placeholder cannot be one, so the scan stays linear.
+        for token in tokens[start:]:
+            run += token
+            if len(run) > _LONGEST_PLACEHOLDER:
+                break
+            if run in _URL_PLACEHOLDERS:
+                return True
     return False
 
 
@@ -484,6 +522,8 @@ def _parse_rule(market: _Row, value: Decimal | date, kind: str) -> _Rule | None:
                 if unit not in _METRIC_UNITS[fields["metric"]]:
                     continue
             if phrase in template.comparators:
+                # "5 percent" and "5%" are one unit; "percentage points" is another and is left as written.
+                masked = re.sub(r"<strike> percent\b", "<strike>%", masked)
                 return _Rule(masked, secondary, template.comparators[phrase], phrase, fields.get("occurrence"),
                              fields.get("metric"), _UNIT_ALIASES.get(unit, unit))
     return None
