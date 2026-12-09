@@ -73,6 +73,8 @@ def test_settled_markets_merges_both_tiers_pages_by_cursor_and_drops_duplicates(
     by = {m["ticker"]: m for m in got}
     assert by["KXHIGHNY-26SEP12-T70"]["tier"] == "historical" and by["KXHIGHNY-26SEP12-T70"]["volume"] == 12.0
     assert by["KXHIGHNY-26NOV11-T66"]["tier"] == "live"
+    assert by["KXHIGHNY-26NOV11-T66"]["custom_strike"] == {"City": "NYC"}
+    assert by["KXHIGHNY-26SEP12-T70"]["custom_strike"] is None
     assert {frozenset(m) for m in got} == {frozenset(got[0])}          # one key shape whatever the tier
     assert all(isinstance(m["volume"], float) for m in got)
     urls = c.fetch.urls
@@ -258,9 +260,38 @@ def test_series_gives_its_fee_fields():
                                                           "fee_type": "quadratic_with_maker_fees",
                                                           "fee_multiplier": 1, "frequency": "custom"}}})
     assert c.series("KXNFLGAME") == {"ticker": "KXNFLGAME", "title": "NFL", "fee_type": "quadratic_with_maker_fees",
-                                     "fee_multiplier": 1.0}
+                                     "fee_multiplier": 1.0, "settlement_sources": None, "contract_terms_url": None}
     c, _ = client({("/series/S", ()): {"series": {"ticker": "S"}}})
-    assert c.series("S") == {"ticker": "S", "title": None, "fee_type": None, "fee_multiplier": None}
+    assert c.series("S") == {"ticker": "S", "title": None, "fee_type": None, "fee_multiplier": None,
+                             "settlement_sources": None, "contract_terms_url": None}
+
+
+def test_series_keeps_settlement_sources_and_terms_url_as_sent():
+    terms = {"settlement_sources": [{"name": "NOAA", "url": "https://weather.example/"}],
+             "contract_terms_url": "https://kalshi.example/terms/KXHIGHNY.pdf"}
+    c, _ = client({("/series/KXHIGHNY", ()): {"series": terms}})
+    assert c.series("KXHIGHNY") == {"ticker": "KXHIGHNY", "title": None, "fee_type": None, "fee_multiplier": None,
+                                   **terms}
+
+
+@pytest.mark.parametrize("tier", ["live", "historical"])
+def test_normalized_market_keeps_rule_fields_as_sent_or_none(tier):
+    fields = {"event_ticker": "KXHIGHNY-26NOV11", "series_ticker": "KXHIGHNY", "title": "Highest temperature in NYC?",
+              "subtitle": "", "yes_sub_title": "Above 66", "no_sub_title": "Above 66", "open_time": "2026-11-11T14:00:00Z",
+              "rules_primary": "If the high is above 66, the market resolves to Yes.",
+              "rules_secondary": "", "can_close_early": False, "early_close_condition": "",
+              "expected_expiration_time": "2026-11-12T15:00:00Z", "latest_expiration_time": "2026-11-12T16:00:00Z",
+              "functional_strike": "66.0", "custom_strike": {"High": "66"}, "strike_type": "greater",
+              "market_type": "binary", "settlement_bounds_type": "default", "price_level_structure": "linear_cent",
+              "expiration_time": "2026-11-12T16:00:00Z", "occurrence_datetime": "2026-11-12T15:00:00Z",
+              "settlement_timer_seconds": 60}
+    row = market("KXHIGHNY-26NOV11-T66", "2026-11-12T06:00:00Z", **fields)
+    normalized = kd.normalize_market(row, tier)
+    assert {key: normalized[key] for key in fields} == fields
+    assert normalized["ticker"] == row["ticker"]
+    assert normalized["volume"] == 12.0 and normalized["tier"] == tier
+    without_rules = kd.normalize_market({"ticker": row["ticker"], "close_time": row["close_time"]}, tier)
+    assert {key: without_rules[key] for key in fields} == dict.fromkeys(fields)
 
 
 # Neon round 2, finding 6.5, documented: series() reports an omitted multiplier as None, so feeding its
