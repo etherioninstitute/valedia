@@ -1412,3 +1412,68 @@ def test_label_unit_matches_the_rule_unit_however_the_rule_spells_it(rule_unit, 
         rule = f"If the federal funds rate is above {n}{rule_unit}, the market resolves to yes."
         return _neon_fed(n, label.format(n=n), "No") | {"rules_primary": rule}
     assert (_fed(market(5), market(6)) == SAME_VERDICT) is same
+
+
+# Round 7: the verifier's three notes.
+def test_date_pair_with_equal_backstop_distance_but_different_clock_is_reviewed():
+    left = deadline(12)  # expected 2026-11-12T23:00Z, latest 23:59Z
+    right = deadline(20, expected_expiration_time="2026-11-20T22:00:00Z",
+                     latest_expiration_time="2026-11-20T22:59:00Z")
+    assert compare_terms(left, right, DATE_SERIES, DATE_SERIES, "date") == (
+        "UNPARSED_NEEDS_REVIEW", "G4", "Expected UTC deadline clock times differ")
+    pair(left, deadline(20), kind="date")
+
+
+IDENTITY_PLACEHOLDER = ("UNPARSED_NEEDS_REVIEW", "G1", "Missing or placeholder event, series or series title identity")
+
+
+@pytest.mark.parametrize("value", ["N/A", "TBD", "t.b.d", "todo", "None", "PLACEHOLDER", "n_a", " na "])
+@pytest.mark.parametrize("field", ["event_ticker", "series_ticker", "series ticker", "series title", "all four"])
+def test_placeholder_identity_on_both_sides_is_reviewed(field, value):
+    market_changes, series_changes = {}, {}
+    if field in ("event_ticker", "all four"):
+        market_changes["event_ticker"] = value
+    if field in ("series_ticker", "all four"):
+        market_changes["series_ticker"] = value
+    if field in ("series ticker", "all four"):
+        series_changes["ticker"] = value
+    if field in ("series title", "all four"):
+        series_changes["title"] = value
+    left, right = strike(**market_changes), strike(68, **market_changes)
+    series = SERIES | series_changes
+    assert compare_terms(left, right, series, series, "strike") == IDENTITY_PLACEHOLDER
+    # The market's series_ticker and the series ticker agree, so only the placeholder test can refuse them.
+    if field in ("series_ticker", "series ticker"):
+        left, right = strike(series_ticker=value), strike(68, series_ticker=value)
+        series = SERIES | {"ticker": value}
+        assert compare_terms(left, right, series, series, "strike") == IDENTITY_PLACEHOLDER
+
+
+def test_real_identity_values_near_placeholders_still_pair():
+    for event, ticker, title in (("KXNATO-26", "KXNATO", "NATO summit"), ("KXTODAY-26", "KXTODAY", "Today")):
+        left, right = strike(event_ticker=event, series_ticker=ticker), strike(68, event_ticker=event,
+                                                                               series_ticker=ticker)
+        series = SERIES | {"ticker": ticker, "title": title}
+        check(compare_terms(left, right, series, series, "strike"), SAME)
+
+
+class LowerFakesStr(str):
+    """A str subclass whose lower() makes any two hashes look equal."""
+
+    def lower(self):
+        return "0" * 64
+
+
+@pytest.mark.parametrize("hostile", ["left", "right", "both"])
+def test_str_subclass_pdf_hash_is_reviewed(hostile):
+    left_hash, right_hash = "a" * 64, "b" * 64
+    if hostile in ("left", "both"):
+        left_hash = LowerFakesStr(left_hash)
+    if hostile in ("right", "both"):
+        right_hash = LowerFakesStr(right_hash)
+    result = compare_terms(strike(), strike(68), SERIES, SERIES, "strike",
+                           left_pdf_sha256=left_hash, right_pdf_sha256=right_hash)
+    assert result == ("UNPARSED_NEEDS_REVIEW", "G1", "Invalid supplied PDF SHA-256")
+    plain = compare_terms(strike(), strike(68), SERIES, SERIES, "strike",
+                          left_pdf_sha256="A" * 64, right_pdf_sha256="a" * 64)
+    check(plain, SAME)

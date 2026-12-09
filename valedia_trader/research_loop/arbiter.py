@@ -191,7 +191,8 @@ def _terms_gate(left: _Row, right: _Row, hashes: tuple[str | None, str | None]) 
     sources_known = left_sources is not None and right_sources is not None
     if sources_known and left_sources != right_sources:
         return Verdict("DIFFERENT_TERMS", "G1", "Settlement source sets differ")
-    if any(h is not None and (not isinstance(h, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", h)) for h in hashes):
+    # Exact str only: a str subclass could override lower() and fake equal hashes.
+    if any(h is not None and (type(h) is not str or not re.fullmatch(r"[0-9a-fA-F]{64}", h)) for h in hashes):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Invalid supplied PDF SHA-256")
     left_hash, right_hash = hashes
     hashes_known = left_hash is not None and right_hash is not None
@@ -424,8 +425,9 @@ def _identity_gate(left: _Row, right: _Row, left_series: _Row, right_series: _Ro
     market_series = left.get("series_ticker"), right.get("series_ticker")
     series = left_series.get("ticker"), right_series.get("ticker")
     titles = _text(left_series.get("title")), _text(right_series.get("title"))
-    if any(_nonblank(value) is None for value in (*event, *market_series, *series, *titles)):
-        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Missing event, series or series title identity")
+    identity = (*event, *market_series, *series, *titles)
+    if any(_nonblank(value) is None or _placeholder_name(value) for value in identity):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Missing or placeholder event, series or series title identity")
     if (event[0] != event[1] or market_series[0] != market_series[1] or series[0] != series[1]
             or titles[0] != titles[1] or market_series[0] != series[0]):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Markets are not from one event of the supplied series")
