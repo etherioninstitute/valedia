@@ -1468,7 +1468,7 @@ def test_no_sdk_call_has_a_timeout_or_retry_of_c2s_own():
     def waits(src):
         return re.findall(r"\.result\(timeout=([^)]*)\)", src)
 
-    src = (GYM / "c2_train.py").read_text(encoding="utf-8")
+    src = _source(TR)
     assert waits(src) and set(waits(src)) <= {"c1.RESULT_TIMEOUT_S", "60", "timeout"} and waits(src).count("60") == 1 and TR.c1.RESULT_TIMEOUT_S == 900.0
     retry = r"(?i)\bretr(y|ies|ying)\b|backoff|tenacity"
     def own_retry(src):                                  # (addendum 2, item 15: the free tier's throttle watch only READS the SDK's own retry log lines; its block and the lines that wire it are left out, and it holds no wait or sleep)
@@ -1507,6 +1507,8 @@ def test_the_numerics_diagnostic_reads_the_sampled_tokens_of_each_sequence():
     ratios = sorted([math.exp(-0.1 + 0.1), math.exp(0.1), math.exp(0.2)])
     assert d["p99_seq_ratio"] == pytest.approx(ratios[-1]) and d["flagged"] is True
     assert TR.numerics_diagnostic(s, [[x for x in r] for r in s])["flagged"] is False
+    ratio_only = TR.numerics_diagnostic([[-1.0, -1.0]], [[-0.9, -0.9]])                 # (each token 0.1 off, under the 0.15 flag; the sequence's ratio exp(0.2) = 1.221 is over 1.20)
+    assert ratio_only["max_abs_token_logprob_delta"] == pytest.approx(0.1) and ratio_only["p99_seq_ratio"] == pytest.approx(math.exp(0.2)) and ratio_only["flagged"] is True
     hundred = [[-1.0]] * 100
     tr = [[-1.0 + (0.001 * k)] for k in range(100)]
     assert TR.numerics_diagnostic(hundred, tr)["p99_seq_ratio"] == pytest.approx(math.exp(0.098))            # (nearest rank: the 99th of 100, not the largest)
@@ -1687,6 +1689,12 @@ def test_the_retention_keeps_the_top_two_feasible_the_latest_and_the_pinned_and_
         if i == 2:
             assert one.keep(set()) == {"q1", "q2"}                                                     # (top-1 is q1; q2 is the latest)
     assert one.keep(set()) == {"q1", "q3"}                                                             # (0.863 is within 0.005 of 0.86, same min_ba and Brier: the earlier stays the top; q3 is the latest)
+    few = TR.SamplerRetention(gone.append, 2, g, 0.005)
+    for i, k in enumerate((key(3, 0.80), key(2, 0.95), None)):
+        few.saved(f"z{i}")
+        if k:
+            few.scored(f"z{i}", k)
+    assert few.keep(set()) == {"z0", "z2"}                                                             # (one fully feasible sampler: the top-2 holds only it, never the infeasible one; and the latest)
     def fail(p):
         raise RuntimeError("the service refused")
     f = TR.SamplerRetention(fail, 2, g, 0.005)
@@ -1719,7 +1727,8 @@ def test_the_inline_numerics_check_compares_the_samplers_free_and_paid_log_proba
     assert not drift["sampler_ok"] and drift["parity_ok"] and not drift["passed"] and drift["sampler_vs_compute_max_abs"] == pytest.approx(0.16)
     split = TR.inline_numerics_check(_NumSampler(), _NumSampler(compute_shift=-0.06), prompts, 3)
     assert split["sampler_ok"] and not split["parity_ok"] and not split["passed"]
-    assert not TR.inline_numerics_check(_NumSampler(), _NumSampler(), [], 3)["passed"]                  # (nothing compared is no pass)
+    nothing = TR.inline_numerics_check(_NumSampler(), _NumSampler(), [], 3)
+    assert nothing["items"] == 0 and not nothing["sampler_ok"] and not nothing["parity_ok"] and not nothing["passed"]          # (nothing compared is no pass, on either bar)
     train = _train_items(30, 4)
     assert TR.numerics_check_items(train, CFG["train"]["seed"]) == TR._batch_order(train, CFG["train"]["seed"], -1)[:10]
     assert (TR.NUMERICS_SAMPLER_BAR, TR.NUMERICS_PARITY_BAR) == (0.15, 0.05)
@@ -1879,9 +1888,15 @@ def _mutant(file, old, new):
     assert src.count(old) == 1, (file, old)
     mod = types.ModuleType(f"_mut_run4_{file}_{abs(hash(old))}")
     mod.__file__ = str(path)
+    mod.__mutated_source__ = src.replace(old, new, 1)                  # (what `_source` gives a test that reads the code's text: the mutant's, not the file's)
     sys.modules[mod.__name__] = mod
-    exec(compile(src.replace(old, new, 1), str(path), "exec"), mod.__dict__)
+    exec(compile(mod.__mutated_source__, str(path), "exec"), mod.__dict__)
     return mod
+
+
+def _source(mod) -> str:
+    """The source text of the module in use: a mutant's own text, else its file's."""
+    return getattr(mod, "__mutated_source__", None) or Path(mod.__file__).read_text(encoding="utf-8")
 
 
 _GLOBAL_OF = {"c2_train": "TR", "c2_reward": "R", "c2_pilot": "PI"}

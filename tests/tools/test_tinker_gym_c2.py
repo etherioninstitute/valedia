@@ -5614,7 +5614,7 @@ def chk_a_checkpoint_expiry_in_another_time_zone_is_compared_as_the_instant_it_i
 
 def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M, tmp, data_dir):
     """Property: if `worst_case_costs` says a run fits its caps (and the estimate does), `main` never ends in a cost cap (exit 3): the preflight bound is the largest check the meters make, in the meters' own float order, so
-    the two agree to the last bit. The table: five shapes of run (small ones, with an estimate below the data's own size so that the preflight bound is what decides; they differ in Stage 1's batches, the control arm's size
+    the two agree to the last bit. The table: six shapes of run (small ones, with an estimate below the data's own size so that the preflight bound is what decides; they differ in Stage 1's batches, the control arm's size
     and the checkpoint price and the format gate's size, chosen so that each of the mutants that take a shorter bound than the meter's largest check (the control or Stage 1 bound as a plain sum, either without the last step's own check, or Stage 1's without the format gate's checks) has a shape where its bound is below it) times each arm (Stage 1, the RL arm, the control arm) with its cap at the data's own worst-case bound (the exact
     boundary) and at 1, 2, 4 and 8 steps of the next representable number (`math.nextafter`) below and above it, each cell a whole run through `main`. The verdict of every cell: exit 3 never; exit 0 exactly where the preflight and
     the estimate say the whole run fits, exit 2 (refused before anything starts) everywhere else. Coverage: in every shape the control and Stage 1 cells at and above the boundary run to the end. The RL arm's cells are run too (never exit 3), but its bound holds a state save the run never makes at step 0, a whole checkpoint above every check the meter makes, so no one-ulp change of it can be told from the real bound by a run."""
@@ -5623,9 +5623,10 @@ def chk_whenever_the_data_size_check_says_it_fits_the_run_never_stops_at_a_cap(M
     import math
     shapes = (dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6),
               dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=6, train__sft_examples=15, train__sft_batch=5),
-              # shapes found by scanning the arms' bounds against the shorter bounds of mutants RS1 to RS4 and SG8 (the first two shapes: RS2 and RS3 in Stage 1, RS4 in the control arm)
+              # shapes found by scanning the arms' bounds against the shorter bounds of mutants RS1 to RS4 and SG8 (the first two shapes once: RS2 and RS3 in Stage 1, RS4 in the control arm; the rows below now)
               dict(train__rl_max_steps=2, train__eval_every=2, control__steps=3, control__batch=5, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.02),       # RS2 and RS3 (Stage 1)
               dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=5, train__sft_examples=12, train__sft_batch=3, train__checkpoint_usd=0.02, train__stage1_gate_n=1),       # RS1 (control; re-found for addendum 2's run-4 changes)
+              dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=4, train__sft_examples=12, train__sft_batch=3, train__checkpoint_usd=0.02, train__stage1_gate_n=1),       # RS4 (control; found for addendum 2's run-4 changes)
               dict(train__rl_max_steps=2, train__eval_every=2, control__steps=2, control__batch=4, train__sft_examples=12, train__sft_batch=4, train__checkpoint_usd=0.025, train__stage1_gate_n=3))      # SG8 (Stage 1: the gate's checks, the composition check's included, are the largest)                    # SG8 (Stage 1: the format gate's checks are the largest, one step above the bound that leaves them out)
     estimate_floor = dict(token_estimates__prompt=1, token_estimates__completion=1, token_estimates__replay=1)                                # (an estimate below the data's own size)
     seen = {}
@@ -9736,7 +9737,7 @@ def _killed_by(check, mutants, make, *args):
 # Liveness: every member of every grid is written for some item.
 SFT_WANT = {"LEAK": "FAIL_LEAK", "CLEAN": "PASS", "UNCLEAR": "ABSTAIN"}
 SFT_SIDE = {"FAIL_LEAK": (0.65, 0.95), "PASS": (0.05, 0.35), "ABSTAIN": (0.45, 0.55)}            # run 4: three disjoint ranges, so p alone says the verdict
-SFT_MIN_DISTINCT = {"FAIL_LEAK": 6, "PASS": 6, "ABSTAIN": 4}
+SFT_MIN_DISTINCT = {"FAIL_LEAK": 5, "PASS": 6, "ABSTAIN": 4}           # (one fewer than each grid: addendum 2, item 20, took 0.95 off the FAIL_LEAK grid, which has 6 members now)
 
 
 def sft_table(rw, items):
