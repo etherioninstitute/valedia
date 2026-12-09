@@ -263,21 +263,6 @@ def test_series_gives_its_fee_fields():
     assert c.series("S") == {"ticker": "S", "title": None, "fee_type": None, "fee_multiplier": None}
 
 
-@pytest.mark.parametrize("fields", [{}, {"fee_multiplier": None}, {"fee_multiplier": True}])
-def test_raw_series_keeps_fee_fields_and_escapes_the_ticker_path(fields):
-    series = {"ticker": "S/X+1", "fee_type": "quadratic"} | fields
-    c, _ = client({("/series/S%2FX%2B1", ()): {"series": series}})
-    assert c.series("S/X+1", raw=True) == series
-    assert urllib.parse.urlsplit(c.fetch.urls[0]).path.endswith("/series/S%2FX%2B1")
-
-
-@pytest.mark.parametrize("payload", [None, {}, {"series": []}, {"series": {"ticker": "OTHER"}}])
-def test_raw_series_refuses_missing_or_unexpected_series_record(payload):
-    c, _ = client({("/series/S", ()): payload})
-    with pytest.raises(kd.KalshiDataError, match="missing or unexpected series record"):
-        c.series("S", raw=True)
-
-
 @pytest.mark.parametrize("ticker", ["", "  ", None, 123])
 def test_fee_changes_refuses_blank_or_invalid_ticker_before_transport(ticker):
     c, _ = client({})

@@ -363,15 +363,9 @@ class KalshiData:
             return {k: out[k] for k in MARKET_RECORD_KEYS} | {"tier": tier}
         raise KalshiDataError("unreachable")                                   # the loop returns or raises
 
-    def series(self, ticker: str, *, raw: bool = False) -> dict:
-        """Read a series; raw records preserve omitted and null fee fields for validation."""
-        payload = self.get_json("/series/" + urllib.parse.quote(ticker, safe=""))
-        row = payload.get("series") if isinstance(payload, dict) else None
-        if raw:
-            if not isinstance(row, dict) or row.get("ticker") != ticker:
-                raise KalshiDataError("missing or unexpected series record")
-            return row
-        row = row or {}
+    def series(self, ticker: str) -> dict:
+        """A series' ticker, title, `fee_type` and `fee_multiplier` (None when the series does not say)."""
+        row = self.get_json("/series/%s" % ticker).get("series") or {}
         return {"ticker": row.get("ticker", ticker), "title": row.get("title"), "fee_type": row.get("fee_type"),
                 "fee_multiplier": _num(row.get("fee_multiplier"))}
 

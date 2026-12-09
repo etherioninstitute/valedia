@@ -1,6 +1,9 @@
 import math
 from datetime import date, datetime, timedelta, timezone
 
+from decimal import Decimal
+
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -56,11 +59,45 @@ def test_kalshi_quadratic_fee_rounds_up_to_the_cent(reg):
     assert reg.fee_for("kalshi", "event_contract", "taker", quantity=3, price=0.10,
                        series_ticker="MAKER").total == pytest.approx(0.02)
     assert taker.bps == pytest.approx(1.75 / 50 * 1e4)
-    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=0, price=0.5, series_ticker="MAKER").total == 0.0
     with pytest.raises(ValueError):
         reg.fee_for("kalshi", "event_contract", "taker", quantity=10, price=1.0, series_ticker="MAKER")
+    reg.register_kalshi_series({"ticker": "HUGE", "fee_type": "quadratic", "fee_multiplier": 1e308}, [],
+                               effective_from="2026-01-01")
     with pytest.raises(ValueError, match="finite fee"):
-        reg.fee_for("kalshi", "event_contract", "taker", quantity=math.nan, price=0.5, series_ticker="MAKER")
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=1e300, price=0.5, series_ticker="HUGE")
+
+
+def test_kalshi_fee_at_three_times_the_maker_rate_has_no_float_noise(reg):
+    reg.register_kalshi_series({"ticker": "M3", "fee_type": "quadratic_with_maker_fees", "fee_multiplier": 3}, [],
+                               effective_from="2026-01-01")
+    fee = reg.fee_for("kalshi", "event_contract", "maker", quantity=400, price=0.5, series_ticker="M3")
+    assert fee.commission == 5.25                                   # 0.0525 x 400 x 0.25
+
+
+# Guard: Kalshi contract counts.
+# State: quantity passed to fee_for. Transitions: one lookup. Values: None, bool, str, Decimal, object, 0,
+#   negative, fraction, nan, inf, huge int, whole int/float/numpy.
+# Pre: quantity is an int or float (not bool); for Kalshi a whole number above zero. Refusal: ValueError.
+# Post: an accepted count prices as round_up_cent(rate x count x P(1-P)). Invariant: no TypeError escapes.
+@pytest.mark.parametrize("quantity", [None, True, False, "10", Decimal("10"), object(), 0, -1, 0.5, 10.25,
+                                      math.nan, math.inf, 10**400, np.bool_(True)])
+def test_kalshi_refuses_non_numeric_bool_and_non_whole_contract_counts(reg, quantity):
+    reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
+    with pytest.raises(ValueError):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=quantity, price=0.5, series_ticker="A")
+
+
+@pytest.mark.parametrize("quantity", [100, 100.0, np.int64(100), np.float64(100.0)])
+def test_kalshi_accepts_whole_contract_counts_of_any_real_type(reg, quantity):
+    reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
+    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=quantity, price=0.5,
+                       series_ticker="A").total == pytest.approx(1.75)
+
+
+@pytest.mark.parametrize("quantity", [None, True, "10", Decimal("10"), object()])
+def test_per_contract_fee_refuses_bool_and_non_numeric_quantity_with_value_error(reg, quantity):
+    with pytest.raises(ValueError, match="non-negative quantity"):
+        reg.fee_for("alpaca", "option", "taker", quantity=quantity)
 
 
 def test_kalshi_fees_use_series_and_trade_date_for_both_legs(reg):
@@ -115,17 +152,40 @@ def test_kalshi_load_keeps_history_and_checks_snapshot_from_observation(reg):
                 "fee_type": "quadratic", "fee_multiplier": 0.5}]
     series = {"ticker": "A", "fee_type": "quadratic"}
     reg.load_kalshi_series(series, history, observed_at="2026-06-03T15:00:00Z")
-    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
-                       as_of="2026-06-02", series_ticker="A").total == pytest.approx(0.88)
+    # The x0.5 change in force at the observation contradicts the x1 snapshot: an unrecorded change lies
+    # between them, so nothing from the change on can be priced, not even dates before the observation.
+    for when in ("2026-06-01T12:00:00Z", "2026-06-02", "2026-06-03T15:00:00Z"):
+        with pytest.raises(UnverifiedFeeError, match="disagreement"):
+            reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5, as_of=when, series_ticker="A")
     with pytest.raises(UnverifiedFeeError, match="no historical"):
         reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
                     as_of="2026-05-31", series_ticker="A")
-    with pytest.raises(UnverifiedFeeError, match="disagreement"):
-        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
-                    as_of="2026-06-03T15:00:00Z", series_ticker="A")
     reg.load_kalshi_series(series | {"fee_multiplier": 0.5}, history, observed_at="2026-06-03T15:00:00Z")
-    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
-                       as_of="2026-06-04", series_ticker="A").total == pytest.approx(0.88)
+    for when in ("2026-06-02", "2026-06-04"):
+        assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
+                           as_of=when, series_ticker="A").total == pytest.approx(0.88)
+
+
+def test_kalshi_history_contradicting_a_later_snapshot_refuses_earlier_dates(reg):
+    history = [{"series_ticker": "A", "scheduled_ts": "2026-03-01T00:00:00Z", "fee_type": "quadratic",
+                "fee_multiplier": 1}]
+    reg.load_kalshi_series({"ticker": "A", "fee_type": "quadratic_with_combo_maker_fees", "fee_multiplier": 2},
+                           history, observed_at="2026-06-01T15:00:00Z")
+    with pytest.raises(UnverifiedFeeError, match="disagreement"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5, as_of="2026-05-01",
+                    series_ticker="A")
+
+
+def test_kalshi_documented_baseline_refuses_a_disagreeing_change_at_the_same_instant(reg):
+    reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [
+        {"series_ticker": "A", "scheduled_ts": "2026-06-01T00:00:00Z",
+         "fee_type": "quadratic_with_combo_maker_fees", "fee_multiplier": 2},
+    ], effective_from="2026-06-01")
+    with pytest.raises(UnverifiedFeeError, match="disagreement") as exc:
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5, as_of="2026-07-01",
+                    series_ticker="A")
+    assert "fee_type='quadratic'" in str(exc.value)
+    assert "fee_type='quadratic_with_combo_maker_fees'" in str(exc.value)
 
 
 @pytest.mark.parametrize("as_of", [date(2026, 6, 1), "2026-06-01"])
@@ -143,22 +203,54 @@ def test_kalshi_same_day_date_only_cannot_see_snapshot_observed_after_midnight(r
 @pytest.mark.parametrize("fields,total", [({}, 1.75), ({"fee_multiplier": None}, None),
                                           ({"fee_multiplier": "broken"}, None), ({"fee_multiplier": True}, None)])
 def test_kalshi_load_distinguishes_omitted_multiplier_from_invalid_values(reg, fields, total):
-    reg.load_kalshi_series({"ticker": "A", "fee_type": "quadratic"} | fields, [], observed_at="2026-01-01")
     kwargs = dict(quantity=100, price=0.5, series_ticker="A")
     if total is None:
         with pytest.raises(UnverifiedFeeError, match="invalid Kalshi fee multiplier"):
+            reg.load_kalshi_series({"ticker": "A", "fee_type": "quadratic"} | fields, [], observed_at="2026-01-01")
+        with pytest.raises(UnverifiedFeeError, match="no Kalshi fee schedule"):
             reg.fee_for("kalshi", "event_contract", "taker", **kwargs)
     else:
+        reg.load_kalshi_series({"ticker": "A", "fee_type": "quadratic"} | fields, [], observed_at="2026-01-01")
         assert reg.fee_for("kalshi", "event_contract", "taker", **kwargs).total == pytest.approx(total)
 
 
-@pytest.mark.parametrize("history", [None, {}, [None]])
-def test_unusable_kalshi_refresh_refuses_to_price_from_an_earlier_snapshot(reg, history):
-    series = {"ticker": "A", "fee_type": "quadratic"}
-    reg.register_kalshi_series(series, [], effective_from="2026-01-01")
-    reg.load_kalshi_series(series, history, observed_at="2026-01-01")
-    with pytest.raises(UnverifiedFeeError, match="history|fee change"):
-        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5, series_ticker="A")
+# Guard: storing a Kalshi record.
+# State: ticker -> stored (series, changes, baseline, documented) copy.
+# Transitions: register/load with a good or bad snapshot, history or baseline; values: each defect
+#   validate_series_record refuses, for an already-stored ticker and for a new one.
+# Pre: the record passes validate_series_record. Refusal: the error propagates and the ticker is removed.
+# Post: success stores a deep copy; failure leaves no entry for that ticker; other tickers are unchanged.
+# Invariants: every stored entry passed validation; a failed refresh never leaves the older schedule.
+# Liveness: a later valid refresh stores the ticker again.
+@pytest.mark.parametrize("load", [True, False], ids=["load", "register"])
+@pytest.mark.parametrize("series,history,baseline,reason", [
+    ({"ticker": "A", "fee_type": "quadratic"}, None, "2026-01-01", "history"),
+    ({"ticker": "A", "fee_type": "quadratic"}, {}, "2026-01-01", "history"),
+    ({"ticker": "A", "fee_type": "quadratic"}, [None], "2026-01-01", "fee change"),
+    ({"ticker": "A", "fee_type": "quadratic"}, [{"series_ticker": "A", "scheduled_ts": "2026-03-01",
+                                                 "fee_type": "quadratic", "fee_multiplier": 1}],
+     "2026-01-01", "UTC offset"),
+    ({"ticker": "A", "fee_type": "flat"}, [], "2026-01-01", "unrecognized"),
+    ({"ticker": "A", "fee_type": "quadratic", "fee_multiplier": 0}, [], "2026-01-01", "multiplier"),
+    ({"ticker": "A", "fee_type": "quadratic"}, [], "2026-01-01T00:00:00", "timestamp"),
+    ({"ticker": "A", "fee_type": "quadratic"}, [], None, "timestamp"),
+])
+def test_failed_kalshi_refresh_removes_the_earlier_schedule(reg, load, series, history, baseline, reason):
+    good = {"ticker": "A", "fee_type": "quadratic"}
+    reg.register_kalshi_series(good, [], effective_from="2026-01-01")
+    reg.register_kalshi_series(good | {"ticker": "B"}, [], effective_from="2026-01-01")
+    store = reg.load_kalshi_series if load else reg.register_kalshi_series
+    with pytest.raises(UnverifiedFeeError, match=reason):
+        if load:
+            store(series, history, observed_at=baseline)
+        else:
+            store(series, history, effective_from=baseline)
+    kwargs = dict(quantity=100, price=0.5, as_of="2026-02-01")
+    with pytest.raises(UnverifiedFeeError, match="no Kalshi fee schedule"):
+        reg.fee_for("kalshi", "event_contract", "taker", series_ticker="A", **kwargs)
+    assert reg.fee_for("kalshi", "event_contract", "taker", series_ticker="B", **kwargs).total == pytest.approx(1.75)
+    reg.load_kalshi_series(good, [], observed_at="2026-01-01")
+    assert reg.fee_for("kalshi", "event_contract", "taker", series_ticker="A", **kwargs).total == pytest.approx(1.75)
 
 
 @pytest.mark.parametrize("series", [None, 123, {}, {"ticker": None}, {"ticker": ""}, {"ticker": " "}, {"ticker": 123}])

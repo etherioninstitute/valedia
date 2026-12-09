@@ -11,6 +11,7 @@ Rules this module enforces:
 from __future__ import annotations
 
 import math
+import numbers
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -18,10 +19,11 @@ from functools import lru_cache
 
 import duckdb
 import exchange_calendars as xcals
+import numpy as np
 import pandas as pd
 
 from valedia_trader.data_and_fees.kalshi_series_fees import (
-    UnverifiedFeeError, resolve_series_fees, round_up_cent, utc_instant,
+    UnverifiedFeeError, resolve_series_fees, round_up_cent, utc_instant, validate_series_record,
 )
 
 __all__ = ["VenueRegistry", "FeeBreakdown", "UnverifiedFeeError", "PreCloseAction", "REFRESH_PLAN",
@@ -122,6 +124,19 @@ def _naive(ts) -> datetime:
     return _utc(ts).tz_localize(None).to_pydatetime()
 
 
+def _is_number(value) -> bool:
+    """A real quantity: int or float (numpy numbers included), never a bool, a string or None."""
+    return isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
+
+
+def _whole_contracts(quantity) -> bool:
+    """Kalshi trades whole contracts: a finite count above zero with no fractional part."""
+    try:
+        return math.isfinite(quantity) and quantity > 0 and quantity == int(quantity)
+    except (OverflowError, ValueError):
+        return False
+
+
 @lru_cache(maxsize=8)
 def _calendar(code: str):
     return xcals.get_calendar(code)
@@ -171,6 +186,7 @@ class VenueRegistry:
 
         Use the snapshot's observation time and preserve the raw fee_multiplier key's presence.
         A date-only lookup is at UTC midnight and cannot look ahead to a snapshot later that day.
+        A record that fails validation raises and removes any earlier entry for the same ticker.
         """
         self._store_kalshi_series(series, fee_changes, observed_at, documented_baseline=False)
 
@@ -179,8 +195,14 @@ class VenueRegistry:
         ticker = series.get("ticker") if isinstance(series, dict) else None
         if not isinstance(ticker, str) or not ticker.strip():
             raise UnverifiedFeeError("missing Kalshi series ticker")
-        baseline = utc_instant(effective_from)
-        self._kalshi_schedules[ticker] = deepcopy((series, fee_changes, baseline, documented_baseline))
+        # A refresh that fails validation drops the old entry: a stale schedule must not keep pricing.
+        try:
+            validate_series_record(series, fee_changes, effective_from=effective_from)
+            stored = deepcopy((series, fee_changes, utc_instant(effective_from), documented_baseline))
+        except Exception:
+            self._kalshi_schedules.pop(ticker, None)
+            raise
+        self._kalshi_schedules[ticker] = stored
 
     def upsert_fee(self, venue: str, product: str, model: str, maker: float | None, taker: float | None, *,
                    effective_from, source: str, as_of, extra_bps: float | None = 0.0, fixed: float | None = 0.0,
@@ -218,8 +240,9 @@ class VenueRegistry:
                 quantity: float | None = None, price: float | None = None, as_of=None,
                 series_ticker: str | None = None) -> FeeBreakdown:
         """Fee for one fill. `liquidity` is 'maker' or 'taker'. bps models need `notional`; per_contract
-        needs `quantity`. Kalshi event contracts also need a registered `series_ticker`, contracts
-        and a dollar price in (0, 1). For Kalshi, the breakdown date records the lookup date."""
+        needs `quantity` (an int or float, never a bool). Kalshi event contracts also need a registered
+        `series_ticker`, a whole positive number of contracts and a dollar price in (0, 1). For Kalshi,
+        the breakdown date records the lookup date."""
         if liquidity not in ("maker", "taker"):
             raise ValueError("liquidity must be 'maker' or 'taker'")
         if venue == "kalshi":
@@ -241,13 +264,15 @@ class VenueRegistry:
                 raise ValueError("a bps fee needs a non-negative notional")
             commission, extra = notional * rate * 1e-4, notional * extra_bps * 1e-4 + fixed
         elif model == "per_contract":
-            if quantity is None or quantity < 0:
+            if not _is_number(quantity) or quantity < 0:
                 raise ValueError("a per-contract fee needs a non-negative quantity")
             commission, extra = quantity * rate, fixed
             notional = notional if notional is not None else float("nan")
         else:
-            if quantity is None or quantity < 0 or price is None or not 0.0 < price < 1.0:
+            if not _is_number(quantity) or quantity < 0 or price is None or not 0.0 < price < 1.0:
                 raise ValueError("the Kalshi fee needs contracts and a price strictly between 0 and 1")
+            if venue == "kalshi" and not _whole_contracts(quantity):
+                raise ValueError("the Kalshi fee needs a whole, positive number of contracts")
             raw = mult * rate * quantity * price * (1.0 - price)
             if venue == "kalshi":
                 if not math.isfinite(raw):

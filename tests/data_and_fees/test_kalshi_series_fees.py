@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 
 from valedia_trader.data_and_fees.kalshi_series_fees import (
-    FeeCoefficients, UnverifiedFeeError, fill_fee_mismatch, resolve_series_fees, utc_instant,
+    FeeCoefficients, UnverifiedFeeError, fill_fee_mismatch, resolve_series_fees, utc_instant, validate_series_record,
 )
 
 
@@ -76,10 +76,11 @@ def test_active_change_is_latest_by_effective_time(when, expected):
     assert resolve(changes=[later, change()], as_of=when, documented_baseline=True) == pytest.approx(expected)
 
 
-def test_snapshot_cannot_price_earlier_dates_but_history_can():
+def test_snapshot_cannot_price_earlier_dates_but_agreeing_history_can():
+    agreeing = dict(fee_type="quadratic_with_maker_fees", multiplier=2)
     with pytest.raises(UnverifiedFeeError, match="no historical"):
-        resolve(changes=[change()], as_of="2026-02-01", effective_from=LATER)
-    assert resolve(changes=[change()], as_of=CHANGE, effective_from=LATER) == pytest.approx((0.035, 0.14))
+        resolve(changes=[change()], as_of="2026-02-01", effective_from=LATER, **agreeing)
+    assert resolve(changes=[change()], as_of=CHANGE, effective_from=LATER, **agreeing) == pytest.approx((0.035, 0.14))
     with pytest.raises(UnverifiedFeeError, match="no historical"):
         resolve(as_of="2026-02-01", effective_from=LATER)
 
@@ -112,7 +113,7 @@ def test_snapshot_disagreement_names_both_schedules(fee_type, multiplier, when):
         resolve(fee_type, multiplier, changes=[change()], as_of=when, effective_from=LATER)
     message = str(exc.value)
     assert f"snapshot (fee_type={fee_type!r}, fee_multiplier={multiplier})" in message
-    assert "active change (fee_type='quadratic_with_maker_fees', fee_multiplier=2)" in message
+    assert "change at 2026-03-01T12:00:00+00:00 (fee_type='quadratic_with_maker_fees', fee_multiplier=2)" in message
 
 
 def test_snapshot_and_change_multipliers_must_agree_before_float_conversion():
@@ -162,12 +163,19 @@ def test_unknown_change_refuses_only_when_active_and_does_not_fall_back(changed_
     assert resolve(changes=changes, as_of=LATER, documented_baseline=True) == pytest.approx((0.035, 0.14))
 
 
-@pytest.mark.parametrize("key", ["fee_type", "fee_multiplier"])
-def test_incomplete_change_does_not_inherit_a_fee_field(key):
-    row = change()
+# A change without fee_multiplier must refuse on the multiplier itself. The snapshot matches the change
+# (or the baseline is documented), so a change read with multiplier 1 would price instead of refusing.
+@pytest.mark.parametrize("key,reason", [("fee_type", "unrecognized Kalshi fee type"),
+                                        ("fee_multiplier", "invalid Kalshi fee multiplier")])
+@pytest.mark.parametrize("documented", [False, True])
+def test_incomplete_change_does_not_inherit_a_fee_field(key, reason, documented):
+    row = change(fee_multiplier=1)
     del row[key]
-    with pytest.raises(UnverifiedFeeError):
-        resolve(changes=[row], as_of=CHANGE)
+    snapshot = dict(fee_type="quadratic_with_maker_fees", multiplier=1)
+    assert resolve(changes=[change(fee_multiplier=1)], as_of=CHANGE, documented_baseline=documented,
+                   **snapshot) == pytest.approx((0.0175, 0.07))
+    with pytest.raises(UnverifiedFeeError, match=reason):
+        resolve(changes=[row], as_of=CHANGE, documented_baseline=documented, **snapshot)
 
 
 @pytest.mark.parametrize("series", [None, {}, {"ticker": 1}, {"ticker": " "}])
@@ -184,6 +192,9 @@ def test_series_identity_is_required(series):
     ([change(scheduled_ts=None)], "invalid Kalshi fee timestamp"),
     ([change(scheduled_ts="invalid")], "invalid Kalshi fee timestamp"),
     ([change(scheduled_ts="2026-03-01T12:00:00")], "missing UTC offset"),
+    ([change(scheduled_ts="2026-03-01")], "missing UTC offset"),
+    ([change(scheduled_ts=date(2026, 3, 1))], "missing UTC offset"),
+    ([change(scheduled_ts=datetime(2026, 3, 1, 12))], "missing UTC offset"),
     ([change(), change(scheduled_ts="2026-03-01T07:00:00-05:00")], "duplicate"),
 ])
 def test_invalid_history_refuses_even_before_a_change(changes, reason):
@@ -223,8 +234,11 @@ def test_fill_check_rounds_the_order_total_once_and_uses_liquidity_price_and_cou
 
 
 def test_fill_check_does_not_downcast_decimal_before_rounding():
-    fills = [(0.5, Decimal("400000.000000000004"), True, Decimal("100000.0201"))]
-    assert not fill_fee_mismatch(FeeCoefficients(0, 1), fills)
+    # Raw fee 100000.0000000000004 rounds up to 100000.01; a float downcast would give 100000.00.
+    fills = [(0.5, 400000, True, Decimal("100000.0201"))]
+    assert not fill_fee_mismatch(FeeCoefficients(0, Decimal("1.000000000000000001")), fills)
+    assert fill_fee_mismatch(FeeCoefficients(0, Decimal("1.000000000000000001")),
+                             [(0.5, 400000, True, Decimal("100000.0202"))])
 
 
 def test_valid_empty_fills_have_no_mismatch():
@@ -274,3 +288,205 @@ def test_fill_check_validates_later_fills_after_a_maker_fee_mismatch():
 
 def test_finite_inputs_can_produce_theoretical_fees_beyond_float_range():
     assert fill_fee_mismatch(FeeCoefficients(0, 1e308), [(0.5, 1e308, True, 0)])
+
+
+# ---- Guard: the snapshot must agree with the change in force at its baseline -----------------------------
+# State: snapshot schedule S, baseline B, documented flag D, changes {t: schedule}, lookup W.
+# Transitions: one lookup W per call; nothing is stored. Values tried: W before, at and after every change
+#   and B; the in-force change before B, at B or absent; agreeing and disagreeing schedules; D on and off.
+# Pre: let P be the latest change with t <= B. A lookup may price only if not (S != P's schedule and
+#   W >= t_P and (not D or t_P == B)). Refusal is UnverifiedFeeError naming both schedules.
+# Post: when it prices, W < B gives the active change (or refuses with none); W >= B gives S when no
+#   change is active or (D) the active change is older than B, else the active change, which must equal S
+#   unless D.
+# Invariants: no lookup returns a schedule history and snapshot contradict on; a returned schedule is
+#   always the snapshot or a recorded change.
+# Liveness: dates before P keep pricing from earlier history; refusals never spread before t_P.
+S_BASE = "2026-06-01T00:00:00Z"
+SNAP = (0.0, 0.07)                                   # quadratic x1
+SCHEDULES = {"agree": ("quadratic", 1, SNAP), "maker": ("quadratic_with_maker_fees", 1, (0.0175, 0.07)),
+             "combo2": ("quadratic_with_combo_maker_fees", 2, (0.07, 0.14)), "x3": ("quadratic", 3, (0.0, 0.21))}
+EARLY, MID = "2026-02-01T00:00:00Z", "2026-03-01T00:00:00Z"
+POST = "2026-08-01T00:00:00Z"
+LOOKUPS = ("2026-01-15T00:00:00Z", "2026-02-15T00:00:00Z", MID, "2026-04-01T00:00:00Z", S_BASE,
+           "2026-07-01T00:00:00Z", "2026-08-15T00:00:00Z")
+REFUSE = "refuse"
+
+
+def _instant(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def _spec(changes, when, documented):
+    """The rule written out, independent of the resolver's code path."""
+    w, b = _instant(when), _instant(S_BASE)
+    times = sorted(_instant(t) for t in changes)
+    sched = {_instant(t): SCHEDULES[name][2] for t, name in changes.items()}
+    in_force = max((t for t in times if t <= b), default=None)
+    if in_force is not None and sched[in_force] != SNAP and w >= in_force and (not documented or in_force == b):
+        return REFUSE
+    active = max((t for t in times if t <= w), default=None)
+    if w < b:
+        return sched[active] if active is not None else REFUSE
+    if active is None or (documented and active < b):
+        return SNAP
+    if documented:
+        return sched[active]
+    return SNAP if sched[active] == SNAP else REFUSE
+
+
+def _layouts():
+    for anchor in (None, MID, S_BASE):
+        for verdict in (("agree", "combo2") if anchor else (None,)):
+            for post in (None, "agree", "x3"):
+                changes = {EARLY: "maker"}
+                if anchor:
+                    changes[anchor] = verdict
+                if post:
+                    changes[POST] = post
+                yield pytest.param(changes, id=f"anchor={anchor and anchor[5:10]}-{verdict}-post={post}")
+
+
+@pytest.mark.parametrize("documented", [False, True], ids=["observed", "documented"])
+@pytest.mark.parametrize("when", LOOKUPS)
+@pytest.mark.parametrize("changes", list(_layouts()))
+def test_baseline_agreement_whole_input_table(changes, when, documented):
+    rows = [{"series_ticker": "KXTEST", "scheduled_ts": t, "fee_type": SCHEDULES[name][0],
+             "fee_multiplier": SCHEDULES[name][1]} for t, name in changes.items()]
+    expected = _spec(changes, when, documented)
+    if expected == REFUSE:
+        with pytest.raises(UnverifiedFeeError, match="no historical|disagreement"):
+            resolve(changes=rows, as_of=when, effective_from=S_BASE, documented_baseline=documented)
+    else:
+        assert resolve(changes=rows, as_of=when, effective_from=S_BASE,
+                       documented_baseline=documented) == pytest.approx(expected)
+
+
+def test_history_contradicting_an_observed_snapshot_refuses_dates_before_the_observation():
+    history = [change(scheduled_ts="2026-03-01T00:00:00Z", fee_type="quadratic", fee_multiplier=1)]
+    snapshot = dict(fee_type="quadratic_with_combo_maker_fees", multiplier=2)
+    for when in ("2026-03-01T00:00:00Z", "2026-05-01", "2026-06-01T14:59:59Z", "2026-06-01T15:00:00Z"):
+        with pytest.raises(UnverifiedFeeError, match="disagreement") as exc:
+            resolve(changes=history, as_of=when, effective_from="2026-06-01T15:00:00Z", **snapshot)
+        assert "snapshot (fee_type='quadratic_with_combo_maker_fees', fee_multiplier=2)" in str(exc.value)
+        assert "change at 2026-03-01T00:00:00+00:00 (fee_type='quadratic', fee_multiplier=1)" in str(exc.value)
+    with pytest.raises(UnverifiedFeeError, match="no historical"):
+        resolve(changes=history, as_of="2026-02-28T23:59:59Z", effective_from="2026-06-01T15:00:00Z", **snapshot)
+
+
+def test_only_the_change_in_force_at_the_observation_is_compared_with_the_snapshot():
+    history = [change(scheduled_ts=EARLY, fee_type="quadratic_with_maker_fees", fee_multiplier=1),
+               change(scheduled_ts=MID, fee_type="quadratic", fee_multiplier=1)]
+    assert resolve(changes=history, as_of="2026-02-15", effective_from=S_BASE) == pytest.approx((0.0175, 0.07))
+    assert resolve(changes=history, as_of="2026-04-01", effective_from=S_BASE) == pytest.approx(SNAP)
+
+
+@pytest.mark.parametrize("documented", [False, True])
+def test_disagreeing_change_at_the_exact_baseline_refuses_from_the_baseline_on(documented):
+    history = [change(scheduled_ts=EARLY, fee_type="quadratic", fee_multiplier=1),
+               change(scheduled_ts=S_BASE, fee_type="quadratic_with_combo_maker_fees", fee_multiplier=2)]
+    for when in (S_BASE, "2026-07-01"):
+        with pytest.raises(UnverifiedFeeError, match="disagreement") as exc:
+            resolve(changes=history, as_of=when, effective_from="2026-06-01", documented_baseline=documented)
+        assert "snapshot (fee_type='quadratic', fee_multiplier=1)" in str(exc.value)
+        assert "(fee_type='quadratic_with_combo_maker_fees', fee_multiplier=2)" in str(exc.value)
+    assert resolve(changes=history, as_of="2026-05-31T23:59:59Z", effective_from="2026-06-01",
+                   documented_baseline=documented) == pytest.approx(SNAP)
+
+
+def test_documented_baseline_accepts_an_agreeing_change_at_the_exact_baseline():
+    history = [change(scheduled_ts=S_BASE, fee_type="quadratic", fee_multiplier=1)]
+    assert resolve(changes=history, as_of="2026-07-01", effective_from="2026-06-01",
+                   documented_baseline=True) == pytest.approx(SNAP)
+
+
+def test_unverifiable_change_in_force_at_the_observation_refuses_only_from_that_change():
+    history = [change(scheduled_ts=EARLY, fee_type="quadratic", fee_multiplier=1),
+               change(scheduled_ts=MID, fee_type="quadratic", fee_multiplier=None)]
+    assert resolve(changes=history, as_of="2026-02-15", effective_from=S_BASE) == pytest.approx(SNAP)
+    with pytest.raises(UnverifiedFeeError, match="invalid Kalshi fee multiplier"):
+        resolve(changes=history, as_of="2026-04-01", effective_from=S_BASE)
+
+
+# ---- Guard: coefficients are built from the written decimals --------------------------------------------
+# State: (fee_type, multiplier) -> (maker, taker) floats.
+# Transitions: one build per schedule. Values: every fee type x multipliers 1, 0.5, 2, 3, 0.1, 7, 2**53 + 1.
+# Pre: as before (known type, finite positive int/float multiplier, nonzero representable result).
+# Post: each coefficient is the float nearest to base_decimal x multiplier_decimal, rounded once.
+# Invariants: a theoretical fee from these coefficients carries no binary noise into the cent rounding.
+# Liveness: n/a (pure function).
+@pytest.mark.parametrize("fee_type,maker,taker", [("quadratic", "0", "0.07"),
+                                                  ("quadratic_with_maker_fees", "0.0175", "0.07"),
+                                                  ("quadratic_with_combo_maker_fees", "0.035", "0.07")])
+@pytest.mark.parametrize("multiplier", [1, 0.5, 2, 3, 0.1, 7, 2**53 + 1])
+def test_coefficients_are_exact_decimal_products_rounded_once(fee_type, maker, taker, multiplier):
+    scale = Decimal(multiplier) if isinstance(multiplier, int) else Decimal(repr(multiplier))
+    assert tuple(resolve(fee_type, multiplier)) == (float(Decimal(maker) * scale), float(Decimal(taker) * scale))
+
+
+def test_maker_coefficient_times_three_has_no_float_noise_in_the_fill_check():
+    coefficients = resolve("quadratic_with_maker_fees", 3)
+    assert coefficients.maker_coef == 0.0525 and repr(coefficients.maker_coef) == "0.0525"
+    # 0.0525 x 400 x 0.25 = 5.25 exactly. Paid 5.2399 is 0.0101 away (no mismatch); 5.2398 is 0.0102 away.
+    assert not fill_fee_mismatch(coefficients, [(0.5, 400, False, 5.2399)])
+    assert fill_fee_mismatch(coefficients, [(0.5, 400, False, 5.2398)])
+
+
+# ---- Guard: fill check input shapes and whole contract counts -------------------------------------------
+# State: coefficients pair and a sequence of (price, count, is_taker, fee_cost) fills.
+# Transitions: one check per call. Values: None, wrong lengths, strings, mappings, scalars, fractional and
+#   whole counts as int, float and Decimal.
+# Pre: coefficients is a 2-item tuple or list; fills is a non-string, non-mapping iterable of 4-item tuples
+#   or lists; each count is a whole number above zero. Refusal is ValueError, never TypeError.
+# Post: a valid input returns a bool, as before.
+# Invariants: no malformed input reaches the arithmetic.
+# Liveness: n/a (pure function).
+@pytest.mark.parametrize("coefficients", [None, 0.07, (0.07,), (0, 0.07, 1), "ab", {"maker": 0, "taker": 0.07},
+                                          {0, 0.07}])
+def test_coefficients_of_wrong_shape_refuse_with_value_error(coefficients):
+    with pytest.raises(ValueError, match="coefficient"):
+        fill_fee_mismatch(coefficients, [])
+
+
+@pytest.mark.parametrize("fills", [None, 5, "abcd", b"abcd", {(0.5, 1, True, 0.02): 1}])
+def test_fills_of_wrong_shape_refuse_with_value_error(fills):
+    with pytest.raises(ValueError, match="invalid Kalshi fill"):
+        fill_fee_mismatch(FeeCoefficients(0, 0.07), fills)
+
+
+@pytest.mark.parametrize("fill", [None, 5, "abcd", (0.5, 1, True), (0.5, 1, True, 0.02, 0), {0.5, 1, True, 0.02}])
+def test_one_fill_of_wrong_shape_refuses_with_value_error(fill):
+    with pytest.raises(ValueError, match="invalid Kalshi fill"):
+        fill_fee_mismatch(FeeCoefficients(0, 0.07), [fill])
+
+
+@pytest.mark.parametrize("count", [0.5, 1.5, 1.0000001, Decimal("1.5"), Decimal("2.000000000000000001")])
+def test_fractional_contract_counts_refuse(count):
+    with pytest.raises(ValueError, match="invalid Kalshi fill"):
+        fill_fee_mismatch(FeeCoefficients(0, 0.07), [(0.5, count, True, 0.02)])
+
+
+@pytest.mark.parametrize("count", [1, 1.0, Decimal("1"), Decimal("1.000")])
+def test_whole_contract_counts_in_any_number_type_are_accepted(count):
+    assert not fill_fee_mismatch(FeeCoefficients(0, 0.07), [(0.5, count, True, 0.02)])
+    assert not fill_fee_mismatch([0, 0.07], iter([[0.5, count, True, 0.02]]))
+
+
+# ---- Store-time validation (used by the registry before it keeps a record) ------------------------------
+def test_validate_series_record_returns_the_ticker_and_leaves_change_fee_fields_to_lookup():
+    rows = [change(fee_type="flat", fee_multiplier=None)]
+    assert validate_series_record({"ticker": "KXTEST", "fee_type": "quadratic"}, rows, effective_from=BASELINE) == "KXTEST"
+
+
+@pytest.mark.parametrize("series,changes,effective_from,reason", [
+    ({"ticker": " "}, [], BASELINE, "ticker"),
+    ({"ticker": "KXTEST", "fee_type": "flat"}, [], BASELINE, "unrecognized"),
+    ({"ticker": "KXTEST", "fee_type": "quadratic", "fee_multiplier": None}, [], BASELINE, "multiplier"),
+    ({"ticker": "KXTEST", "fee_type": "quadratic"}, [], "2026-01-01T00:00:00", "timestamp"),
+    ({"ticker": "KXTEST", "fee_type": "quadratic"}, None, BASELINE, "history"),
+    ({"ticker": "KXTEST", "fee_type": "quadratic"}, [change(scheduled_ts="2026-03-01")], BASELINE, "UTC offset"),
+    ({"ticker": "KXTEST", "fee_type": "quadratic"}, [change(), change()], BASELINE, "duplicate"),
+])
+def test_validate_series_record_refuses_each_time_independent_defect(series, changes, effective_from, reason):
+    with pytest.raises(UnverifiedFeeError, match=reason):
+        validate_series_record(series, changes, effective_from=effective_from)
