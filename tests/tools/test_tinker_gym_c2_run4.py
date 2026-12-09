@@ -722,8 +722,8 @@ def _q(primary=0.8, auc=0.7):
     return {"by_family": fams, "within_pass_auc": auc}
 
 
-def _seed(call1=0.9, valid=1.0, kept=26, comp=0.7):
-    return {"call1_ba": call1, "valid_json": valid, "groups_kept": kept, "composition_ba": comp}
+def _seed(call1=0.9, valid=1.0, kept=26, comp=0.7, n=200):
+    return {"call1_ba": call1, "valid_json": valid, "valid_json_n": n, "groups_kept": kept, "composition_ba": comp}
 
 
 def test_the_within_pass_auc_ranks_the_leaks_that_slipped_through_above_the_clean_items():
@@ -778,6 +778,153 @@ def test_the_stage1_seed_stops_the_pilots_on_composition_call1_valid_json_and_gr
     assert PI.seed_filters(_seed(kept=PF["groups_kept_min"] - 1), PF, T4) == ["groups_kept"]
     assert PI.seed_filters(_seed(comp=0.6, call1=PF["call1_ba_min"], valid=PF["valid_json_min"], kept=PF["groups_kept_min"]), PF, T4) == []      # (at the limit stays)
     assert PI.seed_filters({"call1_ba": None, "valid_json": None, "groups_kept": None, "composition_ba": None}, PF, T4) == ["composition", "call1", "valid_json", "groups_kept"]
+
+
+def test_the_seed_valid_json_rule_needs_200_answers_and_reads_only_a_probe_of_this_seed():
+    """Carbon tinker-run4-seedstop-2 (option C), a pre-pilot amendment: the 0.99 valid-JSON floor holds only on at least pilot.valid_json_probe_n (200) answers, so the seed's own 60-item format check can never pass it alone; a
+    probe counts only when it is a clean --mode seed-probe of this very seed (its seed run, its Stage-1 sampler and its model)."""
+    T4 = CFG["train"]
+    assert PF["valid_json_probe_n"] == 200 and PF["valid_json_min"] == 0.99
+    assert PI.seed_filters(_seed(n=200), PF, T4) == [] and PI.seed_filters(_seed(n=199), PF, T4) == ["valid_json"] and PI.seed_filters(_seed(n=60), PF, T4) == ["valid_json"]
+    for n in (None, "200", 200.0):
+        assert PI.seed_filters(_seed(n=n), PF, T4) == ["valid_json"], n
+    rec = {k: v for k, v in _seed_rec().items() if k != "valid_json_n"}            # (the seed record of a run before the amendment: no count of its own)
+    seed = {**_final_rec("seed", rec), "base_model": "free-id", "stage1_gate": {"n": 60, "valid_rate": 1.0}}
+    assert PI.seed_from_run(CFG, seed)["seed_stops"] == ["valid_json"]           # (the seed's own check: 60 of 60 at most, never 200)
+    assert PI.seed_from_run(CFG, {**seed, "seed": {**rec, "valid_json_n": 200}})["stop"] is None
+    def probe(valid=0.99, n=200, **kw):
+        return {"mode": "seed-probe", "exit_code": 0, "base_model": "free-id", "probe": {"seed_run": "seed-a", "sampler": "tinker://p1", "n": n, "valid": round(valid * n), "valid_json": valid}, **kw}
+    assert PI.seed_from_run(CFG, seed, probe(), "seed-a")["stop"] is None and PI.seed_from_run(CFG, seed, probe())["stop"] is None
+    assert PI.seed_from_run(CFG, seed, probe(valid=0.985), "seed-a")["seed_stops"] == ["valid_json"]
+    assert PI.seed_from_run(CFG, seed, probe(n=150, valid=1.0), "seed-a")["seed_stops"] == ["valid_json"]
+    assert PI.pick_from_runs(CFG, seed, _pilots())["stop"] and PI.pick_from_runs(CFG, seed, _pilots(), probe(), "seed-a")["stop"] is None
+    bad = {"another seed run": (probe(), "seed-b"), "another sampler": ({**probe(), "probe": {**probe()["probe"], "sampler": "tinker://p2"}}, "seed-a"),
+           "another model": (probe(base_model="paid-id"), "seed-a"), "not a probe run": (probe(mode="seed"), "seed-a"), "a stopped probe": (probe(exit_code=6), "seed-a"),
+           "an exit code that is text": (probe(exit_code="0"), "seed-a"), "no probe record": ({**probe(), "probe": None}, "seed-a")}
+    for what, (pr, name) in bad.items():
+        try:
+            PI.seed_from_run(CFG, seed, pr, name)
+        except ValueError:
+            continue
+        raise AssertionError(what)
+
+
+def test_the_seed_probe_command_judges_the_seed_on_its_probe_and_refuses_a_probe_of_another_seed():
+    import contextlib
+    import io
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        def put(name, rec):
+            (tmp / name).mkdir()
+            (tmp / name / "final.json").write_text(json.dumps(rec))
+            return str(tmp / name)
+        def run(*argv):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = PI.main(list(argv))
+            return code, out.getvalue().strip().splitlines(), err.getvalue()
+        rec = {**_seed_rec(), "valid_json_n": 60}
+        seed = put("seed-a", {**_final_rec("seed", rec), "base_model": "free-id"})
+        twin = put("seed-b", {**_final_rec("seed", rec), "base_model": "free-id"})          # (the same records under another run id)
+        pr = put("seed-a-probe", {"mode": "seed-probe", "exit_code": 0, "base_model": "free-id", "probe": {"seed_run": "seed-a", "sampler": "tinker://p1", "n": 200, "valid": 199, "valid_json": 0.995}})
+        a, b = put("a", _pilots()[0]), put("b", _pilots()[1])
+        assert run("--seed-run", seed, "--seed-only")[0] == PI.EXIT_STOP                        # (60 answers: the valid-JSON rule cannot pass)
+        code, out, _ = run("--seed-run", seed, "--seed-only", "--seed-probe", pr)
+        assert code == PI.EXIT_OK and json.loads(out[0])["stop"] is None
+        code, out, _ = run("--seed-run", seed, "--seed-probe", pr, "--pilot-run", a, "--pilot-run", b)
+        assert code == PI.EXIT_OK and out[-1] == "--pilot-winner 3e-05 --pilot-kl 0.04"
+        code, _, err = run("--seed-run", twin, "--seed-only", "--seed-probe", pr)
+        assert code == PI.EXIT_REFUSED and "not of this seed run" in err.replace("\\x20", " ")
+        assert run("--seed-run", seed, "--seed-only", "--seed-probe", str(tmp / "missing"))[0] == PI.EXIT_REFUSED
+
+
+def _probe_seed_folder(root, name, **over):
+    d = root / name
+    d.mkdir()
+    final = {"mode": "seed", "exit_code": 0, "free_tier": True, "base_model": TR.FREE_TIER_MODEL, "seed": {"stage1_sampler": "tinker://p1", "stage1_state": "tinker://s1"}}
+    final.update({k: v for k, v in over.items() if k in final})
+    (d / "final.json").write_text(json.dumps(final))
+    (d / "prereg.json").write_text(json.dumps({"base_model": over.get("prereg_model", TR.FREE_TIER_MODEL)}))
+    (d / "train.log").write_text("".join(f"run {name} mode=c2-free model={m}\n" for m in over.get("log_models", [TR.FREE_TIER_MODEL])))
+    return d
+
+
+def test_the_seed_probe_binding_reads_only_a_finished_free_seed_run_of_the_model():
+    """--mode seed-probe loads ONE path: the probed seed's Stage-1 sampler, from a plain run folder of a free seed run that ended at exit 0 and whose final.json, prereg.json and train.log all name the run's model; anything else is
+    refused (a paid seed, a pilot, a stopped seed, a link, a mixed log). The binding checks that sampler and nothing of C1."""
+    import tempfile
+    free = TR.FREE_TIER_MODEL
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "runs"
+        root.mkdir()
+        _probe_seed_folder(root, "seed-ok")
+        assert TR.seed_probe_problem(root, "seed-ok", free) == ({"seed_run": "seed-ok", "sampler": "tinker://p1"}, None)
+        cases = {"seed-pilot": {"mode": "pilot"}, "seed-stopped": {"exit_code": 5}, "seed-falsecode": {"exit_code": False}, "seed-paid": {"free_tier": False}, "seed-nofree": {"free_tier": None},
+                 "seed-nosampler": {"seed": {"stage1_sampler": None}}, "seed-fakepath": {"seed": {"stage1_sampler": "fake://p1"}}, "seed-paidmodel": {"base_model": TR.c1.PAID_MODEL},
+                 "seed-paidprereg": {"prereg_model": TR.c1.PAID_MODEL}, "seed-mixedlog": {"log_models": [free, TR.c1.PAID_MODEL]}}
+        for name, over in cases.items():
+            _probe_seed_folder(root, name, **over)
+            rec, why = TR.seed_probe_problem(root, name, free)
+            assert rec is None and why and name in why, (name, why)
+        (root / "seed-link").symlink_to(root / "seed-ok", target_is_directory=True)
+        assert TR.seed_probe_problem(root, "seed-link", free)[0] is None
+        assert TR.seed_probe_problem(root, "seed-gone", free)[0] is None and TR.seed_probe_problem(root, "../seed-ok", free)[0] is None
+        assert TR.seed_probe_problem(root, "seed-ok", TR.c1.PAID_MODEL)[0] is None                  # (a paid run's model: the free seed is not its own)
+    state = {"mode": "seed-probe", "probe_of": {"seed_run": "seed-ok", "sampler": "tinker://p1"}}
+    assert TR.loaded_paths(state, "tinker://c1") == [("the probed seed's Stage-1 sampler", "tinker://p1")]
+
+
+def test_the_seed_probe_takes_dev_items_only_and_never_a_held_out_one():
+    """The probe's prompts are the first pilot.valid_json_probe_n dev items: a smaller dev set, any loaded held-out item or a non-dev item among them is refused before any call. The run samples the probed seed's sampler once per item on
+    Stage 1's meter, under the call name seed_probe, and records the seed run, the sampler, n, the valid count and the valid rate."""
+    cfg = json.loads(json.dumps(CFG))
+    dev = [{"id": f"c2-dev-{i:05d}", "split": "dev"} for i in range(250)]
+    assert TR.probe_items(cfg, {"dev": dev, "heldout": []}) == dev[:200]
+    for data in ({"dev": dev[:199], "heldout": []}, {"dev": dev, "heldout": [{"id": "h", "split": "heldout"}]}, {"dev": dev[:10] + [{"id": "x", "split": "heldout"}] + dev[10:], "heldout": []},
+                 {"dev": dev[:10] + [{"id": "x"}] + dev[10:], "heldout": []}):
+        with pytest.raises(ValueError):
+            TR.probe_items(cfg, data)
+    assert TR.probe_items(cfg, {"dev": dev[:210] + [{"id": "x", "split": "heldout"}], "heldout": []}) == dev[:200]      # (past the probe's items: not taken)
+    calls, written = [], []
+    def ev(ctx, sampler, items, meter, reserve, call):
+        calls.append((sampler, len(items), all(i["split"] == "dev" for i in items), meter.name, reserve, call))
+        rows = [{"verdict": "PASS" if k >= 2 else None} for k in range(len(items))]
+        return {"metrics": {"valid_rate": 0.99}, "rows": rows}
+    ctx = _ns(cfg=cfg, dev=dev, heldout=[], meters={"stage1": _ns(name="stage1"), "rl": _ns(name="rl")}, backend=_ns(sampler=lambda path: ("sampler", path)),
+              state={"mode": "seed-probe", "probe_of": {"seed_run": "seed-a", "sampler": "tinker://p1"}}, writer=_ns(write=written.append))
+    with _Patch(TR, evaluate=ev):
+        res = TR.run_all(ctx, "tinker://c1", ("rl",))
+    want = {"seed_run": "seed-a", "sampler": "tinker://p1", "n": 200, "valid": 198, "valid_json": 0.99}
+    assert res["probe"] == want and calls == [(("sampler", "tinker://p1"), 200, True, "stage1", 0.0, "seed_probe")] and written == [{"kind": "seed_probe", **want}]
+    calls.clear()
+    ctx.heldout = [{"id": "h", "split": "heldout"}]
+    with _Patch(TR, evaluate=ev):
+        with pytest.raises(ValueError):
+            TR.run_all(ctx, "tinker://c1", ("rl",), {})
+    assert calls == []
+
+
+def test_the_seed_probe_mode_is_free_only_and_takes_its_seed_run():
+    """--mode seed-probe is a --free-tier run only (a paid or dry run of it is refused), it names the probed seed with --probe-seed-run (which no other mode takes), it is held to the seed's caps, its own estimate must fit them, and the
+    committed probe count is at least 200 (a smaller one is out of range)."""
+    a = lambda **kw: _ns(**{"mode": "seed-probe", "stage1_state": None, "stage1_sampler": None, "paid": False, "free_tier": True, "probe_seed_run": "seed-a", "defer_heldout": False, **kw})
+    assert TR.mode_arg_problems(a()) == []
+    for args in (a(paid=True, free_tier=False), a(free_tier=False), a(probe_seed_run=None), a(mode="seed"), a(mode="run4"), a(mode="pilot")):
+        assert TR.mode_arg_problems(args), vars(args)
+    cfg = json.loads(json.dumps(CFG))
+    got, seed = TR.apply_mode(cfg, "seed-probe"), TR.apply_mode(cfg, "seed")
+    assert got["caps_usd"] == seed["caps_usd"] and got["caps_usd"]["total"] == PF["seed_caps"]["total"] and got["arms"] == ["rl"]
+    with pytest.raises(ValueError):
+        TR.apply_mode(cfg, "seed-probe", lr_rl=PF["lr_rl_grid"][0])
+    caps = got["caps_usd"]
+    assert all(TR.mode_fits(got, {"probe": 0.05}, "seed-probe").values())
+    assert TR.mode_fits(got, {"probe": caps["stage1_sft"] + 0.01}, "seed-probe")["probe"] is False
+    assert TR.mode_fits(got, {"probe": caps["total"] - caps["unmetered_reserve"] + 0.01}, "seed-probe")["total"] is False
+    assert TR.config_range_problems(cfg) == [] and cfg["pilot"]["valid_json_probe_n"] == 200
+    cfg["pilot"]["valid_json_probe_n"] = 199
+    assert any("valid_json_probe_n" in p for p in TR.config_range_problems(cfg))
+    assert "seedstop" in json.dumps(CFG["run4"]["design_changes"]) and CFG["run4"]["changes"]["pilot.valid_json_probe_n"] == "absent -> 200"
 
 
 def _rl(kl=0.04, cm=0.0, call1=0.9, valid=1.0, worst=None, **q):
@@ -1033,7 +1180,7 @@ def _seed_ctx(state=None):
 def test_the_seed_run_records_what_the_pick_reads_and_never_opens_the_held_out_set():
     calls = []
     s1 = {"state": "tinker://s1", "sampler": "tinker://p1"}
-    gate = {"passed": True, "valid_rate": 0.995, "composition_ba": 0.71}
+    gate = {"passed": True, "n": 60, "valid_rate": 0.995, "composition_ba": 0.71}
     def ev(ctx, sampler, items, meter, reserve, call):
         calls.append(("evaluate", sampler, meter.name, reserve, call))
         return {"metrics": {"macro": 0.7}, "rows": ["r"]}
@@ -1043,7 +1190,7 @@ def test_the_seed_run_records_what_the_pick_reads_and_never_opens_the_held_out_s
                final_eval=lambda *a, **k: calls.append(("final_eval",)), run_rl=lambda *a, **k: calls.append(("run_rl",)))
     with _Patch(TR, **fns):
         res = TR.run_all(_seed_ctx(), "tinker://c1", ("rl",))
-    assert res["seed"] == {"lr_sft": CFG["train"]["lr_sft"], "call1_ba": 0.9, "valid_json": 0.995, "composition_ba": 0.71, "groups_kept": 25, "metrics": {"macro": 0.7, "within_pass_auc": 0.66},
+    assert res["seed"] == {"lr_sft": CFG["train"]["lr_sft"], "call1_ba": 0.9, "valid_json": 0.995, "valid_json_n": 60, "composition_ba": 0.71, "groups_kept": 25, "metrics": {"macro": 0.7, "within_pass_auc": 0.66},
                            "stage1_state": "tinker://s1", "stage1_sampler": "tinker://p1"}
     assert calls == [("stage1", "tinker://c1"), ("evaluate", ("sampler", "tinker://p1"), "stage1", 0.0, "seed_dev"), ("call1", "tinker://p1", "stage1", 0.0),
                      ("probe", ("sampler", "tinker://p1"), "stage1", PF["groups_probe"], 0.0)]                  # (no reference or final evaluation, no RL step)
@@ -2362,6 +2509,11 @@ K_SEEDSAME = [("test_the_two_seed_runs_share_one_shape_config_and_code",)]
 K_HREC = [("test_the_held_out_read_record_is_written_once_and_whole",)]
 K_TRACEC = [("test_the_trace_value_is_found_in_compact_json_and_any_whitespace",)]
 K_TIE = [("test_the_pick_takes_a_real_gain_in_the_dev_score_and_ties_go_to_the_lowest_family_then_the_brier_score",)]
+K_VJN = [("test_the_seed_valid_json_rule_needs_200_answers_and_reads_only_a_probe_of_this_seed",)]
+K_PROBECMD = [("test_the_seed_probe_command_judges_the_seed_on_its_probe_and_refuses_a_probe_of_another_seed",)]
+K_PROBEBIND = [("test_the_seed_probe_binding_reads_only_a_finished_free_seed_run_of_the_model",)]
+K_PROBEITEMS = [("test_the_seed_probe_takes_dev_items_only_and_never_a_held_out_one",)]
+K_PROBEMODE = [("test_the_seed_probe_mode_is_free_only_and_takes_its_seed_run",)]
 MUT4 = {
     # addendum 2 (Carbon tinker-run4-dr2-1): the free tier (item 14)
     "free_tier_takes_a_suffix": ("c2_train", 'return t.get("allow_free_tier") is True and t["base_model"] == FREE_TIER_MODEL', 'return t.get("allow_free_tier") is True and t["base_model"].lower().endswith(":free")', K_FREE14),
@@ -2566,7 +2718,7 @@ MUT4 = {
     "seed_groups_kept_filter_is_gone": ("c2_pilot", 'r["groups_kept"] >= pf["groups_kept_min"]', "True", K_SEED),
     "seed_composition_filter_is_gone": ("c2_pilot", 'r["composition_ba"] >= t["stage1_dev_ba_min"]', "True", K_SEED),
     "seed_composition_at_the_limit_is_out": ("c2_pilot", 'r["composition_ba"] >= t["stage1_dev_ba_min"]', 'r["composition_ba"] > t["stage1_dev_ba_min"]', K_SEED),
-    "seed_valid_json_filter_is_gone": ("c2_pilot", 'out.append("call1")\n    if not (_num(r.get("valid_json")) and r["valid_json"] >= pf["valid_json_min"]):\n        out.append("valid_json")\n    if not (_num(r.get("groups_kept"))', 'out.append("call1")\n    if False:\n        out.append("valid_json")\n    if not (_num(r.get("groups_kept"))', K_SEED),
+    "seed_valid_json_filter_is_gone": ("c2_pilot", 'out.append("call1")\n    n = r.get("valid_json_n")\n    if not (_num(r.get("valid_json")) and r["valid_json"] >= pf["valid_json_min"] and type(n) is int and n >= pf["valid_json_probe_n"]):\n        out.append("valid_json")\n    if not (_num(r.get("groups_kept"))', 'out.append("call1")\n    n = r.get("valid_json_n")\n    if False:\n        out.append("valid_json")\n    if not (_num(r.get("groups_kept"))', K_SEED),
     "kl_at_the_low_edge_is_out": ("c2_pilot", 'pf["kl_lo"] <= kl <= pf["kl_hi"]', 'pf["kl_lo"] < kl <= pf["kl_hi"]', K_RLF),
     "kl_at_the_high_edge_is_out": ("c2_pilot", 'pf["kl_lo"] <= kl <= pf["kl_hi"]', 'pf["kl_lo"] <= kl < pf["kl_hi"]', K_RLF),
     "confident_misses_at_the_limit_stay": ("c2_pilot", 'cm < pf["dev_cm_max"]', 'cm <= pf["dev_cm_max"]', K_RLF),
@@ -2611,8 +2763,8 @@ MUT4 = {
     "the_pilot_batch_at_the_threshold_is_small": ("c2_train", '        big = lr_rl >= pf["lr_rl_big_batch_from"]\n        out["train"]', '        big = lr_rl > pf["lr_rl_big_batch_from"]\n        out["train"]', K_MODE),
     "a_seed_or_pilot_takes_the_pick": ("c2_train", '    if pick:\n        raise', '    if False:\n        raise', K_MODEREF),
     "run_4_takes_pilot_flags": ("c2_train", 'if mode == "run4":\n        if lr_rl is not None or rl_steps is not None:', 'if mode == "run4":\n        if False:', K_MODEREF),
-    "the_seed_takes_pilot_flags": ("c2_train", 'if mode == "seed":\n        if lr_rl is not None or rl_steps is not None:', 'if mode == "seed":\n        if False:', K_MODEREF),
-    "the_mode_edits_the_committed_config": ("c2_train", 'out = json.loads(json.dumps(cfg))\n    if mode == "seed"', 'out = cfg\n    if mode == "seed"', K_MODE),
+    "the_seed_takes_pilot_flags": ("c2_train", 'if mode in ("seed", "seed-probe"):                                  # (the seed probe samples the seed\'s Stage-1 sampler inside the seed\'s own caps, on Stage 1\'s meter)\n        if lr_rl is not None or rl_steps is not None:', 'if mode in ("seed", "seed-probe"):                                  # (the seed probe samples the seed\'s Stage-1 sampler inside the seed\'s own caps, on Stage 1\'s meter)\n        if False:', K_MODEREF),
+    "the_mode_edits_the_committed_config": ("c2_train", 'out = json.loads(json.dumps(cfg))\n    if mode in ("seed", "seed-probe")', 'out = cfg\n    if mode in ("seed", "seed-probe")', K_MODE),
     "stage1_flags_pass_outside_a_pilot": ("c2_train", 'if args.mode != "pilot" and given and', 'if False and given and', K_MODEREF),
     "a_paid_pilot_needs_one_tinker_path": ("c2_train", 'and not all(isinstance(x, str) and x.startswith("tinker://")', 'and not any(isinstance(x, str) and x.startswith("tinker://")', K_MODEREF),
     "an_unpaid_pilot_needs_tinker_paths": ("c2_train", 'if args.paid and args.mode == "pilot" and not all(', 'if args.mode == "pilot" and not all(', K_MODEREF),
@@ -2709,6 +2861,39 @@ MUT4 = {
     "trace_span_trace_first_only": ("c2_reward", "            _, i = dec.raw_decode(text, i)", "            return None", K_TRACEC),
     "trace_span_any_value": ("c2_reward", "                if i >= n or text[i] != '\"':\n                    return None", "                if i >= n:\n                    return None", K_TRACEC),
     "p_span_spaced_colon_only": ("c2_reward", """_P_FIELD = re.compile(r'"p_leak"\\s*:\\s*(""", """_P_FIELD = re.compile(r'"p_leak": (""", K_TRACEC),
+    # the seed probe (Carbon tinker-run4-seedstop-2, option C: a pre-pilot amendment)
+    "vjn_count_unchecked": ("c2_pilot", ' and type(n) is int and n >= pf["valid_json_probe_n"]):', "):", K_VJN),
+    "vjn_count_floor_lowered": ("c2_pilot", 'n >= pf["valid_json_probe_n"]):', 'n >= 60):', K_VJN),
+    "vjn_seed_alone_counts_as_many": ("c2_pilot", 'r["valid_json_n"] = r.get("valid_json_n", (seed.get("stage1_gate") or {}).get("n"))', 'r["valid_json_n"] = 10 ** 6', K_VJN),
+    "vjn_probe_of_another_sampler": ("c2_pilot", 'if pr.get("sampler") != r.get("stage1_sampler") or (', 'if (', K_VJN),
+    "vjn_probe_of_another_seed_run": ("c2_pilot", '(seed_name is not None and pr.get("seed_run") != seed_name) or ', '', K_VJN),
+    "vjn_probe_of_another_model": ("c2_pilot", ' or probe.get("base_model") != seed.get("base_model"):', ':', K_VJN),
+    "vjn_probe_run_unchecked": ("c2_pilot", 'if probe.get("mode") != "seed-probe" or type(probe.get("exit_code")) is not int or probe.get("exit_code") != 0 or not isinstance(pr, dict):', 'if not isinstance(pr, dict):', K_VJN),
+    "vjn_probe_text_exit_code": ("c2_pilot", 'type(probe.get("exit_code")) is not int or probe.get("exit_code") != 0', 'probe.get("exit_code") not in (0, "0")', K_VJN),
+    "vjn_command_drops_the_probe": ("c2_pilot", "res = seed_from_run(cfg, seed, probe, name) if args.seed_only", "res = seed_from_run(cfg, seed, None, name) if args.seed_only", K_PROBECMD),
+    "vjn_command_skips_the_seed_name": ("c2_pilot", "    name = Path(args.seed_run).name", "    name = None", K_PROBECMD),
+    "vjn_seed_record_drops_its_count": ("c2_train", '"valid_json_n": gate["n"], ', '"valid_json_n": 10 ** 6, ', K_RSEED),
+    "probe_bind_any_mode": ("c2_train", 'if f.get("mode") != "seed" or type(f.get("exit_code")) is not int', 'if type(f.get("exit_code")) is not int', K_PROBEBIND),
+    "probe_bind_any_exit": ("c2_train", 'or f.get("exit_code") != 0 or f.get("free_tier") is not True', 'or f.get("free_tier") is not True', K_PROBEBIND),
+    "probe_bind_text_exit": ("c2_train", 'if f.get("mode") != "seed" or type(f.get("exit_code")) is not int or', 'if f.get("mode") != "seed" or', K_PROBEBIND),
+    "probe_bind_paid_seed": ("c2_train", 'or f.get("free_tier") is not True or not (isinstance(sampler, str)', 'or not (isinstance(sampler, str)', K_PROBEBIND),
+    "probe_bind_any_sampler": ("c2_train", 'not (isinstance(sampler, str) and sampler.startswith("tinker://")):\n        return None, f"--probe-seed-run', 'not isinstance(sampler, str):\n        return None, f"--probe-seed-run', K_PROBEBIND),
+    "probe_bind_final_model_only": ("c2_train", 'if f.get("base_model") != model or folder_model(d) != model:', 'if f.get("base_model") != model:', K_PROBEBIND),
+    "probe_bind_records_only": ("c2_train", 'if f.get("base_model") != model or folder_model(d) != model:', 'if folder_model(d) != model:', K_PROBEBIND),
+    "probe_bind_follows_links": ("c2_train", "if (Path(root) / seed_id).is_symlink() or d.is_symlink() or not d.is_dir():", "if not d.is_dir():", K_PROBEBIND),
+    "probe_binding_skips_the_sampler": ("c2_train", "        return [(\"the probed seed's Stage-1 sampler\", state[\"probe_of\"][\"sampler\"])]", "        return []", K_PROBEBIND),
+    "probe_items_any_size": ("c2_train", "    if len(items) < n:\n        raise ValueError(f\"the seed probe needs", "    if False:\n        raise ValueError(f\"the seed probe needs", K_PROBEITEMS),
+    "probe_items_take_held_out": ("c2_train", '    if data["heldout"] or any(it.get("split") != "dev" for it in items):', "    if False:", K_PROBEITEMS),
+    "probe_items_held_out_loaded_ok": ("c2_train", '    if data["heldout"] or any(', '    if any(', K_PROBEITEMS),
+    "probe_items_fewer": ("c2_train", '    items = data["dev"][:n]', '    items = data["dev"][:60]', K_PROBEITEMS),
+    "probe_run_on_another_meter": ("c2_train", 'res = evaluate(ctx, sampler, items, ctx.meters["stage1"], 0.0, "seed_probe")', 'res = evaluate(ctx, sampler, items, ctx.meters["rl"], 0.0, "seed_probe")', K_PROBEITEMS),
+    "probe_run_counts_every_row": ("c2_train", '    valid = sum(1 for r in res["rows"] if r["verdict"] is not None)', '    valid = len(res["rows"])', K_PROBEITEMS),
+    "probe_mode_paid_or_dry": ("c2_train", '    if args.mode == "seed-probe" and not getattr(args, "free_tier", False):', "    if False:", K_PROBEMODE),
+    "probe_mode_flag_unpaired": ("c2_train", '    if (args.mode == "seed-probe") != (probe is not None):', "    if False:", K_PROBEMODE),
+    "probe_mode_other_caps": ("c2_train", '    if mode in ("seed", "seed-probe"):', '    if mode == "seed":', K_PROBEMODE),
+    "probe_fits_unchecked": ("c2_train", 'return {"probe": est["probe"] <= caps["stage1_sft"],', 'return {"probe": True,', K_PROBEMODE),
+    "probe_fits_no_reserve": ('c2_train', '"total": est["probe"] + caps["unmetered_reserve"] <= caps["total"]}', '"total": True}', K_PROBEMODE),
+    "probe_count_floor_lowered": ("c2_train", '"pilot.valid_json_probe_n": (200, 10000,', '"pilot.valid_json_probe_n": (1, 10000,', K_PROBEMODE),
 }
 
 

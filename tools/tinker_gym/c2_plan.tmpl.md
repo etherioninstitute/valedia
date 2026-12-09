@@ -24,6 +24,8 @@ Run three's held-out set was seen in the analysis, so this run has a new locked 
 
 {{TABLE.changes}}
 
+A pre-pilot amendment (the Carbon ruling on the seed stop, option C, of the ninth of December): the seed's valid-JSON floor stays as it is but is judged on at least pilot.valid_json_probe_n dev answers of the seed's own sampler, from a separate free run (--mode seed-probe) that loads no held-out item; on the sixty answers of the format check the floor could only be met by every answer.
+
 ## What abstaining on a clear item costs
 
 An item that is clearly a leak or clearly clean should not be answered with ABSTAIN. The table gives the expected reward, through the grader and calibration included, of each answer when the belief that the item leaks is fifty-fifty: abstaining is worse than a leak verdict and worse than a random verdict, and a fifty-fifty pass verdict is worse than abstaining, because a missed leak costs the most.

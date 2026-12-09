@@ -91,7 +91,7 @@ Run three's held-out set was seen in the analysis, so this run has a new locked 
 | free_tier (a new section) | absent -> max_backoff_s 600.0; max_mean_step_s 90.0; step_window 5 |
 | heldout_pin.items | 750 -> 840 |
 | heldout_pin.sha256 | 22306bf307fa1c090eb3961540c2df0e2da048105739ffefcbd3d47105cacbfe -> e1014beb2bb87bd18041f7b395b8d6b16f9800993aad3b99e47e08615e37be32 |
-| pilot (a new section) | absent -> big_caps.rl_arm 2.99; big_caps.stage1_sft 0.0; big_caps.total 3.25; big_caps.unmetered_reserve 0.25; budget_usd 7.65; call1_ba_min 0.885; dev_cm_max 0.03; groups_kept_min 22; groups_probe 32; kl_coef_nudged 0.08; kl_hi 0.06; kl_lo 0.01; kl_nudge_above 0.035; lr_rl_big_batch_from 2.5e-05; lr_rl_grid [1.5e-05, 3e-05]; lr_rl_max_exclusive 5e-05; lr_sft_max_exclusive 0.0002; min8_margin 0.03; prompts_big 48; prompts_small 32; replay_big 9; replay_small 6; rl_steps 15; run4_steps_big 80; run4_steps_small 120; seed_caps.rl_arm 0.0; seed_caps.stage1_sft 1.649; seed_caps.total 1.9; seed_caps.unmetered_reserve 0.25; small_caps.rl_arm 2.24; small_caps.stage1_sft 0.0; small_caps.total 2.5; small_caps.unmetered_reserve 0.25; tie_within 0.005; valid_json_min 0.99 |
+| pilot (a new section) | absent -> big_caps.rl_arm 2.99; big_caps.stage1_sft 0.0; big_caps.total 3.25; big_caps.unmetered_reserve 0.25; budget_usd 7.65; call1_ba_min 0.885; dev_cm_max 0.03; groups_kept_min 22; groups_probe 32; kl_coef_nudged 0.08; kl_hi 0.06; kl_lo 0.01; kl_nudge_above 0.035; lr_rl_big_batch_from 2.5e-05; lr_rl_grid [1.5e-05, 3e-05]; lr_rl_max_exclusive 5e-05; lr_sft_max_exclusive 0.0002; min8_margin 0.03; prompts_big 48; prompts_small 32; replay_big 9; replay_small 6; rl_steps 15; run4_steps_big 80; run4_steps_small 120; seed_caps.rl_arm 0.0; seed_caps.stage1_sft 1.649; seed_caps.total 1.9; seed_caps.unmetered_reserve 0.25; small_caps.rl_arm 2.24; small_caps.stage1_sft 0.0; small_caps.total 2.5; small_caps.unmetered_reserve 0.25; tie_within 0.005; valid_json_min 0.99; valid_json_probe_n 200 |
 | preflight.max_org_checkpoints | absent -> 85 |
 | preflight.org_checkpoint_limit | absent -> 100 |
 | reward.cal_ceil | absent -> 0.9 |
@@ -117,6 +117,8 @@ Run three's held-out set was seen in the analysis, so this run has a new locked 
 | train.stage1_dev_ba_min | absent -> 0.6 |
 | train.trace_adv_weight | absent -> 0.25 |
 | train.unclear_share | absent -> 0.18 |
+
+A pre-pilot amendment (the Carbon ruling on the seed stop, option C, of the ninth of December): the seed's valid-JSON floor stays as it is but is judged on at least pilot.valid_json_probe_n dev answers of the seed's own sampler, from a separate free run (--mode seed-probe) that loads no held-out item; on the sixty answers of the format check the floor could only be met by every answer.
 
 ## What abstaining on a clear item costs
 

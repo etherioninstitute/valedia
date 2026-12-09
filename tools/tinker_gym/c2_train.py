@@ -297,6 +297,8 @@ def records_model(root: Path, path: str) -> str | None:
 
 def loaded_paths(state: dict, c1_state: str) -> list[tuple[str, str]]:
     """(what, path) for every state and sampler path the run will load from another run: --seed-runs the two picks and their Stage-1 sampler; a pilot or a --defer-heldout seed its Stage 1; any other run the C1 state."""
+    if state.get("mode") == "seed-probe":
+        return [("the probed seed's Stage-1 sampler", state["probe_of"]["sampler"])]
     if state.get("seed_runs"):
         out = []
         for r in state["seed_runs"]:
@@ -598,7 +600,7 @@ _CONFIG_RANGES = {
     "pilot.lr_rl_grid": (0, 0.1, "a learning rate (each item of the list)"),
     "pilot.rl_steps": (1, 1000, _R_COUNT), "pilot.lr_rl_big_batch_from": (0, 0.1, "a learning rate"),
     "pilot.prompts_big": (1, 10000, "prompts per RL step"), "pilot.prompts_small": (1, 10000, "prompts per RL step"), "pilot.replay_big": (0, 10000, "replay items per RL step"), "pilot.replay_small": (0, 10000, "replay items per RL step"), "pilot.call1_ba_min": (0, 1, _R_FRAC),
-    "pilot.valid_json_min": (0, 1, _R_FRAC), "pilot.groups_kept_min": (0, 10000, _R_COUNT), "pilot.groups_probe": (1, 10000, _R_COUNT),
+    "pilot.valid_json_min": (0, 1, _R_FRAC), "pilot.valid_json_probe_n": (200, 10000, "valid-JSON probes of the seed: at least 200 (Carbon tinker-run4-seedstop-2)"), "pilot.groups_kept_min": (0, 10000, _R_COUNT), "pilot.groups_probe": (1, 10000, _R_COUNT),
     "pilot.kl_lo": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.kl_hi": (0, 100, "a KL value: the policy's mean KL to the Stage-1 reference"), "pilot.dev_cm_max": (0, 1, _R_FRAC),
     "pilot.budget_usd": (0, 100, _R_USD), "pilot.lr_sft_max_exclusive": (0, 0.1, "a learning rate"), "pilot.lr_rl_max_exclusive": (0, 0.1, "a learning rate"),
     "pilot.kl_nudge_above": (0, 100, "a KL value: the winner's mean KL above which run 4 takes kl_coef_nudged"), "pilot.kl_coef_nudged": (0, 10, "a KL coefficient"),
@@ -773,7 +775,7 @@ def apply_pilot_pick(cfg: dict, lr_rl: float | None, winner_kl: float | None) ->
     return out
 
 
-MODES = ("run4", "seed", "pilot")
+MODES = ("run4", "seed", "pilot", "seed-probe")
 RUN_SHAPE_KEYS = ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef", "unclear_share", "dev_n", "dev_unclear_n", "sft_examples", "lr_sft", "trace_adv_weight", "rl_seed")      # what final.json records of the run's shape (`state["shape"]`)
 
 
@@ -782,7 +784,7 @@ def apply_mode(cfg: dict, mode: str, lr_rl: float | None = None, rl_steps: int |
     checks only, booked at `pilot.seed_caps`. `pilot`: an RL pilot from a seed's Stage 1, at `lr_rl` (one of `pilot.lr_rl_grid`) in the batch rule's shape, `rl_steps` steps (default `pilot.rl_steps`) with no stop before the last,
     booked at `pilot.big_caps` or `pilot.small_caps` by its batch. The control arm stays off. A ValueError (one refusal) for anything else; `check_config` holds the result."""
     if mode not in MODES:
-        raise ValueError("--mode must be one of run4, seed, pilot")
+        raise ValueError("--mode must be one of run4, seed, pilot, seed-probe")
     if mode == "run4":
         if lr_rl is not None or rl_steps is not None:
             raise ValueError("--lr-rl and --rl-steps are for --mode pilot (run 4 takes --pilot-winner and --pilot-kl)")
@@ -791,7 +793,7 @@ def apply_mode(cfg: dict, mode: str, lr_rl: float | None = None, rl_steps: int |
         raise ValueError("--pilot-winner and --pilot-kl are for run 4, not for --mode seed or pilot")
     pf = cfg["pilot"]
     out = json.loads(json.dumps(cfg))
-    if mode == "seed":
+    if mode in ("seed", "seed-probe"):                                  # (the seed probe samples the seed's Stage-1 sampler inside the seed's own caps, on Stage 1's meter)
         if lr_rl is not None or rl_steps is not None:
             raise ValueError("--lr-rl and --rl-steps are for --mode pilot: the seed is Stage 1 alone")
         caps = pf["seed_caps"]
@@ -828,6 +830,11 @@ def mode_arg_problems(args) -> list[str]:
         out.append("--stage1-state and --stage1-sampler are for --mode pilot")
     if args.paid and args.mode == "pilot" and not all(isinstance(x, str) and x.startswith("tinker://") for x in (args.stage1_state, args.stage1_sampler)):
         out.append("--mode pilot --paid needs --stage1-state and --stage1-sampler tinker://... (the seed's final.json)")
+    probe = getattr(args, "probe_seed_run", None)
+    if args.mode == "seed-probe" and not getattr(args, "free_tier", False):
+        out.append("--mode seed-probe is a --free-tier run (it books nothing): --paid and a dry run are refused")
+    if (args.mode == "seed-probe") != (probe is not None):
+        out.append("--mode seed-probe takes --probe-seed-run (the seed run whose Stage-1 sampler it probes), and only that mode takes it")
     return out
 
 
@@ -836,6 +843,8 @@ def mode_fits(cfg: dict, est: dict, mode: str, worst: bool = False) -> dict:
     (`seed_extra_cost`) inside `stage1_sft`; pilot, the RL arm (steps, dev evaluations, saves and the final-evaluation money it holds back) inside `rl_arm`; each with the unmetered reserve inside the total. `worst`: the same keys of
     `worst_case_costs`."""
     caps = cfg["caps_usd"]
+    if mode == "seed-probe":                                         # the probe's own answers, item by item (the estimate and the worst case are the same sum)
+        return {"probe": est["probe"] <= caps["stage1_sft"], "total": est["probe"] + caps["unmetered_reserve"] <= caps["total"]}
     if worst:
         keep = ("stage1", "final_eval") if mode == "seed" else ("rl", "final_eval")
         return {k: est["fits"][k] for k in keep}
@@ -2548,11 +2557,67 @@ def run_seed(ctx: Ctx, c1_state: str, result: dict) -> dict:
         m["within_pass_auc"] = within_pass_auc(res["rows"])
         call1 = call1_heldout_ba(ctx, seed1["sampler"], meter, 0.0)
         kept = groups_kept_probe(ctx, sampler, meter, ctx.cfg["pilot"]["groups_probe"], 0.0)
-        result["seed"] = {"lr_sft": t["lr_sft"], "call1_ba": call1, "valid_json": gate["valid_rate"], "composition_ba": gate.get("composition_ba"), "groups_kept": kept,
+        result["seed"] = {"lr_sft": t["lr_sft"], "call1_ba": call1, "valid_json": gate["valid_rate"], "valid_json_n": gate["n"], "composition_ba": gate.get("composition_ba"), "groups_kept": kept,
                           "metrics": m, "stage1_state": seed1["state"], "stage1_sampler": seed1["sampler"]}
     except (Stage1FormatStop, c1.CostCapReached):
         result["stopped_at"] = where
         raise
+    return result
+
+
+def probe_items(cfg: dict, data: dict) -> list[dict]:
+    """The seed probe's prompts (Carbon tinker-run4-seedstop-2, option C): the first pilot.valid_json_probe_n DEV items, never a held-out one. A ValueError when the dev set is smaller, when an item is not a dev item, or when any held-out
+    item was loaded at all (the probe runs on data whose held-out file was only hashed)."""
+    n = cfg["pilot"]["valid_json_probe_n"]
+    items = data["dev"][:n]
+    if len(items) < n:
+        raise ValueError(f"the seed probe needs {_n(n)} dev items and the dev set has {len(data['dev']):d}")
+    if data["heldout"] or any(it.get("split") != "dev" for it in items):
+        raise ValueError("the seed probe takes dev items only, with no held-out item loaded")
+    return items
+
+
+def probe_cost(cfg: dict, data: dict, codec) -> float:
+    """The probe's money at the paid rates (the shadow dollars on the free id), item by item: each prompt's real length and max_tokens of answer."""
+    p, mt = cfg["price_usd_per_mtok"], cfg["train"]["max_tokens"]
+    return sum((len(codec.encode_prompt(it)) * p["prefill"] + mt * p["sample"]) / 1e6 for it in probe_items(cfg, data))
+
+
+def seed_probe_problem(root: Path, seed_id: str, model: str) -> tuple[dict | None, str | None]:
+    """(the probe's record of the seed: {"seed_run", "sampler"}, None), or (None, why) when `seed_id` is not a finished seed run of `model` in `root`: a plain folder (not a link) whose final.json says --mode seed, exit 0, free_tier true,
+    base_model `model` and a tinker:// Stage-1 sampler, and whose own records (prereg.json, train.log: `folder_model`) name `model`."""
+    try:
+        d = c1.c0().checked_subdir(root, seed_id)
+        if (Path(root) / seed_id).is_symlink() or d.is_symlink() or not d.is_dir():                  # (checked_subdir resolves the name: the link itself is looked at too)
+            return None, f"--probe-seed-run {_n(seed_id)} is not a run folder of the runs folder"
+        f = json.loads(_run_file_text(d / "final.json"))
+    except (OSError, ValueError, RuntimeError) as exc:
+        return None, f"--probe-seed-run {_n(seed_id)}: its final.json cannot be read ({_exc_text(exc, 120)})"
+    s = f.get("seed") if isinstance(f, dict) else None
+    sampler = s.get("stage1_sampler") if isinstance(s, dict) else None
+    if f.get("mode") != "seed" or type(f.get("exit_code")) is not int or f.get("exit_code") != 0 or f.get("free_tier") is not True or not (isinstance(sampler, str) and sampler.startswith("tinker://")):
+        return None, f"--probe-seed-run {_n(seed_id)} is not a finished free seed run (final.json: --mode seed, exit 0, free_tier true, a tinker:// Stage-1 sampler)"
+    if f.get("base_model") != model or folder_model(d) != model:
+        return None, f"--probe-seed-run {_n(seed_id)} was not trained on this run's model {_n(model)} (its final.json, prereg.json and train.log must all name it)"
+    return {"seed_run": seed_id, "sampler": sampler}, None
+
+
+def seed_probe_refusal(root: Path, seed_id: str, model: str) -> str | None:
+    """Why --probe-seed-run cannot be used (seed_probe_problem's refusal), or None."""
+    return seed_probe_problem(root, seed_id, model)[1]
+
+
+def run_seed_probe(ctx: Ctx, result: dict) -> dict:
+    """`--mode seed-probe` (free id only): the probed seed's Stage-1 sampler (`ctx.state["probe_of"]`, its model checked by the binding) answers the first pilot.valid_json_probe_n dev items once, on Stage 1's meter; nothing is trained,
+    saved or booked, and no held-out item is loaded or read. Records {seed_run, sampler, n, valid, valid_json} for c2_pilot --seed-probe."""
+    items = probe_items(ctx.cfg, {"dev": ctx.dev, "heldout": ctx.heldout})        # (a ValueError, before any call, when a held-out item was loaded or one is among the prompts)
+    probe = ctx.state["probe_of"]
+    sampler = ctx.backend.sampler(probe["sampler"])
+    res = evaluate(ctx, sampler, items, ctx.meters["stage1"], 0.0, "seed_probe")
+    rate = res["metrics"]["valid_rate"]
+    valid = sum(1 for r in res["rows"] if r["verdict"] is not None)                     # (eval_metrics' valid rate: an answer the parser took)
+    result["probe"] = {"seed_run": probe["seed_run"], "sampler": probe["sampler"], "n": len(items), "valid": valid, "valid_json": rate}
+    ctx.writer.write({"kind": "seed_probe", **result["probe"]})
     return result
 
 
@@ -2630,6 +2695,8 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
         return run_seed(ctx, c1_state, result)
     if mode == "pilot":
         return run_pilot(ctx, result)
+    if mode == "seed-probe":
+        return run_seed_probe(ctx, result)
     if ctx.state.get("defer_heldout"):
         return run_rl_seed(ctx, result)
     if ctx.state.get("seed_runs"):
@@ -2959,6 +3026,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--pilot-winner", type=float, default=None, help="the RL pilots' winning rate (one of pilot.lr_rl_grid): sets run 4's rate, batch and steps; with --pilot-kl")
     ap.add_argument("--pilot-kl", type=float, default=None, help="the winner's 10-step mean KL at its last pilot step: sets run 4's kl_coef; with --pilot-winner")
     ap.add_argument("--mode", default="run4", choices=MODES, help="run4 (default); seed: the pilots' Stage-1 seed alone (pilot.seed_caps); pilot: an RL pilot from a seed's Stage 1 (pilot.small_caps / big_caps). Neither loads the held-out items: the file is only hashed")
+    ap.add_argument("--probe-seed-run", default=None, help="--mode seed-probe (--free-tier): the seed run (its id in the runs folder) whose Stage-1 sampler answers pilot.valid_json_probe_n dev prompts for the valid-JSON rule")
     ap.add_argument("--lr-rl", type=float, default=None, help="--mode pilot: the pilot's rate, one of pilot.lr_rl_grid (the batch rule gives its batch)")
     ap.add_argument("--rl-steps", type=int, default=None, help="--mode pilot: its RL steps (default pilot.rl_steps), no stop before the last")
     ap.add_argument("--stage1-state", default=None, help="--mode pilot: the seed's Stage-1 state (tinker://...; the seed's final.json seed.stage1_state); needed with --paid")
@@ -2976,6 +3044,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "code": {"git_head": (prov or {}).get("git_head"), "files": (prov or {}).get("files"), "sha256": (prov or {}).get("sha256")},
             "arms": list(cfg["arms"]),
             "mode": getattr(args, "mode", "run4"), "stage1_from": None if getattr(args, "mode", "run4") != "pilot" else {"state": getattr(args, "stage1_state", None), "sampler": getattr(args, "stage1_sampler", None)},
+            "probe_of": getattr(args, "probe_rec", None) if getattr(args, "mode", "run4") == "seed-probe" else None,
             "pilot_pick": None if getattr(args, "pilot_winner", None) is None else {"winner_lr_rl": args.pilot_winner, "winner_kl": args.pilot_kl, **{k: cfg["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef")}},
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "run4": cfg["run4"], "collapse": cfg["collapse"], "caps_usd": cfg["caps_usd"],
@@ -3262,6 +3331,15 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 problems.append(f"run folder {args.run_id} already exists")      # (the free run's folder name: validated by checked_subdir just above)
         except (ValueError, RuntimeError, OSError) as exc:
             problems.append(_exc_text(exc))
+        if args.mode == "seed-probe" and getattr(args, "probe_seed_run", None) is not None:     # the probed seed: a finished free seed run of this model (its records, read-only)
+            why = seed_probe_refusal(root, args.probe_seed_run, cfg["train"]["base_model"])
+            if why:
+                problems.append(why)
+            args.probe_rec = None if why else seed_probe_problem(root, args.probe_seed_run, cfg["train"]["base_model"])[0]
+            try:
+                probe_items(cfg, data)
+            except ValueError as exc:
+                problems.append("the seed probe cannot run: " + _exc_text(exc))
         if args.seed_runs is not None:
             why = seed_runs_problem(root, args.seed_runs)
             if why:
@@ -3362,6 +3440,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             state["stage1_from"] = {"state": args.stage1_state, "sampler": args.stage1_sampler}
         if getattr(args, "seed_runs", None) is not None:
             state["seed_runs"] = getattr(args, "seed_run_recs", None)
+        if state["mode"] == "seed-probe":
+            state["probe_of"] = getattr(args, "probe_rec", None)
     args.c2_state = state                                           # (`_run_guarded` reads `ledger_partial` from it)
     code, token, reserved, started = EXIT_ERROR, None, False, datetime.now(timezone.utc).isoformat(timespec="seconds")
     result: dict = {}
@@ -3407,7 +3487,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 raise _Stop()
         if free:                                                    # the free id: the paid start checks that need no ledger (provenance, the C1 checkpoint's life; a --seed-runs pick never loads the C1 state, so its life is not asked)
             prov = code_provenance()
-            why = "; ".join(prov["problems"]) or (None if getattr(args, "seed_runs", None) is not None else checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"]))
+            why = "; ".join(prov["problems"]) or (None if getattr(args, "seed_runs", None) is not None or state["mode"] == "seed-probe" else checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"]))
             if why:
                 state["status"] = _safe_line(f"refused: {why}")
                 _say(state["status"])
@@ -3441,6 +3521,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         c1s = build_c1_call1(cfg, codec, slices)                    # real prompt lengths of C1's Call-1 slice (offline)
         est = estimate(cfg, data, codec, c1s)
         if state["mode"] != "run4":                                  # a seed or a pilot: what its own caps must hold (`mode_fits`)
+            if state["mode"] == "seed-probe":
+                est["probe"] = probe_cost(cfg, data, codec)
             est["seed_extra"] = seed_extra_cost(cfg, est, c1s)
             est["fits"] = mode_fits(cfg, est, state["mode"])
         prior = None
@@ -3465,8 +3547,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             _say(state["status"])
             code = EXIT_REFUSED
             raise _Stop()
-        worst = worst_case_costs(cfg, data, codec, c1s)             # the data's own size, item by item: refused before anything is booked
-        if state["mode"] != "run4":
+        worst = {"fits": est["fits"]} if state["mode"] == "seed-probe" else worst_case_costs(cfg, data, codec, c1s)      # the data's own size, item by item (the probe's estimate is already item by item): refused before anything is booked
+        if state["mode"] not in ("run4", "seed-probe"):
             worst["fits"] = mode_fits(cfg, worst, state["mode"], worst=True)
         if not all(worst["fits"].values()):
             state["status"] = f"refused: the data's own size would pass a cap: {worst['fits']}"
@@ -3674,6 +3756,7 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
         final["final_evals"] = {k: v["final"] for k, v in done.items()}
         final["stopped_at"], final["stopped_in"] = result.get("stopped_at"), result.get("stopped_in")
         final["seed"], final["pilot"] = result.get("seed"), result.get("pilot")              # (--mode seed / pilot: what c2_pilot.py reads; None in run 4)
+        final["probe"] = result.get("probe")                                                    # (--mode seed-probe: the valid-JSON probe c2_pilot --seed-probe reads)
         final["deferred"], final["seed_pick"] = result.get("deferred"), result.get("seed_pick")        # (the two RL seeds of run 4 on the free id: each seed's pick, then the pick across them)
         prefix = "DRY RUN (fake client): no gate means anything. " if not (args.paid or state.get("free_tier")) else ""
         if code == EXIT_GATE_STOP:
@@ -3686,8 +3769,8 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
                                 f"no gate verdict counts [stopped at a cost cap]")
         elif state.get("defer_heldout"):
             final["verdict"] = prefix + "RL SEED done (held-out deferred): --seed-runs picks ONE checkpoint across the two seeds and reads the held-out set once"
-        elif state.get("mode") in ("seed", "pilot"):
-            final["verdict"] = prefix + ("SEED done: c2_pilot.py judges it" if state["mode"] == "seed" else "PILOT done: c2_pilot.py judges it") + " (no gate verdict: the held-out items were not loaded, only the file's hash was checked)"
+        elif state.get("mode") in ("seed", "pilot", "seed-probe"):
+            final["verdict"] = prefix + ("SEED done" if state["mode"] == "seed" else "PILOT done" if state["mode"] == "pilot" else "SEED PROBE done") + ": c2_pilot.py judges it (no gate verdict: the held-out items were not loaded, only the file's hash was checked)"
         else:
             passed = {k: v["final"].get("all_pass") for k, v in done.items()}
             rl, ctl = passed.get("rl"), passed.get("control")

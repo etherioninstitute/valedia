@@ -8431,10 +8431,190 @@ MUTANTS.extend([
     ("TS9_a_given_up_evaluation_call_is_left_to_the_run", [('        stop = as_throttle_stop(ctx, exc, call)\n        if stop is None:', '        stop = None\n        if stop is None:')], ["given_up_eval_throttle"]),
     ("HR4_a_refused_reader_keeps_its_record", [('        if heldout_rec is not None and not opened:', '        if False:')], ["heldout_record_survives_no_refusal"]),
     ("HR5_the_reader_skips_its_record_and_its_items", [('        if free and state["mode"] == "run4" and not state.get("defer_heldout"):         # a free reader', '        if False:         # a free reader')], ["heldout_read_once"]),
-    ("HR6_a_seed_runs_pick_asks_the_c1_states_life", [('(None if getattr(args, "seed_runs", None) is not None else checkpoint_problem(', '(None if False else checkpoint_problem(')], ["heldout_record_survives_no_refusal"]),
+    ("HR6_a_seed_runs_pick_asks_the_c1_states_life", [('(None if getattr(args, "seed_runs", None) is not None or state["mode"] == "seed-probe" else checkpoint_problem(', '(None if state["mode"] == "seed-probe" else checkpoint_problem(')], ["heldout_record_survives_no_refusal"]),
     ("HR7_a_finished_reader_removes_its_record", [('        if heldout_rec is not None and not opened:', '        if heldout_rec is not None:')], ["heldout_read_once"]),
     ("HR8_a_free_runs_folder_may_exist", [('        elif free:                                                  # a free run\'s folder is new', '        elif False:                                                  # a free run\'s folder is new')], ["heldout_record_survives_no_refusal"]),
 ])
+
+
+def _probe_seed(runs, name, model=None, sampler="tinker://fake/sampler/s1", **final_over):
+    """A finished free seed run's folder, by hand (the fake client's own samplers are fake:// paths, which a probe refuses): final.json, prereg.json and train.log on `model`."""
+    model = model or TR.FREE_TIER_MODEL
+    d = runs / name
+    d.mkdir(parents=True)
+    final = {"run_id": name, "mode": "seed", "exit_code": 0, "free_tier": True, "paid": False, "base_model": model, "stage1_gate": {"n": 60, "valid_rate": 1.0},
+             "seed": {"stage1_state": "tinker://fake/state/s1", "stage1_sampler": sampler, "valid_json": 1.0, "valid_json_n": 60}, **final_over}
+    (d / "final.json").write_text(json.dumps(final), encoding="utf-8")
+    (d / "prereg.json").write_text(json.dumps({"run_id": name, "base_model": model, "mode": "seed"}), encoding="utf-8")
+    (d / "train.log").write_text(f"run {name} mode=c2-free model={model}\n", encoding="utf-8")
+    return d
+
+
+def _plain(err):
+    return err.replace("\\x20", " ")
+
+
+def _main_err(rig, backend, *extra, **kw):
+    import io
+    err = io.StringIO()
+    with _contextlib.redirect_stdout(io.StringIO()), _contextlib.redirect_stderr(err):
+        code = rig.main(backend, *extra, **kw)
+    return code, err.getvalue()
+
+
+def chk_a_seed_probe_reads_its_seeds_sampler_on_dev_items_only_and_books_nothing(M, tmp, data_dir):
+    """Carbon tinker-run4-seedstop-2 (option C), end to end on the fake client: --free-tier --mode seed-probe loads ONLY the probed seed's Stage-1 sampler (no C1 state, whose life it does not ask; no trainer), answers the first
+    pilot.valid_json_probe_n dev items once, loads no held-out item and writes no held-out-read record, books nothing (no ledger, a zero close line) and records the seed run, the sampler, n and the valid rate in final.json, with its
+    prereg.json and train.log on the free id. Refused before any client opens: the committed count of 200 on a smaller dev set, a paid or dry probe, no --probe-seed-run, and a probe of a seed that is not a finished free seed run."""
+    from datetime import datetime, timedelta, timezone
+    runs = sub(tmp, "pr-runs") / "runs"
+    seed = _probe_seed(runs, "c2-seed-p")
+    _probe_seed(runs, "c2-seed-paid", model=M.c1.PAID_MODEL, sampler="tinker://fake/sampler/paid", free_tier=False, paid=True)          # (each its own sampler: the binding reads every folder that names one)
+    _probe_seed(runs, "c2-seed-stopped", sampler="tinker://fake/sampler/stopped", exit_code=5)
+    (runs / "c2-seed-empty").mkdir()                                              # (a folder with no final.json)
+    probe = ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-p"]
+    rig = Rig(sub(tmp, "pr200"), data_dir, M=M)
+    assert len(rig.data["dev"]) < rig.cfg["pilot"]["valid_json_probe_n"] == 200
+    b = M.FakeBackend()
+    code, _d, err = _free_main(rig, b, *probe, run_id="c2-probe-200", runs=runs)
+    assert code == M.EXIT_REFUSED and "needs 200 dev items" in _plain(err) and not b.opened, err[-300:]
+    saved = M._CONFIG_RANGES["pilot.valid_json_probe_n"]
+    M._CONFIG_RANGES["pilot.valid_json_probe_n"] = (1, 10000, saved[2])          # (the rig's dev set is small: a probe of 20 items here; the committed floor of 200 is held by its own test)
+    try:
+        rig = Rig(sub(tmp, "pr"), data_dir, M=M, pilot__valid_json_probe_n=20)
+        held = {i["id"] for i in rig.data["heldout"]}
+        seen, sent = [], []
+        real_load, real_submit = M.load_data, M.FakeSampler.submit
+        M.load_data = lambda *a, **k: seen.append(k.get("heldout_items", True)) or real_load(*a, **k)
+        def submit(self, prompt, n, max_tokens, temperature, item=None, **kw):
+            sent.append((self.name, (item or {}).get("split"), (item or {}).get("id") in held))
+            return real_submit(self, prompt, n, max_tokens, temperature, item, **kw)
+        M.FakeSampler.submit = submit
+        b = M.FakeBackend()
+        b.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=2)}          # (a C1 state about to expire: the probe never loads it)
+        try:
+            code, d, err = _free_main(rig, b, *probe, run_id="c2-probe-a", runs=runs)
+        finally:
+            M.load_data, M.FakeSampler.submit = real_load, real_submit
+        assert code == M.EXIT_OK, err[-400:]
+        final, prereg = json.loads((d / "final.json").read_text()), json.loads((d / "prereg.json").read_text())
+        p = final["probe"]
+        assert isinstance(p, dict) and p["seed_run"] == "c2-seed-p" and p["sampler"] == "tinker://fake/sampler/s1" and p["n"] == 20 and 0 <= p["valid"] <= 20 and p["valid_json"] == pytest.approx(p["valid"] / 20), p
+        assert final["mode"] == prereg["mode"] == "seed-probe" and final["free_tier"] is True and final["spent_usd"] == 0.0 and "SEED PROBE done" in final["verdict"]
+        assert prereg["probe_of"] == {"seed_run": "c2-seed-p", "sampler": "tinker://fake/sampler/s1"} and prereg["base_model"] == final["base_model"] == M.FREE_TIER_MODEL
+        logged = (d / "train.log").read_text().splitlines()
+        assert logged and all(f"model={M.FREE_TIER_MODEL}" in x for x in logged if "model=" in x) and any("mode=c2-free" in x for x in logged)
+        assert seen == [False] and sent == [("tinker://fake/sampler/s1", "dev", False)] * 20, (seen, sent[:3])
+        assert [x[1] for x in b.loaded] == ["tinker://fake/sampler/s1"] and b.started_from == [] and b.checkpoint_calls == [] and b.opened
+        assert not M.heldout_read_path(runs, rig.cfg["heldout_pin"]["sha256"]).exists() and not M.c1.default_ledger(runs).exists()
+        (close,) = [json.loads(x) for x in (d / "free_log.jsonl").read_text().splitlines()]
+        assert close["metered_spent_usd"] == close["recorded_usd"] == 0.0 and close["exit_code"] == 0
+        assert json.loads((seed / "final.json").read_text())["seed"]["valid_json_n"] == 60                     # (the seed's own folder is read, never written)
+        refusals = {"c2-probe-paid": (["--mode", "seed-probe", "--probe-seed-run", "c2-seed-p"], dict(paid=True, runs=runs, run_id="c2-probe-paid"), "is a --free-tier run"),
+                    "c2-probe-dry": (["--mode", "seed-probe", "--probe-seed-run", "c2-seed-p"], {}, "is a --free-tier run")}
+        write_ledger(runs, 1.0)
+        for name, (argv, kw, word) in refusals.items():
+            b = M.FakeBackend()
+            code, err = _main_err(rig, b, *argv, **kw)
+            assert code == M.EXIT_REFUSED and word in _plain(err) and not b.opened, (name, err[-300:])
+        for name, argv, word in (("c2-probe-noseed", ["--mode", "seed-probe"], "takes --probe-seed-run"), ("c2-probe-ofpaid", ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-paid"], "not a finished free seed run"),
+                                 ("c2-probe-ofstopped", ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-stopped"], "not a finished free seed run"),
+                                 ("c2-probe-ofnone", ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-none"], "is not a run folder"),
+                                 ("c2-probe-ofempty", ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-empty"], "cannot be read")):
+            b = M.FakeBackend()
+            code, _d, err = _free_main(rig, b, *argv, run_id=name, runs=runs)
+            assert code == M.EXIT_REFUSED and word in _plain(err) and not b.opened and not (runs / name).exists(), (name, err[-300:])
+    finally:
+        M._CONFIG_RANGES["pilot.valid_json_probe_n"] = saved
+
+
+def chk_a_given_up_held_out_read_keeps_its_record(M, tmp, data_dir):
+    """The last verifier's first and third gaps, end to end: a free one-seed run 4 whose held-out evaluation gives up after one sample (a TimeoutError: a throttle stop, exit 6; a RuntimeError: an error, exit 1) has read held-out items, so its
+    held-out-read record stays and a second reader is refused (exit 2) before any client opens."""
+    for exc, want in ((TimeoutError, M.EXIT_THROTTLE), (RuntimeError, M.EXIT_ERROR)):
+        rig = Rig(sub(tmp, f"gu-{exc.__name__}"), data_dir, M=M)
+        runs = sub(tmp, f"gu-runs-{exc.__name__}") / "runs"
+        rec = M.heldout_read_path(runs, rig.cfg["heldout_pin"]["sha256"])
+        held, seen, real = {i["id"] for i in rig.data["heldout"]}, [], M.FakeSampler.submit
+        def submit(self, prompt, n, max_tokens, temperature, item=None, _exc=exc, **kw):
+            if (item or {}).get("id") in held:
+                seen.append(item["id"])
+                if len(seen) == 2:
+                    raise _exc("the free id gave up")
+            return real(self, prompt, n, max_tokens, temperature, item, **kw)
+        M.FakeSampler.submit = submit
+        try:
+            code, d, err = _free_main(rig, M.FakeBackend(), run_id="c2-gu-a", runs=runs)
+        finally:
+            M.FakeSampler.submit = real
+        assert code == want and len(seen) == 2 and rec.exists() and json.loads(rec.read_text())["run_id"] == "c2-gu-a", (exc, code, err[-300:])
+        b = M.FakeBackend()
+        code, _d, err = _free_main(rig, b, run_id="c2-gu-b", runs=runs)
+        assert code == M.EXIT_REFUSED and "already read once" in err and not b.opened and rec.exists(), (exc, err[-300:])
+
+
+def chk_a_reader_that_loses_the_race_keeps_the_winners_record(M, tmp, data_dir):
+    """The last verifier's second gap: a reader that passes the start check and then loses the race for the record (another reader wrote it in between: FileExistsError) is refused before any client opens and leaves the winner's record whole."""
+    rig = Rig(sub(tmp, "race"), data_dir, M=M)
+    runs = sub(tmp, "race-runs") / "runs"
+    rec = M.heldout_read_path(runs, rig.cfg["heldout_pin"]["sha256"])
+    real = M.write_heldout_read
+    def racing(path, body):
+        real(path, {"run_id": "c2-race-winner"})
+        return real(path, body)
+    M.write_heldout_read = racing
+    b = M.FakeBackend()
+    try:
+        code, d, err = _free_main(rig, b, run_id="c2-race-loser", runs=runs)
+    finally:
+        M.write_heldout_read = real
+    assert code == M.EXIT_REFUSED and "cannot be written" in _plain(err) and not b.opened, (code, err[-300:])
+    assert rec.exists() and json.loads(rec.read_text()) == {"run_id": "c2-race-winner"}
+
+
+def chk_the_seed_probe_messages_escape_untrusted_text(M, tmp, data_dir):
+    """Each name in a --probe-seed-run refusal goes through `_n` or `_exc_text` (an escape code shows as \\xNN): the run id (with C0's run-id check stood in for by a plain join, so a hostile name reaches every refusal), the
+    error text of a folder that cannot be read and the run's model."""
+    root = sub(tmp, "pe") / "runs"
+    root.mkdir(parents=True, exist_ok=True)
+    bad, model = "seed \x1b[2J", "model \x07x"
+    c0 = M.c1.c0()
+    real = c0.checked_subdir
+    try:
+        c0.checked_subdir = lambda r, name: Path(r) / name
+        whys = [M.seed_probe_problem(root, bad + "gone", M.FREE_TIER_MODEL)[1]]                         # (no such folder)
+        (root / (bad + "pilot")).mkdir()
+        (root / (bad + "pilot") / "final.json").write_text(json.dumps({"mode": "pilot", "exit_code": 0}))
+        whys.append(M.seed_probe_problem(root, bad + "pilot", M.FREE_TIER_MODEL)[1])                    # (not a seed run)
+        _probe_seed(root, bad + "ok")
+        whys.append(M.seed_probe_problem(root, bad + "ok", model)[1])                                   # (another model: the id and the model)
+        (root / (bad + "nofinal")).mkdir()
+        whys.append(M.seed_probe_problem(root, bad + "nofinal", M.FREE_TIER_MODEL)[1])                  # (no final.json: the id)
+        def refuse(r, name):
+            raise ValueError("C0 refuses \x1b[31mthis")
+        c0.checked_subdir = refuse
+        whys.append(M.seed_probe_problem(root, "x", M.FREE_TIER_MODEL)[1])                              # (C0's own refusal text)
+    finally:
+        c0.checked_subdir = real
+    assert all(isinstance(w, str) and w for w in whys) and not any(ch in w for w in whys for ch in "\x1b\x07\n"), whys
+    assert all("\\x1b" in w for w in whys[:4]) and "\\x07" in whys[2] and "\\x1b" in whys[4], whys
+
+
+SPEND_CHECKS.update({"seed_probe_messages_escape": chk_the_seed_probe_messages_escape_untrusted_text, "seed_probe_dev_only": chk_a_seed_probe_reads_its_seeds_sampler_on_dev_items_only_and_books_nothing, "heldout_record_kept_on_a_given_up_read": chk_a_given_up_held_out_read_keeps_its_record,
+                     "heldout_race_loser_keeps_the_record": chk_a_reader_that_loses_the_race_keeps_the_winners_record})
+MUTANTS.extend([
+    ("HR9_a_race_loser_takes_the_record", [('            try:\n                write_heldout_read(path, {"run_id": run_id,', '            heldout_rec = path\n            try:\n                write_heldout_read(path, {"run_id": run_id,')], ["heldout_race_loser_keeps_the_record"]),
+    ("HR10_the_session_never_counts_as_open", [('        opened = True                                               # (from here', '        opened = False                                               # (from here')], ["heldout_record_kept_on_a_given_up_read"]),
+    ("SP1_the_probe_runs_run_4", [('    if mode == "seed-probe":\n        return run_seed_probe(ctx, result)', '    if False:\n        return run_seed_probe(ctx, result)')], ["seed_probe_dev_only"]),
+    ("SP2_the_probe_asks_the_c1_states_life", [('is not None or state["mode"] == "seed-probe" else checkpoint_problem(', 'is not None else checkpoint_problem(')], ["seed_probe_dev_only"]),
+    ("SP3_the_probed_seed_is_not_checked", [('why = seed_probe_refusal(root, args.probe_seed_run, cfg["train"]["base_model"])', 'why = None'), ('args.probe_rec = None if why else seed_probe_problem(root, args.probe_seed_run, cfg["train"]["base_model"])[0]', 'args.probe_rec = {"seed_run": args.probe_seed_run, "sampler": "tinker://fake/sampler/s1"}')], ["seed_probe_dev_only"]),
+    ("SP4_the_probe_size_is_not_checked_at_start", [('            try:\n                probe_items(cfg, data)\n', '            try:\n                pass\n')], ["seed_probe_dev_only"]),
+    ("SP5_the_probe_record_is_not_written", [('        final["probe"] = result.get("probe")', '        final["probe"] = None')], ["seed_probe_dev_only"]),
+    ("SP6_the_probe_loads_the_held_out_items", [('heldout_items=args.mode == "run4")', 'heldout_items=args.mode in ("run4", "seed-probe"))')], ["seed_probe_dev_only"]),
+    ("SP7_the_prereg_omits_the_probed_seed", [('"probe_of": getattr(args, "probe_rec", None) if', '"probe_of": None if')], ["seed_probe_dev_only"]),
+])
+
+
 
 
 @pytest.mark.parametrize("name", sorted(SPEND_CHECKS))
@@ -9256,7 +9436,15 @@ MESSAGE_SITES = {
     "main:_exc_text(exc)#2": ("kill", ["exc_text_everywhere"], ""),
     "main:_exc_text(exc)#3": ("kill", ["exc_text_everywhere"], ""),
     "main:_exc_text(exc)#4": ("kill", ["exc_text_everywhere"], ""),
-    "main:_exc_text(exc)#6": ("kill", ["dry_out_dir_guard_error_escaped"], ""),
+    "main:_exc_text(exc)#7": ("kill", ["dry_out_dir_guard_error_escaped"], ""),
+    "main:_exc_text(exc)#6": ("equiv", ["seed_probe_dev_only"], "the seed probe's size refusal (probe_items): its own fixed words with the two counts through _n, so nothing untrusted reaches this site and the line is the same either way"),
+    "seed_probe_problem:_n(seed_id)": ("kill", ["seed_probe_messages_escape"], ""),
+    "seed_probe_problem:_n(seed_id)#1": ("kill", ["seed_probe_messages_escape"], ""),
+    "seed_probe_problem:_exc_text(exc, 120)": ("kill", ["seed_probe_messages_escape"], ""),
+    "seed_probe_problem:_n(seed_id)#2": ("kill", ["seed_probe_messages_escape"], ""),
+    "seed_probe_problem:_n(seed_id)#3": ("kill", ["seed_probe_messages_escape"], ""),
+    "seed_probe_problem:_n(model)": ("kill", ["seed_probe_messages_escape"], ""),
+    "probe_items:_n(n)": ("equiv", ["seed_probe_dev_only"], "pilot.valid_json_probe_n: a whole number of the checked config (config_type_problems, config_range_problems), so its text is digits either way"),
     "main:_exc_text(exc)#5": ("equiv", ["exc_text_everywhere"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site, and no spend check runs one on the fake client's hostile texts; the text is C0's checked_subdir refusal of a run id, which main prints through `_say` (`_safe_line` again)"),
     "main:_exc_text(exc, 160)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
     "main:_n(heldout_read_path(root, cfg['heldout_pin']['sha256']).name)": ("equiv", ["heldout_read_once"], "the record's own file name: c2_heldout_read_, 16 hex digits of the pin's sha256 and .json (letters, digits, _ and . only: nothing `_n` changes)"),
@@ -9557,6 +9745,7 @@ _C2_SAFE_CALLS = {
     "mode_arg_problems": "returns fixed words only (no value of an argument in them)",
     "free_tier_arg_problems": "returns fixed words only (no value of an argument in them)",
     "seed_run_problem": "returns fixed words only (no value of the run's final.json in them)",
+    "seed_probe_refusal": "returns seed_probe_problem's refusal or None: fixed words with `_n` of the run id and the model and `_exc_text` of a read failure)",
     "seed_runs_problem": "returns read_seed_runs' refusal: fixed words, `_n` of each run id and `_exc_text` of a read failure",
     "org_checkpoint_problem": "returns fixed words and whole numbers (the count, after an int check) only",
     "model_binding_problem": "returns fixed words and `_n` of every path, label and model name it names (the model binding)",
@@ -11146,6 +11335,7 @@ RUN3_VALUES = {
     "pilot.small_caps.unmetered_reserve": "absent",
     "pilot.tie_within": "absent",
     "pilot.valid_json_min": "absent",
+    "pilot.valid_json_probe_n": "absent",
     "preflight.max_org_checkpoints": "absent",
     "preflight.org_checkpoint_limit": "absent",
     "reward.cal_ceil": "absent",

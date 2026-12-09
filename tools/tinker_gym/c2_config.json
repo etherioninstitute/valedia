@@ -258,6 +258,7 @@
     "replay_small": 6,
     "call1_ba_min": 0.885,
     "valid_json_min": 0.99,
+    "valid_json_probe_n": 200,
     "groups_kept_min": 22,
     "groups_probe": 32,
     "kl_lo": 0.01,
@@ -362,6 +363,7 @@
       "pilot.small_caps.unmetered_reserve": "absent -> 0.25",
       "pilot.tie_within": "absent -> 0.005",
       "pilot.valid_json_min": "absent -> 0.99",
+      "pilot.valid_json_probe_n": "absent -> 200",
       "preflight.max_org_checkpoints": "absent -> 85",
       "preflight.org_checkpoint_limit": "absent -> 100",
       "reward.cal_ceil": "absent -> 0.9",
@@ -413,7 +415,8 @@
       "dr2_r4_sft_grid": "Carbon tinker-run4-dr2-1 R4: the Stage-1 FAIL_LEAK p_leak grid stops at 0.90 (0.95 dropped), cal_ceil; cal_floor 0.05 and cm_penalty -1.0 unchanged",
       "dr2_r6_unclear": "Carbon tinker-run4-dr2-1 R6: the UNCLEAR share of an RL batch is 0.18 (9 of 48, 6 of 32); the abstention gates are unchanged byte for byte",
       "dr2_r5_temperature": "Carbon tinker-run4-dr2-1 R5: each dev evaluation logs an NLL-fitted T on the untargeted clear items and the T>=1 dev ECE, Brier and CM; a diagnostic only",
-      "dr2_r1_two_seeds": "Carbon tinker-run4-dr2-1 R1: two --defer-heldout RL seeds from one Stage 1 on the free id; --seed-runs picks one checkpoint across them, then reads the held-out set once"
+      "dr2_r1_two_seeds": "Carbon tinker-run4-dr2-1 R1: two --defer-heldout RL seeds from one Stage 1 on the free id; --seed-runs picks one checkpoint across them, then reads the held-out set once",
+      "seedstop_c_probe": "2026-12-09 pre-pilot amendment, Carbon tinker-run4-seedstop-2 (C): the seed's valid JSON is judged on >= 200 dev probes (--mode seed-probe); n=60 quantised 0.99 to 60/60"
     },
     "schemes": {
       "stage1_format_gate": "after Stage 1 the first 60 dev items are sampled once (a valid rate under 0.95 stops the run); the full dev set must then reach a macro balanced accuracy of 0.60, else no RL step is paid",

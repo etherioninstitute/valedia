@@ -65,13 +65,15 @@ def min_family_ba(metrics: dict) -> float | None:
 
 def seed_filters(r: dict, pf: dict, t: dict) -> list[str]:
     """The stop rules of the pilots' Stage-1 seed (one run at train.lr_sft; ruling R1): the reasons it stops the pilots (empty: they go on). Composition dev macro BA under train.stage1_dev_ba_min, Call-1 under
-    pilot.call1_ba_min, valid JSON under pilot.valid_json_min, groups kept under pilot.groups_kept_min of pilot.groups_probe."""
+    pilot.call1_ba_min, valid JSON under pilot.valid_json_min or measured on fewer than pilot.valid_json_probe_n answers (`valid_json_n`; Carbon tinker-run4-seedstop-2: at n = 60 the 0.99 floor was 60/60), groups kept under
+    pilot.groups_kept_min of pilot.groups_probe."""
     out = []
     if not (_num(r.get("composition_ba")) and r["composition_ba"] >= t["stage1_dev_ba_min"]):
         out.append("composition")
     if not (_num(r.get("call1_ba")) and r["call1_ba"] >= pf["call1_ba_min"]):
         out.append("call1")
-    if not (_num(r.get("valid_json")) and r["valid_json"] >= pf["valid_json_min"]):
+    n = r.get("valid_json_n")
+    if not (_num(r.get("valid_json")) and r["valid_json"] >= pf["valid_json_min"] and type(n) is int and n >= pf["valid_json_probe_n"]):
         out.append("valid_json")
     if not (_num(r.get("groups_kept")) and r["groups_kept"] >= pf["groups_kept_min"]):
         out.append("groups_kept")
@@ -151,19 +153,35 @@ def pilot_shape_problem(cfg: dict, p: dict) -> str | None:
     return None
 
 
-def seed_from_run(cfg: dict, seed: dict) -> dict:
-    """The seed alone (before any pilot is booked): a refusal (ValueError) when it did not end cleanly in --mode seed; else {"stop": None or the reason, "seed_stops", "args": []}."""
+def seed_record(seed: dict, probe: dict | None = None, seed_name: str | None = None) -> dict:
+    """What the seed's stop rules read: its own record, with the valid-JSON rate and its count (`valid_json_n`) from the seed probe when one is given (c2_train --mode seed-probe of THIS seed: its final.json names the seed run and its
+    Stage-1 sampler, on the same model), else from the seed's own format check (`valid_json_n`, or the gate's n). A ValueError for a probe of another seed or one that did not end cleanly."""
+    r = dict(seed["seed"])
+    if probe is None:
+        r["valid_json_n"] = r.get("valid_json_n", (seed.get("stage1_gate") or {}).get("n"))
+        return r
+    pr = probe.get("probe")
+    if probe.get("mode") != "seed-probe" or type(probe.get("exit_code")) is not int or probe.get("exit_code") != 0 or not isinstance(pr, dict):
+        raise ValueError("the seed probe did not end cleanly in --mode seed-probe (exit 0 with a probe record)")
+    if pr.get("sampler") != r.get("stage1_sampler") or (seed_name is not None and pr.get("seed_run") != seed_name) or probe.get("base_model") != seed.get("base_model"):
+        raise ValueError("the seed probe is not of this seed run (its seed run, Stage-1 sampler and model must be the seed's)")
+    r["valid_json"], r["valid_json_n"] = pr.get("valid_json"), pr.get("n")
+    return r
+
+
+def seed_from_run(cfg: dict, seed: dict, probe: dict | None = None, seed_name: str | None = None) -> dict:
+    """The seed alone (before any pilot is booked): a refusal (ValueError) when it did not end cleanly in --mode seed (or its probe is not of it); else {"stop": None or the reason, "seed_stops", "args": []}."""
     if seed.get("mode") != "seed" or seed.get("exit_code") != 0 or not isinstance(seed.get("seed"), dict):
         raise ValueError("the seed run did not end cleanly in --mode seed (exit 0 with a seed record)")
-    stops = seed_filters(seed["seed"], cfg["pilot"], cfg["train"])
+    stops = seed_filters(seed_record(seed, probe, seed_name), cfg["pilot"], cfg["train"])
     return {"stop": "the Stage-1 seed misses: " + ", ".join(stops) if stops else None, "seed_stops": stops, "args": []}
 
 
-def pick_from_runs(cfg: dict, seed: dict, pilots: list[dict]) -> dict:
+def pick_from_runs(cfg: dict, seed: dict, pilots: list[dict], probe: dict | None = None, seed_name: str | None = None) -> dict:
     """The pick from the seed's and the pilots' final.json. A run that did not end cleanly in its own mode is a refusal (ValueError); a seed that misses a stop rule, or pilots none of which passes, is a stop.
     Returns {"stop": None or the reason, "seed_stops", "rl_pick", "run4", "args"} (`args` the run-4 flags, None on a stop)."""
     pf = cfg["pilot"]
-    first = seed_from_run(cfg, seed)
+    first = seed_from_run(cfg, seed, probe, seed_name)
     rows = {}
     for f in pilots:
         if f.get("mode") != "pilot" or f.get("exit_code") != 0 or not isinstance(f.get("pilot"), dict):
@@ -192,6 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--config", default=str(tr.CONFIG_PATH))
     ap.add_argument("--seed-run", required=True, help="the seed run's folder (c2_train.py --mode seed)")
     ap.add_argument("--pilot-run", action="append", default=[], help="a pilot run's folder (c2_train.py --mode pilot); once per pilot")
+    ap.add_argument("--seed-probe", default=None, help="the seed probe's run folder (c2_train.py --mode seed-probe of this seed): its valid-JSON rate and count replace the seed's own")
     ap.add_argument("--seed-only", action="store_true", help="judge the seed alone (before any pilot is booked): exit 0 when it passes its stop rules, 3 when it misses one")
     return ap
 
@@ -204,7 +223,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.seed_only == bool(args.pilot_run):
             raise ValueError("give --seed-only or the pilots' --pilot-run folders, not both and not neither")
         seed = read_final(Path(args.seed_run))
-        res = seed_from_run(cfg, seed) if args.seed_only else pick_from_runs(cfg, seed, [read_final(Path(p)) for p in args.pilot_run])
+        probe = None if args.seed_probe is None else read_final(Path(args.seed_probe))
+        name = Path(args.seed_run).name
+        res = seed_from_run(cfg, seed, probe, name) if args.seed_only else pick_from_runs(cfg, seed, [read_final(Path(p)) for p in args.pilot_run], probe, name)
     except (ValueError, KeyError, OSError) as exc:
         print(f"refused: {tr._exc_text(exc)}", file=sys.stderr)
         return EXIT_REFUSED
