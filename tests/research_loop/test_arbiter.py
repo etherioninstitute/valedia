@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from itertools import product
 
 import pytest
@@ -515,6 +516,10 @@ def test_g4_identical_schedules_leave_other_verdicts_unchanged():
     "https://kalshi/terms.pdf", "https://kalshi.com./terms.pdf", "https://.kalshi.com/terms.pdf",
     "https://kalshi..com/terms.pdf", "https://-kalshi.com/terms.pdf", "https://kalshi-.com/terms.pdf",
     "https://kal%73hi.com/terms.pdf", "https://kalshi.c/terms.pdf", "https://kalshi.c0m/terms.pdf",
+    "https://example.io/t", "https://example.co.uk/t", "https://docs.example.kalshi.com/t",
+    "https://localhost.localdomain/t", "https://localhost.kalshi.com/t", "https://kalshi.localdomain/t",
+    "https://kalshi.com/terms.pdf\u00a0", "https://kalshi.com/te\u200brms.pdf", "https://kalshi.com/terms.pdf\u2003",
+    "https://kalshi.com/terms.pdf\ufeff", "https://kalshi.com/terms.pdf\x7f", "https://kalshi.com/terms.pdf\x85",
     "https://kälshi.com/terms.pdf", "https://" + "a" * 64 + ".com/terms.pdf",
 ])
 def test_g1_terms_url_needs_a_real_dotted_host(url):
@@ -574,15 +579,54 @@ def test_g2_identical_malformed_custom_strikes_are_still_reviewed(custom):
     pair(strike(68, custom_strike=custom), strike(68, custom_strike=dict(custom)), REVIEW, "G2")
 
 
-# ---- G5: anything but a mapping in a market or series position is reviewed, never raised.
+# ---- G5: anything but a readable mapping in a market or series position is reviewed, never raised.
+class RegisteredWithoutGet:
+    """Passes isinstance(x, Mapping) through Mapping.register but has no get()."""
+
+
+Mapping.register(RegisteredWithoutGet)
+
+
+class GetRaisesDict(dict):
+    """Holds the real row, but every get() fails."""
+
+    def get(self, key, default=None):
+        raise RuntimeError("unreadable row")
+
+
+class IterRaisesList(list):
+    def __iter__(self):
+        raise RuntimeError("unreadable list")
+
+
+class CasefoldRaisesStr(str):
+    def casefold(self):
+        raise RuntimeError("unreadable text")
+
+
 @pytest.mark.parametrize("position", range(4))
-@pytest.mark.parametrize("bad", [None, [], ["ticker"], "KXHIGHNY", 0, 1.5, True, ("ticker", "x"), set(), object()])
+@pytest.mark.parametrize("bad", [None, [], ["ticker"], "KXHIGHNY", 0, 1.5, True, ("ticker", "x"), set(), object(),
+                                 RegisteredWithoutGet, GetRaisesDict])
 @pytest.mark.parametrize("kind", ["strike", "date"])
 def test_g5_non_mapping_rows_are_reviewed(position, bad, kind):
     rows = [strike(), strike(68), SERIES, SERIES] if kind == "strike" else [deadline(), deadline(20), SERIES, SERIES]
-    rows[position] = bad
-    check(compare_terms(*rows, kind), REVIEW, "G5")
-    check(compare_terms(*rows, kind, left_pdf_sha256=HASH, right_pdf_sha256=OTHER_HASH), REVIEW, "G5")
+    # A class stands for a broken mapping built from the real row; anything else replaces the row.
+    rows[position] = bad(rows[position]) if bad is GetRaisesDict else bad() if isinstance(bad, type) else bad
+    for result in (compare_terms(*rows, kind),
+                   compare_terms(*rows, kind, left_pdf_sha256=HASH, right_pdf_sha256=OTHER_HASH)):
+        check(result, REVIEW, "G5")
+        assert result.reason == ("A market or series row cannot be read" if isinstance(bad, type)
+                                 else "A market or series row is missing or not a mapping")
+
+
+@pytest.mark.parametrize("kind", ["strike", "date"])
+def test_g5_unreadable_nested_values_are_reviewed(kind):
+    left, right = (strike(), strike(68)) if kind == "strike" else (deadline(), deadline(20))
+    pair(left, right, kind=kind)
+    sources = SERIES | {"settlement_sources": IterRaisesList(SERIES["settlement_sources"])}
+    check(compare_terms(left, right, sources, SERIES, kind), REVIEW, "G5")
+    check(compare_terms(left, right | {"title": CasefoldRaisesStr(right["title"])}, SERIES, SERIES, kind),
+          REVIEW, "G5")
 
 
 # ---- G2: a supplied text that already holds a slot token is reviewed.

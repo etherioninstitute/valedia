@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import re
+import unicodedata
 from typing import Literal, NamedTuple
 from urllib.parse import urlsplit
 
@@ -107,9 +108,9 @@ _PLACEHOLDER_NAMES = frozenset((
     "notapplicable", "notavailable", "tobedetermined", "tobeannounced", "tobeconfirmed",
 ))
 # Names reserved for documentation, testing or private networks never host real contract terms.
-_RESERVED_TLDS = frozenset(("example", "test", "invalid", "localhost", "local", "internal", "lan", "home",
-                            "arpa", "onion"))
-_RESERVED_DOMAINS = frozenset(("example.com", "example.net", "example.org"))
+_RESERVED_TLDS = frozenset(("test", "invalid", "local", "localdomain", "internal", "lan", "home", "arpa", "onion"))
+# Any label, not only the top one: example.io, example.co.uk and localhost.localdomain are not real hosts.
+_RESERVED_LABELS = frozenset(("example", "localhost"))
 _PLACEHOLDER_LABELS = frozenset(("tbd", "tba", "tbc", "none", "null", "nil", "unknown", "placeholder"))
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _HOST_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
@@ -126,7 +127,7 @@ def _real_host(host: str) -> bool:
         return False
     if not _HOST_TLD.fullmatch(labels[-1]) or labels[-1] in _RESERVED_TLDS:
         return False
-    if ".".join(labels[-2:]) in _RESERVED_DOMAINS:
+    if any(label in _RESERVED_LABELS for label in labels):
         return False
     return not any(label in _PLACEHOLDER_LABELS for label in labels)
 
@@ -148,7 +149,9 @@ def _sources(series: _Row) -> set[tuple[str, str]] | None:
 
 def _terms_url(value: object) -> str | None:
     url = _nonblank(value)
-    if not url or any(ord(char) < 33 or char.isspace() for char in url):
+    # Whitespace, control and invisible format characters (e.g. U+200B) can make two URLs look identical.
+    if not url or any(ord(char) < 33 or char.isspace() or unicodedata.category(char) in ("Cc", "Cf")
+                      for char in url):
         return None
     try:
         parts = urlsplit(url)
@@ -379,12 +382,41 @@ def compare_terms(
     """Compare supplied evidence only, returning the first failing gate."""
     if pair_kind not in ("strike", "date"):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "Unsupported pair kind")
-    if any(not isinstance(row, Mapping) for row in (left_market, right_market, left_series, right_series)):
+    rows = (left_market, right_market, left_series, right_series)
+    if any(not isinstance(row, Mapping) for row in rows):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "A market or series row is missing or not a mapping")
+    try:
+        # Read every field once through the row's own get(); the gates then see only plain dicts.
+        left_market, right_market = (_snapshot(row, _MARKET_FIELDS) for row in rows[:2])
+        left_series, right_series = (_snapshot(row, _SERIES_FIELDS) for row in rows[2:])
+    except Exception:
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "A market or series row cannot be read")
+    try:
+        return _compare(left_market, right_market, left_series, right_series, pair_kind,
+                        (left_pdf_sha256, right_pdf_sha256))
+    except Exception:
+        # A nested value that misbehaves (a broken list, mapping or str subclass) is doubt, not a crash.
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "A supplied value cannot be read")
+
+
+_MARKET_FIELDS = (
+    "title", "subtitle", "yes_sub_title", "rules_primary", "rules_secondary", "strike_type", "market_type",
+    "functional_strike", "custom_strike", "floor_strike", "cap_strike", "open_time", "close_time",
+    "expected_expiration_time", "latest_expiration_time", "can_close_early", "early_close_condition",
+)
+_SERIES_FIELDS = ("settlement_sources", "contract_terms_url")
+
+
+def _snapshot(row: _Row, fields: tuple[str, ...]) -> dict[str, object]:
+    return {field: row.get(field) for field in fields}
+
+
+def _compare(left_market: _Row, right_market: _Row, left_series: _Row, right_series: _Row, pair_kind: str,
+             hashes: tuple[str | None, str | None]) -> Verdict:
     for gate in (_mask_collision_gate, _schedule_gate):
         if (verdict := gate(left_market, right_market)) is not None:
             return verdict
-    terms = _terms_gate(left_series, right_series, (left_pdf_sha256, right_pdf_sha256))
+    terms = _terms_gate(left_series, right_series, hashes)
     if terms is not None:
         return terms
 
