@@ -8431,7 +8431,7 @@ MUTANTS.extend([
     ("TS9_a_given_up_evaluation_call_is_left_to_the_run", [('        stop = as_throttle_stop(ctx, exc, call)\n        if stop is None:', '        stop = None\n        if stop is None:')], ["given_up_eval_throttle"]),
     ("HR4_a_refused_reader_keeps_its_record", [('        if heldout_rec is not None and not opened:', '        if False:')], ["heldout_record_survives_no_refusal"]),
     ("HR5_the_reader_skips_its_record_and_its_items", [('        if free and state["mode"] == "run4" and not state.get("defer_heldout"):         # a free reader', '        if False:         # a free reader')], ["heldout_read_once"]),
-    ("HR6_a_seed_runs_pick_asks_the_c1_states_life", [('getattr(args, "seed_runs", None) is not None or state["mode"] == "seed-probe" else checkpoint_problem(', 'state["mode"] == "seed-probe" else checkpoint_problem(')], ["heldout_record_survives_no_refusal"]),
+    ("HR6_a_seed_runs_pick_asks_the_c1_states_life", [('getattr(args, "seed_runs", None) is not None or state["mode"] in PROBE_MODES else checkpoint_problem(', 'state["mode"] in PROBE_MODES else checkpoint_problem(')], ["heldout_record_survives_no_refusal"]),
     ("HR7_a_finished_reader_removes_its_record", [('        if heldout_rec is not None and not opened:', '        if heldout_rec is not None:')], ["heldout_read_once"]),
     ("HR8_a_free_runs_folder_may_exist", [('        elif free:                                                  # a free run\'s folder is new', '        elif False:                                                  # a free run\'s folder is new')], ["heldout_record_survives_no_refusal"]),
 ])
@@ -8517,7 +8517,7 @@ def chk_a_seed_probe_reads_its_seeds_sampler_on_dev_items_only_and_books_nothing
             b = M.FakeBackend()
             code, err = _main_err(rig, b, *argv, **kw)
             assert code == M.EXIT_REFUSED and word in _plain(err) and not b.opened, (name, err[-300:])
-        for name, argv, word in (("c2-probe-noseed", ["--mode", "seed-probe"], "takes --probe-seed-run"), ("c2-probe-ofpaid", ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-paid"], "not a finished free seed run"),
+        for name, argv, word in (("c2-probe-noseed", ["--mode", "seed-probe"], "take --probe-seed-run"), ("c2-probe-ofpaid", ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-paid"], "not a finished free seed run"),
                                  ("c2-probe-ofstopped", ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-stopped"], "not a finished free seed run"),
                                  ("c2-probe-ofnone", ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-none"], "is not a run folder"),
                                  ("c2-probe-ofempty", ["--mode", "seed-probe", "--probe-seed-run", "c2-seed-empty"], "cannot be read")):
@@ -8712,6 +8712,69 @@ def chk_the_stage1_only_messages_escape_untrusted_text(M, tmp, data_dir):
     assert all("probe\\x20\\x1b" in w for w in whys[:6]) and "seed\\x20\\x07x" in whys[4] and "\\x1b" in whys[6], whys
 
 
+def chk_a_dev_diagnostic_reads_every_dev_item_on_the_seeds_sampler_and_books_nothing(M, tmp, data_dir):
+    """Carbon tinker-run5-design-1 ruling 2, end to end on the fake client: --free-tier --mode dev-diagnostic --probe-seed-run S loads ONLY the seed's Stage-1 sampler (no C1 state, whose life it does not ask; no trainer), answers
+    EVERY dev item (leak, clean and UNCLEAR) once, loads no held-out item, writes and needs no held-out-read record (one that is there already stays as it was), books nothing (no ledger, a zero close line), and writes one row per
+    dev item (id, family, truth, answer, probability, valid) and the summary to the run folder and final.json. No held-out item id is printed or written. Refused before any client opens: a paid or dry run, no --probe-seed-run, and a
+    seed run that is not a finished free seed run."""
+    import contextlib
+    import io
+    from datetime import datetime, timedelta, timezone
+    runs = sub(tmp, "dd-runs") / "runs"
+    seed = _probe_seed(runs, "c2-seed-d")
+    _probe_seed(runs, "c2-seed-dstopped", sampler="tinker://fake/sampler/dstopped", exit_code=5)
+    rig = Rig(sub(tmp, "dd"), data_dir, M=M)
+    rec = M.heldout_read_path(runs, rig.cfg["heldout_pin"]["sha256"])
+    rec.write_text(json.dumps({"run_id": "c2-earlier-reader"}), encoding="utf-8")
+    dev, held = rig.data["dev"], {i["id"] for i in rig.data["heldout"]}
+    assert {i["truth"] for i in dev} == {"LEAK", "CLEAN", "UNCLEAR"} and held
+    seen, sent = [], []
+    real_load, real_submit = M.load_data, M.FakeSampler.submit
+    M.load_data = lambda *a, **k: seen.append(k.get("heldout_items", True)) or real_load(*a, **k)
+    def submit(self, prompt, n, max_tokens, temperature, item=None, **kw):
+        sent.append((self.name, (item or {}).get("split"), (item or {}).get("id"), temperature))
+        return real_submit(self, prompt, n, max_tokens, temperature, item, **kw)
+    M.FakeSampler.submit = submit
+    b = M.FakeBackend()
+    b.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=2)}          # (a C1 state about to expire: the diagnostic never loads it)
+    out, err = io.StringIO(), io.StringIO()
+    argv = ["--data-dir", str(rig.data_dir), "--config", str(rig.cfg_path), "--free-tier", "--run-id", "c2-dd-a", "--c1-checkpoint", "tinker://fake/weights/c1", "--mode", "dev-diagnostic", "--probe-seed-run", "c2-seed-d"]
+    try:
+        with stubbed_git(M, rig.cfg_path), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = M.main(argv, backend=b, environ=rig.env, cwd=rig.tmp, runs_dir=runs)
+    finally:
+        M.load_data, M.FakeSampler.submit = real_load, real_submit
+    d = runs / "c2-dd-a"
+    assert code == M.EXIT_OK, err.getvalue()[-400:]
+    final, prereg = json.loads((d / "final.json").read_text()), json.loads((d / "prereg.json").read_text())
+    dd = final.get("dev_diagnostic") or {}
+    rows = [json.loads(x) for x in (d / "dev_diag_rows.jsonl").read_text().splitlines()]
+    assert [r["id"] for r in rows] == [i["id"] for i in dev] and all(set(r) == {"id", "family", "truth", "answer", "probability", "valid"} for r in rows), rows[:2]
+    assert all(r["truth"] == i["truth"] and r["family"] == i["family"] for r, i in zip(rows, dev))
+    assert dd.get("seed_run") == "c2-seed-d" and dd.get("sampler") == "tinker://fake/sampler/s1" and dd.get("n") == len(dev) and dd.get("summary") == M.dev_diagnostic_summary(rows), dd.keys()
+    assert json.loads((d / "dev_diag_summary.json").read_text()) == dd["summary"] and "DEV DIAGNOSTIC done" in final["verdict"] and final.get("probe") is None
+    assert final["mode"] == prereg["mode"] == "dev-diagnostic" and final["free_tier"] is True and final["spent_usd"] == 0.0 and prereg["probe_of"] == {"seed_run": "c2-seed-d", "sampler": "tinker://fake/sampler/s1"}
+    assert seen == [False] and [x[2] for x in sent] == [i["id"] for i in dev] and all(x[0] == "tinker://fake/sampler/s1" and x[1] == "dev" and x[3] == rig.cfg["train"]["heldout_temperature"] for x in sent), sent[:3]
+    assert {x[1] for x in b.loaded} == {"tinker://fake/sampler/s1"} and b.started_from == [] and b.checkpoint_calls == [] and b.opened
+    assert json.loads(rec.read_text()) == {"run_id": "c2-earlier-reader"} and not M.c1.default_ledger(runs).exists()
+    (close,) = [json.loads(x) for x in (d / "free_log.jsonl").read_text().splitlines()]
+    assert close["metered_spent_usd"] == close["recorded_usd"] == 0.0 and close["exit_code"] == 0
+    shown = out.getvalue() + err.getvalue() + "".join(f.read_text(errors="replace") for f in d.iterdir() if f.is_file())
+    assert not [h for h in held if h in shown]
+    assert json.loads((seed / "final.json").read_text())["seed"]["valid_json_n"] == 60                     # (the seed's own folder is read, never written)
+    write_ledger(runs, 1.0)
+    for name, kw, word in (("c2-dd-paid", dict(paid=True, runs=runs, run_id="c2-dd-paid"), "--mode dev-diagnostic is a --free-tier run"), ("c2-dd-dry", {}, "--mode dev-diagnostic is a --free-tier run")):
+        b = M.FakeBackend()
+        code, e = _main_err(rig, b, "--mode", "dev-diagnostic", "--probe-seed-run", "c2-seed-d", **kw)
+        assert code == M.EXIT_REFUSED and word in _plain(e) and not b.opened, (name, e[-300:])
+    for name, argv, word in (("c2-dd-noseed", ["--mode", "dev-diagnostic"], "take --probe-seed-run"), ("c2-dd-ofstopped", ["--mode", "dev-diagnostic", "--probe-seed-run", "c2-seed-dstopped"], "not a finished free seed run"),
+                             ("c2-dd-ofnone", ["--mode", "dev-diagnostic", "--probe-seed-run", "c2-seed-none"], "is not a run folder")):
+        b = M.FakeBackend()
+        code, _d, e = _free_main(rig, b, *argv, run_id=name, runs=runs)
+        assert code == M.EXIT_REFUSED and word in _plain(e) and not b.opened and not (runs / name).exists(), (name, e[-300:])
+
+
+SPEND_CHECKS.update({"dev_diagnostic_reads_every_dev_item": chk_a_dev_diagnostic_reads_every_dev_item_on_the_seeds_sampler_and_books_nothing})
 SPEND_CHECKS.update({"stage1_only_reads_once": chk_a_stage1_only_read_scores_the_seed_once_and_keeps_its_record, "stage1_only_messages_escape": chk_the_stage1_only_messages_escape_untrusted_text})
 SPEND_CHECKS.update({"seed_probe_messages_escape": chk_the_seed_probe_messages_escape_untrusted_text, "seed_probe_dev_only": chk_a_seed_probe_reads_its_seeds_sampler_on_dev_items_only_and_books_nothing, "heldout_record_kept_on_a_given_up_read": chk_a_given_up_held_out_read_keeps_its_record,
                      "heldout_race_loser_keeps_the_record": chk_a_reader_that_loses_the_race_keeps_the_winners_record})
@@ -8727,10 +8790,18 @@ MUTANTS.extend([
     ("SO7_the_record_does_not_name_the_seed", [('"stage1_only_seed": getattr(args, "heldout_seed_run", None), ', '')], ["stage1_only_reads_once"]),
     ("SO8_the_read_skips_the_record", [('        if free and state["mode"] == "run4" and not state.get("defer_heldout"):', '        if free and state["mode"] == "run4" and not state.get("defer_heldout") and not state.get("stage1_only"):')], ["stage1_only_reads_once"]),
     ("SO9_main_does_not_hold_back_the_held_out_items", [('    free_read = getattr(args, "free_tier", False) and args.mode == "run4" and not getattr(args, "defer_heldout", False)', '    free_read = getattr(args, "free_tier", False) and args.mode == "run4" and not getattr(args, "defer_heldout", False) and getattr(args, "heldout_seed_run", None) is None')], ["stage1_only_reads_once"]),
+    ("DD1_the_diagnostic_asks_the_c1_states_life", [('is not None or state["mode"] in PROBE_MODES else checkpoint_problem(', 'is not None or state["mode"] == "seed-probe" else checkpoint_problem(')], ["dev_diagnostic_reads_every_dev_item"]),
+    ("DD2_the_seed_is_not_read_at_start", [('        if args.mode in PROBE_MODES and getattr(args, "probe_seed_run", None) is not None:', '        if args.mode == "seed-probe" and getattr(args, "probe_seed_run", None) is not None:')], ["dev_diagnostic_reads_every_dev_item"]),
+    ("DD3_the_seed_is_not_in_the_state", [('        if state["mode"] in PROBE_MODES:\n            state["probe_of"]', '        if state["mode"] == "seed-probe":\n            state["probe_of"]')], ["dev_diagnostic_reads_every_dev_item"]),
+    ("DD4_the_estimate_prices_the_probe", [('est["probe"] = probe_cost(cfg, data, codec, state["mode"])', 'est["probe"] = probe_cost(cfg, data, codec)')], ["dev_diagnostic_reads_every_dev_item"]),
+    ("DD5_final_json_drops_the_diagnostic", [('        final["dev_diagnostic"] = result.get("dev_diagnostic")', '        final["dev_diagnostic"] = None')], ["dev_diagnostic_reads_every_dev_item"]),
+    ("DD6_the_verdict_does_not_say_dev_diagnostic", [('        elif state.get("mode") == "dev-diagnostic":', '        elif False:')], ["dev_diagnostic_reads_every_dev_item"]),
+    ("DD7_prereg_drops_the_seed", [('"probe_of": getattr(args, "probe_rec", None) if getattr(args, "mode", "run4") in PROBE_MODES else None', '"probe_of": getattr(args, "probe_rec", None) if getattr(args, "mode", "run4") == "seed-probe" else None')], ["dev_diagnostic_reads_every_dev_item"]),
+    ("DD8_the_worst_case_is_run_4s", [('worst = {"fits": est["fits"]} if state["mode"] in PROBE_MODES else worst_case_costs(', 'worst = {"fits": est["fits"]} if state["mode"] == "seed-probe" else worst_case_costs(')], ["dev_diagnostic_reads_every_dev_item"]),
     ("SP1_the_probe_runs_run_4", [('    if mode == "seed-probe":\n        return run_seed_probe(ctx, result)', '    if False:\n        return run_seed_probe(ctx, result)')], ["seed_probe_dev_only"]),
-    ("SP2_the_probe_asks_the_c1_states_life", [('is not None or state["mode"] == "seed-probe" else checkpoint_problem(', 'is not None else checkpoint_problem(')], ["seed_probe_dev_only"]),
+    ("SP2_the_probe_asks_the_c1_states_life", [('is not None or state["mode"] in PROBE_MODES else checkpoint_problem(', 'is not None else checkpoint_problem(')], ["seed_probe_dev_only"]),
     ("SP3_the_probed_seed_is_not_checked", [('why = seed_probe_refusal(root, args.probe_seed_run, cfg["train"]["base_model"])', 'why = None'), ('args.probe_rec = None if why else seed_probe_problem(root, args.probe_seed_run, cfg["train"]["base_model"])[0]', 'args.probe_rec = {"seed_run": args.probe_seed_run, "sampler": "tinker://fake/sampler/s1"}')], ["seed_probe_dev_only"]),
-    ("SP4_the_probe_size_is_not_checked_at_start", [('            try:\n                probe_items(cfg, data)\n', '            try:\n                pass\n')], ["seed_probe_dev_only"]),
+    ("SP4_the_probe_size_is_not_checked_at_start", [('            try:\n                mode_items(cfg, data, args.mode)\n', '            try:\n                pass\n')], ["seed_probe_dev_only"]),
     ("SP5_the_probe_record_is_not_written", [('        final["probe"] = result.get("probe")', '        final["probe"] = None')], ["seed_probe_dev_only"]),
     ("SP6_the_probe_loads_the_held_out_items", [('heldout_items=args.mode == "run4")', 'heldout_items=args.mode in ("run4", "seed-probe"))')], ["seed_probe_dev_only"]),
     ("SP7_the_prereg_omits_the_probed_seed", [('"probe_of": getattr(args, "probe_rec", None) if', '"probe_of": None if')], ["seed_probe_dev_only"]),

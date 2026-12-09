@@ -297,7 +297,7 @@ def records_model(root: Path, path: str) -> str | None:
 
 def loaded_paths(state: dict, c1_state: str) -> list[tuple[str, str]]:
     """(what, path) for every state and sampler path the run will load from another run: --seed-runs the two picks and their Stage-1 sampler; a pilot or a --defer-heldout seed its Stage 1; any other run the C1 state."""
-    if state.get("mode") == "seed-probe":
+    if state.get("mode") in PROBE_MODES:
         return [("the probed seed's Stage-1 sampler", state["probe_of"]["sampler"])]
     if state.get("stage1_only"):
         return [("the seed's Stage-1 sampler", state["stage1_only"]["sampler"])]
@@ -777,7 +777,8 @@ def apply_pilot_pick(cfg: dict, lr_rl: float | None, winner_kl: float | None) ->
     return out
 
 
-MODES = ("run4", "seed", "pilot", "seed-probe")
+MODES = ("run4", "seed", "pilot", "seed-probe", "dev-diagnostic")
+PROBE_MODES = ("seed-probe", "dev-diagnostic")                   # the free modes that read a finished seed's Stage-1 sampler on dev items only (--probe-seed-run): nothing trained, booked or held out
 RUN_SHAPE_KEYS = ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef", "unclear_share", "dev_n", "dev_unclear_n", "sft_examples", "lr_sft", "trace_adv_weight", "rl_seed")      # what final.json records of the run's shape (`state["shape"]`)
 
 
@@ -786,7 +787,7 @@ def apply_mode(cfg: dict, mode: str, lr_rl: float | None = None, rl_steps: int |
     checks only, booked at `pilot.seed_caps`. `pilot`: an RL pilot from a seed's Stage 1, at `lr_rl` (one of `pilot.lr_rl_grid`) in the batch rule's shape, `rl_steps` steps (default `pilot.rl_steps`) with no stop before the last,
     booked at `pilot.big_caps` or `pilot.small_caps` by its batch. The control arm stays off. A ValueError (one refusal) for anything else; `check_config` holds the result."""
     if mode not in MODES:
-        raise ValueError("--mode must be one of run4, seed, pilot, seed-probe")
+        raise ValueError("--mode must be one of run4, seed, pilot, seed-probe, dev-diagnostic")
     if mode == "run4":
         if lr_rl is not None or rl_steps is not None:
             raise ValueError("--lr-rl and --rl-steps are for --mode pilot (run 4 takes --pilot-winner and --pilot-kl)")
@@ -795,7 +796,7 @@ def apply_mode(cfg: dict, mode: str, lr_rl: float | None = None, rl_steps: int |
         raise ValueError("--pilot-winner and --pilot-kl are for run 4, not for --mode seed or pilot")
     pf = cfg["pilot"]
     out = json.loads(json.dumps(cfg))
-    if mode in ("seed", "seed-probe"):                                  # (the seed probe samples the seed's Stage-1 sampler inside the seed's own caps, on Stage 1's meter)
+    if mode in ("seed", *PROBE_MODES):                                  # (the seed probe samples the seed's Stage-1 sampler inside the seed's own caps, on Stage 1's meter)
         if lr_rl is not None or rl_steps is not None:
             raise ValueError("--lr-rl and --rl-steps are for --mode pilot: the seed is Stage 1 alone")
         caps = pf["seed_caps"]
@@ -835,8 +836,10 @@ def mode_arg_problems(args) -> list[str]:
     probe = getattr(args, "probe_seed_run", None)
     if args.mode == "seed-probe" and not getattr(args, "free_tier", False):
         out.append("--mode seed-probe is a --free-tier run (it books nothing): --paid and a dry run are refused")
-    if (args.mode == "seed-probe") != (probe is not None):
-        out.append("--mode seed-probe takes --probe-seed-run (the seed run whose Stage-1 sampler it probes), and only that mode takes it")
+    if args.mode == "dev-diagnostic" and not getattr(args, "free_tier", False):
+        out.append("--mode dev-diagnostic is a --free-tier run (it books nothing): --paid and a dry run are refused")
+    if (args.mode in PROBE_MODES) != (probe is not None):
+        out.append("--mode seed-probe and --mode dev-diagnostic take --probe-seed-run (the seed run whose Stage-1 sampler they read), and only those two modes take it")
     return out
 
 
@@ -845,7 +848,7 @@ def mode_fits(cfg: dict, est: dict, mode: str, worst: bool = False) -> dict:
     (`seed_extra_cost`) inside `stage1_sft`; pilot, the RL arm (steps, dev evaluations, saves and the final-evaluation money it holds back) inside `rl_arm`; each with the unmetered reserve inside the total. `worst`: the same keys of
     `worst_case_costs`."""
     caps = cfg["caps_usd"]
-    if mode == "seed-probe":                                         # the probe's own answers, item by item (the estimate and the worst case are the same sum)
+    if mode in PROBE_MODES:                                          # the probe's own answers, item by item (the estimate and the worst case are the same sum)
         return {"probe": est["probe"] <= caps["stage1_sft"], "total": est["probe"] + caps["unmetered_reserve"] <= caps["total"]}
     if worst:
         keep = ("stage1", "final_eval") if mode == "seed" else ("rl", "final_eval")
@@ -2579,10 +2582,26 @@ def probe_items(cfg: dict, data: dict) -> list[dict]:
     return items
 
 
-def probe_cost(cfg: dict, data: dict, codec) -> float:
-    """The probe's money at the paid rates (the shadow dollars on the free id), item by item: each prompt's real length and max_tokens of answer."""
+def diag_items(data: dict) -> list[dict]:
+    """The dev diagnostic's prompts (Carbon tinker-run5-design-1, ruling 2): EVERY dev item (the leak/clean pairs and the UNCLEAR items), never a held-out one. A ValueError when the dev set is empty, when an item is not a dev item,
+    or when any held-out item was loaded at all (the diagnostic runs on data whose held-out file was only hashed)."""
+    items = list(data["dev"])
+    if not items:
+        raise ValueError("the dev diagnostic needs dev items and the dev set is empty")
+    if data["heldout"] or any(it.get("split") != "dev" for it in items):
+        raise ValueError("the dev diagnostic takes dev items only, with no held-out item loaded")
+    return items
+
+
+def mode_items(cfg: dict, data: dict, mode: str) -> list[dict]:
+    """The dev items a --probe-seed-run mode answers: the seed probe's first pilot.valid_json_probe_n (`probe_items`), the dev diagnostic's every one (`diag_items`)."""
+    return diag_items(data) if mode == "dev-diagnostic" else probe_items(cfg, data)
+
+
+def probe_cost(cfg: dict, data: dict, codec, mode: str = "seed-probe") -> float:
+    """The probe's (or the dev diagnostic's) money at the paid rates (the shadow dollars on the free id), item by item: each prompt's real length and max_tokens of answer."""
     p, mt = cfg["price_usd_per_mtok"], cfg["train"]["max_tokens"]
-    return sum((len(codec.encode_prompt(it)) * p["prefill"] + mt * p["sample"]) / 1e6 for it in probe_items(cfg, data))
+    return sum((len(codec.encode_prompt(it)) * p["prefill"] + mt * p["sample"]) / 1e6 for it in mode_items(cfg, data, mode))
 
 
 def seed_probe_problem(root: Path, seed_id: str, model: str) -> tuple[dict | None, str | None]:
@@ -2693,6 +2712,68 @@ def run_seed_probe(ctx: Ctx, result: dict) -> dict:
     return result
 
 
+DIAG_TRUTHS = ("LEAK", "CLEAN", "UNCLEAR")
+DIAG_ANSWER = {"FAIL_LEAK": "LEAK", "PASS": "CLEAN", "ABSTAIN": "UNCLEAR"}      # the verdict an answer gives, as a truth (an invalid answer: None)
+DIAG_BINS = 20                                                                 # the probability histogram's bins, 0.05 wide: [0, 0.05), ..., [0.95, 1.0]
+
+
+def diag_bin(p: float) -> int:
+    """The histogram bin of a probability in [0, 1]: floor(p / 0.05), the last bin closed (1.0 is in bin 19). (Each edge k * 0.05 written in decimal lands in bin k: a test holds that.)"""
+    return min(DIAG_BINS - 1, int(p * DIAG_BINS))
+
+
+def dev_diagnostic_rows(rows: list[dict]) -> list[dict]:
+    """`evaluate`'s rows as the dev diagnostic saves them, item by item: id, family, truth, answer (LEAK / CLEAN / UNCLEAR, None when invalid), probability (the answer's p_leak: `grade_answer` gives None when invalid), valid."""
+    return [{"id": r["id"], "family": r["family"], "truth": r["truth"], "answer": DIAG_ANSWER.get(r["verdict"]), "probability": r["p_leak"], "valid": r["verdict"] is not None} for r in rows]
+
+
+def dev_diagnostic_summary(drows: list[dict]) -> dict:
+    """The dev diagnostic's summary (Carbon tinker-run5-design-1, ruling 2), from its rows: per family the 3x3 confusion (truth x answer, with the invalid answers of each truth beside it), recall_leak (LEAK answered LEAK),
+    recall_clean (CLEAN answered CLEAN) and abstain (the family's items answered UNCLEAR: on an UNCLEAR family its abstain_unclear, on a leak family its abstain on clear items); the UNCLEAR miss direction (UNCLEAR answered LEAK vs
+    CLEAN, overall and per family); and per (truth, answer) a histogram of the answers' probability in 0.05 bins. A share with no items behind it is None."""
+    def confusion(rs):
+        return {t: {a: sum(1 for r in rs if r["truth"] == t and r["answer"] == a) for a in DIAG_TRUTHS} for t in DIAG_TRUTHS}
+
+    def invalid(rs):
+        return {t: sum(1 for r in rs if r["truth"] == t and not r["valid"]) for t in DIAG_TRUTHS}
+
+    def share(num, den):
+        return num / den if den else None
+
+    def miss(rs):
+        u = [r for r in rs if r["truth"] == "UNCLEAR"]
+        return {"n_unclear": len(u), "to_leak": sum(1 for r in u if r["answer"] == "LEAK"), "to_clean": sum(1 for r in u if r["answer"] == "CLEAN"), "invalid": sum(1 for r in u if not r["valid"])}
+    fams = {}
+    for f in sorted({r["family"] for r in drows}):
+        rs = [r for r in drows if r["family"] == f]
+        c, n = confusion(rs), {t: sum(1 for r in rs if r["truth"] == t) for t in DIAG_TRUTHS}
+        fams[f] = {"n": len(rs), "n_by_truth": n, "confusion": c, "invalid": invalid(rs), "recall_leak": share(c["LEAK"]["LEAK"], n["LEAK"]), "recall_clean": share(c["CLEAN"]["CLEAN"], n["CLEAN"]),
+                   "abstain": share(sum(1 for r in rs if r["answer"] == "UNCLEAR"), len(rs)), "unclear_miss": miss(rs)}
+    hist = {f"{t}->{a}": [0] * DIAG_BINS for t in DIAG_TRUTHS for a in DIAG_TRUTHS}
+    for r in drows:
+        if r["valid"]:
+            hist[f"{r['truth']}->{r['answer']}"][diag_bin(r["probability"])] += 1
+    return {"n": len(drows), "valid": sum(1 for r in drows if r["valid"]), "by_family": fams, "unclear_miss": miss(drows), "confusion": confusion(drows), "invalid": invalid(drows),
+            "probability_bins": [round(i / DIAG_BINS, 2) for i in range(DIAG_BINS + 1)], "probability_histogram": hist}
+
+
+def run_dev_diagnostic(ctx: Ctx, result: dict) -> dict:
+    """`--mode dev-diagnostic` (free id only; Carbon tinker-run5-design-1, ruling 2): the seed's Stage-1 sampler (`ctx.state["probe_of"]`, its model checked by the binding) answers EVERY dev item once, greedy at
+    train.heldout_temperature, on Stage 1's meter; nothing is trained, saved or booked, and no held-out item is loaded or read. Writes the rows (dev_diag_rows.jsonl) and the summary (dev_diag_summary.json) to the run folder."""
+    items = diag_items({"dev": ctx.dev, "heldout": ctx.heldout})                 # (a ValueError, before any call, when a held-out item was loaded or one is among the prompts)
+    probe = ctx.state["probe_of"]
+    sampler = ctx.backend.sampler(probe["sampler"])
+    res = evaluate(ctx, sampler, items, ctx.meters["stage1"], 0.0, "dev_diagnostic")
+    drows = dev_diagnostic_rows(res["rows"])
+    summary = dev_diagnostic_summary(drows)
+    (ctx.run_dir / "dev_diag_rows.jsonl").write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in drows), encoding="utf-8")
+    (ctx.run_dir / "dev_diag_summary.json").write_text(json.dumps(summary, sort_keys=True, indent=1), encoding="utf-8")
+    result["dev_diagnostic"] = {"seed_run": probe["seed_run"], "sampler": probe["sampler"], "n": len(items), "valid": summary["valid"], "metrics": res["metrics"], "summary": summary,
+                                "rows_file": "dev_diag_rows.jsonl", "summary_file": "dev_diag_summary.json"}
+    ctx.writer.write({"kind": "dev_diagnostic", "seed_run": probe["seed_run"], "sampler": probe["sampler"], "n": len(items), "valid": summary["valid"]})
+    return result
+
+
 def run_pilot(ctx: Ctx, result: dict) -> dict:
     """`--mode pilot`: the RL arm from the seed's Stage 1 (`ctx.state["stage1_from"]`), in the pilot's shape, then what the pick reads (c2_pilot `rl_filters`): the last dev evaluation (its Call-1 slice and valid rate) and the 10-step mean
     KL at the last step. No reference and no final evaluation: the held-out items are never loaded (`load_data` only hashes the file)."""
@@ -2769,6 +2850,8 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
         return run_pilot(ctx, result)
     if mode == "seed-probe":
         return run_seed_probe(ctx, result)
+    if mode == "dev-diagnostic":
+        return run_dev_diagnostic(ctx, result)
     if ctx.state.get("stage1_only"):
         return run_stage1_only_heldout(ctx, result)
     if ctx.state.get("defer_heldout"):
@@ -3120,7 +3203,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "code": {"git_head": (prov or {}).get("git_head"), "files": (prov or {}).get("files"), "sha256": (prov or {}).get("sha256")},
             "arms": list(cfg["arms"]),
             "mode": getattr(args, "mode", "run4"), "stage1_from": None if getattr(args, "mode", "run4") != "pilot" else {"state": getattr(args, "stage1_state", None), "sampler": getattr(args, "stage1_sampler", None)},
-            "probe_of": getattr(args, "probe_rec", None) if getattr(args, "mode", "run4") == "seed-probe" else None,
+            "probe_of": getattr(args, "probe_rec", None) if getattr(args, "mode", "run4") in PROBE_MODES else None,
             "stage1_only": getattr(args, "stage1_only_rec", None),
             "pilot_pick": None if getattr(args, "pilot_winner", None) is None else {"winner_lr_rl": args.pilot_winner, "winner_kl": args.pilot_kl, **{k: cfg["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef")}},
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
@@ -3432,13 +3515,13 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 problems.append(f"run folder {args.run_id} already exists")      # (the free run's folder name: validated by checked_subdir just above)
         except (ValueError, RuntimeError, OSError) as exc:
             problems.append(_exc_text(exc))
-        if args.mode == "seed-probe" and getattr(args, "probe_seed_run", None) is not None:     # the probed seed: a finished free seed run of this model (its records, read-only)
+        if args.mode in PROBE_MODES and getattr(args, "probe_seed_run", None) is not None:     # the probed seed: a finished free seed run of this model (its records, read-only)
             why = seed_probe_refusal(root, args.probe_seed_run, cfg["train"]["base_model"])
             if why:
                 problems.append(why)
             args.probe_rec = None if why else seed_probe_problem(root, args.probe_seed_run, cfg["train"]["base_model"])[0]
             try:
-                probe_items(cfg, data)
+                mode_items(cfg, data, args.mode)
             except ValueError as exc:
                 problems.append("the seed probe cannot run: " + _exc_text(exc))
         if getattr(args, "heldout_seed_run", None) is not None and getattr(args, "heldout_probe_run", None) is not None:     # run 4's Stage-1-only read: the seed and its probe (their records, read-only)
@@ -3546,7 +3629,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             state["stage1_from"] = {"state": args.stage1_state, "sampler": args.stage1_sampler}
         if getattr(args, "seed_runs", None) is not None:
             state["seed_runs"] = getattr(args, "seed_run_recs", None)
-        if state["mode"] == "seed-probe":
+        if state["mode"] in PROBE_MODES:
             state["probe_of"] = getattr(args, "probe_rec", None)
         if getattr(args, "heldout_seed_run", None) is not None:
             state["stage1_only"] = getattr(args, "stage1_only_rec", None)
@@ -3595,7 +3678,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 raise _Stop()
         if free:                                                    # the free id: the paid start checks that need no ledger (provenance, the C1 checkpoint's life; a --seed-runs pick never loads the C1 state, so its life is not asked)
             prov = code_provenance()
-            why = "; ".join(prov["problems"]) or (None if state.get("stage1_only") or getattr(args, "seed_runs", None) is not None or state["mode"] == "seed-probe" else checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"]))
+            why = "; ".join(prov["problems"]) or (None if state.get("stage1_only") or getattr(args, "seed_runs", None) is not None or state["mode"] in PROBE_MODES else checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"]))
             if why:
                 state["status"] = _safe_line(f"refused: {why}")
                 _say(state["status"])
@@ -3629,8 +3712,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         c1s = build_c1_call1(cfg, codec, slices)                    # real prompt lengths of C1's Call-1 slice (offline)
         est = estimate(cfg, data, codec, c1s)
         if state["mode"] != "run4":                                  # a seed or a pilot: what its own caps must hold (`mode_fits`)
-            if state["mode"] == "seed-probe":
-                est["probe"] = probe_cost(cfg, data, codec)
+            if state["mode"] in PROBE_MODES:
+                est["probe"] = probe_cost(cfg, data, codec, state["mode"])
             est["seed_extra"] = seed_extra_cost(cfg, est, c1s)
             est["fits"] = mode_fits(cfg, est, state["mode"])
         prior = None
@@ -3655,8 +3738,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             _say(state["status"])
             code = EXIT_REFUSED
             raise _Stop()
-        worst = {"fits": est["fits"]} if state["mode"] == "seed-probe" else worst_case_costs(cfg, data, codec, c1s)      # the data's own size, item by item (the probe's estimate is already item by item): refused before anything is booked
-        if state["mode"] not in ("run4", "seed-probe"):
+        worst = {"fits": est["fits"]} if state["mode"] in PROBE_MODES else worst_case_costs(cfg, data, codec, c1s)      # the data's own size, item by item (the probe's estimate is already item by item): refused before anything is booked
+        if state["mode"] not in ("run4", *PROBE_MODES):
             worst["fits"] = mode_fits(cfg, worst, state["mode"], worst=True)
         if not all(worst["fits"].values()):
             state["status"] = f"refused: the data's own size would pass a cap: {worst['fits']}"
@@ -3864,7 +3947,8 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
         final["final_evals"] = {k: v["final"] for k, v in done.items()}
         final["stopped_at"], final["stopped_in"] = result.get("stopped_at"), result.get("stopped_in")
         final["seed"], final["pilot"] = result.get("seed"), result.get("pilot")              # (--mode seed / pilot: what c2_pilot.py reads; None in run 4)
-        final["probe"] = result.get("probe")                                                    # (--mode seed-probe: the valid-JSON probe c2_pilot --seed-probe reads)
+        final["probe"] = result.get("probe")
+        final["dev_diagnostic"] = result.get("dev_diagnostic")                                  # (--mode dev-diagnostic: its summary; the rows are in dev_diag_rows.jsonl)                                                    # (--mode seed-probe: the valid-JSON probe c2_pilot --seed-probe reads)
         final["deferred"], final["seed_pick"] = result.get("deferred"), result.get("seed_pick")        # (the two RL seeds of run 4 on the free id: each seed's pick, then the pick across them)
         prefix = "DRY RUN (fake client): no gate means anything. " if not (args.paid or state.get("free_tier")) else ""
         if code == EXIT_GATE_STOP:
@@ -3883,6 +3967,8 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
             final["gate_table"] = ev.get("gates")
             final["verdict"] = prefix + ("STAGE-1 SEED, NO RL (Carbon tinker-run4-pilots-1 ruling A: the pilots stopped; run 4 is the Stage-1 seed, read once on held-out): gates "
                                          + ("PASS" if ok else "FAIL" if ok is not None else "not read") + "; the calibration gate's Brier-below-the-Stage-1-reference part is n/a, the model is that reference")
+        elif state.get("mode") == "dev-diagnostic":
+            final["verdict"] = prefix + "DEV DIAGNOSTIC done: the seed's Stage-1 sampler answered every dev item once (no gate verdict: the held-out items were not loaded, only the file's hash was checked)"
         elif state.get("mode") in ("seed", "pilot", "seed-probe"):
             final["verdict"] = prefix + ("SEED done" if state["mode"] == "seed" else "PILOT done" if state["mode"] == "pilot" else "SEED PROBE done") + ": c2_pilot.py judges it (no gate verdict: the held-out items were not loaded, only the file's hash was checked)"
         else:

@@ -1036,6 +1036,115 @@ def test_the_stage1_only_run_reads_the_seed_sampler_once_on_held_out_and_scores_
     assert res["stopped_at"] == "stage1_seed_heldout_eval" and res["arms"]["stage1_seed"]["final"] is None
 
 
+def test_the_dev_diagnostic_mode_is_free_only_and_takes_its_seed_run():
+    """Carbon tinker-run5-design-1 ruling 2: --mode dev-diagnostic is a --free-tier run only (a paid or dry run is refused), it names the seed with --probe-seed-run (which it shares with seed-probe and no other mode takes), it is held
+    to the seed's caps like the probe, its own item-by-item estimate must fit them, and none of the flags of other runs rides along (--lr-rl, --pilot-winner, the Stage-1 flags, --defer-heldout, --seed-runs, --rl-seed, the
+    Stage-1-only read's flags). The full input table of the mode flags."""
+    a = lambda **kw: _ns(**{"mode": "dev-diagnostic", "stage1_state": None, "stage1_sampler": None, "paid": False, "free_tier": True, "probe_seed_run": "seed-a", "defer_heldout": False, **kw})
+    assert TR.mode_arg_problems(a()) == [] and TR.mode_arg_problems(a(mode="seed-probe")) == [] and "dev-diagnostic" in TR.MODES and TR.PROBE_MODES == ("seed-probe", "dev-diagnostic")
+    rows = [(a(paid=True, free_tier=False), "--mode dev-diagnostic is a --free-tier run"), (a(free_tier=False), "--mode dev-diagnostic is a --free-tier run"),
+            (a(probe_seed_run=None), "take --probe-seed-run"), (a(mode="seed"), "take --probe-seed-run"), (a(mode="run4"), "take --probe-seed-run"), (a(mode="pilot"), "take --probe-seed-run"),
+            (a(stage1_state="tinker://s"), "--stage1-state and --stage1-sampler are for --mode pilot"), (a(stage1_sampler="tinker://p"), "--stage1-state and --stage1-sampler are for --mode pilot")]
+    for args, word in rows:
+        got = TR.mode_arg_problems(args)
+        assert any(word in p for p in got), (vars(args), got)
+    assert any("take --probe-seed-run" in p for p in TR.mode_arg_problems(a(mode="seed-probe", probe_seed_run=None)))
+    cfg = json.loads(json.dumps(CFG))
+    got, seed = TR.apply_mode(cfg, "dev-diagnostic"), TR.apply_mode(cfg, "seed")
+    assert got["caps_usd"] == seed["caps_usd"] and got["caps_usd"]["total"] == PF["seed_caps"]["total"] and got["arms"] == ["rl"]
+    for kw in (dict(lr_rl=PF["lr_rl_grid"][0]), dict(rl_steps=3), dict(pick=True)):
+        with pytest.raises(ValueError):
+            TR.apply_mode(cfg, "dev-diagnostic", **kw)
+    caps = got["caps_usd"]
+    assert all(TR.mode_fits(got, {"probe": 0.05}, "dev-diagnostic").values())
+    assert TR.mode_fits(got, {"probe": caps["stage1_sft"] + 0.01}, "dev-diagnostic")["probe"] is False
+    assert TR.mode_fits(got, {"probe": caps["total"] - caps["unmetered_reserve"] + 0.01}, "dev-diagnostic")["total"] is False
+    f = lambda **kw: _ns(**{"free_tier": True, "paid": False, "spend_ledger": None, "out_dir": None, "c1_checkpoint": "tinker://c1", "run_id": "c2-x", "mode": "dev-diagnostic", "stage1_state": None, "stage1_sampler": None,
+                            "defer_heldout": False, "seed_runs": None, "rl_seed": None, "pilot_winner": None, "pilot_kl": None, "heldout_seed_run": None, "heldout_probe_run": None, **kw})
+    assert TR.free_tier_arg_problems(f()) == []
+    for kw in (dict(defer_heldout=True), dict(seed_runs="a,b"), dict(rl_seed=1), dict(heldout_seed_run="s", heldout_probe_run="p"), dict(paid=True)):
+        assert TR.free_tier_arg_problems(f(**kw)), kw
+    state = {"mode": "dev-diagnostic", "probe_of": {"seed_run": "seed-a", "sampler": "tinker://p1"}}
+    assert TR.loaded_paths(state, "tinker://c1") == [("the probed seed's Stage-1 sampler", "tinker://p1")]
+
+
+def test_the_dev_diagnostic_takes_every_dev_item_and_never_a_held_out_one():
+    """The dev diagnostic's prompts are EVERY dev item (leak/clean pairs and UNCLEAR): an empty dev set, any loaded held-out item or a non-dev item among them is refused before any call; its estimate prices every one of them (the
+    probe's stays its first pilot.valid_json_probe_n). The run samples the seed's sampler once per dev item on Stage 1's meter under the call name dev_diagnostic, writes dev_diag_rows.jsonl (one row per item) and
+    dev_diag_summary.json to the run folder, and records the seed run, the sampler, n, the valid count, the metrics and the summary."""
+    import tempfile
+    cfg = json.loads(json.dumps(CFG))
+    dev = [{"id": f"c2-dev-{i:05d}", "split": "dev", "family": "fam_a" if i % 3 else "unclear_x", "truth": ("LEAK", "CLEAN", "UNCLEAR")[i % 3]} for i in range(250)]
+    assert TR.diag_items({"dev": dev, "heldout": []}) == dev and TR.mode_items(cfg, {"dev": dev, "heldout": []}, "dev-diagnostic") == dev
+    assert TR.mode_items(cfg, {"dev": dev, "heldout": []}, "seed-probe") == dev[:200]
+    for data in ({"dev": [], "heldout": []}, {"dev": dev, "heldout": [{"id": "h", "split": "heldout"}]}, {"dev": dev + [{"id": "x", "split": "heldout"}], "heldout": []},
+                 {"dev": dev[:10] + [{"id": "x"}] + dev[10:], "heldout": []}, {"dev": dev[:249] + [{"id": "x", "split": "train"}], "heldout": []}):
+        with pytest.raises(ValueError):
+            TR.diag_items(data)
+    codec = _ns(encode_prompt=lambda it: [0] * 10)
+    p, mt = cfg["price_usd_per_mtok"], cfg["train"]["max_tokens"]
+    one = (10 * p["prefill"] + mt * p["sample"]) / 1e6
+    assert TR.probe_cost(cfg, {"dev": dev, "heldout": []}, codec, "dev-diagnostic") == pytest.approx(250 * one)
+    assert TR.probe_cost(cfg, {"dev": dev, "heldout": []}, codec) == pytest.approx(200 * one)
+    calls, written = [], []
+    def ev(ctx, sampler, items, meter, reserve, call):
+        calls.append((sampler, len(items), all(i["split"] == "dev" for i in items), meter.name, reserve, call))
+        rows = [{"id": it["id"], "family": it["family"], "truth": it["truth"], "verdict": ("FAIL_LEAK", "PASS", "ABSTAIN", None)[k % 4], "p_leak": None if k % 4 == 3 else 0.9, "reward": 0.0}
+                for k, it in enumerate(items)]
+        return {"metrics": {"valid_rate": 0.75}, "rows": rows}
+    with tempfile.TemporaryDirectory() as tmp:
+        ctx = _ns(cfg=cfg, dev=dev, heldout=[], meters={"stage1": _ns(name="stage1"), "rl": _ns(name="rl")}, backend=_ns(sampler=lambda path: ("sampler", path)), run_dir=Path(tmp),
+                  state={"mode": "dev-diagnostic", "probe_of": {"seed_run": "seed-a", "sampler": "tinker://p1"}}, writer=_ns(write=written.append))
+        with _Patch(TR, evaluate=ev):
+            res = TR.run_all(ctx, "tinker://c1", ("rl",))
+        saved = [json.loads(x) for x in (Path(tmp) / "dev_diag_rows.jsonl").read_text().splitlines()]
+        summary = json.loads((Path(tmp) / "dev_diag_summary.json").read_text())
+    assert calls == [(("sampler", "tinker://p1"), 250, True, "stage1", 0.0, "dev_diagnostic")]
+    assert [r["id"] for r in saved] == [it["id"] for it in dev] and set(saved[0]) == {"id", "family", "truth", "answer", "probability", "valid"}
+    assert saved[0] == {"id": "c2-dev-00000", "family": "unclear_x", "truth": "LEAK", "answer": "LEAK", "probability": 0.9, "valid": True} and saved[3]["valid"] is False and saved[3]["answer"] is None
+    d = res["dev_diagnostic"]
+    assert d["seed_run"] == "seed-a" and d["sampler"] == "tinker://p1" and d["n"] == 250 and d["valid"] == 188 and d["metrics"] == {"valid_rate": 0.75}
+    assert d["summary"] == summary == TR.dev_diagnostic_summary(saved) and d["rows_file"] == "dev_diag_rows.jsonl"
+    assert written == [{"kind": "dev_diagnostic", "seed_run": "seed-a", "sampler": "tinker://p1", "n": 250, "valid": 188}] and "probe" not in res
+    calls.clear()
+    ctx.heldout = [{"id": "h", "split": "heldout"}]
+    with _Patch(TR, evaluate=ev):
+        with pytest.raises(ValueError):
+            TR.run_all(ctx, "tinker://c1", ("rl",), {})
+    assert calls == []
+
+
+def test_the_dev_diagnostic_summary_counts_confusion_recalls_abstain_miss_direction_and_bins():
+    """The summary, against a hand count: per family the 3x3 confusion (truth x answer) with each truth's invalid answers beside it, recall_leak and recall_clean over the family's LEAK and CLEAN items, abstain over all its items
+    (None when a family has no item of that truth), the UNCLEAR miss direction (to LEAK vs to CLEAN, overall and per family), and the probability histogram per (truth, answer) in 0.05 bins, invalid answers left out of it. The
+    rows map PASS / FAIL_LEAK / ABSTAIN to CLEAN / LEAK / UNCLEAR and an invalid answer to None. Every bin edge k * 0.05 lands in bin k, 1.0 in the last bin."""
+    for k in range(20):
+        assert TR.diag_bin(float(f"{k / 20:.2f}")) == k and TR.diag_bin(k / 20 + 0.049) == k, k
+    assert TR.diag_bin(1.0) == 19 and TR.diag_bin(0.0) == 0
+    raw = [("a1", "fam_a", "LEAK", "FAIL_LEAK", 0.9), ("a2", "fam_a", "LEAK", "FAIL_LEAK", 0.95), ("a3", "fam_a", "LEAK", "PASS", 0.3), ("a4", "fam_a", "LEAK", None, None),
+           ("a5", "fam_a", "CLEAN", "PASS", 0.1), ("a6", "fam_a", "CLEAN", "FAIL_LEAK", 0.6), ("a7", "fam_a", "CLEAN", "ABSTAIN", 0.5), ("a8", "fam_a", "CLEAN", "PASS", 1.0),
+           ("u1", "unc_b", "UNCLEAR", "ABSTAIN", 0.5), ("u2", "unc_b", "UNCLEAR", "FAIL_LEAK", 0.7), ("u3", "unc_b", "UNCLEAR", "FAIL_LEAK", 0.8), ("u4", "unc_b", "UNCLEAR", "PASS", 0.2), ("u5", "unc_b", "UNCLEAR", None, None)]
+    rows = TR.dev_diagnostic_rows([{"id": i, "family": f, "truth": t, "verdict": v, "p_leak": p, "reward": 0.0} for i, f, t, v, p in raw])
+    assert [r["answer"] for r in rows] == ["LEAK", "LEAK", "CLEAN", None, "CLEAN", "LEAK", "UNCLEAR", "CLEAN", "UNCLEAR", "LEAK", "LEAK", "CLEAN", None]
+    assert [r["valid"] for r in rows] == [True, True, True, False] + [True] * 8 + [False] and rows[3]["probability"] is None
+    s = TR.dev_diagnostic_summary(rows)
+    a, b = s["by_family"]["fam_a"], s["by_family"]["unc_b"]
+    assert s["n"] == 13 and s["valid"] == 11 and list(s["by_family"]) == ["fam_a", "unc_b"]
+    assert a["confusion"] == {"LEAK": {"LEAK": 2, "CLEAN": 1, "UNCLEAR": 0}, "CLEAN": {"LEAK": 1, "CLEAN": 2, "UNCLEAR": 1}, "UNCLEAR": {"LEAK": 0, "CLEAN": 0, "UNCLEAR": 0}}
+    assert a["invalid"] == {"LEAK": 1, "CLEAN": 0, "UNCLEAR": 0} and a["n"] == 8 and a["n_by_truth"] == {"LEAK": 4, "CLEAN": 4, "UNCLEAR": 0}
+    assert a["recall_leak"] == 0.5 and a["recall_clean"] == 0.5 and a["abstain"] == 1 / 8 and a["unclear_miss"] == {"n_unclear": 0, "to_leak": 0, "to_clean": 0, "invalid": 0}
+    assert b["recall_leak"] is None and b["recall_clean"] is None and b["abstain"] == 1 / 5 and b["invalid"] == {"LEAK": 0, "CLEAN": 0, "UNCLEAR": 1}
+    assert b["confusion"]["UNCLEAR"] == {"LEAK": 2, "CLEAN": 1, "UNCLEAR": 1} and b["unclear_miss"] == {"n_unclear": 5, "to_leak": 2, "to_clean": 1, "invalid": 1} == s["unclear_miss"]
+    assert s["invalid"] == {"LEAK": 1, "CLEAN": 0, "UNCLEAR": 1} and s["confusion"]["CLEAN"] == {"LEAK": 1, "CLEAN": 2, "UNCLEAR": 1}
+    h = s["probability_histogram"]
+    assert set(h) == {f"{t}->{x}" for t in TR.DIAG_TRUTHS for x in TR.DIAG_TRUTHS} and all(len(v) == 20 for v in h.values()) and sum(map(sum, h.values())) == 11
+    nz = {k: {i: c for i, c in enumerate(v) if c} for k, v in h.items() if any(v)}
+    assert nz == {"LEAK->LEAK": {18: 1, 19: 1}, "LEAK->CLEAN": {6: 1}, "CLEAN->CLEAN": {2: 1, 19: 1}, "CLEAN->LEAK": {12: 1}, "CLEAN->UNCLEAR": {10: 1},
+                  "UNCLEAR->UNCLEAR": {10: 1}, "UNCLEAR->LEAK": {14: 1, 16: 1}, "UNCLEAR->CLEAN": {4: 1}}, nz
+    assert s["probability_bins"][0] == 0.0 and s["probability_bins"][-1] == 1.0 and len(s["probability_bins"]) == 21
+    assert TR.dev_diagnostic_summary([])["unclear_miss"] == {"n_unclear": 0, "to_leak": 0, "to_clean": 0, "invalid": 0}
+
+
 def test_the_seed_probe_mode_is_free_only_and_takes_its_seed_run():
     """--mode seed-probe is a --free-tier run only (a paid or dry run of it is refused), it names the probed seed with --probe-seed-run (which no other mode takes), it is held to the seed's caps, its own estimate must fit them, and the
     committed probe count is at least 200 (a smaller one is out of range)."""
@@ -2649,6 +2758,9 @@ K_S1O_REC = [("test_the_stage1_only_read_needs_a_registered_note_a_finished_free
 K_S1O_FLAGS = [("test_the_stage1_only_flags_are_a_free_run_4_alone",)]
 K_S1O_GATES = [("test_the_stage1_only_gates_mark_the_reference_part_na_and_change_no_other_part",)]
 K_S1O_RUN = [("test_the_stage1_only_run_reads_the_seed_sampler_once_on_held_out_and_scores_it",)]
+K_DD_MODE = [("test_the_dev_diagnostic_mode_is_free_only_and_takes_its_seed_run",)]
+K_DD_RUN = [("test_the_dev_diagnostic_takes_every_dev_item_and_never_a_held_out_one",)]
+K_DD_SUM = [("test_the_dev_diagnostic_summary_counts_confusion_recalls_abstain_miss_direction_and_bins",)]
 MUT4 = {
     # addendum 2 (Carbon tinker-run4-dr2-1): the free tier (item 14)
     "free_tier_takes_a_suffix": ("c2_train", 'return t.get("allow_free_tier") is True and t["base_model"] == FREE_TIER_MODEL', 'return t.get("allow_free_tier") is True and t["base_model"].lower().endswith(":free")', K_FREE14),
@@ -2898,8 +3010,8 @@ MUT4 = {
     "the_pilot_batch_at_the_threshold_is_small": ("c2_train", '        big = lr_rl >= pf["lr_rl_big_batch_from"]\n        out["train"]', '        big = lr_rl > pf["lr_rl_big_batch_from"]\n        out["train"]', K_MODE),
     "a_seed_or_pilot_takes_the_pick": ("c2_train", '    if pick:\n        raise', '    if False:\n        raise', K_MODEREF),
     "run_4_takes_pilot_flags": ("c2_train", 'if mode == "run4":\n        if lr_rl is not None or rl_steps is not None:', 'if mode == "run4":\n        if False:', K_MODEREF),
-    "the_seed_takes_pilot_flags": ("c2_train", 'if mode in ("seed", "seed-probe"):                                  # (the seed probe samples the seed\'s Stage-1 sampler inside the seed\'s own caps, on Stage 1\'s meter)\n        if lr_rl is not None or rl_steps is not None:', 'if mode in ("seed", "seed-probe"):                                  # (the seed probe samples the seed\'s Stage-1 sampler inside the seed\'s own caps, on Stage 1\'s meter)\n        if False:', K_MODEREF),
-    "the_mode_edits_the_committed_config": ("c2_train", 'out = json.loads(json.dumps(cfg))\n    if mode in ("seed", "seed-probe")', 'out = cfg\n    if mode in ("seed", "seed-probe")', K_MODE),
+    "the_seed_takes_pilot_flags": ("c2_train", 'if mode in ("seed", *PROBE_MODES):                                  # (the seed probe samples the seed\'s Stage-1 sampler inside the seed\'s own caps, on Stage 1\'s meter)\n        if lr_rl is not None or rl_steps is not None:', 'if mode in ("seed", *PROBE_MODES):                                  # (the seed probe samples the seed\'s Stage-1 sampler inside the seed\'s own caps, on Stage 1\'s meter)\n        if False:', K_MODEREF),
+    "the_mode_edits_the_committed_config": ("c2_train", 'out = json.loads(json.dumps(cfg))\n    if mode in ("seed", *PROBE_MODES)', 'out = cfg\n    if mode in ("seed", *PROBE_MODES)', K_MODE),
     "stage1_flags_pass_outside_a_pilot": ("c2_train", 'if args.mode != "pilot" and given and', 'if False and given and', K_MODEREF),
     "a_paid_pilot_needs_one_tinker_path": ("c2_train", 'and not all(isinstance(x, str) and x.startswith("tinker://")', 'and not any(isinstance(x, str) and x.startswith("tinker://")', K_MODEREF),
     "an_unpaid_pilot_needs_tinker_paths": ("c2_train", 'if args.paid and args.mode == "pilot" and not all(', 'if args.mode == "pilot" and not all(', K_MODEREF),
@@ -3018,14 +3130,14 @@ MUT4 = {
     "probe_bind_follows_links": ("c2_train", "if (Path(root) / seed_id).is_symlink() or d.is_symlink() or not d.is_dir():", "if not d.is_dir():", K_PROBEBIND),
     "probe_binding_skips_the_sampler": ("c2_train", "        return [(\"the probed seed's Stage-1 sampler\", state[\"probe_of\"][\"sampler\"])]", "        return []", K_PROBEBIND),
     "probe_items_any_size": ("c2_train", "    if len(items) < n:\n        raise ValueError(f\"the seed probe needs", "    if False:\n        raise ValueError(f\"the seed probe needs", K_PROBEITEMS),
-    "probe_items_take_held_out": ("c2_train", '    if data["heldout"] or any(it.get("split") != "dev" for it in items):', "    if False:", K_PROBEITEMS),
-    "probe_items_held_out_loaded_ok": ("c2_train", '    if data["heldout"] or any(', '    if any(', K_PROBEITEMS),
+    "probe_items_take_held_out": ("c2_train", '    if data["heldout"] or any(it.get("split") != "dev" for it in items):\n        raise ValueError("the seed probe takes', '    if False:\n        raise ValueError("the seed probe takes', K_PROBEITEMS),
+    "probe_items_held_out_loaded_ok": ("c2_train", '    if data["heldout"] or any(it.get("split") != "dev" for it in items):\n        raise ValueError("the seed probe takes', '    if any(it.get("split") != "dev" for it in items):\n        raise ValueError("the seed probe takes', K_PROBEITEMS),
     "probe_items_fewer": ("c2_train", '    items = data["dev"][:n]', '    items = data["dev"][:60]', K_PROBEITEMS),
     "probe_run_on_another_meter": ("c2_train", 'res = evaluate(ctx, sampler, items, ctx.meters["stage1"], 0.0, "seed_probe")', 'res = evaluate(ctx, sampler, items, ctx.meters["rl"], 0.0, "seed_probe")', K_PROBEITEMS),
     "probe_run_counts_every_row": ("c2_train", '    valid = sum(1 for r in res["rows"] if r["verdict"] is not None)', '    valid = len(res["rows"])', K_PROBEITEMS),
     "probe_mode_paid_or_dry": ("c2_train", '    if args.mode == "seed-probe" and not getattr(args, "free_tier", False):', "    if False:", K_PROBEMODE),
-    "probe_mode_flag_unpaired": ("c2_train", '    if (args.mode == "seed-probe") != (probe is not None):', "    if False:", K_PROBEMODE),
-    "probe_mode_other_caps": ("c2_train", '    if mode in ("seed", "seed-probe"):', '    if mode == "seed":', K_PROBEMODE),
+    "probe_mode_flag_unpaired": ("c2_train", '    if (args.mode in PROBE_MODES) != (probe is not None):', "    if False:", K_PROBEMODE),
+    "probe_mode_other_caps": ("c2_train", '    if mode in ("seed", *PROBE_MODES):', '    if mode == "seed":', K_PROBEMODE),
     "probe_fits_unchecked": ("c2_train", 'return {"probe": est["probe"] <= caps["stage1_sft"],', 'return {"probe": True,', K_PROBEMODE),
     "probe_fits_no_reserve": ('c2_train', '"total": est["probe"] + caps["unmetered_reserve"] <= caps["total"]}', '"total": True}', K_PROBEMODE),
     "probe_count_floor_lowered": ("c2_train", '"pilot.valid_json_probe_n": (200, 10000,', '"pilot.valid_json_probe_n": (1, 10000,', K_PROBEMODE),
@@ -3072,6 +3184,36 @@ MUT4 = {
     's1o_run_other_meter': ("c2_train", 'ev = final_eval(ctx, "stage1_seed", rec["sampler"], ctx.meters["stage1"], None)', 'ev = final_eval(ctx, "stage1_seed", rec["sampler"], ctx.meters["rl"], None)', K_S1O_RUN),
     's1o_run_plain_gates': ("c2_train", 'ev.update(stage1_only_gates(ev["heldout"], ev["call1_heldout_ba"], ctx.cfg["gates"], ev["beats_best_constant"]))', 'ev.update(compute_gates(ev["heldout"], {"brier": None}, ev["call1_heldout_ba"], ctx.cfg["gates"], ev["beats_best_constant"]))', K_S1O_RUN),
     's1o_run_cap_unnamed': ("c2_train", '        result["stopped_at"] = "stage1_seed_heldout_eval"', '        pass', K_S1O_RUN),
+    # run 5's free dev diagnostic of the seed (Carbon tinker-run5-design-1, ruling 2)
+    'dd_not_a_mode': ("c2_train", 'MODES = ("run4", "seed", "pilot", "seed-probe", "dev-diagnostic")', 'MODES = ("run4", "seed", "pilot", "seed-probe")', K_DD_MODE),
+    'dd_not_free_only': ("c2_train", '    if args.mode == "dev-diagnostic" and not getattr(args, "free_tier", False):', '    if False:', K_DD_MODE),
+    'dd_takes_no_seed_run': ("c2_train", 'PROBE_MODES = ("seed-probe", "dev-diagnostic")', 'PROBE_MODES = ("seed-probe",)', K_DD_MODE),
+    'dd_fits_as_a_seed': ("c2_train", "    if mode in PROBE_MODES:                                          # the probe's own answers", '    if mode == "seed-probe":                                          # the probe\'s own answers', K_DD_MODE),
+    'dd_items_are_the_probes': ("c2_train", '    return diag_items(data) if mode == "dev-diagnostic" else probe_items(cfg, data)', '    return probe_items(cfg, data)', K_DD_RUN),
+    'dd_items_empty_ok': ("c2_train", '    if not items:\n        raise ValueError("the dev diagnostic needs', '    if False:\n        raise ValueError("the dev diagnostic needs', K_DD_RUN),
+    'dd_items_held_out_loaded_ok': ("c2_train", '    if data["heldout"] or any(it.get("split") != "dev" for it in items):\n        raise ValueError("the dev diagnostic takes', '    if any(it.get("split") != "dev" for it in items):\n        raise ValueError("the dev diagnostic takes', K_DD_RUN),
+    'dd_items_non_dev_ok': ("c2_train", '    if data["heldout"] or any(it.get("split") != "dev" for it in items):\n        raise ValueError("the dev diagnostic takes', '    if data["heldout"]:\n        raise ValueError("the dev diagnostic takes', K_DD_RUN),
+    'dd_cost_prices_the_probe': ("c2_train", 'for it in mode_items(cfg, data, mode))', 'for it in probe_items(cfg, data))', K_DD_RUN),
+    'dd_not_dispatched': ("c2_train", '    if mode == "dev-diagnostic":\n        return run_dev_diagnostic(ctx, result)', '    if False:\n        return run_dev_diagnostic(ctx, result)', K_DD_RUN),
+    'dd_other_meter': ("c2_train", 'res = evaluate(ctx, sampler, items, ctx.meters["stage1"], 0.0, "dev_diagnostic")', 'res = evaluate(ctx, sampler, items, ctx.meters["rl"], 0.0, "dev_diagnostic")', K_DD_RUN),
+    'dd_other_call_name': ("c2_train", 'res = evaluate(ctx, sampler, items, ctx.meters["stage1"], 0.0, "dev_diagnostic")', 'res = evaluate(ctx, sampler, items, ctx.meters["stage1"], 0.0, "seed_probe")', K_DD_RUN),
+    'dd_rows_not_saved': ("c2_train", '    (ctx.run_dir / "dev_diag_rows.jsonl").write_text(', '    (ctx.run_dir / "dev_diag_rows.txt").write_text(', K_DD_RUN),
+    'dd_summary_not_saved': ("c2_train", '    (ctx.run_dir / "dev_diag_summary.json").write_text(', '    (ctx.run_dir / "dev_diag_summary.txt").write_text(', K_DD_RUN),
+    'dd_binding_loads_c1': ("c2_train", '    if state.get("mode") in PROBE_MODES:\n        return [("the probed seed\'s Stage-1 sampler"', '    if state.get("mode") == "seed-probe":\n        return [("the probed seed\'s Stage-1 sampler"', K_DD_MODE),
+    'dd_answer_pass_as_leak': ("c2_train", 'DIAG_ANSWER = {"FAIL_LEAK": "LEAK", "PASS": "CLEAN", "ABSTAIN": "UNCLEAR"}', 'DIAG_ANSWER = {"FAIL_LEAK": "LEAK", "PASS": "LEAK", "ABSTAIN": "UNCLEAR"}', K_DD_SUM),
+    'dd_answer_abstain_as_clean': ("c2_train", 'DIAG_ANSWER = {"FAIL_LEAK": "LEAK", "PASS": "CLEAN", "ABSTAIN": "UNCLEAR"}', 'DIAG_ANSWER = {"FAIL_LEAK": "LEAK", "PASS": "CLEAN", "ABSTAIN": "CLEAN"}', K_DD_SUM),
+    'dd_bin_last_open': ("c2_train", '    return min(DIAG_BINS - 1, int(p * DIAG_BINS))', '    return int(p * DIAG_BINS)', K_DD_SUM),
+    'dd_bin_rounds': ("c2_train", '    return min(DIAG_BINS - 1, int(p * DIAG_BINS))', '    return min(DIAG_BINS - 1, round(p * DIAG_BINS))', K_DD_SUM),
+    'dd_recall_leak_over_all': ("c2_train", 'share(c["LEAK"]["LEAK"], n["LEAK"])', 'share(c["LEAK"]["LEAK"], len(rs))', K_DD_SUM),
+    'dd_recall_clean_over_all': ("c2_train", 'share(c["CLEAN"]["CLEAN"], n["CLEAN"])', 'share(c["CLEAN"]["CLEAN"], len(rs))', K_DD_SUM),
+    'dd_abstain_counts_truth': ("c2_train", 'share(sum(1 for r in rs if r["answer"] == "UNCLEAR"), len(rs))', 'share(sum(1 for r in rs if r["truth"] == "UNCLEAR"), len(rs))', K_DD_SUM),
+    'dd_miss_direction_swapped': ("c2_train", '"to_leak": sum(1 for r in u if r["answer"] == "LEAK"), "to_clean": sum(1 for r in u if r["answer"] == "CLEAN")', '"to_leak": sum(1 for r in u if r["answer"] == "CLEAN"), "to_clean": sum(1 for r in u if r["answer"] == "LEAK")', K_DD_SUM),
+    'dd_miss_invalid_unseen': ("c2_train", ', "invalid": sum(1 for r in u if not r["valid"])}', ', "invalid": 0}', K_DD_SUM),
+    'dd_confusion_answer_by_truth': ("c2_train", 'return {t: {a: sum(1 for r in rs if r["truth"] == t and r["answer"] == a) for a in DIAG_TRUTHS} for t in DIAG_TRUTHS}', 'return {t: {a: sum(1 for r in rs if r["truth"] == a and r["answer"] == t) for a in DIAG_TRUTHS} for t in DIAG_TRUTHS}', K_DD_SUM),
+    'dd_invalid_counts_valid': ("c2_train", 'return {t: sum(1 for r in rs if r["truth"] == t and not r["valid"]) for t in DIAG_TRUTHS}', 'return {t: sum(1 for r in rs if r["truth"] == t and r["valid"]) for t in DIAG_TRUTHS}', K_DD_SUM),
+    'dd_share_zero_not_none': ("c2_train", '        return num / den if den else None', '        return num / den if den else 0.0', K_DD_SUM),
+    'dd_histogram_keyed_backwards': ("c2_train", 'hist[f"{r[\'truth\']}->{r[\'answer\']}"][diag_bin(r["probability"])] += 1', 'hist[f"{r[\'answer\']}->{r[\'truth\']}"][diag_bin(r["probability"])] += 1', K_DD_SUM),
+    'dd_histogram_takes_invalid': ("c2_train", '        if r["valid"]:\n            hist[', '        if True:\n            hist[', K_DD_SUM),
 }
 
 
