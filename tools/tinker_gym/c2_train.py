@@ -299,6 +299,8 @@ def loaded_paths(state: dict, c1_state: str) -> list[tuple[str, str]]:
     """(what, path) for every state and sampler path the run will load from another run: --seed-runs the two picks and their Stage-1 sampler; a pilot or a --defer-heldout seed its Stage 1; any other run the C1 state."""
     if state.get("mode") == "seed-probe":
         return [("the probed seed's Stage-1 sampler", state["probe_of"]["sampler"])]
+    if state.get("stage1_only"):
+        return [("the seed's Stage-1 sampler", state["stage1_only"]["sampler"])]
     if state.get("seed_runs"):
         out = []
         for r in state["seed_runs"]:
@@ -2589,22 +2591,92 @@ def seed_probe_problem(root: Path, seed_id: str, model: str) -> tuple[dict | Non
     try:
         d = c1.c0().checked_subdir(root, seed_id)
         if (Path(root) / seed_id).is_symlink() or d.is_symlink() or not d.is_dir():                  # (checked_subdir resolves the name: the link itself is looked at too)
-            return None, f"--probe-seed-run {_n(seed_id)} is not a run folder of the runs folder"
+            return None, f"the seed run {_n(seed_id)} is not a run folder of the runs folder"
         f = json.loads(_run_file_text(d / "final.json"))
     except (OSError, ValueError, RuntimeError) as exc:
-        return None, f"--probe-seed-run {_n(seed_id)}: its final.json cannot be read ({_exc_text(exc, 120)})"
+        return None, f"the seed run {_n(seed_id)}: its final.json cannot be read ({_exc_text(exc, 120)})"
     s = f.get("seed") if isinstance(f, dict) else None
     sampler = s.get("stage1_sampler") if isinstance(s, dict) else None
     if f.get("mode") != "seed" or type(f.get("exit_code")) is not int or f.get("exit_code") != 0 or f.get("free_tier") is not True or not (isinstance(sampler, str) and sampler.startswith("tinker://")):
-        return None, f"--probe-seed-run {_n(seed_id)} is not a finished free seed run (final.json: --mode seed, exit 0, free_tier true, a tinker:// Stage-1 sampler)"
+        return None, f"the seed run {_n(seed_id)} is not a finished free seed run (final.json: --mode seed, exit 0, free_tier true, a tinker:// Stage-1 sampler)"
     if f.get("base_model") != model or folder_model(d) != model:
-        return None, f"--probe-seed-run {_n(seed_id)} was not trained on this run's model {_n(model)} (its final.json, prereg.json and train.log must all name it)"
+        return None, f"the seed run {_n(seed_id)} was not trained on this run's model {_n(model)} (its final.json, prereg.json and train.log must all name it)"
     return {"seed_run": seed_id, "sampler": sampler}, None
 
 
 def seed_probe_refusal(root: Path, seed_id: str, model: str) -> str | None:
     """Why --probe-seed-run cannot be used (seed_probe_problem's refusal), or None."""
     return seed_probe_problem(root, seed_id, model)[1]
+
+
+STAGE1_ONLY_NOTE = "run4_pilots_a_stage1_only"                 # the config's pre-registration of the Stage-1-only held-out read (run4.design_changes)
+STAGE1_ONLY_NA = ("n/a: the result is the Stage-1 seed itself (no RL), so there is no Stage-1 reference for its Brier score to be below (Carbon tinker-run4-pilots-1 ruling A); "
+                  "this part is neither a pass nor a fail")
+
+
+def stage1_only_problem(root: Path, seed_id: str, probe_id: str, cfg: dict) -> tuple[dict | None, str | None]:
+    """(the record of run 4's Stage-1-only held-out read, None), or (None, why) (Carbon tinker-run4-pilots-1 ruling A: the pilots stopped, run 4 ends with the Stage-1 seed, no RL, scored once on held-out). READ-ONLY: the config
+    pre-registers it (run4.design_changes names STAGE1_ONLY_NOTE); `seed_id` is a finished free seed run of the run's model (`seed_probe_problem`); `probe_id` is a plain run folder of a free --mode seed-probe that ended at exit 0
+    on the same model (its final.json, prereg.json and train.log), probed THIS seed run's Stage-1 sampler, on at least pilot.valid_json_probe_n answers at a valid rate of at least pilot.valid_json_min."""
+    model, pf = cfg["train"]["base_model"], cfg["pilot"]
+    if STAGE1_ONLY_NOTE not in cfg["run4"]["design_changes"]:
+        return None, "the Stage-1-only held-out read is not pre-registered (the config's run4.design_changes has no run4_pilots_a_stage1_only)"
+    seed, why = seed_probe_problem(root, seed_id, model)
+    if why:
+        return None, why
+    try:
+        d = c1.c0().checked_subdir(root, probe_id)
+        if (Path(root) / probe_id).is_symlink() or d.is_symlink() or not d.is_dir():
+            return None, f"the seed probe run {_n(probe_id)} is not a run folder of the runs folder"
+        f = json.loads(_run_file_text(d / "final.json"))
+    except (OSError, ValueError, RuntimeError) as exc:
+        return None, f"the seed probe run {_n(probe_id)}: its final.json cannot be read ({_exc_text(exc, 120)})"
+    p = f.get("probe") if isinstance(f, dict) else None
+    if not isinstance(p, dict) or f.get("mode") != "seed-probe" or type(f.get("exit_code")) is not int or f.get("exit_code") != 0 or f.get("free_tier") is not True:
+        return None, f"the seed probe run {_n(probe_id)} is not a finished free seed probe (final.json: --mode seed-probe, exit 0, free_tier true, a probe record)"
+    if f.get("base_model") != model or folder_model(d) != model:
+        return None, f"the seed probe run {_n(probe_id)} was not run on this run's model (its final.json, prereg.json and train.log must all name it)"
+    if p.get("seed_run") != seed_id or p.get("sampler") != seed["sampler"]:
+        return None, f"the seed probe run {_n(probe_id)} is not a probe of the seed run {_n(seed_id)} (its seed run and Stage-1 sampler must be that seed's)"
+    n, v = p.get("n"), p.get("valid_json")
+    if not (type(n) is int and n >= pf["valid_json_probe_n"] and type(v) in (int, float) and math.isfinite(v) and v >= pf["valid_json_min"]):
+        return None, f"the seed probe run {_n(probe_id)} does not pass the valid-JSON rule (at least pilot.valid_json_probe_n answers at a valid rate of at least pilot.valid_json_min)"
+    return {"seed_run": seed_id, "probe_run": probe_id, "sampler": seed["sampler"], "probe": {"n": n, "valid": p.get("valid"), "valid_json": v}, "no_rl": True,
+            "ruling": "Carbon tinker-run4-pilots-1 ruling A"}, None
+
+
+def stage1_only_refusal(root: Path, seed_id: str, probe_id: str, cfg: dict) -> str | None:
+    """Why --heldout-seed-run / --heldout-probe-run cannot be used (stage1_only_problem's refusal), or None."""
+    return stage1_only_problem(root, seed_id, probe_id, cfg)[1]
+
+
+def stage1_only_gates(heldout: dict, call1_ba, g: dict, g6: dict | None) -> dict:
+    """The pre-registered gates for the Stage-1-only result: `compute_gates` part for part, except that the calibration gate's "Brier below the Stage-1 reference" part has no reference (the model IS the Stage-1 reference): it is
+    recorded as n/a (STAGE1_ONLY_NA), never as a pass, and the calibration gate is held to its other two parts (ECE <= gates.ece_max and Brier below C1's gates.c1_pit_audit_heldout_brier), unchanged."""
+    out = compute_gates(heldout, {"brier": None}, call1_ba, g, g6)
+    gates = out["gates"]
+    ece, brier = heldout["ece"], heldout["brier"]
+    num = lambda x: type(x) in (int, float) and math.isfinite(x)
+    gates["calibration"].update({"pass": bool(num(ece) and ece <= g["ece_max"] and num(brier) and brier < g["c1_pit_audit_heldout_brier"]), "reference_brier": None, "vs_reference": STAGE1_ONLY_NA,
+                                 "need": "ECE <= gates.ece_max and Brier below C1's gates.c1_pit_audit_heldout_brier; Brier below the Stage-1 reference: n/a (the model is the Stage-1 reference)"})
+    ok = all(v["pass"] for v in gates.values())
+    return {"gates": gates, "all_pass": ok, "verdict": "C2 GATES PASS" if ok else "C2 GATES FAIL", "stage1_only": True}
+
+
+def run_stage1_only_heldout(ctx: Ctx, result: dict) -> dict:
+    """`--free-tier --heldout-seed-run S --heldout-probe-run P` (run 4, Carbon tinker-run4-pilots-1 ruling A): no training at all; the single held-out read of the seed's Stage-1 sampler (`final_eval`: the held-out set, the family slice
+    and C1's held-out Call-1 slice, on Stage 1's meter), scored by `stage1_only_gates`."""
+    rec = ctx.state["stage1_only"]
+    result["stage1"] = {"sampler": rec["sampler"], "from_seed_run": rec["seed_run"]}
+    result["arms"]["stage1_seed"] = {"from_seed_run": rec["seed_run"], "probe_run": rec["probe_run"], "no_rl": True, "final": None}
+    try:
+        ev = final_eval(ctx, "stage1_seed", rec["sampler"], ctx.meters["stage1"], None)
+    except c1.CostCapReached:
+        result["stopped_at"] = "stage1_seed_heldout_eval"
+        raise
+    ev.update(stage1_only_gates(ev["heldout"], ev["call1_heldout_ba"], ctx.cfg["gates"], ev["beats_best_constant"]))
+    result["arms"]["stage1_seed"]["final"] = ev
+    return result
 
 
 def run_seed_probe(ctx: Ctx, result: dict) -> dict:
@@ -2697,6 +2769,8 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
         return run_pilot(ctx, result)
     if mode == "seed-probe":
         return run_seed_probe(ctx, result)
+    if ctx.state.get("stage1_only"):
+        return run_stage1_only_heldout(ctx, result)
     if ctx.state.get("defer_heldout"):
         return run_rl_seed(ctx, result)
     if ctx.state.get("seed_runs"):
@@ -3034,6 +3108,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--free-tier", action="store_true", help="a real run on the free id (FREE_TIER_MODEL; needs train.allow_free_tier true): real Tinker calls, nothing booked, the caps held in shadow dollars at the paid rates; exit 6 on a throttle stop")
     ap.add_argument("--rl-seed", type=int, default=None, help="--free-tier run 4 with --defer-heldout: the seed of the RL prompt order (two RL seeds of run 4)")
     ap.add_argument("--defer-heldout", action="store_true", help="--free-tier run 4: the RL arm from --stage1-state / --stage1-sampler with --rl-seed, the pick recorded, no held-out item loaded; --seed-runs reads the held-out set once")
+    ap.add_argument("--heldout-seed-run", default=None, help="--free-tier run 4 (Carbon tinker-run4-pilots-1 ruling A): the Stage-1 seed run whose Stage-1 sampler is the run-4 result, no RL; read once on held-out; with --heldout-probe-run")
+    ap.add_argument("--heldout-probe-run", default=None, help="with --heldout-seed-run: the seed probe run (--mode seed-probe) of that seed; it must pass the valid-JSON rule")
     ap.add_argument("--seed-runs", default=None, help="--free-tier run 4: two --defer-heldout run ids (A,B); the dev pick takes ONE checkpoint across them, then the single held-out read (reference and final evaluation)")
     return ap
 
@@ -3045,6 +3121,7 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "arms": list(cfg["arms"]),
             "mode": getattr(args, "mode", "run4"), "stage1_from": None if getattr(args, "mode", "run4") != "pilot" else {"state": getattr(args, "stage1_state", None), "sampler": getattr(args, "stage1_sampler", None)},
             "probe_of": getattr(args, "probe_rec", None) if getattr(args, "mode", "run4") == "seed-probe" else None,
+            "stage1_only": getattr(args, "stage1_only_rec", None),
             "pilot_pick": None if getattr(args, "pilot_winner", None) is None else {"winner_lr_rl": args.pilot_winner, "winner_kl": args.pilot_kl, **{k: cfg["train"][k] for k in ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef")}},
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "run4": cfg["run4"], "collapse": cfg["collapse"], "caps_usd": cfg["caps_usd"],
@@ -3108,10 +3185,34 @@ def free_tier_arg_problems(args) -> list[str]:
     """The refusals of --free-tier and of the two-seed flags (Carbon tinker-run4-dr2-1 R1): the free id is a real run (a C1 state, a run id, the committed config); --rl-seed, --defer-heldout and --seed-runs are --free-tier run 4 only."""
     out, free = [], getattr(args, "free_tier", False)
     defer, seeds, rl = getattr(args, "defer_heldout", False), getattr(args, "seed_runs", None), getattr(args, "rl_seed", None)
+    hs, hp = getattr(args, "heldout_seed_run", None), getattr(args, "heldout_probe_run", None)
+    if (hs is None) != (hp is None):
+        out.append("--heldout-seed-run and --heldout-probe-run go together: the Stage-1 seed and the seed probe that names it")
     if not free:
         if defer or seeds is not None or rl is not None:
             out.append("--rl-seed, --defer-heldout and --seed-runs are for --free-tier run 4 (two RL seeds on the free id)")
+        if hs is not None or hp is not None:
+            out.append("--heldout-seed-run and --heldout-probe-run are a --free-tier run 4 (the Stage-1-only held-out read): --paid and a dry run are refused")
         return out
+    if hs is not None or hp is not None:                         # run 4's Stage-1-only held-out read (Carbon tinker-run4-pilots-1 ruling A): nothing else of run 4 rides along
+        if bool(args.paid):
+            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --paid")
+        if seeds is not None:
+            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --seed-runs")
+        if bool(defer):
+            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --defer-heldout")
+        if rl is not None:
+            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --rl-seed")
+        if getattr(args, "pilot_winner", None) is not None:
+            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --pilot-winner")
+        if getattr(args, "pilot_kl", None) is not None:
+            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --pilot-kl")
+        if args.stage1_state is not None:
+            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --stage1-state")
+        if args.stage1_sampler is not None:
+            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --stage1-sampler")
+        if args.mode != "run4":
+            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take a --mode other than run4")
     if args.paid:
         out.append("--free-tier and --paid are two different runs: give one (a paid relaunch is the lead's decision)")
     if args.spend_ledger:
@@ -3340,6 +3441,11 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
                 probe_items(cfg, data)
             except ValueError as exc:
                 problems.append("the seed probe cannot run: " + _exc_text(exc))
+        if getattr(args, "heldout_seed_run", None) is not None and getattr(args, "heldout_probe_run", None) is not None:     # run 4's Stage-1-only read: the seed and its probe (their records, read-only)
+            why = stage1_only_refusal(root, args.heldout_seed_run, args.heldout_probe_run, cfg)
+            if why:
+                problems.append(why)
+            args.stage1_only_rec = None if why else stage1_only_problem(root, args.heldout_seed_run, args.heldout_probe_run, cfg)[0]
         if args.seed_runs is not None:
             why = seed_runs_problem(root, args.seed_runs)
             if why:
@@ -3442,6 +3548,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             state["seed_runs"] = getattr(args, "seed_run_recs", None)
         if state["mode"] == "seed-probe":
             state["probe_of"] = getattr(args, "probe_rec", None)
+        if getattr(args, "heldout_seed_run", None) is not None:
+            state["stage1_only"] = getattr(args, "stage1_only_rec", None)
     args.c2_state = state                                           # (`_run_guarded` reads `ledger_partial` from it)
     code, token, reserved, started = EXIT_ERROR, None, False, datetime.now(timezone.utc).isoformat(timespec="seconds")
     result: dict = {}
@@ -3487,7 +3595,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 raise _Stop()
         if free:                                                    # the free id: the paid start checks that need no ledger (provenance, the C1 checkpoint's life; a --seed-runs pick never loads the C1 state, so its life is not asked)
             prov = code_provenance()
-            why = "; ".join(prov["problems"]) or (None if getattr(args, "seed_runs", None) is not None or state["mode"] == "seed-probe" else checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"]))
+            why = "; ".join(prov["problems"]) or (None if state.get("stage1_only") or getattr(args, "seed_runs", None) is not None or state["mode"] == "seed-probe" else checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"]))
             if why:
                 state["status"] = _safe_line(f"refused: {why}")
                 _say(state["status"])
@@ -3503,7 +3611,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         if free and state["mode"] == "run4" and not state.get("defer_heldout"):         # a free reader of the held-out set: its one-shot record, written at once just before the items are loaded; the size checks below need the items,
             path = heldout_read_path(run_dir.parent, cfg["heldout_pin"]["sha256"])      # so a refusal of theirs (or any ending before the session opens) removes the record again: no held-out item has reached the model then
             try:
-                write_heldout_read(path, {"run_id": run_id, "heldout_sha256": cfg["heldout_pin"]["sha256"], "seed_runs": getattr(args, "seed_runs", None), "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+                write_heldout_read(path, {"run_id": run_id, "heldout_sha256": cfg["heldout_pin"]["sha256"], "seed_runs": getattr(args, "seed_runs", None), "stage1_only_seed": getattr(args, "heldout_seed_run", None), "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             except OSError as exc:                                  # (FileExistsError: another reader wrote it first)
                 state["status"] = _safe_line(f"refused: the held-out-read record cannot be written ({_exc_text(exc, 160)}): the held-out set is not read")
                 _say(state["status"])
@@ -3769,6 +3877,12 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
                                 f"no gate verdict counts [stopped at a cost cap]")
         elif state.get("defer_heldout"):
             final["verdict"] = prefix + "RL SEED done (held-out deferred): --seed-runs picks ONE checkpoint across the two seeds and reads the held-out set once"
+        elif state.get("stage1_only"):
+            ev = (done.get("stage1_seed") or {}).get("final") or {}
+            ok = ev.get("all_pass")
+            final["gate_table"] = ev.get("gates")
+            final["verdict"] = prefix + ("STAGE-1 SEED, NO RL (Carbon tinker-run4-pilots-1 ruling A: the pilots stopped; run 4 is the Stage-1 seed, read once on held-out): gates "
+                                         + ("PASS" if ok else "FAIL" if ok is not None else "not read") + "; the calibration gate's Brier-below-the-Stage-1-reference part is n/a, the model is that reference")
         elif state.get("mode") in ("seed", "pilot", "seed-probe"):
             final["verdict"] = prefix + ("SEED done" if state["mode"] == "seed" else "PILOT done" if state["mode"] == "pilot" else "SEED PROBE done") + ": c2_pilot.py judges it (no gate verdict: the held-out items were not loaded, only the file's hash was checked)"
         else:

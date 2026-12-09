@@ -905,6 +905,137 @@ def test_the_seed_probe_takes_dev_items_only_and_never_a_held_out_one():
     assert calls == []
 
 
+def _s1o_probe_folder(root, name, **over):
+    """A finished free seed probe of the seed run `seed-ok` (sampler tinker://p1, 200 answers at 0.995), by hand; `over` replaces final.json keys, probe keys (probe__k), or the prereg / train.log model."""
+    d = root / name
+    d.mkdir()
+    probe = {"seed_run": "seed-ok", "sampler": "tinker://p1", "n": 200, "valid": 199, "valid_json": 0.995}
+    probe.update({k[7:]: v for k, v in over.items() if k.startswith("probe__")})
+    final = {"mode": "seed-probe", "exit_code": 0, "free_tier": True, "base_model": TR.FREE_TIER_MODEL, "probe": probe}
+    final.update({k: v for k, v in over.items() if k in final})
+    (d / "final.json").write_text(json.dumps(final))
+    (d / "prereg.json").write_text(json.dumps({"base_model": over.get("prereg_model", TR.FREE_TIER_MODEL)}))
+    (d / "train.log").write_text(f"run {name} mode=c2-free model={over.get('log_model', TR.FREE_TIER_MODEL)}\n")
+    return d
+
+
+def test_the_stage1_only_read_needs_a_registered_note_a_finished_free_seed_and_its_passing_probe():
+    """Carbon tinker-run4-pilots-1 ruling A: run 4's Stage-1-only held-out read starts only from a config that pre-registers it (run4.design_changes.run4_pilots_a_stage1_only), a finished free seed run of the run's model and a
+    finished free seed probe of THAT seed (same seed run, same Stage-1 sampler, same model in final.json, prereg.json and train.log, a plain folder) with at least pilot.valid_json_probe_n answers at a valid rate of at least
+    pilot.valid_json_min. The full input table: every row but the first is refused with its reason."""
+    import tempfile
+    cfg = TR.use_free_tier(json.loads(json.dumps(CFG)))
+    assert cfg["run4"]["design_changes"][TR.STAGE1_ONLY_NOTE].startswith("2026-12-09, Carbon tinker-run4-pilots-1 ruling A") and "n/a" in cfg["run4"]["design_changes"][TR.STAGE1_ONLY_NOTE]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "runs"
+        root.mkdir()
+        _probe_seed_folder(root, "seed-ok")
+        _probe_seed_folder(root, "seed-pilot", mode="pilot")
+        _s1o_probe_folder(root, "probe-ok")
+        rec, why = TR.stage1_only_problem(root, "seed-ok", "probe-ok", cfg)
+        assert why is None and rec == {"seed_run": "seed-ok", "probe_run": "probe-ok", "sampler": "tinker://p1", "probe": {"n": 200, "valid": 199, "valid_json": 0.995}, "no_rl": True,
+                                       "ruling": "Carbon tinker-run4-pilots-1 ruling A"}
+        assert TR.stage1_only_refusal(root, "seed-ok", "probe-ok", cfg) is None
+        rows = {"probe-mode": {"mode": "seed"}, "probe-exit": {"exit_code": 6}, "probe-falsecode": {"exit_code": False}, "probe-paid": {"free_tier": False}, "probe-norec": {"probe": None},
+                "probe-model": {"base_model": TR.c1.PAID_MODEL}, "probe-prereg": {"prereg_model": TR.c1.PAID_MODEL}, "probe-log": {"log_model": TR.c1.PAID_MODEL},
+                "probe-otherseed": {"probe__seed_run": "seed-other"}, "probe-othersampler": {"probe__sampler": "tinker://p2"}, "probe-n199": {"probe__n": 199}, "probe-ntext": {"probe__n": "200"},
+                "probe-nfloat": {"probe__n": 200.0}, "probe-ntrue": {"probe__n": True}, "probe-v985": {"probe__valid_json": 0.985}, "probe-vnone": {"probe__valid_json": None},
+                "probe-vtext": {"probe__valid_json": "1.0"}, "probe-vtrue": {"probe__valid_json": True}}
+        for name, over in rows.items():
+            _s1o_probe_folder(root, name, **over)
+            rec, why = TR.stage1_only_problem(root, "seed-ok", name, cfg)
+            assert rec is None and why and name in why, (name, why)
+        (root / "probe-link").symlink_to(root / "probe-ok", target_is_directory=True)
+        (root / "probe-empty").mkdir()
+        for name, word in (("probe-link", "is not a run folder"), ("probe-gone", "is not a run folder"), ("probe-empty", "cannot be read"), ("../probe-ok", "cannot be read")):
+            rec, why = TR.stage1_only_problem(root, "seed-ok", name, cfg)
+            assert rec is None and word in why, (name, why)
+        for seed in ("seed-pilot", "seed-gone"):                                                    # (a probe that names the bad seed: the seed's own refusal, word for word)
+            _s1o_probe_folder(root, "probe-" + seed, probe__seed_run=seed)
+            rec, why = TR.stage1_only_problem(root, seed, "probe-" + seed, cfg)
+            assert rec is None and why == TR.seed_probe_problem(root, seed, TR.FREE_TIER_MODEL)[1] and why, (seed, why)
+        bare = json.loads(json.dumps(cfg))
+        del bare["run4"]["design_changes"][TR.STAGE1_ONLY_NOTE]
+        rec, why = TR.stage1_only_problem(root, "seed-ok", "probe-ok", bare)
+        assert rec is None and "not pre-registered" in why
+        paid = json.loads(json.dumps(CFG))                                                           # (the paid id: the free seed and probe are not its own)
+        assert TR.stage1_only_problem(root, "seed-ok", "probe-ok", paid)[0] is None
+    state = {"mode": "run4", "stage1_only": {"seed_run": "seed-ok", "sampler": "tinker://p1"}}
+    assert TR.loaded_paths(state, "tinker://c1") == [("the seed's Stage-1 sampler", "tinker://p1")]
+
+
+def test_the_stage1_only_flags_are_a_free_run_4_alone():
+    """--heldout-seed-run and --heldout-probe-run go together, on a --free-tier run 4 only: the full table of the flags that may not ride along (--paid, --seed-runs, --defer-heldout, --rl-seed, --pilot-winner, --pilot-kl,
+    --stage1-state, --stage1-sampler, a mode other than run4), each refused on its own and named; a dry or paid run without --free-tier is refused too."""
+    def a(**kw):
+        base = {"free_tier": True, "paid": False, "spend_ledger": None, "out_dir": None, "c1_checkpoint": "tinker://c1", "run_id": "c2-x", "mode": "run4", "stage1_state": None, "stage1_sampler": None,
+                "defer_heldout": False, "seed_runs": None, "rl_seed": None, "pilot_winner": None, "pilot_kl": None, "heldout_seed_run": "seed-ok", "heldout_probe_run": "probe-ok"}
+        return _ns(**{**base, **kw})
+    assert TR.free_tier_arg_problems(a()) == []
+    rows = [(dict(paid=True), ["--paid"]), (dict(seed_runs="a,b"), ["--seed-runs"]), (dict(defer_heldout=True), ["--defer-heldout"]), (dict(rl_seed=1), ["--rl-seed"]),
+            (dict(pilot_winner=3e-05), ["--pilot-winner"]), (dict(pilot_kl=0.04), ["--pilot-kl"]), (dict(stage1_state="tinker://s"), ["--stage1-state"]),
+            (dict(stage1_sampler="tinker://p"), ["--stage1-sampler"]), (dict(mode="seed"), ["a --mode other than run4"]), (dict(mode="pilot"), ["a --mode other than run4"]),
+            (dict(mode="seed-probe"), ["a --mode other than run4"]), (dict(rl_seed=0), ["--rl-seed"]), (dict(pilot_winner=3e-05, pilot_kl=0.04), ["--pilot-winner", "--pilot-kl"])]
+    for kw, want in rows:
+        got = [p for p in TR.free_tier_arg_problems(a(**kw)) if p.startswith("the Stage-1-only held-out read")]
+        assert got == ["the Stage-1-only held-out read (--heldout-seed-run) does not take " + w for w in want], (kw, got)
+    for kw in (dict(heldout_probe_run=None), dict(heldout_seed_run=None)):
+        assert any("go together" in p for p in TR.free_tier_arg_problems(a(**kw))), kw
+    for kw in (dict(free_tier=False), dict(free_tier=False, paid=True)):
+        assert any("are a --free-tier run 4" in p for p in TR.free_tier_arg_problems(a(**kw))), kw
+    assert TR.free_tier_arg_problems(a(heldout_seed_run=None, heldout_probe_run=None)) == []
+
+
+def _hm(**kw):
+    m = {"balanced_accuracy": 0.92, "confident_miss_rate": 0.01, "ece": 0.03, "brier": 0.15, "abstain_unclear": 0.9, "abstain_clear": 0.05}
+    return {**m, **kw}
+
+
+def test_the_stage1_only_gates_mark_the_reference_part_na_and_change_no_other_part():
+    """The Stage-1-only result is scored by the pre-registered gates part for part (compute_gates); only the calibration gate's "Brier below the Stage-1 reference" part has no reference: it is recorded as n/a with its reason, never as
+    a pass, and the calibration gate is held to ECE <= gates.ece_max and Brier below C1's audit Brier, both at their limits. Every other gate equals compute_gates' own."""
+    g6 = {"pass": True, "diff_mean": 0.2, "diff_ci_low": 0.15, "best_constant": "PASS"}
+    got = TR.stage1_only_gates(_hm(), 0.9, G, g6)
+    cal = got["gates"]["calibration"]
+    assert got["all_pass"] is True and got["verdict"] == "C2 GATES PASS" and got["stage1_only"] is True
+    assert cal["pass"] is True and cal["reference_brier"] is None and cal["vs_reference"] == TR.STAGE1_ONLY_NA and cal["vs_reference"].startswith("n/a") and "neither a pass nor a fail" in cal["vs_reference"]
+    rows = [(_hm(ece=G["ece_max"]), True), (_hm(ece=G["ece_max"] + 1e-9), False), (_hm(ece=None), False), (_hm(ece=float("nan")), False), (_hm(ece=True), False),
+            (_hm(brier=G["c1_pit_audit_heldout_brier"]), False), (_hm(brier=G["c1_pit_audit_heldout_brier"] - 1e-9), True), (_hm(brier=None), False), (_hm(brier=float("inf")), False), (_hm(brier=False), False)]
+    for hm, want in rows:
+        assert TR.stage1_only_gates(hm, 0.9, G, g6)["gates"]["calibration"]["pass"] is want, (hm, want)
+    for hm, call1, g6_ in ((_hm(), 0.9, g6), (_hm(balanced_accuracy=0.5), 0.9, g6), (_hm(confident_miss_rate=0.2), 0.9, g6), (_hm(abstain_unclear=0.1), 0.9, g6), (_hm(abstain_clear=0.5), 0.9, g6),
+                           (_hm(), 0.5, g6), (_hm(), None, g6), (_hm(), 0.9, None), (_hm(), 0.9, {**g6, "pass": False})):
+        mine, ref = TR.stage1_only_gates(hm, call1, G, g6_)["gates"], TR.compute_gates(hm, {"brier": 1.0}, call1, G, g6_)["gates"]
+        assert {k: v for k, v in mine.items() if k != "calibration"} == {k: v for k, v in ref.items() if k != "calibration"}, hm
+        assert TR.stage1_only_gates(hm, call1, G, g6_)["all_pass"] is all(v["pass"] for v in mine.values())
+    assert TR.stage1_only_gates(_hm(balanced_accuracy=0.5), 0.9, G, g6)["verdict"] == "C2 GATES FAIL"
+
+
+def test_the_stage1_only_run_reads_the_seed_sampler_once_on_held_out_and_scores_it():
+    """run 4 with a Stage-1-only record trains nothing: ONE final_eval of the seed's Stage-1 sampler (held-out set, family slice, C1's Call-1 slice) on Stage 1's meter under the name stage1_seed, scored by stage1_only_gates; a cap hit
+    there is recorded as stage1_seed_heldout_eval."""
+    calls = []
+    ev = {"name": "stage1_seed", "sampler": "tinker://p1", "heldout": _hm(), "call1_heldout_ba": 0.9, "beats_best_constant": {"pass": True, "diff_mean": 0.2, "diff_ci_low": 0.15, "best_constant": "PASS"}}
+    def fe(ctx, name, path, meter, reference):
+        calls.append((name, path, meter.name, reference))
+        return dict(ev)
+    stop = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no training"))
+    rec = {"seed_run": "seed-ok", "probe_run": "probe-ok", "sampler": "tinker://p1", "no_rl": True}
+    with _Patch(TR, final_eval=fe, run_stage1=stop, run_rl=stop, run_rl_seed=stop, run_seed_runs_heldout=stop):
+        res = TR.run_all(_seed_ctx({"mode": "run4", "stage1_only": rec}), "tinker://c1", ("rl",))
+    assert calls == [("stage1_seed", "tinker://p1", "stage1", None)]
+    s = res["arms"]["stage1_seed"]
+    assert s["from_seed_run"] == "seed-ok" and s["probe_run"] == "probe-ok" and s["no_rl"] is True and res["stage1"] == {"sampler": "tinker://p1", "from_seed_run": "seed-ok"}
+    assert s["final"]["gates"] == TR.stage1_only_gates(ev["heldout"], 0.9, CFG["gates"], ev["beats_best_constant"])["gates"] and s["final"]["stage1_only"] is True and s["final"]["all_pass"] is True
+    def cap(*a, **k):
+        raise TR.c1.CostCapReached("cap")
+    res = {"arms": {}}
+    with _Patch(TR, final_eval=cap):
+        with pytest.raises(TR.c1.CostCapReached):
+            TR.run_all(_seed_ctx({"mode": "run4", "stage1_only": rec}), "tinker://c1", ("rl",), res)
+    assert res["stopped_at"] == "stage1_seed_heldout_eval" and res["arms"]["stage1_seed"]["final"] is None
+
+
 def test_the_seed_probe_mode_is_free_only_and_takes_its_seed_run():
     """--mode seed-probe is a --free-tier run only (a paid or dry run of it is refused), it names the probed seed with --probe-seed-run (which no other mode takes), it is held to the seed's caps, its own estimate must fit them, and the
     committed probe count is at least 200 (a smaller one is out of range)."""
@@ -2514,6 +2645,10 @@ K_PROBECMD = [("test_the_seed_probe_command_judges_the_seed_on_its_probe_and_ref
 K_PROBEBIND = [("test_the_seed_probe_binding_reads_only_a_finished_free_seed_run_of_the_model",)]
 K_PROBEITEMS = [("test_the_seed_probe_takes_dev_items_only_and_never_a_held_out_one",)]
 K_PROBEMODE = [("test_the_seed_probe_mode_is_free_only_and_takes_its_seed_run",)]
+K_S1O_REC = [("test_the_stage1_only_read_needs_a_registered_note_a_finished_free_seed_and_its_passing_probe",)]
+K_S1O_FLAGS = [("test_the_stage1_only_flags_are_a_free_run_4_alone",)]
+K_S1O_GATES = [("test_the_stage1_only_gates_mark_the_reference_part_na_and_change_no_other_part",)]
+K_S1O_RUN = [("test_the_stage1_only_run_reads_the_seed_sampler_once_on_held_out_and_scores_it",)]
 MUT4 = {
     # addendum 2 (Carbon tinker-run4-dr2-1): the free tier (item 14)
     "free_tier_takes_a_suffix": ("c2_train", 'return t.get("allow_free_tier") is True and t["base_model"] == FREE_TIER_MODEL', 'return t.get("allow_free_tier") is True and t["base_model"].lower().endswith(":free")', K_FREE14),
@@ -2874,12 +3009,12 @@ MUT4 = {
     "vjn_command_skips_the_seed_name": ("c2_pilot", "    name = Path(args.seed_run).name", "    name = None", K_PROBECMD),
     "vjn_seed_record_drops_its_count": ("c2_train", '"valid_json_n": gate["n"], ', '"valid_json_n": 10 ** 6, ', K_RSEED),
     "probe_bind_any_mode": ("c2_train", 'if f.get("mode") != "seed" or type(f.get("exit_code")) is not int', 'if type(f.get("exit_code")) is not int', K_PROBEBIND),
-    "probe_bind_any_exit": ("c2_train", 'or f.get("exit_code") != 0 or f.get("free_tier") is not True', 'or f.get("free_tier") is not True', K_PROBEBIND),
+    "probe_bind_any_exit": ("c2_train", 'or f.get("exit_code") != 0 or f.get("free_tier") is not True or not (', 'or f.get("free_tier") is not True or not (', K_PROBEBIND),
     "probe_bind_text_exit": ("c2_train", 'if f.get("mode") != "seed" or type(f.get("exit_code")) is not int or', 'if f.get("mode") != "seed" or', K_PROBEBIND),
     "probe_bind_paid_seed": ("c2_train", 'or f.get("free_tier") is not True or not (isinstance(sampler, str)', 'or not (isinstance(sampler, str)', K_PROBEBIND),
-    "probe_bind_any_sampler": ("c2_train", 'not (isinstance(sampler, str) and sampler.startswith("tinker://")):\n        return None, f"--probe-seed-run', 'not isinstance(sampler, str):\n        return None, f"--probe-seed-run', K_PROBEBIND),
-    "probe_bind_final_model_only": ("c2_train", 'if f.get("base_model") != model or folder_model(d) != model:', 'if f.get("base_model") != model:', K_PROBEBIND),
-    "probe_bind_records_only": ("c2_train", 'if f.get("base_model") != model or folder_model(d) != model:', 'if folder_model(d) != model:', K_PROBEBIND),
+    "probe_bind_any_sampler": ("c2_train", 'not (isinstance(sampler, str) and sampler.startswith("tinker://")):\n        return None, f"the seed run', 'not isinstance(sampler, str):\n        return None, f"the seed run', K_PROBEBIND),
+    "probe_bind_final_model_only": ("c2_train", 'if f.get("base_model") != model or folder_model(d) != model:\n        return None, f"the seed run', 'if f.get("base_model") != model:\n        return None, f"the seed run', K_PROBEBIND),
+    "probe_bind_records_only": ("c2_train", 'if f.get("base_model") != model or folder_model(d) != model:\n        return None, f"the seed run', 'if folder_model(d) != model:\n        return None, f"the seed run', K_PROBEBIND),
     "probe_bind_follows_links": ("c2_train", "if (Path(root) / seed_id).is_symlink() or d.is_symlink() or not d.is_dir():", "if not d.is_dir():", K_PROBEBIND),
     "probe_binding_skips_the_sampler": ("c2_train", "        return [(\"the probed seed's Stage-1 sampler\", state[\"probe_of\"][\"sampler\"])]", "        return []", K_PROBEBIND),
     "probe_items_any_size": ("c2_train", "    if len(items) < n:\n        raise ValueError(f\"the seed probe needs", "    if False:\n        raise ValueError(f\"the seed probe needs", K_PROBEITEMS),
@@ -2894,6 +3029,49 @@ MUT4 = {
     "probe_fits_unchecked": ("c2_train", 'return {"probe": est["probe"] <= caps["stage1_sft"],', 'return {"probe": True,', K_PROBEMODE),
     "probe_fits_no_reserve": ('c2_train', '"total": est["probe"] + caps["unmetered_reserve"] <= caps["total"]}', '"total": True}', K_PROBEMODE),
     "probe_count_floor_lowered": ("c2_train", '"pilot.valid_json_probe_n": (200, 10000,', '"pilot.valid_json_probe_n": (1, 10000,', K_PROBEMODE),
+    # run 4's Stage-1-only held-out read (Carbon tinker-run4-pilots-1 ruling A)
+    's1o_note_unchecked': ("c2_train", 'if STAGE1_ONLY_NOTE not in cfg["run4"]["design_changes"]:', 'if False:', K_S1O_REC),
+    's1o_seed_unchecked': ("c2_train", '    seed, why = seed_probe_problem(root, seed_id, model)\n    if why:', '    seed, why = seed_probe_problem(root, seed_id, model)\n    if False:', K_S1O_REC),
+    's1o_probe_follows_links': ("c2_train", 'if (Path(root) / probe_id).is_symlink() or d.is_symlink() or not d.is_dir():', 'if not d.is_dir():', K_S1O_REC),
+    's1o_probe_no_record': ("c2_train", 'if not isinstance(p, dict) or f.get("mode") != "seed-probe"', 'if f.get("mode") != "seed-probe"', K_S1O_REC),
+    's1o_probe_any_mode': ("c2_train", 'or f.get("mode") != "seed-probe" or type(', 'or type(', K_S1O_REC),
+    's1o_probe_bool_exit': ("c2_train", 'or f.get("mode") != "seed-probe" or type(f.get("exit_code")) is not int or f.get("exit_code") != 0', 'or f.get("mode") != "seed-probe" or f.get("exit_code") != 0', K_S1O_REC),
+    's1o_probe_any_exit': ("c2_train", 'or f.get("exit_code") != 0 or f.get("free_tier") is not True:', 'or f.get("free_tier") is not True:', K_S1O_REC),
+    's1o_probe_paid': ("c2_train", 'or f.get("exit_code") != 0 or f.get("free_tier") is not True:', 'or f.get("exit_code") != 0:', K_S1O_REC),
+    's1o_probe_final_model_only': ("c2_train", 'if f.get("base_model") != model or folder_model(d) != model:\n        return None, f"the seed probe run', 'if f.get("base_model") != model:\n        return None, f"the seed probe run', K_S1O_REC),
+    's1o_probe_records_only': ("c2_train", 'if f.get("base_model") != model or folder_model(d) != model:\n        return None, f"the seed probe run', 'if folder_model(d) != model:\n        return None, f"the seed probe run', K_S1O_REC),
+    's1o_probe_other_seed': ("c2_train", 'if p.get("seed_run") != seed_id or p.get("sampler") != seed["sampler"]:', 'if p.get("sampler") != seed["sampler"]:', K_S1O_REC),
+    's1o_probe_other_sampler': ("c2_train", 'if p.get("seed_run") != seed_id or p.get("sampler") != seed["sampler"]:', 'if p.get("seed_run") != seed_id:', K_S1O_REC),
+    's1o_probe_count_unchecked': ("c2_train", 'type(n) is int and n >= pf["valid_json_probe_n"] and type(v)', 'type(v)', K_S1O_REC),
+    's1o_probe_count_floor': ("c2_train", 'n >= pf["valid_json_probe_n"] and type(v)', 'n >= 60 and type(v)', K_S1O_REC),
+    's1o_probe_count_any_number': ("c2_train", 'type(n) is int and n >=', 'isinstance(n, (int, float)) and n >=', K_S1O_REC),
+    's1o_probe_rate_unchecked': ("c2_train", ' and type(v) in (int, float) and math.isfinite(v) and v >= pf["valid_json_min"]', '', K_S1O_REC),
+    's1o_probe_rate_floor': ("c2_train", 'v >= pf["valid_json_min"]):\n        return None, f"the seed probe run', 'v >= 0.98):\n        return None, f"the seed probe run', K_S1O_REC),
+    's1o_probe_rate_any_type': ("c2_train", 'and type(v) in (int, float) and math.isfinite(v)', 'and v is not None', K_S1O_REC),
+    's1o_binding_skips_the_sampler': ("c2_train", '        return [("the seed\'s Stage-1 sampler", state["stage1_only"]["sampler"])]', '        return []', K_S1O_REC),
+    's1o_flags_unpaired': ("c2_train", '    if (hs is None) != (hp is None):', '    if False:', K_S1O_FLAGS),
+    's1o_flags_dry_or_paid': ("c2_train", '        if hs is not None or hp is not None:\n            out.append("--heldout-seed-run and --heldout-probe-run are a --free-tier', '        if False:\n            out.append("--heldout-seed-run and --heldout-probe-run are a --free-tier', K_S1O_FLAGS),
+    's1o_flags_allow_paid': ("c2_train", '        if bool(args.paid):\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --paid")', '        if False:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --paid")', K_S1O_FLAGS),
+    's1o_flags_allow_seed_runs': ("c2_train", '        if seeds is not None:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --seed-runs")', '        if False:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --seed-runs")', K_S1O_FLAGS),
+    's1o_flags_allow_defer_heldout': ("c2_train", '        if bool(defer):\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --defer-heldout")', '        if False:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --defer-heldout")', K_S1O_FLAGS),
+    's1o_flags_allow_rl_seed': ("c2_train", '        if rl is not None:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --rl-seed")', '        if False:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --rl-seed")', K_S1O_FLAGS),
+    's1o_flags_allow_pilot_winner': ("c2_train", '        if getattr(args, "pilot_winner", None) is not None:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --pilot-winner")', '        if False:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --pilot-winner")', K_S1O_FLAGS),
+    's1o_flags_allow_pilot_kl': ("c2_train", '        if getattr(args, "pilot_kl", None) is not None:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --pilot-kl")', '        if False:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --pilot-kl")', K_S1O_FLAGS),
+    's1o_flags_allow_stage1_state': ("c2_train", '        if args.stage1_state is not None:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --stage1-state")', '        if False:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --stage1-state")', K_S1O_FLAGS),
+    's1o_flags_allow_stage1_sampler': ("c2_train", '        if args.stage1_sampler is not None:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --stage1-sampler")', '        if False:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take --stage1-sampler")', K_S1O_FLAGS),
+    's1o_flags_allow_other_mode': ("c2_train", '        if args.mode != "run4":\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take a --mode other than run4")', '        if False:\n            out.append("the Stage-1-only held-out read (--heldout-seed-run) does not take a --mode other than run4")', K_S1O_FLAGS),
+    's1o_gates_ece_unchecked': ("c2_train", 'num(ece) and ece <= g["ece_max"] and num(brier)', 'num(brier)', K_S1O_GATES),
+    's1o_gates_ece_limit_strict': ("c2_train", 'ece <= g["ece_max"] and num(brier)', 'ece < g["ece_max"] and num(brier)', K_S1O_GATES),
+    's1o_gates_c1_brier_unchecked': ("c2_train", ' and brier < g["c1_pit_audit_heldout_brier"]), "reference_brier": None', '), "reference_brier": None', K_S1O_GATES),
+    's1o_gates_c1_brier_limit_loose': ("c2_train", 'brier < g["c1_pit_audit_heldout_brier"]), "reference_brier": None', 'brier <= g["c1_pit_audit_heldout_brier"]), "reference_brier": None', K_S1O_GATES),
+    's1o_gates_any_value_a_number': ("c2_train", '    num = lambda x: type(x) in (int, float) and math.isfinite(x)\n    gates[', '    num = lambda x: x is not None\n    gates[', K_S1O_GATES),
+    's1o_gates_na_recorded_as_pass': ("c2_train", '"vs_reference": STAGE1_ONLY_NA,', '"vs_reference": "pass",', K_S1O_GATES),
+    's1o_gates_calibration_left_failed': ("c2_train", '    gates["calibration"].update({"pass": bool(', '    gates["calibration"].update({"was": bool(', K_S1O_GATES),
+    's1o_gates_all_pass_from_compute_gates': ("c2_train", '    ok = all(v["pass"] for v in gates.values())\n    return {"gates": gates, "all_pass": ok, "verdict": "C2 GATES PASS" if ok else "C2 GATES FAIL", "stage1_only": True}', '    ok = out["all_pass"]\n    return {"gates": gates, "all_pass": ok, "verdict": "C2 GATES PASS" if ok else "C2 GATES FAIL", "stage1_only": True}', K_S1O_GATES),
+    's1o_run_not_dispatched': ("c2_train", '    if ctx.state.get("stage1_only"):\n        return run_stage1_only_heldout(ctx, result)', '    if False:\n        return run_stage1_only_heldout(ctx, result)', K_S1O_RUN),
+    's1o_run_other_meter': ("c2_train", 'ev = final_eval(ctx, "stage1_seed", rec["sampler"], ctx.meters["stage1"], None)', 'ev = final_eval(ctx, "stage1_seed", rec["sampler"], ctx.meters["rl"], None)', K_S1O_RUN),
+    's1o_run_plain_gates': ("c2_train", 'ev.update(stage1_only_gates(ev["heldout"], ev["call1_heldout_ba"], ctx.cfg["gates"], ev["beats_best_constant"]))', 'ev.update(compute_gates(ev["heldout"], {"brier": None}, ev["call1_heldout_ba"], ctx.cfg["gates"], ev["beats_best_constant"]))', K_S1O_RUN),
+    's1o_run_cap_unnamed': ("c2_train", '        result["stopped_at"] = "stage1_seed_heldout_eval"', '        pass', K_S1O_RUN),
 }
 
 
