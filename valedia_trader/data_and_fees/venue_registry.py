@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import math
 import numbers
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_CEILING, Context, Decimal, localcontext
 from functools import lru_cache
 
 import duckdb
@@ -23,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from valedia_trader.data_and_fees.kalshi_series_fees import (
-    UnverifiedFeeError, resolve_series_fees, round_up_cent, utc_instant, validate_series_record,
+    UnverifiedFeeError, resolve_series_fees, utc_instant, validate_series_record,
 )
 
 __all__ = ["VenueRegistry", "FeeBreakdown", "UnverifiedFeeError", "PreCloseAction", "REFRESH_PLAN",
@@ -66,7 +68,8 @@ SEED_VENUES = (
 
 # venue, product, model, maker, taker, extra_bps, fixed, source, as_of, url, verified
 # model "bps": maker/taker in basis points of notional. "per_contract": currency per contract.
-# model "kalshi_quadratic": fee = round_up_cent(multiplier * coef * contracts * P * (1 - P)).
+# model "kalshi_quadratic": fee = round_up_cent(multiplier * coef * contracts * P * (1 - P)). Kalshi itself
+# computes this exactly in Decimal from the written price and coefficient and rounds up to the cent once.
 SEED_FEES = (
     ("kraken", "spot", "bps", 16.0, 26.0, 0.0, 0.0, "src/fee_engine.py:STATIC_FEES['kraken']", "2026-03-13", None, True),
     ("coinbase", "spot", "bps", 40.0, 60.0, 50.0, 0.0, "src/fee_engine.py:STATIC_FEES['coinbase'] (spread 0.005)",
@@ -124,6 +127,9 @@ def _naive(ts) -> datetime:
     return _utc(ts).tz_localize(None).to_pydatetime()
 
 
+_CENT = Decimal("0.01")
+
+
 def _is_number(value) -> bool:
     """A real quantity: int or float (numpy numbers included), never a bool, a string or None."""
     return isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
@@ -135,6 +141,30 @@ def _whole_contracts(quantity) -> bool:
         return math.isfinite(quantity) and quantity > 0 and quantity == int(quantity)
     except (OverflowError, ValueError):
         return False
+
+
+def _kalshi_price(price) -> Decimal:
+    """A dollar price strictly between 0 and 1 as the decimal it was written as (0.1, not its binary value)."""
+    if isinstance(price, Decimal):
+        exact = price
+    elif _is_number(price) and math.isfinite(price):
+        exact = Decimal(str(float(price)))
+    else:
+        raise ValueError("the Kalshi fee needs a real, finite price strictly between 0 and 1")
+    if not exact.is_finite() or not 0 < exact < 1:
+        raise ValueError("the Kalshi fee needs a real, finite price strictly between 0 and 1")
+    return exact
+
+
+def _kalshi_fee(rate: float, count: Decimal, price: Decimal) -> float:
+    """rate x count x P x (1 - P), computed exactly and rounded up to the cent once."""
+    with localcontext(Context(prec=1024)):
+        raw = Decimal(repr(float(rate))) * count * price * (1 - price)
+        fee = raw.quantize(_CENT, rounding=ROUND_CEILING)
+    commission = float(fee)
+    if not math.isfinite(commission):
+        raise ValueError("the Kalshi fee needs a finite fee amount")
+    return commission
 
 
 @lru_cache(maxsize=8)
@@ -192,13 +222,15 @@ class VenueRegistry:
 
     def _store_kalshi_series(self, series: dict, fee_changes: list[dict], effective_from: date | str, *,
                              documented_baseline: bool) -> None:
-        ticker = series.get("ticker") if isinstance(series, dict) else None
+        ticker = series.get("ticker") if isinstance(series, Mapping) else None
         if not isinstance(ticker, str) or not ticker.strip():
             raise UnverifiedFeeError("missing Kalshi series ticker")
         # A refresh that fails validation drops the old entry: a stale schedule must not keep pricing.
         try:
             validate_series_record(series, fee_changes, effective_from=effective_from)
-            stored = deepcopy((series, fee_changes, utc_instant(effective_from), documented_baseline))
+            # Plain dict copies, so any Mapping (a read-only view included) can be stored and resolved.
+            stored = deepcopy((dict(series), [dict(change) for change in fee_changes], utc_instant(effective_from),
+                               documented_baseline))
         except Exception:
             self._kalshi_schedules.pop(ticker, None)
             raise
@@ -268,18 +300,19 @@ class VenueRegistry:
                 raise ValueError("a per-contract fee needs a non-negative quantity")
             commission, extra = quantity * rate, fixed
             notional = notional if notional is not None else float("nan")
+        elif venue == "kalshi":
+            if not _is_number(quantity) or not _whole_contracts(quantity):
+                raise ValueError("the Kalshi fee needs a whole, positive number of contracts")
+            exact_price = _kalshi_price(price)
+            count = Decimal(int(quantity))
+            commission = _kalshi_fee(rate, count, exact_price)
+            extra = fixed
+            notional = float(count * exact_price)
         else:
             if not _is_number(quantity) or quantity < 0 or price is None or not 0.0 < price < 1.0:
                 raise ValueError("the Kalshi fee needs contracts and a price strictly between 0 and 1")
-            if venue == "kalshi" and not _whole_contracts(quantity):
-                raise ValueError("the Kalshi fee needs a whole, positive number of contracts")
             raw = mult * rate * quantity * price * (1.0 - price)
-            if venue == "kalshi":
-                if not math.isfinite(raw):
-                    raise ValueError("the Kalshi fee needs a finite fee amount")
-                commission = round_up_cent(raw)
-            else:
-                commission = math.ceil(raw * 100.0 - 1e-9) / 100.0 if raw > 0 else 0.0
+            commission = math.ceil(raw * 100.0 - 1e-9) / 100.0 if raw > 0 else 0.0
             extra = fixed
             notional = quantity * price
         total = commission + extra

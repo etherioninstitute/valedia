@@ -2,6 +2,7 @@ import math
 from datetime import date, datetime, timedelta, timezone
 
 from decimal import Decimal
+from types import MappingProxyType
 
 import numpy as np
 import pandas as pd
@@ -78,7 +79,8 @@ def test_kalshi_fee_at_three_times_the_maker_rate_has_no_float_noise(reg):
 # State: quantity passed to fee_for. Transitions: one lookup. Values: None, bool, str, Decimal, object, 0,
 #   negative, fraction, nan, inf, huge int, whole int/float/numpy.
 # Pre: quantity is an int or float (not bool); for Kalshi a whole number above zero. Refusal: ValueError.
-# Post: an accepted count prices as round_up_cent(rate x count x P(1-P)). Invariant: no TypeError escapes.
+# Post: an accepted count prices as the exact ceiling to the cent of rate x count x P(1-P).
+# Invariant: no TypeError escapes.
 @pytest.mark.parametrize("quantity", [None, True, False, "10", Decimal("10"), object(), 0, -1, 0.5, 10.25,
                                       math.nan, math.inf, 10**400, np.bool_(True)])
 def test_kalshi_refuses_non_numeric_bool_and_non_whole_contract_counts(reg, quantity):
@@ -92,6 +94,71 @@ def test_kalshi_accepts_whole_contract_counts_of_any_real_type(reg, quantity):
     reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
     assert reg.fee_for("kalshi", "event_contract", "taker", quantity=quantity, price=0.5,
                        series_ticker="A").total == pytest.approx(1.75)
+
+
+# Guard: the Kalshi fee amount is exact.
+# State: rate (exact decimal coefficient), whole count, price. Transitions: one lookup. Values: 14 counts
+#   from 1 to 123456789 (both sides of 5000) x every cent price 0.01-0.99, taker 0.07 and maker 0.0525.
+# Pre: as the count and price guards. Post: commission == ceil_to_cent(Decimal(coef) x count x P x (1 - P)),
+#   with P the decimal written. Invariant: no float rounding, and no allowance, sits between the inputs and
+#   the one ceiling. Liveness: n/a (pure lookup).
+GRID_COUNTS = (1, 2, 3, 7, 10, 99, 100, 1000, 4999, 5000, 10000, 123457, 10_000_000, 123_456_789)
+
+
+def _exact_kalshi_fee(coef, count, price):
+    p = Decimal(price)
+    return float((Decimal(coef) * count * p * (1 - p)).quantize(Decimal("0.01"), rounding="ROUND_CEILING"))
+
+
+@pytest.mark.parametrize("count", GRID_COUNTS)
+def test_kalshi_fee_is_the_exact_cent_ceiling_over_the_whole_grid(reg, count):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
+    reg.register_kalshi_series({"ticker": "M3", "fee_type": "quadratic_with_maker_fees", "fee_multiplier": 3}, [],
+                               effective_from="2026-01-01")
+    wrong = []
+    for cents in range(1, 100):
+        price = f"0.{cents:02d}"
+        for ticker, liquidity, coef in (("Q", "taker", "0.07"), ("M3", "maker", "0.0525")):
+            got = reg.fee_for("kalshi", "event_contract", liquidity, quantity=count, price=float(price),
+                              series_ticker=ticker).commission
+            if got != _exact_kalshi_fee(coef, count, price):
+                wrong.append((ticker, price, got, _exact_kalshi_fee(coef, count, price)))
+    assert wrong == []
+
+
+@pytest.mark.parametrize("count,price,expected", [(10000, 0.10, 63.00), (5000, 0.10, 31.50), (5000, 0.33, 77.39)])
+def test_kalshi_fee_at_large_sizes_is_not_a_cent_high(reg, count, price, expected):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
+    fee = reg.fee_for("kalshi", "event_contract", "taker", quantity=count, price=price, series_ticker="Q")
+    assert (fee.commission, fee.total) == (expected, expected)
+
+
+# Guard: the Kalshi price.
+# State: price passed to fee_for. Transitions: one lookup. Values: None, bool, numpy bool, str, list, object,
+#   nan, inf, Decimal nan/inf, 0, 1, negative, above 1, and valid float/Decimal/numpy prices.
+# Pre: a real (int, float, numpy) or Decimal price, finite, strictly between 0 and 1. Refusal: ValueError.
+# Post: a Decimal price prices exactly like the same float price. Invariant: no TypeError escapes.
+@pytest.mark.parametrize("price", [None, True, np.bool_(True), "0.5", [0.5], object(), math.nan, math.inf, -math.inf,
+                                   Decimal("NaN"), Decimal("sNaN"), Decimal("Infinity"), 0, 1, 0.0, 1.0, -0.5, 1.5,
+                                   Decimal("0"), Decimal("1"), Decimal("-0.5")])
+def test_kalshi_refuses_non_real_bool_non_finite_or_out_of_range_price(reg, price):
+    reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
+    with pytest.raises(ValueError, match="price"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price, series_ticker="A")
+
+
+@pytest.mark.parametrize("price", [0.5, Decimal("0.5"), Decimal("0.50"), np.float64(0.5)])
+def test_kalshi_accepts_finite_in_range_price_of_any_real_or_decimal_type(reg, price):
+    reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
+    fee = reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price, series_ticker="A")
+    assert (fee.commission, fee.bps) == (1.75, pytest.approx(1.75 / 50 * 1e4))
+
+
+def test_kalshi_decimal_price_uses_its_exact_value(reg):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
+    fee = reg.fee_for("kalshi", "event_contract", "taker", quantity=10000, price=Decimal("0.1000000001"),
+                      series_ticker="Q")
+    assert fee.commission == 63.01                                  # 63.000000056 rounds up
 
 
 @pytest.mark.parametrize("quantity", [None, True, "10", Decimal("10"), object()])
@@ -234,6 +301,7 @@ def test_kalshi_load_distinguishes_omitted_multiplier_from_invalid_values(reg, f
     ({"ticker": "A", "fee_type": "quadratic", "fee_multiplier": 0}, [], "2026-01-01", "multiplier"),
     ({"ticker": "A", "fee_type": "quadratic"}, [], "2026-01-01T00:00:00", "timestamp"),
     ({"ticker": "A", "fee_type": "quadratic"}, [], None, "timestamp"),
+    (MappingProxyType({"ticker": "A", "fee_type": "flat"}), [], "2026-01-01", "unrecognized"),
 ])
 def test_failed_kalshi_refresh_removes_the_earlier_schedule(reg, load, series, history, baseline, reason):
     good = {"ticker": "A", "fee_type": "quadratic"}
@@ -253,12 +321,38 @@ def test_failed_kalshi_refresh_removes_the_earlier_schedule(reg, load, series, h
     assert reg.fee_for("kalshi", "event_contract", "taker", series_ticker="A", **kwargs).total == pytest.approx(1.75)
 
 
-@pytest.mark.parametrize("series", [None, 123, {}, {"ticker": None}, {"ticker": ""}, {"ticker": " "}, {"ticker": 123}])
-def test_kalshi_load_and_registration_require_a_series_dict_and_string_ticker(reg, series):
+# An unhashable ticker must be refused before any lookup by ticker: without the store's ticker check the
+# cleanup would raise TypeError instead of UnverifiedFeeError.
+@pytest.mark.parametrize("series", [None, 123, {}, {"ticker": None}, {"ticker": ""}, {"ticker": " "}, {"ticker": 123},
+                                    {"ticker": ["A"]}, {"ticker": {"A": 1}}, MappingProxyType({"ticker": ["A"]}),
+                                    MappingProxyType({})])
+def test_kalshi_load_and_registration_require_a_series_mapping_and_string_ticker(reg, series):
+    reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [], effective_from="2026-01-01")
     with pytest.raises(UnverifiedFeeError, match="missing Kalshi series ticker"):
         reg.load_kalshi_series(series, [], observed_at="2026-01-01")
     with pytest.raises(UnverifiedFeeError, match="missing Kalshi series ticker"):
         reg.register_kalshi_series(series, [], effective_from="2026-01-01")
+    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
+                       series_ticker="A").total == pytest.approx(1.75)
+
+
+def test_kalshi_load_accepts_read_only_mappings_and_stores_a_copy(reg):
+    series = {"ticker": "R", "fee_type": "quadratic"}
+    change = {"series_ticker": "R", "scheduled_ts": "2026-06-01T00:00:00Z", "fee_type": "quadratic",
+              "fee_multiplier": 2}
+    reg.register_kalshi_series(MappingProxyType(series), [MappingProxyType(change)], effective_from="2026-01-01")
+    series["fee_type"], change["fee_multiplier"] = "flat", 0
+    kwargs = dict(quantity=100, price=0.5, series_ticker="R")
+    assert reg.fee_for("kalshi", "event_contract", "taker", as_of="2026-02-01", **kwargs).total == 1.75
+    assert reg.fee_for("kalshi", "event_contract", "taker", as_of="2026-07-01", **kwargs).total == 3.50
+
+
+def test_failed_read_only_mapping_refresh_drops_the_old_schedule(reg):
+    reg.load_kalshi_series({"ticker": "R", "fee_type": "quadratic"}, [], observed_at="2026-01-01")
+    with pytest.raises(UnverifiedFeeError, match="unrecognized"):
+        reg.load_kalshi_series(MappingProxyType({"ticker": "R", "fee_type": "flat"}), [], observed_at="2026-01-01")
+    with pytest.raises(UnverifiedFeeError, match="no Kalshi fee schedule"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5, series_ticker="R")
 
 
 def test_registered_kalshi_series_cannot_bypass_unknown_venue():
