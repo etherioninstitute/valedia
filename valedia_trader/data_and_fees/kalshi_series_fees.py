@@ -5,7 +5,9 @@ import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime, time, timezone
-from decimal import ROUND_CEILING, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, localcontext
+from decimal import (
+    ROUND_CEILING, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, localcontext,
+)
 from sys import float_info
 from typing import NamedTuple
 
@@ -26,7 +28,7 @@ _MAX_FILL_NUMBER = Decimal(str(float_info.max))
 _CENT = Decimal("0.01")
 MAX_DECIMAL_PLACES = 18      # a Decimal price, count, fee or coefficient may carry at most this many places
 _COEF_CONTEXT = Context(prec=60)
-_SUB_MICROSECOND = re.compile(r"\d{2}:\d{2}:\d{2}[.,]\d{7}")
+_SUB_MICROSECOND = re.compile(r"[.,]\d{7}")   # any fraction past 6 digits, basic or extended ISO
 
 
 class _Schedule(NamedTuple):
@@ -38,7 +40,8 @@ class _Schedule(NamedTuple):
 def utc_instant(value: date | str, *, require_offset: bool = False) -> datetime:
     """Normalize offset-aware timestamps to UTC. Dates alone mean midnight UTC unless require_offset.
 
-    A fraction of a second finer than a microsecond refuses: Python would silently truncate it.
+    A fraction of a second longer than six digits refuses, in basic (HHMMSS.fffffffff) or extended
+    (HH:MM:SS.fffffffff) form, even when the extra digits are zeros: Python would silently truncate it.
     """
     try:
         if isinstance(value, (date, str)):
@@ -51,7 +54,7 @@ def utc_instant(value: date | str, *, require_offset: bool = False) -> datetime:
                     return datetime.combine(day, time.min, tzinfo=timezone.utc)
             text = str(value)
             if _SUB_MICROSECOND.search(text):
-                raise UnverifiedFeeError("invalid Kalshi fee timestamp: finer than a microsecond")
+                raise UnverifiedFeeError("invalid Kalshi fee timestamp: fraction of a second longer than six digits")
             stamp = datetime.fromisoformat(text)
             if stamp.tzinfo is not None:
                 return stamp.astimezone(timezone.utc)
@@ -60,11 +63,12 @@ def utc_instant(value: date | str, *, require_offset: bool = False) -> datetime:
     raise UnverifiedFeeError("invalid Kalshi fee timestamp or missing UTC offset")
 
 
-def validate_series_record(series: Mapping, fee_changes: Sequence[Mapping], *, effective_from: date | str,
+def validate_series_record(series: Mapping, fee_changes: Sequence[Mapping], *, effective_from: datetime | str,
                            documented_baseline: bool = False) -> str:
     """Check everything about a series record that does not depend on the lookup time; return its ticker.
 
-    Refuses a missing ticker, a malformed snapshot schedule, a baseline time without a UTC offset, a
+    Refuses a missing ticker, a malformed snapshot schedule (a null fee_multiplier included; see
+    resolve_series_fees), a baseline time without a UTC offset (a date alone refuses), a
     malformed, foreign, offset-free or duplicated fee-change time, and a record whose history
     contradicts its snapshot at the baseline (see resolve_series_fees). Other changes' fee fields are
     checked when a lookup needs that change.
@@ -72,7 +76,7 @@ def validate_series_record(series: Mapping, fee_changes: Sequence[Mapping], *, e
     return _parse_record(series, fee_changes, effective_from, documented_baseline)[0]
 
 
-def _parse_record(series: Mapping, fee_changes: Sequence[Mapping], effective_from: date | str,
+def _parse_record(series: Mapping, fee_changes: Sequence[Mapping], effective_from: datetime | str,
                   documented_baseline: bool) -> tuple[str, _Schedule, datetime, dict[datetime, Mapping]]:
     ticker = series.get("ticker") if isinstance(series, Mapping) else None
     if not isinstance(ticker, str) or not ticker.strip():
@@ -98,7 +102,7 @@ def _parse_record(series: Mapping, fee_changes: Sequence[Mapping], effective_fro
 
 
 def resolve_series_fees(series: Mapping, fee_changes: Sequence[Mapping], *, as_of: date | str,
-                        effective_from: date | str, documented_baseline: bool = False) -> FeeCoefficients:
+                        effective_from: datetime | str, documented_baseline: bool = False) -> FeeCoefficients:
     """Resolve the fee fields in a series record and its historical changes.
 
     By default effective_from is the time the snapshot was observed. The change in force at that
@@ -109,8 +113,13 @@ def resolve_series_fees(series: Mapping, fee_changes: Sequence[Mapping], *, as_o
     history from that time, a change at exactly that time must agree with it (or the whole record
     refuses), and later changes apply. Changes apply inclusively from scheduled_ts. scheduled_ts and
     effective_from need a UTC offset; a date-only lookup means midnight UTC, which can precede a
-    snapshot observed later that same day. A missing fee_multiplier key in the raw series record means
-    1. Null or a missing multiplier on a change leaves the applicable schedule unverified.
+    snapshot observed later that same day. effective_from is a timezone-aware datetime or an ISO string
+    with an offset; a date alone refuses.
+
+    fee_multiplier: a series whose fee_multiplier is null or not a positive finite number refuses. This
+    includes KalshiData.series() output for a series that omits the multiplier, which reports it as
+    None. Only a raw API record that omits the key entirely means 1. On a change, a null or missing
+    multiplier leaves that change's schedule unverified.
     """
     ticker, snapshot, baseline, by_time = _parse_record(series, fee_changes, effective_from, documented_baseline)
     when = utc_instant(as_of)
@@ -189,8 +198,17 @@ def _fill_decimal(value: int | float | Decimal) -> Decimal:
     return amount
 
 
+def _is_buffer(value) -> bool:
+    """True for any object exposing the buffer protocol (bytes, bytearray, memoryview, array.array...)."""
+    try:
+        memoryview(value)
+    except TypeError:
+        return False
+    return True
+
+
 def _fills(fills: Iterable[tuple[float, float, bool, float]]):
-    if fills is None or isinstance(fills, (str, bytes, bytearray, memoryview, Mapping)):
+    if fills is None or isinstance(fills, (str, Mapping)) or _is_buffer(fills):
         raise ValueError("invalid Kalshi fills: expected an iterable of (price, count, is_taker, fee_cost)")
     try:
         rows = iter(fills)
@@ -221,9 +239,12 @@ def fill_fee_mismatch(coefficients: FeeCoefficients, fills: Iterable[tuple[float
     exact = Context(prec=1024, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
     paid = raw = Decimal(0)
     zero_rate_maker_paid = False
+    # Read every fill first: a caller's generator must run in the caller's own decimal context, never
+    # under the Inexact trap below.
+    rows = list(_fills(fills))
     try:
         with localcontext(exact):
-            for price, count, is_taker, fee_cost in _fills(fills):
+            for price, count, is_taker, fee_cost in rows:
                 p, n, fee = map(_fill_decimal, (price, count, fee_cost))
                 if (not 0 < p < 1 or n <= 0 or n != n.to_integral_value() or fee < 0
                         or not isinstance(is_taker, bool)):

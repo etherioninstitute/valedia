@@ -4,7 +4,9 @@ Rules this module enforces:
 * A fee that is unknown or unverified blocks the trade (`UnverifiedFeeError`); it never defaults to zero.
 * General fee rows are append-only and point-in-time: a lookup sees rows effective and known by then.
 * Kalshi fees use explicitly supplied series metadata and effective-dated history. Lookups do no I/O
-  beyond the registry and never use a venue-wide Kalshi fee row.
+  beyond the registry and never use a venue-wide Kalshi fee row. A series whose fee_multiplier is null
+  (as KalshiData.series() reports an omitted multiplier) refuses; only a raw API record that omits the
+  key means 1.
 * Seeded numbers are transcribed from constants the owner already curated in the legacy modules;
   every row names its source. Venues without a sourced number are present but unverified.
 """
@@ -16,7 +18,9 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-from decimal import ROUND_CEILING, Context, Decimal, localcontext
+from decimal import (
+    ROUND_CEILING, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, localcontext,
+)
 from functools import lru_cache
 
 import duckdb
@@ -170,10 +174,15 @@ def _kalshi_fee(rate: float, count: Decimal, price: Decimal) -> float:
 
     Exact at prec 1024: the rate has at most 17 significant digits, the count at most 309, the price at
     most 18 decimal places (Decimal) or 17 significant digits down to 1e-340 (float), so the product
-    needs under 700 digits and never rounds before the ceiling.
+    needs under 700 digits and never rounds before the ceiling. Inexact is trapped anyway, so a count
+    or price outside those bounds refuses instead of rounding.
     """
+    try:
+        with localcontext(Context(prec=1024, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])):
+            raw = Decimal(repr(float(rate))) * count * price * (1 - price)
+    except Inexact:
+        raise ValueError("the Kalshi fee cannot be computed exactly") from None
     with localcontext(Context(prec=1024)):
-        raw = Decimal(repr(float(rate))) * count * price * (1 - price)
         fee = raw.quantize(_CENT, rounding=ROUND_CEILING)
     commission = float(fee)
     if not math.isfinite(commission):
@@ -221,24 +230,29 @@ class VenueRegistry:
         return row
 
     # ------------------------------------------------------------------ fees
-    def register_kalshi_series(self, series: dict, fee_changes: list[dict], *, effective_from: date | str) -> None:
+    def register_kalshi_series(self, series: dict, fee_changes: list[dict], *,
+                               effective_from: datetime | str) -> None:
         """Register raw fields for a baseline with an independently documented effective time.
 
-        effective_from needs a UTC offset. A record that fails validation raises and removes any earlier
-        entry for the same ticker."""
+        effective_from is a timezone-aware datetime or an ISO string with an offset; a date alone
+        refuses. A series whose fee_multiplier is null refuses (see load_kalshi_series). A record that
+        fails validation raises and removes any earlier entry for the same ticker."""
         self._store_kalshi_series(series, fee_changes, effective_from, documented_baseline=True)
 
-    def load_kalshi_series(self, series: dict, fee_changes: list[dict], *, observed_at: date | str) -> None:
+    def load_kalshi_series(self, series: dict, fee_changes: list[dict], *,
+                           observed_at: datetime | str) -> None:
         """Load an already-read raw series snapshot and fee history for this registry instance.
 
-        Use the snapshot's observation time, with a UTC offset (a date alone refuses), and preserve the
-        raw fee_multiplier key's presence. A date-only lookup is at UTC midnight and cannot look ahead to
-        a snapshot later that day. A fee change scheduled after observed_at needs a new observation.
+        Use the snapshot's observation time as a timezone-aware datetime or an ISO string with an offset
+        (a date alone refuses), and pass the raw API record. A series whose fee_multiplier is null
+        refuses, which includes KalshiData.series() output for a series that omits the multiplier; only a
+        raw record that omits the key means 1. A date-only lookup is at UTC midnight and cannot look
+        ahead to a snapshot later that day. A fee change scheduled after observed_at needs a new observation.
         A record that fails validation raises and removes any earlier entry for the same ticker.
         """
         self._store_kalshi_series(series, fee_changes, observed_at, documented_baseline=False)
 
-    def _store_kalshi_series(self, series: dict, fee_changes: list[dict], effective_from: date | str, *,
+    def _store_kalshi_series(self, series: dict, fee_changes: list[dict], effective_from: datetime | str, *,
                              documented_baseline: bool) -> None:
         ticker = series.get("ticker") if isinstance(series, Mapping) else None
         if not isinstance(ticker, str) or not ticker.strip():
@@ -349,7 +363,12 @@ class VenueRegistry:
         b = self.fee_for(venue, product, liquidity_out, notional=notional, quantity=quantity,
                          price=price, as_of=as_of, series_ticker=series_ticker)
         if notional:
-            base = float(notional)
+            try:
+                base = float(notional)
+            except OverflowError:
+                raise ValueError("round trip needs a finite, positive notional") from None
+            if not math.isfinite(base):
+                raise ValueError("round trip needs a finite, positive notional")
         elif quantity is None or price is None:
             base = 0.0
         else:                                   # both legs already validated quantity and price

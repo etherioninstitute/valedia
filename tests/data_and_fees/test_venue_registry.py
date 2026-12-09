@@ -195,6 +195,32 @@ def test_kalshi_round_trip_with_decimal_price_and_no_notional(reg, notional, pri
                                    as_of="2026-02-01T00:00:00Z", series_ticker="Q") == pytest.approx(700)
 
 
+@pytest.mark.parametrize("notional", [math.nan, math.inf, -math.inf, 10**400])
+def test_kalshi_round_trip_refuses_a_non_finite_notional(reg, notional):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    with pytest.raises(ValueError, match="notional"):
+        reg.round_trip_cost_bps("kalshi", "event_contract", notional, quantity=100, price=0.5,
+                                as_of="2026-02-01T00:00:00Z", series_ticker="Q")
+
+
+def test_kalshi_fee_refuses_rather_than_rounds_a_product_too_wide_to_hold():
+    # fee_for cannot reach this (counts stop at the float range), so call the helper: a 1101-digit count
+    # makes the product inexact at prec 1024, and the trap refuses it.
+    with pytest.raises(ValueError, match="cannot be computed exactly"):
+        venue_registry._kalshi_fee(0.07, Decimal(10**1100 + 1), Decimal("0.5"))
+    assert venue_registry._kalshi_fee(0.07, Decimal(100), Decimal("0.5")) == 1.75
+
+
+def test_registry_docs_and_annotations_match_the_offset_and_multiplier_rules():
+    import inspect
+    assert inspect.signature(VenueRegistry.load_kalshi_series).parameters["observed_at"].annotation == "datetime | str"
+    assert (inspect.signature(VenueRegistry.register_kalshi_series).parameters["effective_from"].annotation
+            == "datetime | str")
+    for doc in (venue_registry.__doc__, VenueRegistry.load_kalshi_series.__doc__,
+                VenueRegistry.register_kalshi_series.__doc__):
+        assert "fee_multiplier is null" in doc
+
+
 @pytest.mark.parametrize("quantity", [None, True, "10", Decimal("10"), object()])
 def test_per_contract_fee_refuses_bool_and_non_numeric_quantity_with_value_error(reg, quantity):
     with pytest.raises(ValueError, match="non-negative quantity"):
@@ -391,7 +417,7 @@ def test_kalshi_load_distinguishes_omitted_multiplier_from_invalid_values(reg, f
     ({"ticker": "A", "fee_type": "quadratic"}, [], None, "timestamp"),
     ({"ticker": "A", "fee_type": "quadratic"}, [], "2026-01-01", "timestamp"),
     ({"ticker": "A", "fee_type": "quadratic"}, [], date(2026, 1, 1), "timestamp"),
-    ({"ticker": "A", "fee_type": "quadratic"}, [], "2026-01-01T00:00:00.0000001Z", "microsecond"),
+    ({"ticker": "A", "fee_type": "quadratic"}, [], "2026-01-01T00:00:00.0000001Z", "six digits"),
     ({"ticker": "A", "fee_type": "quadratic"}, [{"series_ticker": "A", "scheduled_ts": "2026-01-01T00:00:00Z",
                                                  "fee_type": "quadratic", "fee_multiplier": 2}],
      "2026-01-01T00:00:00Z", "disagreement"),

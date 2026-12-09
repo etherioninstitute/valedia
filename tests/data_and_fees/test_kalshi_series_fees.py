@@ -1,3 +1,4 @@
+import array
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
@@ -622,7 +623,7 @@ def test_neon_f6_nanosecond_timestamps_refuse_instead_of_truncating(field):
     row = change(scheduled_ts=stamp if field == "scheduled_ts" else CHANGE)
     kwargs = {"effective_from": stamp if field == "effective_from" else BASELINE,
               "as_of": stamp if field == "as_of" else LATER}
-    with pytest.raises(UnverifiedFeeError, match="finer than a microsecond"):
+    with pytest.raises(UnverifiedFeeError, match="longer than six digits"):
         resolve(changes=[row], documented_baseline=True, **kwargs)
 
 
@@ -630,3 +631,52 @@ def test_microsecond_timestamps_still_work():
     assert utc_instant("2026-06-01T12:00:00.000001Z") == datetime(2026, 6, 1, 12, 0, 0, 1, tzinfo=timezone.utc)
     assert utc_instant("2026-06-01T12:00:00.000000Z", require_offset=True) == datetime(2026, 6, 1, 12,
                                                                                        tzinfo=timezone.utc)
+
+
+# ---- Neon final review notes --------------------------------------------------------------------------
+def test_a_callers_fill_generator_runs_in_its_own_decimal_context():
+    # The generator rounds with quantize and divides inexactly. That is the caller's business: the
+    # Inexact trap covers only the fee arithmetic, so this must not be refused.
+    def fills():
+        fee = (Decimal("0.53") / 3).quantize(Decimal("0.01"))             # 0.1766... -> 0.18
+        yield (Decimal("0.5"), 10, True, fee)
+        yield (Decimal("0.5"), 10, True, Decimal("0.125").quantize(Decimal("0.01")))   # -> 0.12
+    # Raw fee 0.35 rounds to 0.35; paid 0.30 is 0.05 away, so a mismatch, and no error.
+    assert fill_fee_mismatch(FeeCoefficients(0, 0.07), fills())
+    # Each fill: raw 0.175, paid 0.53 / 3 rounded to 0.18. Order: 0.35 against 0.36 is within tolerance.
+    rounded = ((Decimal("0.5"), 10, True, (Decimal("0.53") / 3).quantize(Decimal("0.01"))) for _ in range(2))
+    assert not fill_fee_mismatch(FeeCoefficients(0, 0.07), rounded)
+
+
+@pytest.mark.parametrize("stamp", ["20260301T123456.123456789Z", "2026-03-01T123456.123456789Z",
+                                   "20260301T123456.1234567+00:00", "2026-03-01T12:34:56,123456789Z",
+                                   "2026-03-01T12:34:56.000000000Z", "2026-03-01T12:34:56.123456000Z"])
+def test_fractions_longer_than_six_digits_refuse_in_basic_and_extended_form(stamp):
+    with pytest.raises(UnverifiedFeeError, match="longer than six digits"):
+        utc_instant(stamp)
+    with pytest.raises(UnverifiedFeeError, match="longer than six digits"):
+        utc_instant(stamp, require_offset=True)
+
+
+def test_basic_form_with_six_digit_fraction_still_parses():
+    assert utc_instant("20260301T123456.123456Z") == datetime(2026, 3, 1, 12, 34, 56, 123456, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("fills", [array.array("B"), array.array("d", [0.5, 1, 1, 0.02]), bytes(4)])
+def test_any_buffer_object_is_not_fills(fills):
+    with pytest.raises(ValueError, match="invalid Kalshi fills"):
+        fill_fee_mismatch(FeeCoefficients(0.0, 0.07), fills)
+
+
+def test_baseline_annotations_and_docs_say_an_offset_is_required():
+    import inspect
+    for fn in (resolve_series_fees, validate_series_record):
+        assert inspect.signature(fn).parameters["effective_from"].annotation == "datetime | str"
+    assert "a date alone refuses" in resolve_series_fees.__doc__
+
+
+def test_docs_say_a_series_with_a_null_multiplier_refuses_and_it_does():
+    assert "fee_multiplier is null" in resolve_series_fees.__doc__
+    assert "fee_multiplier" in validate_series_record.__doc__
+    with pytest.raises(UnverifiedFeeError, match="invalid Kalshi fee multiplier"):
+        resolve(multiplier=None)
