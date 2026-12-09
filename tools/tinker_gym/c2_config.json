@@ -399,7 +399,7 @@
       "neon_fixes_q3_pick": "every dev evaluation is the full dev set (760, 120 UNCLEAR); pick: feasibility, 0.6 x untargeted + 0.4 x other macro BA, min family BA, Brier (Carbon tinker-run4-neon-fixes ruling Q3)",
       "neon_fixes_q4_stage1": "Stage 1 is one full pass: sft_examples 3400 (142 steps of 24) at lr_sft 4.5e-05; its replay stays 6 a step (sft_replay_per_step) (Carbon tinker-run4-neon-fixes ruling Q4)",
       "neon_fixes_q4_replay": "RL replay_per_step 9 with 6 x 48 and 6 with 6 x 32 (pilot.replay_big / replay_small, set by the shape: run4_shape, apply_mode) (Carbon tinker-run4-neon-fixes ruling Q4)",
-      "neon_fixes_q6_unclear": "RL prompt batches hold UNCLEAR train items at train.unclear_share 0.15 (half up: 7 of 48, 5 of 32), the rest clear items; Stage 1 a plain pass (Carbon tinker-run4-neon-fixes ruling Q6)",
+      "neon_fixes_q6_unclear": "RL prompt batches hold UNCLEAR train items at train.unclear_share 0.18 (half up: 9 of 48, 6 of 32), the rest clear items; Stage 1 a plain pass (Carbon tinker-run4-neon-fixes ruling Q6)",
       "neon_fixes_q8_caps": "caps: seed 1.90, small pilot 2.50, big pilot 3.25 (pilot.budget_usd 7.65), run 4 19.00; HARD_CAP 25 and the owner's 89 unchanged (Carbon tinker-run4-neon-fixes ruling Q8)",
       "doc_review_d10_terse_guide": "Carbon tinker-run4-doc-review-1 D10: the run-4 guide is at most 130 tokens of the run's tokenizer in 5 to 7 flat lines (128 measured); trace form and 64-char cap left to the Stage-1 targets",
       "doc_review_d11_timeouts": "Carbon tinker-run4-doc-review-1 D11: no custom timeout or retry wrapper around the SDK calls beyond C1's shared 900 s result wait; nothing changed",

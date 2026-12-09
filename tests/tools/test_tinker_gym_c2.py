@@ -895,7 +895,7 @@ def test_a_throttled_free_tier_stage_stops_cleanly_with_its_state_saved_and_no_p
     for n, want in ((86, TR.EXIT_REFUSED), (85, TR.EXIT_OK)):
         b = TR.FakeBackend()
         b.org_checkpoints = n
-        code, d, err = _free_main(rig, b, run_id=f"c2-free-org{n}")
+        code, d, err = _free_main(rig, b, run_id=f"c2-free-org{n}", runs=sub(rig.tmp, f"org{n}") / "runs")       # (each its own runs folder: the first run's held-out-read record refuses a second reader beside it)
         assert code == want and (("86/100" in err and not b.opened) if n == 86 else b.opened), (n, code, err[:300])
 
 
@@ -918,7 +918,7 @@ def test_two_free_rl_seeds_defer_the_held_out_set_and_one_pick_across_them_reads
     assert code == TR.EXIT_OK, err
     f = json.loads((d / "final.json").read_text())
     win = f["seed_pick"]["winner"]
-    assert seen == [False, False, True] and win in ("c2-seed-a", "c2-seed-b") and f["final_evals"]["rl"]["sampler"] == json.loads((runs / win / "final.json").read_text())["deferred"]["sampler"]
+    assert seen == [False, False, False, True] and win in ("c2-seed-a", "c2-seed-b")         # (the pick hashes the file first and loads the items only once its held-out-read record is written) and f["final_evals"]["rl"]["sampler"] == json.loads((runs / win / "final.json").read_text())["deferred"]["sampler"]
     assert (d / "heldout_rows_rl.json").exists() and (d / "heldout_rows_reference_stage1.json").exists() and f["reference"]["sampler"] == "tinker://fake/sampler/s1"
     code, _d, err = _free_main(rig, TR.FakeBackend(), "--seed-runs", "c2-seed-a,c2-seed-a", run_id="c2-seed-pick2", runs=runs)
     assert code == TR.EXIT_REFUSED and "two different run ids" in err
@@ -6488,8 +6488,9 @@ def chk_the_tinker_trainer_saves_carry_the_state_lifetime(M, tmp, data_dir):
     assert trainer.save_state("a") == "tinker://x/a" and trainer.save_sampler("b") == "tinker://x/b"
     assert tc.calls == [("save_state", "a", {"ttl_seconds": 7200}), ("save_weights_for_sampler", "b", {"ttl_seconds": 7200})], tc.calls
     tc2 = TC()                                                                       # and the backend hands the config's lifetime to the trainer it makes from a state
+    tc2.get_info = lambda: _types.SimpleNamespace(model_data=_types.SimpleNamespace(model_name="m"))      # (the new client's own record names the run's model: the model binding)
     backend = M.TinkerC2Backend("m")
-    backend._service = _types.SimpleNamespace(create_training_client_from_state=lambda path: M._Done(tc2))
+    backend._service = _types.SimpleNamespace(create_training_client_from_state=lambda path, base_model=None: M._Done(tc2))
     made = backend.trainer_from_state("tinker://x/state", 5400)
     assert made.ttl == 5400
     made.save_state("c")
@@ -7319,11 +7320,11 @@ MUTANTS = [
      [('            meter.charge("stage1_step", train=toks, reserve_usd=final_reserve)\n',
        '            meter.charge("stage1_step", train=toks, reserve_usd=0.0)\n')], ['reserve_arguments']),
     ('Z3_stage1_state_save_reserve_dropped',
-     [('    meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n    state = trainer.save_state("c2-stage1")\n',
-       '    meter.charge_checkpoint("save_state", reserve_usd=0.0)\n    state = trainer.save_state("c2-stage1")\n')], ['reserve_arguments']),
+     [('        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n        state = trainer.save_state("c2-stage1")\n',
+       '        meter.charge_checkpoint("save_state", reserve_usd=0.0)\n        state = trainer.save_state("c2-stage1")\n')], ['reserve_arguments']),
     ('Z4_stage1_sampler_save_reserve_dropped',
-     [('    meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n    sampler = trainer.save_sampler("c2-stage1-sampler")\n',
-       '    meter.charge_checkpoint("save_sampler", reserve_usd=0.0)\n    sampler = trainer.save_sampler("c2-stage1-sampler")\n')], ['reserve_arguments']),
+     [('        meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n        sampler = trainer.save_sampler("c2-stage1-sampler")\n',
+       '        meter.charge_checkpoint("save_sampler", reserve_usd=0.0)\n        sampler = trainer.save_sampler("c2-stage1-sampler")\n')], ['reserve_arguments']),
     ('Z5_rl_requirement_reserve_dropped',
      [('            meter.require(need, final_reserve)                          # the whole step, before any call of it\n',
        '            meter.require(need, 0.0)\n')], ['reserve_arguments', 'step_requirement_exact']),
@@ -7445,8 +7446,8 @@ MUTANTS = [
     ('L4_an_append_that_could_not_roll_back_is_an_ordinary_close_failure',
      [('                    elif isinstance(exc, c1.LedgerAppendFailed):', '                    elif False:')], ['partial_ledger_write_exits_4']),
     ('G8_stage1_goes_on_after_a_failed_charge',
-     [('            ctx.state["stage1_stop"] = "cost_cap_reached"\n            break\n',
-       '            ctx.state["stage1_stop"] = "cost_cap_reached"\n            continue\n')], ['no_client_call_after_a_failed_charge']),
+     [('                ctx.state["stage1_stop"] = "cost_cap_reached"\n                break\n',
+       '                ctx.state["stage1_stop"] = "cost_cap_reached"\n                continue\n')], ['no_client_call_after_a_failed_charge']),
     ('G9_the_close_does_not_update_the_pin',
      [('                        c1.backup_ledger(ledger)\n                        c1.update_pin(ledger)\n',
        '                        c1.backup_ledger(ledger)\n')], ['pin_follows_every_close', 'partial_ledger_write_exits_4']),
@@ -7484,8 +7485,8 @@ MUTANTS = [
      [('            "caps": {"cost_cap_usd": cfg["caps_usd"]["total"], "unmetered_reserve_usd": cfg["caps_usd"]["unmetered_reserve"]},',
        '            "caps_c2": {"cost_cap_usd": cfg["caps_usd"]["total"], "unmetered_reserve_usd": cfg["caps_usd"]["unmetered_reserve"]},')], ['c1_close_evidence_reads_c2_folders']),
     ('P1_stage1_sampler_save_cap_swallowed',
-     [('    meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n    sampler = trainer.save_sampler("c2-stage1-sampler")\n',
-       '    try:\n        meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n    except c1.CostCapReached:\n        pass\n    sampler = trainer.save_sampler("c2-stage1-sampler")\n')],
+     [('        meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n        sampler = trainer.save_sampler("c2-stage1-sampler")\n',
+       '        try:\n            meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)\n        except c1.CostCapReached:\n            pass\n        sampler = trainer.save_sampler("c2-stage1-sampler")\n')],
      ['stage1_sampler_save_boundary']),
     ('P2_the_provenance_scan_before_the_reservation_refusal_skipped',
      [('loaded since\n            if prov["problems"]:', 'loaded since\n            if False:')], ['late_loaded_code_compared_with_head']),
@@ -7885,7 +7886,7 @@ MUTANTS = [
     ('GM1_the_arm_is_charged_before_the_run_counts_the_checkpoint',
      [('        if self.run.max_checkpoints is not None and self.run.checkpoints >= self.run.max_checkpoints:\n            self.run.charge_checkpoint(call, reserve_usd=reserve_usd)           # (refuses, before it adds anything: the run\'s own count budget, checked before the arm is charged)\n', '')], ['guarded_checkpoint_charges_neither']),
     ('SS1_the_stage1_state_save_is_charged_after_the_call',
-     [('    meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n    state = trainer.save_state("c2-stage1")', '    state = trainer.save_state("c2-stage1")\n    meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)')], ['stage1_save_charged_before_the_call']),
+     [('        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)\n        state = trainer.save_state("c2-stage1")', '        state = trainer.save_state("c2-stage1")\n        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)')], ['stage1_save_charged_before_the_call']),
     ('C13_a_paid_total_above_the_booking_is_accepted',
      [('    if cfg["caps_usd"]["total"] != PAID_TOTAL_CAP:', '    if cfg["caps_usd"]["total"] < PAID_TOTAL_CAP:')], ['paid_total_above_the_cap_refused']),
     ('EC1_ece_drops_the_p_one_predictions',
@@ -7984,7 +7985,7 @@ MUTANTS = [
     ("Q1_cache_hit_prefill_left_out_of_the_projection", [("    prefill = sum(prompt_lens) + cached_equiv + seqs", "    prefill = sum(prompt_lens) + seqs")],
      ["projection_has_checkpoint_and_dev_eval", "step_charge_is_the_projection"]),
     ("S1_stage1_cap_hit_not_counted",
-     [('    if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap\n', "    if False:\n")],
+     [('        if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap\n', "        if False:\n")],
      ["stage1_cap_hit_ends_the_run"]),
     ("QQ1_prereg_leaves_out_the_run2_record", [('"run2": cfg["run2"], "run3": cfg["run3"]', '"run3": cfg["run3"]')],
      ["two_paid_runs_then_c1_preflight"]),
@@ -8122,6 +8123,209 @@ MUTANTS.extend([
     ("OB1_the_start_checks_allow_an_open_booking", [('                    why = open_booking_problem(ledger)\n                    if why:\n                        problems.append(why)\n', '                    pass\n')], ["one_open_booking_at_a_time"]),
     ("OB2_no_open_booking_check_before_the_reservation", [('            why = open_booking_problem(ledger)                       # once more', '            why = None                                               # once more')], ["one_open_booking_at_a_time"]),
     ("OB3_an_open_booking_counts_as_closed", [('    if c1.prior_paid_spend(ledger) - c1.prior_paid_spend(ledger, closed_only=True) > 1e-9:', '    if c1.prior_paid_spend(ledger) - c1.prior_paid_spend(ledger) > 1e-9:')], ["one_open_booking_at_a_time"]),
+])
+
+
+# ----------------------------------------------------------------------------------------------------- the verifier's repair of 98afa3f, end to end on the fake client
+def _c1_folder(runs: Path, name: str, model: str, path: str) -> Path:
+    """A C1 run's own records in a runs folder: prereg.json (its base model), train.log (`model=`, as C1 writes it) and checkpoint_path.txt naming its state `path`."""
+    d = sub(runs, name)
+    (d / "prereg.json").write_text(json.dumps({"base_model": model, "run_id": name}), encoding="utf-8")
+    (d / "train.log").write_text(f"run {name} mode=x model={model} cap=$0.00\n", encoding="utf-8")
+    (d / "checkpoint_path.txt").write_text(path + "\n", encoding="utf-8")
+    return d
+
+
+def chk_a_run_loads_only_checkpoints_of_its_own_model(M, tmp, data_dir):
+    """Finding 1 (the blocker), end to end: before the session opens, a --free-tier run whose C1 state a paid C1 run recorded is refused (nothing opened, nothing loaded), and so is one whose C1 state no run records; the same run from a
+    free C1 run's state runs, and every path it loads holds the free id. A --paid run from a free C1 state is refused before its reservation; from a paid one it runs, every load on the paid id."""
+    rig = Rig(sub(tmp, "mb"), data_dir, M=M)
+    free, paid, c1_path = M.FREE_TIER_MODEL, M.c1.PAID_MODEL, "tinker://fake/weights/c1"
+    runs = sub(tmp, "mb-paidc1") / "runs"
+    _c1_folder(runs, "c1-paid-a", paid, c1_path)
+    b = M.FakeBackend()
+    b.trained_on = "records"
+    code, _d, err = _free_main(rig, b, run_id="c2-free-mb1", runs=runs)
+    assert code == M.EXIT_REFUSED and "was trained on" in err and paid in err and not b.opened and b.loaded == [] and b.codec_calls == 0, err[-400:]
+    runs = sub(tmp, "mb-none") / "runs"
+    runs.mkdir(parents=True)
+    b = M.FakeBackend()
+    b.trained_on = "records"
+    code, _d, err = _free_main(rig, b, run_id="c2-free-mb2", runs=runs)
+    assert code == M.EXIT_REFUSED and "cannot be told" in err and not b.opened and b.loaded == [], err[-400:]
+    runs = sub(tmp, "mb-freec1") / "runs"
+    _c1_folder(runs, "c1-free-a", free, c1_path)
+    b = M.FakeBackend()
+    b.trained_on = "records"
+    code, _d, err = _free_main(rig, b, run_id="c2-free-mb3", runs=runs)
+    assert code == M.EXIT_OK and b.loaded and b.loaded[0] == ("trainer_from_state", c1_path, free) and {m for _c, _p, m in b.loaded} == {free}, err[-400:]
+    runs = sub(tmp, "mb-paid") / "runs"
+    led = write_ledger(runs, 4.0)
+    before = led.read_text()
+    b = M.FakeBackend()
+    b.trained_on = {c1_path: free}
+    assert rig.main(b, paid=True, runs=runs) == M.EXIT_REFUSED and not b.opened and b.loaded == [] and led.read_text() == before
+    b = M.FakeBackend()
+    b.trained_on = {c1_path: paid}
+    assert rig.main(b, paid=True, runs=runs, run_id="c2-test-mb") == M.EXIT_OK and b.loaded and {m for _c, _p, m in b.loaded} == {paid}
+
+
+def _slow_while(M, clock, cond, tick):
+    """Patches M.FakeTrainer.step so each step advances the fake clock by `tick` while cond(trainer) holds; returns the undo."""
+    real = M.FakeTrainer.step
+
+    def step(self, datums, loss_fn, *a, **k):
+        if cond(self):
+            clock[0] += tick
+        return real(self, datums, loss_fn, *a, **k)
+    M.FakeTrainer.step = step
+    return lambda: setattr(M.FakeTrainer, "step", real)
+
+
+def chk_a_slow_stage1_alone_stops_the_free_run_in_stage1(M, tmp, data_dir):
+    """Finding 3, end to end: a free run whose Stage-1 steps alone are slow (100 s each; no sampler exists yet) and whose RL steps take no time stops IN Stage 1 at its 5th step with exit 6, its state saved there; final.json records
+    stage "stage1" and the stop line says the state is saved."""
+    rig = Rig(sub(tmp, "s1t"), data_dir, M=M, train__sft_batch=2)
+    clock = [0.0]
+    undo = _slow_while(M, clock, lambda tr: not any(c[0] == "sampler" for c in tr.b.call_log), 100.0)
+    real_mono = M.time.monotonic
+    M.time.monotonic = lambda: clock[0]
+    try:
+        b = M.FakeBackend()
+        code, d, err = _free_main(rig, b, run_id="c2-free-s1t")
+    finally:
+        M.time.monotonic = real_mono
+        undo()
+    assert code == M.EXIT_THROTTLE, err[-400:]
+    thr = json.loads((d / "final.json").read_text())["throttle"]
+    assert thr["stage"] == "stage1" and thr["step"] == 5 and thr["saved_state"] == "fake://state/c2-stage1-throttle-step0005" and "its state is saved" in err and not any(c[0] == "sampler" for c in b.call_log)
+
+
+def chk_a_given_up_call_of_the_free_id_is_a_clean_throttle_stop(M, tmp, data_dir):
+    """Finding 2, end to end: a timeout in the reference evaluation (no trainer to save from) ends a free run with exit 6 and a stop line that says NO state was saved at the stop, final.json naming the Stage 1 saved before it; a timeout in
+    an RL step saves the RL state and says so. Two-way: the same timeout on a paid run is an error (exit 1), never a throttle stop."""
+    rig = Rig(sub(tmp, "gu"), data_dir, M=M)
+    real_eval = M.evaluate
+
+    def stuck(ctx, sampler, items, meter, reserve, call, *a, **k):
+        if call == "reference_stage1_heldout_eval":
+            raise TimeoutError("the sampler's result never came")
+        return real_eval(ctx, sampler, items, meter, reserve, call, *a, **k)
+    M.evaluate = stuck
+    try:
+        code, d, err = _free_main(rig, M.FakeBackend(), run_id="c2-free-gu1", runs=sub(tmp, "gu1") / "runs")
+        runs = sub(tmp, "gu-paid") / "runs"
+        write_ledger(runs, 4.0)
+        paid_code = rig.main(M.FakeBackend(), paid=True, runs=runs)
+    finally:
+        M.evaluate = real_eval
+    assert code == M.EXIT_THROTTLE and "NO state was saved at the stop" in err and "its state is saved" not in err, err[-400:]
+    final = json.loads((d / "final.json").read_text())
+    assert final["throttle"]["saved_state"] is None and final["stage1"]["state"] == "fake://state/c2-stage1" and "TimeoutError" in final["throttle"]["reason"]
+    assert paid_code == M.EXIT_ERROR
+    b = M.FakeBackend(fail_step_at=None)
+    real_rl_step = M.rl_step
+    M.rl_step = lambda ctx, *a, **k: (_ for _ in ()).throw(TimeoutError("the step's result never came"))
+    try:
+        code, d, err = _free_main(rig, b, run_id="c2-free-gu2", runs=sub(tmp, "gu2") / "runs")
+    finally:
+        M.rl_step = real_rl_step
+    thr = json.loads((d / "final.json").read_text())["throttle"]
+    assert code == M.EXIT_THROTTLE and thr["stage"] == "rl" and thr["saved_state"] == "fake://state/c2-rl-throttle-step0000" and "its state is saved" in err, err[-400:]
+
+
+def chk_the_held_out_set_is_read_once_behind_its_record(M, tmp, data_dir):
+    """Finding 4, end to end: a free run 4 writes its held-out-read record (beside the runs folder) BEFORE the held-out items are loaded; while it exists a second free run 4 and a --seed-runs pick are refused before any client opens,
+    and a --defer-heldout seed (which reads nothing held out) still runs."""
+    rig = Rig(sub(tmp, "ho"), data_dir, M=M)
+    runs = sub(tmp, "ho-runs") / "runs"
+    rec = M.heldout_read_path(runs, rig.cfg["heldout_pin"]["sha256"])
+    seen = []
+    real = M.load_data
+    M.load_data = lambda *a, **k: seen.append((k.get("heldout_items", True), rec.exists())) or real(*a, **k)
+    try:
+        code, _d, err = _free_main(rig, M.FakeBackend(), run_id="c2-free-ho1", runs=runs)
+    finally:
+        M.load_data = real
+    assert code == M.EXIT_OK and rec.exists() and json.loads(rec.read_text())["run_id"] == "c2-free-ho1" and (True, True) in seen and (True, False) not in seen, (seen, err[-300:])
+    b = M.FakeBackend()
+    code, _d, err = _free_main(rig, b, run_id="c2-free-ho2", runs=runs)
+    assert code == M.EXIT_REFUSED and "already read once" in err and not b.opened
+    s1 = ["--stage1-state", "tinker://fake/state/s1", "--stage1-sampler", "tinker://fake/sampler/s1"]
+    code, _d, err = _free_main(rig, M.FakeBackend(), "--defer-heldout", "--rl-seed", "1", *s1, run_id="c2-ho-seed-a", runs=runs)
+    assert code == M.EXIT_OK, err[-300:]
+    b = M.FakeBackend()
+    code, _d, err = _free_main(rig, b, "--seed-runs", "c2-ho-seed-a,c2-free-ho1", run_id="c2-ho-pick", runs=runs)
+    assert code == M.EXIT_REFUSED and "already read once" in err and not b.opened
+
+
+def chk_the_model_binding_messages_escape_untrusted_text(M, tmp, data_dir):
+    """Each name in a model-binding refusal goes through `_n` (a space, a colon or an escape code shows as \\xNN): the client's model and the run's, the label and the path of a path whose model cannot be told, and the label, the path,
+    the recorded model and the run's model of a path trained on another model; and the path and both models of a trainer the service made on another model."""
+    run_model, other = "run model\x1b[2J", "other model\nfake line"
+    b = M.FakeBackend()
+    b.model = "client model\x07"
+    why = M.model_binding_problem(b, Path(tmp), {"mode": "run4"}, "tinker://c1 x/weights", run_model)
+    assert "client\\x20model\\x07" in why and "run\\x20model\\x1b" in why, why
+    b.model, b.trained_on = run_model, {}
+    why = M.model_binding_problem(b, Path(tmp), {"mode": "run4"}, "tinker://c1 x/weights", run_model)
+    assert "the\\x20C1\\x20state" in why and "tinker\\x3a//c1\\x20x/weights" in why, why
+    b.trained_on = {"tinker://c1 y/weights": other}
+    why = M.model_binding_problem(b, Path(tmp), {"mode": "pilot", "stage1_from": {"state": "tinker://c1 y/weights", "sampler": "tinker://c1 y/weights"}}, "tinker://c1", run_model)
+    assert "the\\x20Stage-1\\x20state" in why and "tinker\\x3a//c1\\x20y/weights" in why and "other\\x20model\\x0afake" in why and "run\\x20model\\x1b" in why, why
+    t = M.TinkerC2Backend(run_model)
+    t._service = _types.SimpleNamespace(create_training_client_from_state=lambda path, base_model=None: M._Done(_types.SimpleNamespace(get_info=lambda: _types.SimpleNamespace(model_data=_types.SimpleNamespace(model_name=other)))))
+    try:
+        t.trainer_from_state("tinker://s z/weights", 60)
+        raise AssertionError("a trainer on another model was taken")
+    except RuntimeError as exc:
+        text = str(exc)
+    assert "tinker\\x3a//s\\x20z/weights" in text and "other\\x20model\\x0afake" in text and "run\\x20model\\x1b" in text, text
+
+
+def chk_the_held_out_read_record_messages_escape_untrusted_text(M, tmp, data_dir):
+    """The two refusals around the held-out-read record carry exception text through `_exc_text` (a space in a path shows as \\x20): the record cannot be written (its folder is not writable), and the held-out items cannot be read
+    after the record was written."""
+    rig = Rig(sub(tmp, "hm"), data_dir, M=M)
+    top = sub(tmp, "hm top")
+    runs = sub(top, "runs")
+    top.chmod(0o555)
+    try:
+        b = M.FakeBackend()
+        code, _d, err = _free_main(rig, b, run_id="c2-free-hm1", runs=runs)
+    finally:
+        top.chmod(0o755)
+    assert code == M.EXIT_REFUSED and "held-out-read record cannot be written" in err and "hm\\x20top" in err and not b.opened, err[-400:]
+    real = M.load_data
+
+    def load(*a, **k):
+        if k.get("heldout_items") is True:
+            raise ValueError("held-out file changed: a b")
+        return real(*a, **k)
+    M.load_data = load
+    try:
+        b = M.FakeBackend()
+        code, _d, err = _free_main(rig, b, run_id="c2-free-hm2", runs=sub(tmp, "hm2") / "runs")
+    finally:
+        M.load_data = real
+    assert code == M.EXIT_REFUSED and "changed\\x3a\\x20a\\x20b" in err and not b.opened, err[-400:]
+
+
+SPEND_CHECKS.update({"model_binding": chk_a_run_loads_only_checkpoints_of_its_own_model, "stage1_only_throttle": chk_a_slow_stage1_alone_stops_the_free_run_in_stage1,
+                     "given_up_call_throttle": chk_a_given_up_call_of_the_free_id_is_a_clean_throttle_stop, "heldout_read_once": chk_the_held_out_set_is_read_once_behind_its_record,
+                     "binding_messages_escape": chk_the_model_binding_messages_escape_untrusted_text, "heldout_read_messages_escape": chk_the_held_out_read_record_messages_escape_untrusted_text})
+MUTANTS.extend([
+    ("MB1_the_run_skips_the_model_binding", [('        if args.paid or free:                                       # the model binding', '        if False:                                       # the model binding')], ["model_binding"]),
+    ("MB2_an_unknown_model_is_let_through", [('        if got is None:\n            return f"{_n(what)}', '        if False:\n            return f"{_n(what)}')], ["model_binding"]),
+    ("MB3_another_model_is_let_through", [('        if got != model:\n            return f"{_n(what)}', '        if False:\n            return f"{_n(what)}')], ["model_binding"]),
+    ("TS1_the_stage1_step_hook_is_off", [('            if getattr(ctx, "throttle", None) is not None:                            # Stage 1\'s steps', '            if False:                            # Stage 1\'s steps')], ["stage1_only_throttle"]),
+    ("TS2_a_given_up_call_is_an_error", [('    if is_throttle_error(exc):\n        return ThrottleStop(', '    if False:\n        return ThrottleStop(')], ["given_up_call_throttle"]),
+    ("TS3_the_run_level_given_up_call_is_an_error", [('            stop = as_throttle_stop(ctx, exc)\n            if stop is None:\n                raise\n            raise stop from exc\n', '            raise\n')], ["given_up_call_throttle"]),
+    ("TS4_the_stop_line_always_says_saved", [('        saved = state["throttle"].get("saved_state") is not None\n', '        saved = True\n')], ["given_up_call_throttle"]),
+    ("TS5_the_rl_stop_saves_nothing", [('        thr.saved = throttle_save(ctx, trainer, meter, f"c2-rl-throttle-step{steps:04d}")', '        thr.saved = None')], ["given_up_call_throttle"]),
+    ("HR1_a_second_reader_is_let_through", [('        if free_read and os.path.lexists(heldout_read_path(', '        if False and os.path.lexists(heldout_read_path(')], ["heldout_read_once"]),
+    ("HR2_no_record_is_written", [('                write_heldout_read(heldout_read_path(root, cfg["heldout_pin"]["sha256"]), rec)', '                pass')], ["heldout_read_once"]),
+    ("HR3_the_items_load_before_the_record", [('    free_read = getattr(args, "free_tier", False) and args.mode == "run4" and not getattr(args, "defer_heldout", False)', '    free_read = False')], ["heldout_read_once"]),
 ])
 
 
@@ -8946,7 +9150,10 @@ MESSAGE_SITES = {
     "main:_exc_text(exc)#4": ("kill", ["exc_text_everywhere"], ""),
     "main:_exc_text(exc)#6": ("kill", ["dry_out_dir_guard_error_escaped"], ""),
     "main:_exc_text(exc)#5": ("equiv", ["exc_text_everywhere"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site, and no spend check runs one on the fake client's hostile texts; the text is C0's checked_subdir refusal of a run id, which main prints through `_say` (`_safe_line` again)"),
-    "main:_exc_text(exc, 160)": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "main:_exc_text(exc, 160)#1": ("kill", ["stderr_sites_escape_untrusted_text"], ""),
+    "main:_exc_text(exc, 160)": ("kill", ["heldout_read_messages_escape"], ""),
+    "main:_exc_text(exc)#7": ("kill", ["heldout_read_messages_escape"], ""),
+    "main:_n(heldout_read_path(root, cfg['heldout_pin']['sha256']).name)": ("equiv", ["heldout_read_once"], "the record's own file name: c2_heldout_read_, 16 hex digits of the pin's sha256 and .json (letters, digits, _ and . only: nothing `_n` changes)"),
     "checkpoint_problem:_n(exp)": ("kill", ["four_more_message_sites_escape"], ""),
     "checkpoint_problem:_n(exp.isoformat(timespec='minutes'))": ("kill", ["checkpoint_min_hours_left"], ""),
     "_run:_exc_text(exc, 300)": ("kill", ["exc_text_everywhere"], ""),
@@ -8974,8 +9181,8 @@ MESSAGE_SITES = {
     "gate_stop_text:_n(gate['valid_rate'])": ("equiv", ["stage1_gate_stops_the_run"], "a number or None, the valid rate the gate computed itself (`_n` of it is the same text)"),
     "gate_stop_text:_n(gate['n'])": ("equiv", ["stage1_gate_stops_the_run"], "a count of items the gate itself made (`_n` of a whole number is the same text)"),
     "gate_stop_text:_n(gate['min_valid_rate'])": ("equiv", ["stage1_gate_stops_the_run"], "the config's floor, a number the type and range checks of `load_config` refuse anything else for"),
-    "_run:_safe_line(f'refused: {why}')#3": ("equiv", ["answers_fit_max_tokens"], "`_say` applies `_safe_line` to the whole line again, and the message is `answer_budget_problem`'s (fixed words, whole numbers and the item id through `_n`)"),
-    "_run:_safe_line(f'refused: {why}')#4": ("equiv", ["one_open_booking_at_a_time"], "`_say` applies `_safe_line` to the whole line again, and the message is `open_booking_problem`'s one fixed sentence (OPEN_BOOKING_TEXT)"),
+    "_run:_safe_line(f'refused: {why}')#4": ("equiv", ["answers_fit_max_tokens"], "`_say` applies `_safe_line` to the whole line again, and the message is `answer_budget_problem`'s (fixed words, whole numbers and the item id through `_n`)"),
+    "_run:_safe_line(f'refused: {why}')#5": ("equiv", ["one_open_booking_at_a_time"], "`_say` applies `_safe_line` to the whole line again, and the message is `open_booking_problem`'s one fixed sentence (OPEN_BOOKING_TEXT)"),
     "_final:_n((result.get('stage1_gate') or {}).get('valid_rate'))": ("equiv", ["gate_stop_ends_with_its_own_code"], "a number or None, the valid rate the gate computed itself (`_n` of it is the same text)"),
     "answer_budget_problem:_n(worst[1])": ("kill", ["answers_fit_max_tokens"], ""),
     "answer_budget_problem:_n(worst[0])": ("equiv", ["answers_fit_max_tokens"], "a count of tokens the codec made (`_n` of a whole number is the same text)"),
@@ -8983,10 +9190,22 @@ MESSAGE_SITES = {
     "load_data:_n(a)": ("equiv", ["load_data_refuses_shared_families"], "a fixed split name of this function's own table (`train`, `dev`, `heldout`)"),
     "load_data:_n(b)": ("equiv", ["load_data_refuses_shared_families"], "a fixed split name of this function's own table (`train`, `dev`, `heldout`)"),
     "load_data:_n(sorted(fams[a] & fams[b])[:3])": ("equiv", ["load_data_refuses_shared_families"], "a list of family names, shown by its repr, which writes a newline, a control character and a non-printing character of a name as an escape"),
-    "_run:_safe_line(f'refused: {why}')#1": ("equiv", ["four_more_message_sites_escape"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site, and no spend check runs one on the fake client's hostile texts; `_say` applies `_safe_line` to the whole line again, and the message is code_provenance's or checkpoint_problem's (built from constants, numbers and `_n`)"),
-    "_run:_safe_line(f'stopped: the free tier was throttled ({_exc_text(exc, 180)}); its state is saved (final.json names it); nothing relaunches on the paid id (the lead decides)')": ("equiv", ["exc_text_everywhere"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site; `_say` applies `_safe_line` to the whole line again, and its one part from outside is already `_exc_text`"),
-    "_run:_safe_line(f'refused: {why}')#2": ("equiv", ["four_more_message_sites_escape"], "`_say` applies `_safe_line` to the whole line again, and the message is `org_checkpoint_problem`'s (fixed words and whole numbers only)"),
-    "_run:_safe_line(f'refused: {why}')": ("equiv", ["four_more_message_sites_escape", "checkpoint_min_hours_left"], "`_say` applies `_safe_line` to the whole line again, and the status of a run refused before its folder exists is written nowhere else"),
+    "_run:_safe_line(f'refused: {why}')#2": ("equiv", ["four_more_message_sites_escape"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site, and no spend check runs one on the fake client's hostile texts; `_say` applies `_safe_line` to the whole line again, and the message is code_provenance's or checkpoint_problem's (built from constants, numbers and `_n`)"),
+    "_run:_safe_line(f'stopped: the free tier was throttled ({_exc_text(exc, 180)}); {kept}; nothing relaunches on the paid id (the lead decides)')": ("equiv", ["exc_text_everywhere", "given_up_call_throttle"], "only a --free-tier run (addendum 2, Carbon tinker-run4-dr2-1 ruling 1) reaches this site; `_say` applies `_safe_line` to the whole line again, and its one part from outside is already `_exc_text` (the rest is fixed words)"),
+    "_run:_safe_line(f'refused: {why}')": ("equiv", ["model_binding"], "`_say` applies `_safe_line` to the whole line again, and the message is `model_binding_problem`'s (fixed words and `_n` of every path, label and model it names)"),
+    "model_binding_problem:_n(getattr(backend, 'model', None))": ("kill", ["binding_messages_escape"], ""),
+    "model_binding_problem:_n(model)": ("kill", ["binding_messages_escape"], ""),
+    "model_binding_problem:_n(what)": ("kill", ["binding_messages_escape"], ""),
+    "model_binding_problem:_n(path)": ("kill", ["binding_messages_escape"], ""),
+    "model_binding_problem:_n(what)#1": ("kill", ["binding_messages_escape"], ""),
+    "model_binding_problem:_n(path)#1": ("kill", ["binding_messages_escape"], ""),
+    "model_binding_problem:_n(got)": ("kill", ["binding_messages_escape"], ""),
+    "model_binding_problem:_n(model)#1": ("kill", ["binding_messages_escape"], ""),
+    "trainer_from_state:_n(state_path)": ("kill", ["binding_messages_escape"], ""),
+    "trainer_from_state:_n(got)": ("kill", ["binding_messages_escape"], ""),
+    "trainer_from_state:_n(self.model)": ("kill", ["binding_messages_escape"], ""),
+    "_run:_safe_line(f'refused: {why}')#3": ("equiv", ["four_more_message_sites_escape"], "`_say` applies `_safe_line` to the whole line again, and the message is `org_checkpoint_problem`'s (fixed words and whole numbers only)"),
+    "_run:_safe_line(f'refused: {why}')#1": ("equiv", ["four_more_message_sites_escape", "checkpoint_min_hours_left"], "`_say` applies `_safe_line` to the whole line again, and the status of a run refused before its folder exists is written nowhere else"),
     "_run:_exc_text(exc)": ("kill", ["exc_text_everywhere"], ""),
     "_run:_exc_text(exc, 160)": ("kill", ["exc_text_everywhere"], ""),
     "_run:_exc_text(exc)#1": ("kill", ["exc_text_everywhere"], ""),
@@ -9097,7 +9316,7 @@ def test_mains_except_clauses_stay_narrow():
     assert handlers
     flat = {x for h in handlers for x in h}
     assert not flat & {None, "Exception", "BaseException", "AttributeError"}, flat                                  # (the ledger's own handlers name their errors)
-    assert sum(1 for h in handlers if set(h) == {"ValueError", "KeyError", "OSError"}) == 2                           # config load, data load: no TypeError
+    assert sum(1 for h in handlers if set(h) == {"ValueError", "KeyError", "OSError"}) == 3                           # config load, data load, a free reader's held-out load after its record: no TypeError
     widened = src.replace("except (ValueError, KeyError, OSError) as exc:\n        _say(f\"refused: {_exc_text(exc)}\")\n        return EXIT_REFUSED\n    arms",
                           "except Exception as exc:\n        _say(f\"refused: {_exc_text(exc)}\")\n        return EXIT_REFUSED\n    arms")
     assert widened != src and "Exception" in {x for h in _main_handlers(widened) for x in h}                       # two-way: a widened handler is seen
@@ -9156,6 +9375,7 @@ _C2_PAIRS = {
     ("build_prompt", "item['question']"): "the prompt text the model reads (run 4's `build_prompt`, Carbon tinker-run4-neon-fixes ruling, question 1: the item's question and the run-4 guide), turned into token ids by the codec and sent to the "
                                           "sampler; never printed, logged or written into a message (c2_tasks.build_prompt builds the same text from the same field)",
     ("<module>", "field(default_factory=dict)"): "a dataclass field's default: an empty dict (no text at all)",
+    ("read_seed_runs", "what"): "one of the three fixed phrases of the loop's own literal tuple (run shape, config hash, code version): no data",
     ("_run", "_final(run_dir, args, state, result, run_meter, meters, code, caps['unmetered_reserve'])"):
         "the final report `_final` returns (written to final.json with json.dumps, which escapes every control character); the guard checks assignments into `final` under the summary line's keys "
         "(status, paid, spent_usd, verdict, exit_code) and the shapes in `_SINK_SEEDS`; the text printed from it is only those five keys",
@@ -9228,6 +9448,7 @@ _C2_SAFE_CALLS = {
     "seed_run_problem": "returns fixed words only (no value of the run's final.json in them)",
     "seed_runs_problem": "returns read_seed_runs' refusal: fixed words, `_n` of each run id and `_exc_text` of a read failure",
     "org_checkpoint_problem": "returns fixed words and whole numbers (the count, after an int check) only",
+    "model_binding_problem": "returns fixed words and `_n` of every path, label and model name it names (the model binding)",
     "open_booking_problem": "returns one fixed sentence (OPEN_BOOKING_TEXT) or None",
     "checkpoint_problem": "returns text built from constants, numbers and `_n` of everything the service sent",
     "_leaf_problem": "returns fixed words (a number, a string, a list ...)",

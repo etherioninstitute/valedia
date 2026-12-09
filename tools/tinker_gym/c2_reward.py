@@ -254,20 +254,51 @@ def answer_text(verdict: str, p_leak: float, evidence: str = "", trace: str = ""
     return json.dumps({"trace": trace, "evidence": evidence, "p_leak": round(float(p_leak), 3), "verdict": verdict})
 
 
-_TRACE_FIELD = re.compile(r'^\{"trace": "((?:[^"\\]|\\.)*)"')
+_JSON_WS = " \t\n\r"
 
 
 def trace_char_span(text: str) -> tuple[int, int] | None:
-    """The character span [start, end) of the VALUE of the "trace" key (between its quotes) in an answer text that starts as `answer_text` writes it (`{"trace": "`, the trace first), or None."""
-    m = _TRACE_FIELD.match(text)
-    return None if m is None else m.span(1)
+    """The character span [start, end) of the VALUE of the top-level "trace" key (the characters between its quotes) in an answer text that is a JSON object: as `answer_text` writes it (`{"trace": "`, the trace first), as compact JSON
+    writes it (`{"trace":"`), with any JSON whitespace around the brace, the keys, the colons and the commas, and with the keys in any order (`parse_answer` takes any order). None when the text is no such object, or its trace is not a string."""
+    dec = json.JSONDecoder()
+    n, i = len(text), 0
+
+    def ws(j: int) -> int:
+        while j < n and text[j] in _JSON_WS:
+            j += 1
+        return j
+    try:
+        i = ws(i)
+        if i >= n or text[i] != "{":
+            return None
+        i = ws(i + 1)
+        while i < n and text[i] == '"':
+            key, i = json.decoder.scanstring(text, i + 1)
+            i = ws(i)
+            if i >= n or text[i] != ":":
+                return None
+            i = ws(i + 1)
+            if key == "trace":
+                if i >= n or text[i] != '"':
+                    return None
+                _, end = json.decoder.scanstring(text, i + 1)
+                return (i + 1, end - 1)
+            _, i = dec.raw_decode(text, i)
+            i = ws(i)
+            if i < n and text[i] == ",":
+                i = ws(i + 1)
+            else:
+                return None
+        return None
+    except (ValueError, IndexError):
+        return None
 
 
-_P_FIELD = re.compile(r'"p_leak": (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
+_P_FIELD = re.compile(r'"p_leak"\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)')
 
 
 def p_char_span(text: str) -> tuple[int, int] | None:
-    """The character span [start, end) of the number after `"p_leak": ` in an answer text (the last occurrence outside the evidence is the one `answer_text` writes: the trace and the evidence are written before it, and a quoted
+    """The character span [start, end) of the number after `"p_leak": ` (or compact `"p_leak":`, any whitespace around the colon) in an answer text (the last occurrence outside the evidence is the one `answer_text` writes: the trace and the evidence are written before it, and a quoted
     `"p_leak": 0.5` inside them is escaped as `\\"`, which this pattern does not match), or None."""
     found = None
     for m in _P_FIELD.finditer(text):

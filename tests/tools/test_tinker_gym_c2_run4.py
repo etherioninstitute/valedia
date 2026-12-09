@@ -1879,6 +1879,311 @@ def test_two_rl_seeds_record_their_picks_and_one_checkpoint_is_picked_across_the
     assert a != b and TR._rl_prompts(_ns(cfg=_cfg(train__rl_seed=None), train=train), 0, 48) == TR._rl_prompts(_ns(cfg=_cfg(), train=train), 0, 48)
 
 
+# ----------------------------------------------------------------------------------------------------- the verifier's repair of 98afa3f
+# The model binding (finding 1), the throttle in evaluations and saves and a given-up call (finding 2), the Stage-1 hook (finding 3), the one-shot held-out read and the seed runs' sameness (finding 4), the compact trace (finding 5).
+
+def _records_case(tmp):
+    """`records_model`: a path is traced to the runs that name it (final.json anywhere, checkpoint_path.txt) and takes the one base model their own records name (prereg.json, which every train.log `model=` must equal; a train.log
+    alone naming one model when there is no prereg). Two runs that name a path with two models, a prereg and a train.log that disagree, a path no run names, a missing runs folder and a linked folder vouch for nothing."""
+    free, paid = TR.FREE_TIER_MODEL, TR.c1.PAID_MODEL
+    root = tmp / "runs"
+    root.mkdir()
+
+    def folder(name, model=None, log=None, final=None, ckpt=None, where=root):
+        d = where / name
+        d.mkdir()
+        if model is not None:
+            (d / "prereg.json").write_text(json.dumps({"base_model": model}), encoding="utf-8")
+        if log is not None:
+            (d / "train.log").write_text(log, encoding="utf-8")
+        if final is not None:
+            (d / "final.json").write_text(json.dumps(final), encoding="utf-8")
+        if ckpt is not None:
+            (d / "checkpoint_path.txt").write_text(ckpt + "\n", encoding="utf-8")
+        return d
+    folder("c1-free", free, f"run c1-free mode=free model={free} cap=$0.00\n", ckpt="tinker://c1f/weights/final")
+    folder("c1-paid", paid, f"run c1-paid mode=paid model={paid} cap=$9.00\n", final={"selected": {"state_path": "tinker://c1p/weights/s40", "sampler_path": "tinker://c1p/sampler_weights/s40"}})
+    folder("c2-seed-free", free, f"run c2-seed-free mode=c2-free model={free}\n", final={"seed": {"stage1_state": "tinker://sf/weights/c2-stage1", "stage1_sampler": "tinker://sf/sampler_weights/c2-stage1-sampler"}})
+    folder("c2-pilot-paid", paid, None, final={"stage1_from": {"state": "tinker://sf/weights/c2-stage1"}})
+    folder("c1-log-lies", paid, f"run c1-log-lies mode=free model={free}\n", ckpt="tinker://lie/weights/final")
+    folder("c1-log-only", None, f"run c1-log-only mode=free model={free}\n", ckpt="tinker://logonly/weights/final")
+    (root / "spend_ledger.jsonl").write_text("", encoding="utf-8")
+    m = lambda p: TR.records_model(root, p)
+    assert m("tinker://c1f/weights/final") == free and m("tinker://c1p/weights/s40") == paid and m("tinker://c1p/sampler_weights/s40") == paid
+    assert m("tinker://logonly/weights/final") == free and m("tinker://sf/sampler_weights/c2-stage1-sampler") == free
+    assert m("tinker://sf/weights/c2-stage1") is None                                                  # (a free seed and a paid pilot name it: two models, no answer)
+    assert m("tinker://lie/weights/final") is None and m("tinker://nobody/weights/x") is None and m("tinker://c1") is None and TR.records_model(tmp / "missing", "tinker://c1f/weights/final") is None
+    outside = tmp / "elsewhere"
+    outside.mkdir()
+    folder("c1-other", paid, None, ckpt="tinker://c1f/weights/final", where=outside)
+    (root / "c1-linked").symlink_to(outside / "c1-other")
+    assert m("tinker://c1f/weights/final") == free                                                     # (a linked folder is not a run of this runs folder)
+    folder("c1-copy", paid, None, ckpt="tinker://c1f/weights/final")
+    assert m("tinker://c1f/weights/final") is None                                                     # (two-way: the same records as a real folder disagree)
+    assert TR.folder_model(root / "c1-paid") == paid and TR.folder_model(root / "c1-log-lies") is None
+    assert TR.loaded_paths({"mode": "run4"}, "tinker://c1") == [("the C1 state", "tinker://c1")] == TR.loaded_paths({"mode": "seed"}, "tinker://c1")
+    s1 = {"state": "tinker://s", "sampler": "tinker://p"}
+    assert [p for _, p in TR.loaded_paths({"mode": "pilot", "stage1_from": s1}, "tinker://c1")] == ["tinker://s", "tinker://p"] == [p for _, p in TR.loaded_paths({"mode": "run4", "defer_heldout": True, "stage1_from": s1}, "tinker://c1")]
+    recs = [{"run_id": f"r{i}", "sampler": f"tinker://pick{i}", "stage1": {"sampler": "tinker://p"}} for i in (1, 2)]
+    assert [p for _, p in TR.loaded_paths({"mode": "run4", "seed_runs": recs}, "tinker://c1")] == ["tinker://pick1", "tinker://p", "tinker://pick2", "tinker://p"]
+
+
+def test_a_state_path_is_traced_to_the_model_its_own_run_recorded():
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="c2r4-bind-") as tmp:
+        _records_case(Path(tmp))
+
+
+def test_a_run_loads_only_paths_trained_on_its_own_model():
+    """Finding 1 (the blocker): before the session opens, every path the run loads must hold the run's own model: a free run from a paid state, a paid run from a free state, and a path whose model cannot be told are refused; a client
+    that would serve another model than the run's is refused; matching paths pass."""
+    free, paid = TR.FREE_TIER_MODEL, TR.c1.PAID_MODEL
+    b = TR.FakeBackend()
+    b.trained_on = {"tinker://c1f": free, "tinker://c1p": paid, "tinker://sf": free, "tinker://spf": free, "tinker://sp-paid": paid}
+    prob = lambda model, c1_state="tinker://c1f", state=None: TR.model_binding_problem(b, Path("."), state or {"mode": "run4"}, c1_state, model)
+    b.model = free
+    assert prob(free) is None and prob(free, state={"mode": "pilot", "stage1_from": {"state": "tinker://sf", "sampler": "tinker://spf"}}) is None
+    why = prob(free, "tinker://c1p")
+    assert why and "was trained on" in why and TR._n(paid) in why and TR._n("the C1 state") in why                    # (every name in the refusal through `_n`)
+    assert TR._n("the Stage-1 sampler") in prob(free, state={"mode": "run4", "defer_heldout": True, "stage1_from": {"state": "tinker://sf", "sampler": "tinker://sp-paid"}})
+    assert "cannot be told" in prob(free, "tinker://nobody")
+    b.model = paid
+    assert prob(paid, "tinker://c1p") is None and TR._n(free) in prob(paid, "tinker://c1f") and "cannot be told" in prob(paid, "tinker://nobody")
+    assert "the client would serve" in prob(free, "tinker://c1f")                                       # (a client made for the paid id never runs a free run)
+    b.trained_on, b.model = None, free
+    assert b.path_model(Path("."), "tinker://anything") == free and prob(free, "tinker://anything") is None      # (the default fake service holds every path on its own model)
+    b.trained_on = {}
+    assert "cannot be told" in prob(free, "tinker://anything")
+
+
+def test_the_tinker_client_names_the_runs_model_and_refuses_a_trainer_on_another():
+    """Finding 1: TinkerC2Backend passes base_model= (the run's model) to create_training_client_from_state and create_sampling_client, and refuses a trainer whose own record (`get_info`, fetched at its creation) names another
+    model; its `path_model` is the runs folder's records (no network)."""
+    free, paid = TR.FREE_TIER_MODEL, TR.c1.PAID_MODEL
+
+    class Fut:
+        def __init__(self, v):
+            self.v = v
+
+        def result(self, timeout=None):
+            return self.v
+
+    class Svc:
+        def __init__(self, serves=None):
+            self.calls, self.serves = [], serves
+
+        def create_training_client_from_state(self, path, base_model=None, **kw):
+            self.calls.append(("state", path, base_model))
+            return Fut(_ns(get_info=lambda: _ns(model_data=_ns(model_name=self.serves or base_model))))
+
+        def create_sampling_client(self, model_path=None, base_model=None, **kw):
+            self.calls.append(("sampler", model_path, base_model))
+            return Fut(object())
+    b = TR.TinkerC2Backend(free)
+    b._service = Svc()
+    b.trainer_from_state("tinker://x/weights/s1", 3600)
+    b.sampler("tinker://x/sampler_weights/s1")
+    b.scorer("tinker://x/sampler_weights/s1")
+    assert b._service.calls == [("state", "tinker://x/weights/s1", free), ("sampler", "tinker://x/sampler_weights/s1", free), ("sampler", "tinker://x/sampler_weights/s1", free)]
+    b._service = Svc(serves=paid)
+    with pytest.raises(RuntimeError, match="not this run's model"):
+        b.trainer_from_state("tinker://x/weights/s1", 3600)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="c2r4-bind-") as tmp:
+        d = Path(tmp) / "c1-free"
+        d.mkdir()
+        (d / "prereg.json").write_text(json.dumps({"base_model": free}), encoding="utf-8")
+        (d / "checkpoint_path.txt").write_text("tinker://c1f/weights/final\n", encoding="utf-8")
+        assert b.path_model(Path(tmp), "tinker://c1f/weights/final") == free and b.path_model(Path(tmp), "tinker://other") is None
+
+
+def _FT():
+    return {"max_mean_step_s": 90.0, "step_window": 5, "max_backoff_s": 600.0}
+
+
+def test_the_throttle_limits_hold_in_evaluations_and_saves_and_a_given_up_call_is_a_throttle_stop():
+    """Finding 2: between the steps (each window of evaluation answers, each save) the backoff limit holds, and so does one piece that took longer than a whole window of steps may (5 x 90 s); a timeout or an HTTP 429 the SDK gave up
+    on is a throttle stop on a free run, and stays what it is on a paid run (no throttle watch)."""
+    w = TR.ThrottleWatch(_FT())
+    w.check("dev_eval", 450.0)
+    with pytest.raises(TR.ThrottleStop, match="451 s in dev_eval") as e:
+        w.check("dev_eval", 451.0)
+    assert e.value.where == "dev_eval" and e.value.saved is None and w.steps == []
+    w.backoff_s = 601.0
+    with pytest.raises(TR.ThrottleStop, match="backoff totals 601 s .* in rl_save_state"):
+        w.check("rl_save_state", 0.0)
+    free, paid = _ns(throttle=TR.ThrottleWatch(_FT())), _ns(throttle=None)
+
+    class E429(Exception):
+        status_code = 429
+
+    class Resp429(Exception):
+        response = _ns(status_code=429)
+    import concurrent.futures
+    for exc in (TimeoutError("stuck"), concurrent.futures.TimeoutError(), E429(), Resp429()):
+        stop = TR.as_throttle_stop(free, exc)
+        assert isinstance(stop, TR.ThrottleStop) and type(exc).__name__ in stop.reason and TR.as_throttle_stop(paid, exc) is None
+    for exc in (ValueError("x"), RuntimeError("500"), TR.c1.CostCapReached("cap")):
+        assert TR.as_throttle_stop(free, exc) is None
+    ts = TR.ThrottleStop("already")
+    assert TR.as_throttle_stop(free, ts) is None and TR.as_throttle_stop(paid, ts) is None                 # (a ThrottleStop the caller caught is kept by the caller)
+
+
+def _stage1_ctx(throttle, tick, save_tick=0.0, fail_at=None, n=16, batch=2):
+    """A Stage-1 context on a fake trainer whose steps take `tick` seconds of a fake clock (and saves `save_tick`); `fail_at`: the step that raises TimeoutError. Returns (ctx, trainer, clock)."""
+    clock = [0.0]
+
+    class Trainer:
+        def __init__(self):
+            self.steps, self.saves = 0, []
+
+        def step(self, datums, loss_fn, lr, **kw):
+            self.steps += 1
+            if fail_at is not None and self.steps == fail_at:
+                raise TimeoutError("the step's result never came")
+            clock[0] += tick
+            return {"loss": 0.1}
+
+        def save_state(self, name):
+            clock[0] += save_tick
+            self.saves.append(name)
+            return f"fake://state/{name}"
+
+        def save_sampler(self, name):
+            clock[0] += save_tick
+            return f"fake://sampler/{name}"
+    tr = Trainer()
+    meter = _ns(charge=lambda *a, **k: None, charge_checkpoint=lambda *a, **k: None, spent=0.0)
+    ctx = _ns(cfg=_cfg(train__sft_examples=n, train__sft_batch=batch, train__sft_replay_per_step=0), meters={"stage1": meter}, backend=_ns(trainer_from_state=lambda p, ttl: tr),
+              train=[{"id": f"t{i}"} for i in range(n)], prompt=lambda it: [1, 2, 3], codec=_ns(encode_answer=lambda s: [4, 5]), writer=_ns(write=lambda r: None),
+              run_meter=_ns(checkpoint_usd=0.0), state={}, throttle=throttle)
+    return ctx, tr, clock
+
+
+def _stage1_with_clock(ctx, clock):
+    with _Patch(TR, final_eval_cost=lambda c, m: 0.0, stage1_gate_cost=lambda c, m: 0.0, sft_target=lambda it: "x", sft_datum=lambda p, a: (p, a), replay_batch=lambda c, s, k: []), _Patch(TR.time, monotonic=lambda: clock[0]):
+        return TR.run_stage1(ctx, "tinker://c1")
+
+
+def test_a_slow_stage1_alone_stops_in_stage1_with_its_state_saved():
+    """Findings 2 and 3: a free run whose Stage-1 steps alone are slow (100 s each, over the 90 s window mean) stops IN Stage 1 at its 5th step, saves its state there and records stage "stage1"; a Stage-1 step whose result timed out
+    and a save slower than a window of steps stop it the same way. Two-way: 10-second steps finish Stage 1, and a paid run (no throttle watch) never stops on the clock and keeps a timeout an error."""
+    ctx, tr, clock = _stage1_ctx(TR.ThrottleWatch(_FT()), 100.0)
+    with pytest.raises(TR.ThrottleStop):
+        _stage1_with_clock(ctx, clock)
+    thr = ctx.state["throttle"]
+    assert thr["stage"] == "stage1" and thr["step"] == 5 == tr.steps and thr["saved_state"] == "fake://state/c2-stage1-throttle-step0005" and thr["steps"] == 5 and thr["last_window_mean_s"] == 100.0
+    ctx, tr, clock = _stage1_ctx(TR.ThrottleWatch(_FT()), 10.0)
+    assert _stage1_with_clock(ctx, clock) == {"state": "fake://state/c2-stage1", "sampler": "fake://sampler/c2-stage1-sampler", "steps": 8} and "throttle" not in ctx.state
+    ctx, tr, clock = _stage1_ctx(TR.ThrottleWatch(_FT()), 10.0, fail_at=3)
+    with pytest.raises(TR.ThrottleStop, match="TimeoutError") as e:
+        _stage1_with_clock(ctx, clock)
+    assert isinstance(e.value.__cause__, TimeoutError) and ctx.state["throttle"]["stage"] == "stage1" and ctx.state["throttle"]["step"] == 2 and ctx.state["throttle"]["saved_state"] == "fake://state/c2-stage1-throttle-step0002"
+    ctx, tr, clock = _stage1_ctx(TR.ThrottleWatch(_FT()), 10.0, save_tick=500.0)
+    with pytest.raises(TR.ThrottleStop, match="in stage1_save_state"):
+        _stage1_with_clock(ctx, clock)
+    ctx, tr, clock = _stage1_ctx(None, 100.0)
+    assert _stage1_with_clock(ctx, clock)["steps"] == 8
+    ctx, tr, clock = _stage1_ctx(None, 10.0, fail_at=3)
+    with pytest.raises(TimeoutError):
+        _stage1_with_clock(ctx, clock)
+
+
+def test_an_evaluation_window_slower_than_the_limit_is_a_throttle_stop():
+    """Finding 2: `evaluate` checks the throttle limits after each window of answers in flight (and after the last): a window that took longer than 5 x 90 s stops a free run, named for the call; a paid run's evaluation never does."""
+    clock = [0.0]
+
+    def submit(prompt, n, max_tokens, temp, item=None, **kw):
+        def result():
+            clock[0] += 20.0
+            return [_ns(tokens=[1])]
+        return _ns(result=result)
+    items = [{"id": f"d{i}", "truth": "LEAK", "family": "f"} for i in range(64)]
+    rows_seen = []
+
+    def run(throttle, window):
+        ctx = _ns(cfg=_cfg(), prompt=lambda it: [1], codec=_ns(decode=lambda toks: ("t", True)), rcfg=_ns(confident_miss_p_below=0.2), throttle=throttle)
+        with _Patch(TR, grade_text=lambda c, text, it, clean: {"verdict": "PASS", "p_leak": 0.1, "reward": 0.0}, eval_metrics=lambda rows, p: rows_seen.append(len(rows)) or {"n": len(rows)}), _Patch(TR.time, monotonic=lambda: clock[0]):
+            return TR.evaluate(ctx, _ns(submit=submit), items, _ns(charge=lambda *a, **k: None), 0.0, "dev_eval", window)
+    assert run(TR.ThrottleWatch(_FT()), 16)["metrics"] == {"n": 64}                                    # (16 answers of 20 s a window: 320 s, under 450 s)
+    with pytest.raises(TR.ThrottleStop, match="in dev_eval") as e:
+        run(TR.ThrottleWatch(_FT()), 32)                                                                # (32 x 20 s = 640 s in one window)
+    assert e.value.where == "dev_eval"
+    assert run(None, 32)["metrics"] == {"n": 64}
+
+
+def _seed_runs_case(tmp):
+    """Finding 4: --seed-runs reads two seed runs that share one run shape (the RL seed aside), one config hash and one code version (prereg.json); any difference is refused."""
+    key = {"feasible": 3, "dev_ba_score": 0.8, "min_ba": 0.5, "macro_ba": 0.8, "untargeted_ba": 0.8, "brier": 0.2}
+    shape = {k: 1 for k in ("lr_rl", "prompts_per_step", "rl_max_steps")}
+
+    def seed(name, rl, shape_=shape, cfg_sha="c" * 64, code=("h1", "s1")):
+        d = tmp / name
+        d.mkdir()
+        (d / "final.json").write_text(json.dumps({"exit_code": 0, "mode": "run4", "defer_heldout": True, "free_tier": True, "shape": {**shape_, "rl_seed": rl},
+                                                  "deferred": {"sampler": f"tinker://{name}", "stage1": {"sampler": "tinker://s1"}, "rl_seed": rl, "pick": key}}), encoding="utf-8")
+        (d / "prereg.json").write_text(json.dumps({"config_sha256": cfg_sha, "code": {"git_head": code[0], "files": [], "sha256": code[1]}}), encoding="utf-8")
+    seed("a", 1)
+    seed("b", 2)
+    seed("c-shape", 3, {**shape, "lr_rl": 2})
+    seed("d-config", 4, cfg_sha="d" * 64)
+    seed("e-code", 5, code=("h2", "s1"))
+    seed("f-code", 6, code=("h1", "s2"))
+    seed("g-nocode", 7, code=(None, None))
+    seed("h-nocode", 8, code=(None, None))
+    recs, why = TR.read_seed_runs(tmp, "a,b")
+    assert why is None and [r["run_id"] for r in recs] == ["a", "b"]
+    for other, word in (("c-shape", "run shape"), ("d-config", "config hash"), ("e-code", "code version"), ("f-code", "code version")):
+        recs, why = TR.read_seed_runs(tmp, f"a,{other}")
+        assert recs is None and word in why, (other, why)
+    assert "code version" in TR.read_seed_runs(tmp, "g-nocode,h-nocode")[1]                            # (no code version at all is no shared one)
+    (tmp / "b" / "prereg.json").unlink()
+    assert "cannot be read" in TR.read_seed_runs(tmp, "a,b")[1]
+
+
+def test_the_two_seed_runs_share_one_shape_config_and_code():
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="c2r4-seeds-") as tmp:
+        _seed_runs_case(Path(tmp))
+
+
+def test_the_held_out_read_record_is_written_once_and_whole():
+    """Finding 4: the held-out-read record sits beside the runs folder (outside every run folder), one per pin, and is written at once and only once: a second write is FileExistsError and leaves the first whole; no temporary file stays."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="c2r4-heldout-") as tmp:
+        root = Path(tmp) / "runs"
+        root.mkdir()
+        p = TR.heldout_read_path(root, "ab" * 32)
+        assert p.parent == Path(tmp) and p.name == "c2_heldout_read_" + "ab" * 8 + ".json"
+        TR.write_heldout_read(p, {"run_id": "c2-a"})
+        with pytest.raises(FileExistsError):
+            TR.write_heldout_read(p, {"run_id": "c2-b"})
+        assert json.loads(p.read_text()) == {"run_id": "c2-a"} and sorted(x.name for x in Path(tmp).iterdir()) == [p.name, "runs"]
+    src = _source(TR)
+    assert src.count("write_heldout_read(heldout_read_path(root, cfg[\"heldout_pin\"][\"sha256\"]), rec)") == 1 and src.count("if free_read and os.path.lexists(heldout_read_path(root, cfg[\"heldout_pin\"][\"sha256\"])):") == 1
+
+
+def test_the_trace_value_is_found_in_compact_json_and_any_whitespace():
+    """Finding 5: the trace value's span (and so the 0.25 weight of its tokens) is found in compact JSON (`{"trace":"..."}`), with any JSON whitespace, with the keys in any order and an escaped quote in the value; the p_leak digits too.
+    A trace that is not a string, a nested "trace" key and text that is no JSON object give none."""
+    tr = "y|shift|-1"
+    for text in (R.answer_text("FAIL_LEAK", 0.9, "", tr), json.dumps({"trace": tr, "evidence": "", "p_leak": 0.9, "verdict": "FAIL_LEAK"}, separators=(",", ":")),
+                 ' {\n  "trace" :\t"y|shift|-1" ,"evidence":"","p_leak" : 0.9,"verdict":"FAIL_LEAK"}', '{"evidence":"a,\\"b\\"","p_leak":0.9,"verdict":"FAIL_LEAK","trace":"y|shift|-1"}'):
+        s = R.trace_char_span(text)
+        assert s is not None and text[s[0]:s[1]] == tr, text
+        p = R.p_char_span(text)
+        assert p is not None and text[p[0]:p[1]] == "0.9", text
+        toks = [text[i:i + 3] for i in range(0, len(text), 3)]
+        mask = TR.trace_token_mask(toks)
+        assert any(mask) and "".join(t for t, m in zip(toks, mask) if m).find(tr) >= 0, text
+        adv = TR.factored_advantages([1.0, -1.0], [0.0, 0.0], [[False] * len(toks)] * 2, [mask, mask], 0.25)
+        rest = {a for a, m in zip(adv[0], mask) if not m}
+        assert len(rest) == 1 and next(iter(rest)) > 0 and {a for a, m in zip(adv[0], mask) if m} == {0.25 * next(iter(rest))}
+    assert R.trace_char_span('{"trace":"y\\"x","p_leak":0.9}') == (10, 14)
+    for text in ('{"trace":3,"p_leak":0.9}', '{"evidence":{"trace":"no"},"p_leak":0.9}', "trace: y", '["trace","y"]', '{"trace":"unterminated'):
+        assert R.trace_char_span(text) is None, text
+
+
 # ----------------------------------------------------------------------------------------------------- the mutants of run 4's code
 # Each entry edits one place of one module (the text must occur exactly once) and names the tests that must notice. A killer is a test function of this file (with the arguments to call it by). A mutant that no killer notices fails the run.
 
@@ -1954,6 +2259,14 @@ K_TRACEW = [("test_the_trace_value_tokens_take_a_quarter_of_the_decision_advanta
 K_SFTGRID = [("test_the_stage1_leak_prior_stops_at_the_ceiling",)]
 K_TEMP = [("test_the_dev_temperature_diagnostic_is_fitted_on_the_untargeted_items_and_changes_nothing_else",)]
 K_SEEDS = [("test_two_rl_seeds_record_their_picks_and_one_checkpoint_is_picked_across_them",)]
+K_BIND = [("test_a_state_path_is_traced_to_the_model_its_own_run_recorded",), ("test_a_run_loads_only_paths_trained_on_its_own_model",)]
+K_BINDCLIENT = [("test_the_tinker_client_names_the_runs_model_and_refuses_a_trainer_on_another",)]
+K_THRCALL = [("test_the_throttle_limits_hold_in_evaluations_and_saves_and_a_given_up_call_is_a_throttle_stop",)]
+K_S1THR = [("test_a_slow_stage1_alone_stops_in_stage1_with_its_state_saved",)]
+K_EVALTHR = [("test_an_evaluation_window_slower_than_the_limit_is_a_throttle_stop",)]
+K_SEEDSAME = [("test_the_two_seed_runs_share_one_shape_config_and_code",)]
+K_HREC = [("test_the_held_out_read_record_is_written_once_and_whole",)]
+K_TRACEC = [("test_the_trace_value_is_found_in_compact_json_and_any_whitespace",)]
 K_TIE = [("test_the_pick_takes_a_real_gain_in_the_dev_score_and_ties_go_to_the_lowest_family_then_the_brier_score",)]
 MUT4 = {
     # addendum 2 (Carbon tinker-run4-dr2-1): the free tier (item 14)
@@ -1997,7 +2310,7 @@ MUT4 = {
     "trace_weight_ignored": ("c2_train", "(trace_weight * d if tm else d)", "(d if tm else d)", K_TRACEW),
     "trace_weight_on_the_p_tokens": ("c2_train", "[[c if m else (trace_weight * d", "[[trace_weight * c if m else (trace_weight * d", K_TRACEW),
     "trace_mask_is_the_whole_answer": ("c2_train", "span = rw.trace_char_span(text)\n", "span = (0, len(text))\n", K_TRACEW),
-    "trace_span_takes_the_quotes": ("c2_reward", "return None if m is None else m.span(1)", "return None if m is None else (m.start(1) - 1, m.end(1) + 1)", K_TRACEW),
+    "trace_span_takes_the_quotes": ("c2_reward", "                return (i + 1, end - 1)", "                return (i, end)", K_TRACEW),
     "rl_step_ignores_the_trace_weight": ("c2_train", 'adv = factored_advantages(decs, cals, masks, tmasks, t["trace_adv_weight"])', "adv = factored_advantages(decs, cals, masks)", K_TRACEW),
     "the_trace_weight_is_1": ("c2_config", '"trace_adv_weight": 0.25', '"trace_adv_weight": 1.0', K_TRACEW),
     # the SFT grid (item 20)
@@ -2250,6 +2563,47 @@ MUT4 = {
     "the_pick_command_exits_0_on_a_stop": ("c2_pilot", '        return EXIT_STOP', '        return EXIT_OK', K_PICKCMD),
     "the_pick_command_takes_seed_only_with_pilots": ("c2_pilot", 'if args.seed_only == bool(args.pilot_run):', 'if False:', K_PICKCMD),
     "the_pick_reads_a_final_that_is_no_object": ("c2_pilot", '    if not isinstance(data, dict):\n        raise', '    if False:\n        raise', K_PICKCMD),
+    # the verifier's repair of 98afa3f
+    "binding_records_vouch_with_any_model": ("c2_train", "    return models.pop() if len(models) == 1 else None", "    return (models - {None}).pop() if models - {None} else None", K_BIND),
+    "binding_records_ignore_the_train_log": ("c2_train", "return pre if isinstance(pre, str) and pre and logged <= {pre} else None", "return pre if isinstance(pre, str) and pre else None", K_BIND),
+    "binding_records_skip_checkpoint_path": ("c2_train", '        return path in [x.strip() for x in _run_file_text(folder / "checkpoint_path.txt").splitlines()]', "        return False", K_BIND),
+    "binding_records_follow_links": ("c2_train", "if d.is_symlink() or not d.is_dir() or not _folder_names_path(d, path):", "if not d.is_dir() or not _folder_names_path(d, path):", K_BIND),
+    "binding_records_skip_final_json": ("c2_train", '        if path in _strings(json.loads(_run_file_text(folder / "final.json"))):', "        if False:", K_BIND),
+    "binding_unknown_model_passes": ("c2_train", '        if got is None:\n            return f"{_n(what)}', '        if False:\n            return f"{_n(what)}', K_BIND),
+    "binding_other_model_passes": ("c2_train", '        if got != model:\n            return f"{_n(what)}', '        if False:\n            return f"{_n(what)}', K_BIND),
+    "binding_client_model_unchecked": ("c2_train", '    if getattr(backend, "model", None) != model:\n        return f"the client', '    if False:\n        return f"the client', K_BIND),
+    "binding_stage1_paths_unchecked": ("c2_train", '    if state.get("mode") == "pilot" or state.get("defer_heldout"):\n        return [("the Stage-1 state"', '    if False:\n        return [("the Stage-1 state"', K_BIND),
+    "binding_seed_run_paths_unchecked": ("c2_train", '    if state.get("seed_runs"):\n        out = []', '    if False:\n        out = []', K_BIND),
+    "client_trainer_omits_base_model": ("c2_train", "create_training_client_from_state(state_path, base_model=self.model)", "create_training_client_from_state(state_path)", K_BINDCLIENT),
+    "client_sampler_omits_base_model": ("c2_train", "_TinkerSampler(self._service.create_sampling_client(model_path=path, base_model=self.model)", "_TinkerSampler(self._service.create_sampling_client(model_path=path)", K_BINDCLIENT),
+    "client_scorer_omits_base_model": ("c2_train", "c1.TinkerScorer(self._service.create_sampling_client(model_path=path, base_model=self.model)", "c1.TinkerScorer(self._service.create_sampling_client(model_path=path)", K_BINDCLIENT),
+    "client_trainer_model_unchecked": ("c2_train", "        if got != self.model:\n            raise RuntimeError", "        if False:\n            raise RuntimeError", K_BINDCLIENT),
+    "client_path_model_no_records": ("c2_train", "        return records_model(root, path)\n\n    def trainer_from_state", "        return None\n\n    def trainer_from_state", K_BINDCLIENT),
+    "throttle_check_ignores_a_long_piece": ("c2_train", "        elif seconds > self.max_mean * self.window:", "        elif False:", K_THRCALL),
+    "throttle_check_limit_is_one_step": ("c2_train", "        elif seconds > self.max_mean * self.window:", "        elif seconds > self.max_mean:", K_THRCALL),
+    "throttle_check_ignores_backoff": ("c2_train", "        if self.backoff_s > self.max_backoff:\n            stop = ThrottleStop", "        if False:\n            stop = ThrottleStop", K_THRCALL),
+    "a_timeout_is_no_throttle": ("c2_train", "    if isinstance(exc, TimeoutError) or getattr(", "    if getattr(", K_THRCALL),
+    "a_429_is_no_throttle": ('c2_train', 'or getattr(exc, "status_code", None) == 429 or getattr(getattr(', 'or getattr(getattr(', K_THRCALL),
+    "a_429_response_is_no_throttle": ("c2_train", ' or getattr(getattr(exc, "response", None), "status_code", None) == 429', "", K_THRCALL),
+    "a_paid_error_becomes_a_throttle": ("c2_train", '    if getattr(ctx, "throttle", None) is None:\n        return None\n    if is_throttle_error(exc):', '    if False:\n        return None\n    if is_throttle_error(exc):', K_THRCALL),
+    "stage1_step_hook_off": ("c2_train", '            if getattr(ctx, "throttle", None) is not None:                            # Stage 1\'s steps', '            if False:                            # Stage 1\'s steps', K_S1THR),
+    "stage1_given_up_call_is_an_error": ("c2_train", "        stop = exc if isinstance(exc, ThrottleStop) else as_throttle_stop(ctx, exc)\n        if stop is None:", "        stop = exc if isinstance(exc, ThrottleStop) else None\n        if stop is None:", K_S1THR),
+    "stage1_stop_saves_nothing": ("c2_train", '        stop.saved = throttle_save(ctx, trainer, meter, f"c2-stage1-throttle-step{steps:04d}")', "        stop.saved = None", K_S1THR),
+    "stage1_stop_named_rl": ("c2_train", '        ctx.state["throttle"] = {"stage": "stage1", "step": steps, "reason": stop.reason', '        ctx.state["throttle"] = {"stage": "rl", "step": steps, "reason": stop.reason', K_S1THR),
+    "stage1_save_unchecked": ("c2_train", '        throttle_check(ctx, "stage1_save_state", began)', "        pass", K_S1THR),
+    "eval_window_unchecked": ("c2_train", "            throttle_check(ctx, call, began)                       # a free run's evaluation", "            pass                       # a free run's evaluation", K_EVALTHR),
+    "eval_clock_never_restarts": ("c2_train", "            began = time.monotonic()\n    drain()\n    throttle_check(ctx, call, began)", "    drain()\n    throttle_check(ctx, call, began)", K_EVALTHR),
+    "seed_runs_shape_unchecked": ("c2_train", '(("shape", "run shape (final.json shape, the RL seed aside)"), ', "(", K_SEEDSAME),
+    "seed_runs_config_unchecked": ("c2_train", '("config_sha256", "config hash (prereg.json config_sha256)"), ', "", K_SEEDSAME),
+    "seed_runs_code_unchecked": ("c2_train", ', ("code", "code version (prereg.json code.git_head and code.sha256)")', "", K_SEEDSAME),
+    "seed_runs_no_code_counts_as_shared": ("c2_train", "if same[0][key] is None or same[0][key] in ((None, None),) or", "if same[0][key] is None or", K_SEEDSAME),
+    "seed_runs_shape_holds_the_rl_seed": ("c2_train", 'if k != "rl_seed"} if isinstance', 'if True} if isinstance', K_SEEDSAME),
+    "heldout_record_overwrites": ("c2_train", "        os.link(tmp, path)", "        path.unlink(missing_ok=True)\n        os.link(tmp, path)", K_HREC),
+    "heldout_record_leaves_its_temporary_file": ("c2_train", "    finally:\n        os.unlink(tmp)", "    finally:\n        pass", K_HREC),
+    "trace_span_no_whitespace": ("c2_reward", "        while j < n and text[j] in _JSON_WS:", "        while False:", K_TRACEC),
+    "trace_span_trace_first_only": ("c2_reward", "            _, i = dec.raw_decode(text, i)", "            return None", K_TRACEC),
+    "trace_span_any_value": ("c2_reward", "                if i >= n or text[i] != '\"':\n                    return None", "                if i >= n:\n                    return None", K_TRACEC),
+    "p_span_spaced_colon_only": ("c2_reward", """_P_FIELD = re.compile(r'"p_leak"\\s*:\\s*(""", """_P_FIELD = re.compile(r'"p_leak": (""", K_TRACEC),
 }
 
 

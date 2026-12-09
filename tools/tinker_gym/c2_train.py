@@ -230,12 +230,102 @@ def free_close_record(run_id: str, run_meter, caps: dict, started: str, code: in
             "cap_usd": caps["total"], "started_at": started, "ended_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "exit_code": code, "status": "closed"}
 
 
+# The model binding (the verifier's blocker on 98afa3f): a state or sampler path carries the base model it was trained on, and the SDK takes that model from the checkpoint (`create_training_client_from_state`'s base_model is only an
+# override). So before the session opens, every path the run will load is traced to the run that wrote it, in the runs folder (that run's prereg.json base_model, and its train.log `model=` names, which must agree), and the run is refused
+# unless that model is the run's own: FREE_TIER_MODEL, the exact string, for --free-tier; the paid id for --paid. A path no run's records name with one model is refused too (fail closed).
+RECORD_FILE_MAX_BYTES = 64 * 1024 * 1024                 # (C1's RUN_FILE_MAX_BYTES: a larger run file is not read, so it vouches for nothing)
+
+
+def _run_file_text(path: Path) -> str:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > RECORD_FILE_MAX_BYTES:
+        raise OSError(f"not a regular run file within {RECORD_FILE_MAX_BYTES:d} bytes")
+    return path.read_text(encoding="utf-8")
+
+
+def _strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _strings(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _strings(v)
+
+
+def _folder_names_path(folder: Path, path: str) -> bool:
+    """Whether a run folder's records name `path`: a string value anywhere in its final.json (C1's selected point, C2's Stage 1, picks and samplers), or a line of its checkpoint_path.txt (C1's chosen state). A file that cannot be read names nothing."""
+    try:
+        if path in _strings(json.loads(_run_file_text(folder / "final.json"))):
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        return path in [x.strip() for x in _run_file_text(folder / "checkpoint_path.txt").splitlines()]
+    except (OSError, ValueError):
+        return False
+
+
+def folder_model(folder: Path) -> str | None:
+    """The base model a run folder's own records name: its prereg.json base_model, which every `model=` its train.log names must equal (a train.log alone, naming one model, when there is no prereg); None when they disagree, are missing or cannot be read."""
+    try:
+        logged = set(c1._LOG_MODEL.findall(_run_file_text(folder / "train.log"))) if os.path.lexists(folder / "train.log") else set()
+        pre = json.loads(_run_file_text(folder / "prereg.json")).get("base_model") if os.path.lexists(folder / "prereg.json") else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    if pre is None:
+        return next(iter(logged)) if len(logged) == 1 else None
+    return pre if isinstance(pre, str) and pre and logged <= {pre} else None
+
+
+def records_model(root: Path, path: str) -> str | None:
+    """The base model `path` was trained on, from the records of the runs in `root` that name it (`_folder_names_path`), read-only: the one model all of them name (`folder_model`), else None (no run names it, or the runs disagree)."""
+    models = set()
+    try:
+        folders = sorted(root.iterdir())
+    except OSError:
+        return None
+    for d in folders:
+        try:
+            if d.is_symlink() or not d.is_dir() or not _folder_names_path(d, path):
+                continue
+        except OSError:
+            continue
+        models.add(folder_model(d))
+    return models.pop() if len(models) == 1 else None
+
+
+def loaded_paths(state: dict, c1_state: str) -> list[tuple[str, str]]:
+    """(what, path) for every state and sampler path the run will load from another run: --seed-runs the two picks and their Stage-1 sampler; a pilot or a --defer-heldout seed its Stage 1; any other run the C1 state."""
+    if state.get("seed_runs"):
+        out = []
+        for r in state["seed_runs"]:
+            out += [("seed run " + r["run_id"] + "'s pick", r["sampler"]), ("seed run " + r["run_id"] + "'s Stage-1 sampler", r["stage1"]["sampler"])]
+        return out
+    if state.get("mode") == "pilot" or state.get("defer_heldout"):
+        return [("the Stage-1 state", state["stage1_from"]["state"]), ("the Stage-1 sampler", state["stage1_from"]["sampler"])]
+    return [("the C1 state", c1_state)]
+
+
+def model_binding_problem(backend, root: Path, state: dict, c1_state: str, model: str) -> str | None:
+    """Why the run may not load its paths (`loaded_paths`): one was trained on another model than the run's `model`, or its model cannot be told (`backend.path_model`, the runs folder's records); else None."""
+    if getattr(backend, "model", None) != model:
+        return f"the client would serve {_n(getattr(backend, 'model', None))}, not this run's model {_n(model)}"
+    for what, path in loaded_paths(state, c1_state):
+        got = backend.path_model(root, path)
+        if got is None:
+            return f"{_n(what)} ({_n(path)}): no run in the runs folder records it with one base model (prereg.json, train.log, final.json or checkpoint_path.txt): its model cannot be told, so it is not loaded"
+        if got != model:
+            return f"{_n(what)} ({_n(path)}) was trained on {_n(got)}, not this run's model {_n(model)}: a --free-tier run loads only free-id checkpoints and a --paid run only paid ones"
+    return None
+
+
 class ThrottleStop(Exception):
     """A free-tier stage stopped by the throttle limits; `saved` is the state saved at the stop (None when none could be saved)."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
-        self.reason, self.saved = reason, None
+        self.reason, self.saved, self.where = reason, None, None
 
 
 class ThrottleWatch:
@@ -254,6 +344,17 @@ class ThrottleWatch:
             raise ThrottleStop(f"the free id averaged {sum(last) / self.window:.1f} s a step over the last {self.window:d} steps (limit {self.max_mean:g} s)")
         if self.backoff_s > self.max_backoff:
             raise ThrottleStop(f"the SDK's retry backoff totals {self.backoff_s:.0f} s (limit {self.max_backoff:g} s)")
+
+    def check(self, what: str, seconds: float) -> None:
+        """Between the steps, during a dev or final evaluation (each window of answers in flight) and after each save: the backoff limit, and one such piece that took longer than a whole window of steps may (step_window x max_mean_step_s)."""
+        stop = None
+        if self.backoff_s > self.max_backoff:
+            stop = ThrottleStop(f"the SDK's retry backoff totals {self.backoff_s:.0f} s (limit {self.max_backoff:g} s), in {what}")
+        elif seconds > self.max_mean * self.window:
+            stop = ThrottleStop(f"the free id took {seconds:.0f} s in {what} (limit {self.max_mean * self.window:g} s)")
+        if stop is not None:
+            stop.where = what
+            raise stop
 
     def record(self) -> dict:
         return {"steps": len(self.steps), "last_window_mean_s": (sum(self.steps[-self.window:]) / len(self.steps[-self.window:])) if self.steps else None, "backoff_s": self.backoff_s}
@@ -296,6 +397,28 @@ def detach_backoff_log(held: list) -> None:
     for lg, level, h in held:
         lg.removeHandler(h)
         lg.setLevel(level)
+
+
+def throttle_check(ctx, what: str, began: float) -> None:
+    """`ThrottleWatch.check` on a free run (`ctx.throttle`), for the piece of work that began at `began` (time.monotonic); nothing on a paid or dry run."""
+    if getattr(ctx, "throttle", None) is not None:
+        ctx.throttle.check(what, time.monotonic() - began)
+
+
+def is_throttle_error(exc: BaseException) -> bool:
+    """A call the free id gave up on: a timeout (a wait on an SDK future past c1.RESULT_TIMEOUT_S; concurrent.futures' TimeoutError is the built-in one), or HTTP 429 after the SDK's own retries (tinker.RateLimitError, status_code 429)."""
+    if isinstance(exc, TimeoutError) or getattr(exc, "status_code", None) == 429 or getattr(getattr(exc, "response", None), "status_code", None) == 429:
+        return True
+    return False
+
+
+def as_throttle_stop(ctx, exc: BaseException) -> "ThrottleStop | None":
+    """On a free run (`ctx.throttle`): a new ThrottleStop for a call the free id gave up on (`is_throttle_error`); else None (the exception stays what it is; a ThrottleStop the caller caught is kept by the caller)."""
+    if getattr(ctx, "throttle", None) is None:
+        return None
+    if is_throttle_error(exc):
+        return ThrottleStop(f"a call of the free id gave up ({type(exc).__name__})")
+    return None
 
 
 def throttle_save(ctx, trainer, meter, name: str) -> str | None:
@@ -1576,6 +1699,20 @@ class FakeBackend:
         self.checkpoint = {"found": True, "expires_at": datetime.now(timezone.utc) + timedelta(hours=40)}
         self.org_checkpoints = 10                                       # what the organisation's checkpoint count reads (the free-tier preflight)
         self.deleted: list = []                                         # the checkpoints the run deleted (its own dominated samplers)
+        self.model = None                                               # the model the fake service serves (`_run` sets the run's own on a fake made without one)
+        self.trained_on = None                                          # the fake service's record of each loaded path's model: None, every path holds `model`; a dict, path -> model (a path not in it: unknown); "records", the runs folder's records (`records_model`)
+        self.loaded: list = []                                          # (call, path, the model that path holds) for every from-state, sampler and scorer call
+
+    def path_model(self, root: Path, path: str) -> str | None:
+        if self.trained_on == "records":
+            return records_model(root, path)
+        if isinstance(self.trained_on, dict):
+            return self.trained_on.get(path)
+        return self.model
+
+    def _holds(self, path: str):
+        """The model a loaded path holds on the fake service: its `trained_on` entry, else the served model (the run's own saves)."""
+        return self.trained_on[path] if isinstance(self.trained_on, dict) and path in self.trained_on else self.model
 
     def codec(self, model: str) -> FakeCodec:
         self.codec_calls += 1                                       # the real one loads a tokenizer: a paid run refused at a start check, by a provenance scan or at the checkpoint preflight must not get here (an estimate refusal does: it needs the prompt lengths)
@@ -1595,15 +1732,18 @@ class FakeBackend:
         self.ttl_seconds.append(ttl_seconds)                       # (what the run asked the service to keep each state for: storage is billed per GB-hour outside the meter)
         self.call_log.append(("trainer_from_state", state_path))
         self.started_from.append(state_path)
+        self.loaded.append(("trainer_from_state", state_path, self._holds(state_path)))
         self.trainer = FakeTrainer(self)
         return self.trainer
 
     def sampler(self, path: str) -> FakeSampler:
         self.call_log.append(("sampler", path))
+        self.loaded.append(("sampler", path, self._holds(path)))
         return FakeSampler(self, self.sampler_skill.get(path, self.skill), path)
 
     def scorer(self, path: str):
         self.call_log.append(("scorer", path))
+        self.loaded.append(("scorer", path, self._holds(path)))
         skill = self.sampler_skill.get(path, self.skill)
         return c1.PolicyScorer(lambda it: ({it["choices"][[c[0] for c in it["choices"]].index(it["answer"])][0]: skill,
                                             **{c[0]: (1 - skill) / max(1, len(it["choices"]) - 1) for c in it["choices"]
@@ -1670,15 +1810,23 @@ class TinkerC2Backend:
         import tinker
         tinker.RestClient().delete_checkpoint_from_tinker_path(path).result(timeout=c1.RESULT_TIMEOUT_S)
 
+    def path_model(self, root: Path, path: str) -> str | None:
+        """The base model `path` was trained on, from the runs folder's records (`records_model`; read-only, no network): asked before the session opens."""
+        return records_model(root, path)
+
     def trainer_from_state(self, state_path: str, ttl_seconds: int):
-        tc = self._service.create_training_client_from_state(state_path).result(timeout=c1.RESULT_TIMEOUT_S)
+        """The trainer from a state, the run's model named explicitly (base_model=, service_client.py:479), and refused unless the service's own record of the new client (`get_info`, fetched at its creation) names that model."""
+        tc = self._service.create_training_client_from_state(state_path, base_model=self.model).result(timeout=c1.RESULT_TIMEOUT_S)
+        got = tc.get_info().model_data.model_name
+        if got != self.model:
+            raise RuntimeError(f"the trainer from {_n(state_path)} runs {_n(got)}, not this run's model {_n(self.model)}")
         return _TinkerTrainer(self._service, tc, ttl_seconds)
 
     def sampler(self, path: str):
-        return _TinkerSampler(self._service.create_sampling_client(model_path=path).result(timeout=c1.RESULT_TIMEOUT_S))
+        return _TinkerSampler(self._service.create_sampling_client(model_path=path, base_model=self.model).result(timeout=c1.RESULT_TIMEOUT_S))
 
     def scorer(self, path: str):
-        return c1.TinkerScorer(self._service.create_sampling_client(model_path=path).result(timeout=c1.RESULT_TIMEOUT_S))
+        return c1.TinkerScorer(self._service.create_sampling_client(model_path=path, base_model=self.model).result(timeout=c1.RESULT_TIMEOUT_S))
 
     def close(self, status: str) -> None:
         if self._service is not None:
@@ -1876,6 +2024,7 @@ def evaluate(ctx: Ctx, sampler, items: list[dict], meter, reserve: float, call: 
             g = grade_text(ctx, text, it, clean)
             rows.append({"id": it["id"], "truth": it["truth"], "family": it["family"], "verdict": g["verdict"],
                          "p_leak": g["p_leak"], "reward": g["reward"]})
+    began = time.monotonic()
     for it in items:
         prompt = ctx.prompt(it)
         meter.charge(call, prefill=len(prompt), sample=t["max_tokens"], reserve_usd=reserve)
@@ -1883,7 +2032,10 @@ def evaluate(ctx: Ctx, sampler, items: list[dict], meter, reserve: float, call: 
         pending.append((it, sampler.submit(prompt, 1, t["max_tokens"], t["heldout_temperature"], item=it, **kw)))
         if len(pending) >= window:
             drain()
+            throttle_check(ctx, call, began)                       # a free run's evaluation, window by window, under the throttle limits
+            began = time.monotonic()
     drain()
+    throttle_check(ctx, call, began)
     m = eval_metrics(rows, ctx.rcfg.confident_miss_p_below)
     return {"metrics": m, "rows": rows}
 
@@ -1891,8 +2043,10 @@ def evaluate(ctx: Ctx, sampler, items: list[dict], meter, reserve: float, call: 
 def call1_heldout_ba(ctx: Ctx, sampler_path: str, meter, reserve: float) -> float:
     """C1's own held-out Call-1 slice (b, both families), through C1's `evaluate_slices` and scorer: the no-forgetting gate.
     Evaluation only: nothing from C1's eval split is ever trained on."""
+    began = time.monotonic()
     scorer = ctx.backend.scorer(sampler_path)
     res = c1.evaluate_slices({c1.SLICE_B: ctx.c1_slices[c1.SLICE_B]}, scorer, ctx.c1_renders, meter, reserve_usd=reserve)
+    throttle_check(ctx, "call1_eval", began)
     return float(res["slices"][c1.SLICE_B]["balanced_accuracy"])
 
 
@@ -1938,45 +2092,54 @@ def run_stage1(ctx: Ctx, c1_state: str) -> dict:
     items = _batch_order(ctx.train, t["seed"], -1)[: t["sft_examples"]]
     final_reserve = final_eval_cost(ctx, meter) + stage1_gate_cost(ctx, meter)           # what is still to be paid after the steps: the two saves, the format check and the reference evaluation
     steps = 0
-    for i in range(0, len(items), t["sft_batch"]):
-        batch = items[i:i + t["sft_batch"]]
-        datums, toks = [], 0
-        for it in batch:
-            p = ctx.prompt(it)
-            a = ctx.codec.encode_answer(sft_target(it))
-            datums.append(sft_datum(p, a))
-            toks += len(p) + len(a)
-        rep = replay_batch(ctx, 1000 + steps, t["sft_replay_per_step"])
-        rep_d = []
-        for it in rep:
-            d, n = ctx.codec.replay_datum(it)
-            rep_d.append(d)
-            toks += n
-        try:
-            meter.charge("stage1_step", train=toks, reserve_usd=final_reserve)
-        except c1.CostCapReached as exc:
-            log.warning("stage 1: cost cap reached: %s", _exc_text(exc))
-            ctx.state["stage1_stop"] = "cost_cap_reached"
-            break
-        began = time.monotonic()
-        c1.check_step_metrics(trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t)))      # (a non-finite metric of ANY step ends the run, as the RL step's does)
-        steps += 1
-        if getattr(ctx, "throttle", None) is not None:                                # the free id's throttle limits: a clean stop, the state saved
+    try:
+        for i in range(0, len(items), t["sft_batch"]):
+            batch = items[i:i + t["sft_batch"]]
+            datums, toks = [], 0
+            for it in batch:
+                p = ctx.prompt(it)
+                a = ctx.codec.encode_answer(sft_target(it))
+                datums.append(sft_datum(p, a))
+                toks += len(p) + len(a)
+            rep = replay_batch(ctx, 1000 + steps, t["sft_replay_per_step"])
+            rep_d = []
+            for it in rep:
+                d, n = ctx.codec.replay_datum(it)
+                rep_d.append(d)
+                toks += n
             try:
+                meter.charge("stage1_step", train=toks, reserve_usd=final_reserve)
+            except c1.CostCapReached as exc:
+                log.warning("stage 1: cost cap reached: %s", _exc_text(exc))
+                ctx.state["stage1_stop"] = "cost_cap_reached"
+                break
+            began = time.monotonic()
+            c1.check_step_metrics(trainer.step(datums + rep_d, "cross_entropy", t["lr_sft"], **_adam(t)))      # (a non-finite metric of ANY step ends the run, as the RL step's does)
+            steps += 1
+            if getattr(ctx, "throttle", None) is not None:                            # Stage 1's steps under the free id's throttle limits: a clean stop, the state saved below
                 ctx.throttle.note_step(time.monotonic() - began)
-            except ThrottleStop as exc:
-                exc.saved = throttle_save(ctx, trainer, meter, f"c2-stage1-throttle-step{steps:04d}")
-                ctx.state["throttle"] = {"stage": "stage1", "step": steps, "reason": exc.reason, "saved_state": exc.saved, **ctx.throttle.record()}
-                raise
-        ctx.writer.write({"kind": "stage1_step", "step": steps, "n": len(datums), "replay": len(rep_d), "tokens": toks,
-                          "spent_usd": meter.spent})
-    if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap
-        raise c1.CostCapReached(f"stage 1 hit its cap after {steps} of {-(-len(items) // t['sft_batch'])} steps: no later stage runs")
-    ck = ctx.run_meter.checkpoint_usd
-    meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)
-    state = trainer.save_state("c2-stage1")
-    meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)
-    sampler = trainer.save_sampler("c2-stage1-sampler")
+            ctx.writer.write({"kind": "stage1_step", "step": steps, "n": len(datums), "replay": len(rep_d), "tokens": toks,
+                              "spent_usd": meter.spent})
+        if ctx.state.get("stage1_stop"):                                # a truncated Stage 1 is not a Stage 1: the run ends here, like any cap
+            raise c1.CostCapReached(f"stage 1 hit its cap after {steps} of {-(-len(items) // t['sft_batch'])} steps: no later stage runs")
+        ck = ctx.run_meter.checkpoint_usd
+        began = time.monotonic()
+        meter.charge_checkpoint("save_state", reserve_usd=final_reserve - 2 * ck)
+        state = trainer.save_state("c2-stage1")
+        throttle_check(ctx, "stage1_save_state", began)
+        began = time.monotonic()
+        meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve - 2 * ck)
+        sampler = trainer.save_sampler("c2-stage1-sampler")
+        throttle_check(ctx, "stage1_save_sampler", began)
+    except Exception as exc:                                        # (CostCapReached and every other error pass through unchanged)
+        stop = exc if isinstance(exc, ThrottleStop) else as_throttle_stop(ctx, exc)
+        if stop is None:
+            raise
+        stop.saved = throttle_save(ctx, trainer, meter, f"c2-stage1-throttle-step{steps:04d}")
+        ctx.state["throttle"] = {"stage": "stage1", "step": steps, "reason": stop.reason, "saved_state": stop.saved, **ctx.throttle.record()}
+        if stop is exc:
+            raise
+        raise stop from exc
     ctx.writer.write({"kind": "stage1_saved", "state": state, "sampler": sampler, "steps": steps})
     return {"state": state, "sampler": sampler, "steps": steps}
 
@@ -1997,7 +2160,7 @@ def _cycle(items: list[dict], seed: int, step: int, k: int, tag: str = "") -> li
 
 
 def unclear_count(share: float, k: int) -> int:
-    """How many of a step's `k` C2 prompts are UNCLEAR items at `share` (Carbon tinker-run4-neon-fixes ruling Q6): share x k rounded half up, in exact decimal arithmetic (0.15: 7 of 48, 5 of 32)."""
+    """How many of a step's `k` C2 prompts are UNCLEAR items at `share` (Carbon tinker-run4-neon-fixes ruling Q6): share x k rounded half up, in exact decimal arithmetic (0.18: 9 of 48, 6 of 32)."""
     return int((Decimal(repr(float(share))) * k + Decimal("0.5")).to_integral_value(rounding="ROUND_FLOOR"))
 
 
@@ -2070,11 +2233,13 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
             meter.require(need, final_reserve)                          # the whole step, before any call of it
             if refresh:
                 phase = "sampler_save"
+                began = time.monotonic()
                 meter.charge_checkpoint("save_sampler", reserve_usd=final_reserve)
                 sampler_path = trainer.save_sampler(f"c2-rl-step{step:04d}")
                 if getattr(ctx, "retention", None) is not None:
                     ctx.retention.saved(sampler_path)
                 sampler = ctx.backend.sampler(sampler_path)
+                throttle_check(ctx, "rl_save_sampler", began)
             if at_eval:
                 phase = "dev_eval"
                 res = evaluate(ctx, sampler, dev, meter, final_reserve, "dev_eval")
@@ -2095,9 +2260,11 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
                     if step == 0:
                         best = {"step": 0, "sampler": sampler_path, "state": stage1["state"], "dev": score}
                     else:
+                        began = time.monotonic()
                         meter.charge_checkpoint("save_state", reserve_usd=final_reserve)
                         best = {"step": step, "sampler": sampler_path, "state": trainer.save_state(f"c2-rl-step{step:04d}"),
                                 "dev": score}
+                        throttle_check(ctx, "rl_save_state", began)
                 history.append({"step": step, "dev_mean_reward": None if score != score else score, "improved": improved,
                                 "spent_usd": meter.spent})
                 ctx.writer.write({"kind": "dev_eval", "step": step, "metrics": res["metrics"], "improved": improved, "collapse_flags": flagged,
@@ -2122,15 +2289,20 @@ def run_rl(ctx: Ctx, stage1: dict) -> dict:
             began = time.monotonic()
             watch.note_step(rl_step(ctx, trainer, ref, sampler, batch, rep, proj, meter, step, final_reserve).get("kl_policy_ref"))
             steps += 1
-            if getattr(ctx, "throttle", None) is not None:                                # the free id's throttle limits: a clean stop, the state saved
+            if getattr(ctx, "throttle", None) is not None:                                # the RL steps under the free id's throttle limits: a clean stop, the state saved below
                 ctx.throttle.note_step(time.monotonic() - began)
     except c1.CostCapReached as exc:
         log.warning("RL arm: cost cap reached in %s: %s", phase, _exc_text(exc))
         stop = "cost_cap_reached"
-    except ThrottleStop as exc:
-        exc.saved = throttle_save(ctx, trainer, meter, f"c2-rl-throttle-step{steps:04d}")
-        ctx.state["throttle"] = {"stage": "rl", "step": steps, "reason": exc.reason, "saved_state": exc.saved, "best": best, **ctx.throttle.record()}
-        raise
+    except Exception as exc:                                        # (every other error passes through unchanged)
+        thr = exc if isinstance(exc, ThrottleStop) else as_throttle_stop(ctx, exc)
+        if thr is None:
+            raise
+        thr.saved = throttle_save(ctx, trainer, meter, f"c2-rl-throttle-step{steps:04d}")
+        ctx.state["throttle"] = {"stage": "rl", "step": steps, "phase": phase, "reason": thr.reason, "saved_state": thr.saved, "best": best, **ctx.throttle.record()}
+        if thr is exc:
+            raise
+        raise thr from exc
     return {"steps": steps, "stop": stop or "max_steps", "best": best, "dev_history": history,
             "stopper_best_step": stopper.best_step, "pick": pick_record(stopper.best), "cap_in": phase if stop == "cost_cap_reached" else None,
             "collapse": {"tripped": watch.tripped, "log": watch.log, "rolled_back_to": rolled},
@@ -2883,6 +3055,24 @@ def free_tier_arg_problems(args) -> list[str]:
     return out
 
 
+def heldout_read_path(root: Path, sha256: str) -> Path:
+    """The one-shot record of a free run's held-out read (the verifier's finding 4): beside the runs folder, outside every run folder, one per held-out pin."""
+    return Path(root).parent / f"c2_heldout_read_{sha256[:16]}.json"
+
+
+def write_heldout_read(path: Path, rec: dict) -> None:
+    """Writes the held-out-read record at once and only once: a temporary file in the same folder, synced, then hard-linked to `path` (FileExistsError when a record is already there; nothing half-written is ever at `path`)."""
+    fd, tmp = tempfile.mkstemp(prefix=".c2_heldout_read.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.link(tmp, path)
+    finally:
+        os.unlink(tmp)
+
+
 def seed_run_problem(f) -> str | None:
     """Why a final.json is not a finished seed of the two-seed run 4 (exit 0, --free-tier, --defer-heldout, a recorded pick), or None."""
     if not isinstance(f, dict):
@@ -2901,21 +3091,28 @@ def read_seed_runs(root: Path, spec: str) -> tuple[list | None, str | None]:
     ids = spec.split(",")
     if len(ids) != 2 or len({i.casefold() for i in ids}) != 2:
         return None, "--seed-runs names exactly two different run ids (A,B)"
-    recs = []
+    recs, same = [], []
     for rid in ids:
         try:
             d = c1.c0().checked_subdir(root, rid)
             f = json.loads((d / "final.json").read_text(encoding="utf-8"))
+            pre = json.loads((d / "prereg.json").read_text(encoding="utf-8"))
         except (ValueError, RuntimeError, OSError) as exc:
             return None, f"--seed-runs: run {_n(rid)} cannot be read ({_exc_text(exc, 120)})"
         why = seed_run_problem(f)
         if why:
             return None, f"--seed-runs: run {_n(rid)}: {why}"
+        code = pre.get("code") if isinstance(pre, dict) and isinstance(pre.get("code"), dict) else {}
+        shape = {k: v for k, v in f["shape"].items() if k != "rl_seed"} if isinstance(f.get("shape"), dict) else None
+        same.append({"shape": shape, "config_sha256": pre.get("config_sha256") if isinstance(pre, dict) else None, "code": (code.get("git_head"), code.get("sha256"))})
         recs.append({"run_id": rid, **f["deferred"]})
     if recs[0]["stage1"] != recs[1]["stage1"]:
         return None, "--seed-runs: the two runs did not start from the same Stage 1"
     if recs[0]["rl_seed"] == recs[1]["rl_seed"]:
         return None, "--seed-runs: the two runs have the same RL seed"
+    for key, what in (("shape", "run shape (final.json shape, the RL seed aside)"), ("config_sha256", "config hash (prereg.json config_sha256)"), ("code", "code version (prereg.json code.git_head and code.sha256)")):
+        if same[0][key] is None or same[0][key] in ((None, None),) or same[0][key] != same[1][key]:
+            return None, f"--seed-runs: the two runs do not share one {what}: they are not two seeds of one run"
     return recs, None
 
 
@@ -2997,8 +3194,9 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             check_config(cfg)
         except (ValueError, KeyError) as exc:
             problems.append(_exc_text(exc, 240))
+    free_read = getattr(args, "free_tier", False) and args.mode == "run4" and not getattr(args, "defer_heldout", False)       # a free run that reads the held-out set (--seed-runs, or a one-seed run 4): once, behind its one-shot record (below)
     try:
-        if getattr(args, "defer_heldout", False):                # one RL seed of the two-seed run 4: the held-out file is hashed, never loaded (the --seed-runs step reads it once)
+        if getattr(args, "defer_heldout", False) or free_read:   # one RL seed of the two-seed run 4: the held-out file is hashed, never loaded (the --seed-runs step reads it once); a free reader loads the items only after its record is written
             data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=False)
         else:
             data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=args.mode == "run4")
@@ -3054,6 +3252,8 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             if why:
                 problems.append(why)
             args.seed_run_recs = None if why else read_seed_runs(root, args.seed_runs)[0]
+        if free_read and os.path.lexists(heldout_read_path(root, cfg["heldout_pin"]["sha256"])):
+            problems.append(f"the held-out set was already read once by a free run (its record {_n(heldout_read_path(root, cfg['heldout_pin']['sha256']).name)} is beside the runs folder): a second read is refused while that record exists")
     if not args.paid and args.out_dir:
         runs_root = Path(runs_dir) if runs_dir is not None else c1.RUNS_DIR
         # (scan_links=False, the two-reading answer: C1's default also lists the runs folder to follow the links in it, and a dry run never opens that folder)
@@ -3071,6 +3271,18 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
         backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
         return _run_guarded(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, ledger, prov)
     if getattr(args, "free_tier", False):                        # the free id: real calls, no ledger (nothing is booked), the run folder in the runs folder
+        if free_read:                                            # the one-shot record, written before the held-out items are read; any later free reader is refused while it exists
+            rec = {"run_id": args.run_id, "heldout_sha256": cfg["heldout_pin"]["sha256"], "seed_runs": args.seed_runs, "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            try:
+                write_heldout_read(heldout_read_path(root, cfg["heldout_pin"]["sha256"]), rec)
+            except OSError as exc:                               # (FileExistsError: another reader wrote it first)
+                _say(f"refused: the held-out-read record cannot be written ({_exc_text(exc, 160)}): the held-out set is not read")
+                return EXIT_REFUSED
+            try:
+                data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=True)
+            except (ValueError, OSError, KeyError) as exc:
+                _say(f"refused: {_exc_text(exc)}")
+                return EXIT_REFUSED
         backend = backend or TinkerC2Backend(cfg["train"]["base_model"])
         return _run_guarded(args, cfg, data, backend, args.run_id, run_dir, args.c1_checkpoint, arms, None, prov)
     # a dry run: a fake client, a temporary folder, no ledger, no runs folder, and the network blocked
@@ -3167,6 +3379,15 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             _say(state["status"])
             code = EXIT_REFUSED
             raise _Stop()
+        if getattr(backend, "model", None) is None:                 # a test's fake client made without a model serves the run's (TinkerC2Backend is made with it)
+            backend.model = model
+        if args.paid or free:                                       # the model binding: every path the run loads holds the run's own model (the runs folder's records, read-only), before any client call
+            why = model_binding_problem(backend, run_dir.parent, state, c1_state, model)
+            if why:
+                state["status"] = _safe_line(f"refused: {why}")
+                _say(state["status"])
+                code = EXIT_REFUSED
+                raise _Stop()
         if args.paid:
             prov = code_provenance()                                # again, now that C1's modules (decisions, pit_audit, kalshi_traps ...) are loaded by `build_c1_slices`: BEFORE the checkpoint listing, the tokenizer and the plan line
             if prov["problems"]:
@@ -3279,7 +3500,13 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         ctx = make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state, c1s)
         if getattr(ctx, "throttle", None) is not None:                                # the SDK's retry sleeps, counted toward the throttle limit
             backoff_held = attach_backoff_log(ctx.throttle)
-        run_all(ctx, c1_state, tuple(arms), result)                  # any cap hit raises through to the handler below
+        try:
+            run_all(ctx, c1_state, tuple(arms), result)              # any cap hit raises through to the handler below
+        except Exception as exc:                                    # a free run: a call the free id gave up on outside a stage's own handler (an evaluation, a client's creation) is a throttle stop too
+            stop = as_throttle_stop(ctx, exc)
+            if stop is None:
+                raise
+            raise stop from exc
         code = EXIT_OK
         state["status"] = "done"
     except _Stop:
@@ -3292,8 +3519,10 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         _out("cost cap reached")
         log.warning("cost cap reached: %s", _exc_text(exc))
     except ThrottleStop as exc:                                      # the free id was throttled: a clean stop, the state saved, one line; NO paid relaunch (the lead decides)
-        state.setdefault("throttle", {"reason": exc.reason, "saved_state": exc.saved})
-        state["status"], code = _safe_line(f"stopped: the free tier was throttled ({_exc_text(exc, 180)}); its state is saved (final.json names it); nothing relaunches on the paid id (the lead decides)"), EXIT_THROTTLE
+        state.setdefault("throttle", {"stage": exc.where, "reason": exc.reason, "saved_state": exc.saved})
+        saved = state["throttle"].get("saved_state") is not None
+        kept = "its state is saved (final.json names it)" if saved else "NO state was saved at the stop (final.json names the states saved before it)"
+        state["status"], code = _safe_line(f"stopped: the free tier was throttled ({_exc_text(exc, 180)}); {kept}; nothing relaunches on the paid id (the lead decides)"), EXIT_THROTTLE
         _say(state["status"])
     except BaseException as exc:  # noqa: BLE001
         state["status"] = f"error: {_exc_text(exc, 200)}"
@@ -3397,6 +3626,7 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
         final["verdict"] = "INVALID: ledger write failed"
     elif code == EXIT_THROTTLE:                               # a clean stop of the free id: the state it saved, no gate verdict
         final["stage1"], final["throttle"] = result.get("stage1"), state.get("throttle")
+        final["reference"], final["arms_before_stop"] = result.get("reference"), {k: {"best": v.get("best"), "steps": v.get("steps")} for k, v in (result.get("arms") or {}).items()}      # (the states saved before the stop: a stop in an evaluation saves none of its own)
         final["verdict"] = "STOPPED: the free tier was throttled; no gate verdict counts; nothing relaunches on the paid id (the lead decides) [stopped by the throttle limit]"
     elif code not in (EXIT_OK, EXIT_COST_CAP, EXIT_GATE_STOP):
         final["verdict"] = "INVALID: run errored or refused"
