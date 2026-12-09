@@ -4,6 +4,12 @@ Callers must supply `series_ticker` on each market row. Real /markets rows do no
 market's event (the event's series) before calling. Without it every pair is UNPARSED_NEEDS_REVIEW at G1.
 The rule, title and label templates cover synthetic Stage 0 wording only; templates for real Kalshi wording are a
 later task, and until then real rows also end in review.
+
+The placeholder rules trade some false reviews for safety: a leading listed word, a whole-value word such as
+"0" or "test", or any non-ASCII letter in a ticker, source name, bounds type, early-close condition or terms-URL
+segment sends the pair to review, so real values such as the title "None of the above", the source "NA Weather"
+or the URL segments /docs/0.9/ and na-kxfed.pdf refuse too. These rules will be revisited with the real-wording
+templates.
 """
 
 from __future__ import annotations
@@ -125,15 +131,31 @@ _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _HOST_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
 
 
+def _marks_to_spaces(text: str) -> str:
+    """Every punctuation or symbol character (Unicode P* and S*) becomes a space."""
+    return "".join(" " if unicodedata.category(char)[0] in "PS" else char for char in text)
+
+
 def _placeholder_name(value: str) -> bool:
-    """The one placeholder test, after NFKC (fullwidth N/A) and case folding, with spaces, dots and other
-    punctuation dropped: a listed name as the whole value (N/A, n.a, t.b.d, TODO, test), or a listed name
-    followed by a separator and more (N/A-26, TBD-26)."""
-    text = unicodedata.normalize("NFKC", value).casefold()
+    """The one placeholder test. Punctuation and symbols become separators before and after NFKC (so N/A™ stays
+    N/A, and fullwidth or bold N/A becomes N/A), then case is folded and separators dropped: a listed name as the
+    whole value (N/A, n.a, t.b.d, TODO, test), or a listed name followed by a separator and more (N/A-26, TBD-26)."""
+    text = _marks_to_spaces(unicodedata.normalize("NFKC", _marks_to_spaces(value))).casefold()
     if _SEPARATORS.sub("", text) in _PLACEHOLDER_WHOLE:
         return True
     return any(_SEPARATORS.sub("", text[:separator.start()]) in _PLACEHOLDER_NAMES - {""}
                for separator in _SEPARATORS.finditer(text) if separator.end() < len(text))
+
+
+def _non_ascii_letter(value: str) -> bool:
+    """Kalshi tickers and the fields below are ASCII; a look-alike letter (Cyrillic Н/А, Greek Ν/Α) would slip
+    past the placeholder list."""
+    return any(not char.isascii() and char.isalpha() for char in value)
+
+
+def _suspect_name(value: str) -> bool:
+    """A placeholder, or text holding a non-ASCII letter: for names and codes, never for titles or labels."""
+    return _placeholder_name(value) or _non_ascii_letter(value)
 
 
 def _real_host(host: str) -> bool:
@@ -157,7 +179,7 @@ def _sources(series: _Row) -> set[tuple[str, str]] | None:
         if not isinstance(source, Mapping) or source.keys() != {"name", "url"}:
             return None
         name, url = _nonblank(source["name"]), _https_url(source["url"])
-        if name is None or _placeholder_name(name) or url is None:
+        if name is None or _suspect_name(name) or url is None:
             return None
         out.add((name, url))
     return out
@@ -189,8 +211,9 @@ def _terms_url(value: object) -> str | None:
     segments = [segment for segment in path.split("/") if segment]
     if not segments or re.search(r"(?:^|/)n/a(?:[/.]|$)", path):
         return None
-    # Each segment whole (n.a, t.b.d) and without its extension (tbd.pdf).
-    if any(_placeholder_name(part) for segment in segments for part in (segment, segment.rsplit(".", 1)[0])):
+    # Each segment, and each two neighbours joined (N/A™ spans two), whole and without its extension (tbd.pdf).
+    parts = [*segments, *(f"{first}/{second}" for first, second in zip(segments, segments[1:]))]
+    if any(_suspect_name(name) for part in parts for name in (part, part.rsplit(".", 1)[0])):
         return None
     return url
 
@@ -437,8 +460,8 @@ def _identity_gate(left: _Row, right: _Row, left_series: _Row, right_series: _Ro
     identity = (*event, *market_series, *series, *titles)
     if any(_nonblank(value) is None or _placeholder_name(value) for value in identity):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Missing or placeholder event, series or series title identity")
-    # Kalshi tickers are ASCII; a look-alike letter (Cyrillic Н/А) would slip past the placeholder list.
-    if any(not char.isascii() and char.isalpha() for value in (*event, *market_series, *series) for char in value):
+    # Titles may hold non-ASCII text; tickers may not.
+    if any(_non_ascii_letter(value) for value in (*event, *market_series, *series)):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "A ticker holds a non-ASCII letter")
     if (event[0] != event[1] or market_series[0] != market_series[1] or series[0] != series[1]
             or titles[0] != titles[1] or market_series[0] != series[0]):
@@ -463,7 +486,7 @@ def _venue_fields_gate(left: _Row, right: _Row) -> Verdict | None:
             if None in values:
                 return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"Invalid {field}")
         # The bounds type may decide inclusivity, so a blank one is no evidence.
-        elif field == "settlement_bounds_type" and any(_nonblank(value) is None or _placeholder_name(value)
+        elif field == "settlement_bounds_type" and any(_nonblank(value) is None or _suspect_name(value)
                                                        for value in values):
             return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
         if not _same_plain(*values):
@@ -476,7 +499,7 @@ def _early_close_gate(left: _Row, right: _Row) -> Verdict | None:
     conditions = _text(left.get("early_close_condition")), _text(right.get("early_close_condition"))
     if any(type(flag) is not bool for flag in flags):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or invalid early-close flag")
-    if None in conditions or any(flag and _placeholder_name(condition) for flag, condition in zip(flags, conditions)):
+    if None in conditions or any(flag and _suspect_name(condition) for flag, condition in zip(flags, conditions)):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
     if flags[0] != flags[1] or conditions[0] != conditions[1]:
         return Verdict("DIFFERENT_TERMS", "G4", "Early-close flags or conditions differ")

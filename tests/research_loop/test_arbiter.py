@@ -1520,14 +1520,8 @@ def test_verifier_placeholder_spellings_are_reviewed_per_identity_field(field, v
 def test_verifier_placeholder_spellings_are_placeholders_in_every_other_field(value):
     from valedia_trader.research_loop.arbiter import _placeholder_name
     assert _placeholder_name(value) is (value != "Н/А")
-    good = NEON_N4_GOOD
-    if value != "Н/А":
-        bounds = [market | {"settlement_bounds_type": value} for market in good]
-        assert _fed(*bounds)[:2] == ("UNPARSED_NEEDS_REVIEW", "G4")
-        early = [market | {"can_close_early": True, "early_close_condition": value} for market in good]
-        assert _fed(*early)[:2] == ("UNPARSED_NEEDS_REVIEW", "G4")
-        series = NEON_FED_SERIES | {"settlement_sources": [{"name": value, "url": "https://www.federalreserve.gov/x"}]}
-        assert _fed(*good, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+    # Round 9: the Cyrillic look-alike is not a listed placeholder, but its non-ASCII letters refuse it here too.
+    assert_refused_in_every_name_field(value)
 
 
 @pytest.mark.parametrize(("value", "placeholder"), [
@@ -1548,3 +1542,96 @@ def test_ticker_with_a_non_ascii_letter_is_reviewed(ticker):
     assert compare_terms(left, right, series, series, "strike") == NON_ASCII_TICKER
     event = strike(event_ticker=ticker), strike(68, event_ticker=ticker)
     assert compare_terms(*event, SERIES, SERIES, "strike") == NON_ASCII_TICKER
+
+
+# Round 9: symbols around placeholders, look-alike letters outside tickers, two test gaps, documented false reviews.
+def assert_refused_in_every_name_field(value):
+    good = NEON_N4_GOOD
+    bounds = [market | {"settlement_bounds_type": value} for market in good]
+    assert _fed(*bounds) == ("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
+    early = [market | {"can_close_early": True, "early_close_condition": value} for market in good]
+    assert _fed(*early) == ("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": value, "url": "https://www.federalreserve.gov/x"}]}
+    assert _fed(*good, series, series) == ("UNPARSED_NEEDS_REVIEW", "G1", "Missing or unrecognized settlement sources")
+    for path in (f"/terms/{value}", f"/terms/{value}/kxfed.pdf", f"/{value}.pdf"):
+        series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
+        assert _fed(*good, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1"), path
+
+
+SYMBOL_PLACEHOLDERS = ["N/A™", "N/A℡", "Ｎ/Ａ", "𝐍/𝐀", "TBD-26", "™N/A", "N/A®", "TBD℠-26"]
+
+
+@pytest.mark.parametrize("value", SYMBOL_PLACEHOLDERS)
+def test_symbols_around_a_placeholder_still_make_it_a_placeholder(value):
+    from valedia_trader.research_loop.arbiter import _placeholder_name
+    assert _placeholder_name(value)
+    assert_refused_in_every_name_field(value)
+
+
+@pytest.mark.parametrize("value", SYMBOL_PLACEHOLDERS)
+@pytest.mark.parametrize("field", ["event_ticker", "series_ticker", "series ticker", "series title"])
+def test_symbols_around_a_placeholder_in_identity_fields_are_reviewed(field, value):
+    if field == "event_ticker":
+        left, right, series = strike(event_ticker=value), strike(68, event_ticker=value), SERIES
+    elif field == "series title":
+        left, right, series = strike(), strike(68), SERIES | {"title": value}
+    else:
+        left, right = strike(series_ticker=value), strike(68, series_ticker=value)
+        series = SERIES | {"ticker": value}
+    assert compare_terms(left, right, series, series, "strike") == IDENTITY_PLACEHOLDER
+
+
+@pytest.mark.parametrize("value", ["Н/А", "Ν/Α", "н/а", "ν/α", "NОAA", "inclusivе", "kxfеd"])
+def test_look_alike_letters_refuse_names_codes_and_terms_segments(value):
+    from valedia_trader.research_loop.arbiter import _non_ascii_letter
+    assert _non_ascii_letter(value)
+    assert_refused_in_every_name_field(value)
+
+
+def test_titles_and_labels_may_hold_non_ascii_text():
+    series = SERIES | {"title": "Highest temperature in Zürich"}
+    pair_same = compare_terms(strike(subtitle="Zürich"), strike(68, subtitle="Zürich"), series, series, "strike")
+    check(pair_same, SAME)
+
+
+def test_one_side_cyrillic_event_ticker_gives_one_verdict_in_both_orders():
+    left, right = strike(event_ticker="KXHIGHNY-26NOV11"), strike(68, event_ticker="KXHIGHNY-26N\u041eV11")
+    forward = arbiter_compare_terms(left, right, SERIES, SERIES, "strike")
+    backward = arbiter_compare_terms(right, left, SERIES, SERIES, "strike")
+    assert forward == backward == NON_ASCII_TICKER
+
+
+@pytest.mark.parametrize("ticker", ["н/а", "kxfеd", "kxfed-26nоv"])
+def test_lowercase_non_ascii_tickers_are_reviewed(ticker):
+    event = strike(event_ticker=ticker), strike(68, event_ticker=ticker)
+    assert compare_terms(*event, SERIES, SERIES, "strike") == NON_ASCII_TICKER
+    markets = strike(series_ticker=ticker), strike(68, series_ticker=ticker)
+    series = SERIES | {"ticker": ticker}
+    assert compare_terms(*markets, series, series, "strike") == NON_ASCII_TICKER
+
+
+@pytest.mark.parametrize("path", ["/terms/N/A™", "/terms/n/a℡/kxfed.pdf", "/terms/t.b/d"])
+def test_placeholder_spanning_two_terms_url_segments_refuses(path):
+    series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
+    assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+
+
+# Known false reviews: the placeholder rules trade these for safety until the real-wording templates.
+@pytest.mark.parametrize("path", ["/docs/0.9/kxfed.pdf", "/terms/na-kxfed.pdf"])
+def test_documented_false_review_terms_url_segments(path):
+    series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
+    assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+
+
+def test_documented_false_review_titles_and_sources():
+    for title in ("None of the above", "Unknown Mortal"):
+        series = NEON_FED_SERIES | {"title": title}
+        assert _fed(*NEON_N4_GOOD, series, series) == IDENTITY_PLACEHOLDER
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": "NA Weather", "url": "https://www.weather.gov/x"}]}
+    assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+
+
+@pytest.mark.parametrize("value", ["N​A", "T​B​D", "N⁠/A-26"])
+def test_invisible_format_characters_do_not_hide_a_placeholder(value):
+    from valedia_trader.research_loop.arbiter import _placeholder_name
+    assert _placeholder_name(value)
