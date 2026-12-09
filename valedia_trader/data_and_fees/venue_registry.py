@@ -159,6 +159,52 @@ def _kalshi_price(price) -> Decimal:
     return kalshi_tick_price(price)
 
 
+def _kalshi_notional(count: Decimal, price: Decimal) -> float:
+    """count x tick price in the module's own exact context, so a caller's decimal context never leaks in.
+
+    Exact at prec 1024: a count has at most 309 digits and a tick price 4 places."""
+    with localcontext(Context(prec=1024)):
+        return float(count * price)
+
+
+# Guard: a stored Kalshi record is plain JSON.
+# State: the raw series and changes about to be copied. Values: dict, list, str, int, float, bool, None and
+#   Decimal at any depth (the top-level series and each change may be any Mapping, the history a list or
+#   tuple); anything else (a generator, a set, a tuple or a non-dict Mapping inside, a non-str key, a
+#   cycle, nesting deeper than _PLAIN_DEPTH). Pre: every value is one of the plain types. Refusal:
+#   UnverifiedFeeError, so the copy never raises TypeError and the old entry is dropped.
+_PLAIN_SCALARS = (str, int, float, bool, type(None), Decimal)
+_PLAIN_DEPTH = 64
+
+
+def _require_plain_value(value, depth: int, path: str) -> None:
+    if depth > _PLAIN_DEPTH:
+        raise UnverifiedFeeError(f"Kalshi fee record nested deeper than {_PLAIN_DEPTH} levels at {path}")
+    if type(value) in _PLAIN_SCALARS:
+        return
+    if type(value) is dict:
+        items = value.items()
+    elif type(value) is list:
+        items = enumerate(value)
+    else:
+        raise UnverifiedFeeError(
+            f"Kalshi fee record holds a {type(value).__name__} at {path}; only plain JSON values are stored")
+    for key, item in items:
+        if type(value) is dict and type(key) is not str:
+            raise UnverifiedFeeError(f"Kalshi fee record has a non-string key {key!r} at {path}")
+        _require_plain_value(item, depth + 1, f"{path}[{key!r}]")
+
+
+def _require_plain_record(series: Mapping, fee_changes) -> None:
+    """Every value in the series and each change is plain JSON (dict, list, str, int, float, bool, None,
+    Decimal); a nesting limit also stops a cycle."""
+    for label, record in [("series", series)] + [(f"fee_changes[{i}]", c) for i, c in enumerate(fee_changes)]:
+        for key, value in record.items():
+            if type(key) is not str:
+                raise UnverifiedFeeError(f"Kalshi fee record has a non-string key {key!r} in {label}")
+            _require_plain_value(value, 1, f"{label}[{key!r}]")
+
+
 def _kalshi_fee(rate: float, count: Decimal, price: Decimal) -> float:
     """rate x count x P x (1 - P), computed exactly and rounded up to the cent once.
 
@@ -251,6 +297,7 @@ class VenueRegistry:
         try:
             validate_series_record(series, fee_changes, effective_from=effective_from,
                                    documented_baseline=documented_baseline)
+            _require_plain_record(series, fee_changes)       # so the copy below can never fail
             # Plain dict copies, so any Mapping (a read-only view included) can be stored and resolved.
             stored = deepcopy((dict(series), [dict(change) for change in fee_changes],
                                utc_instant(effective_from, require_offset=True), documented_baseline))
@@ -334,7 +381,7 @@ class VenueRegistry:
             count = Decimal(int(quantity))
             commission = _kalshi_fee(rate, count, exact_price)
             extra = fixed
-            notional = float(count * exact_price)
+            notional = _kalshi_notional(count, exact_price)
         else:                                   # non-Kalshi venue on the quadratic model: main's code
             if quantity is None or quantity < 0 or price is None or not 0.0 < price < 1.0:
                 raise ValueError("the Kalshi fee needs contracts and a price strictly between 0 and 1")
@@ -369,7 +416,7 @@ class VenueRegistry:
         elif quantity is None or price is None:
             base = 0.0
         else:                                   # both legs already validated quantity and price
-            base = float(quantity) * float(price)
+            base = _kalshi_notional(Decimal(int(quantity)), kalshi_tick_price(price))   # the snapped tick
         if base <= 0:
             raise ValueError("round trip needs a positive notional")
         return (a.total + b.total) / base * 1e4

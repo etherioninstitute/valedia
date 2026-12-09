@@ -1,3 +1,4 @@
+import decimal
 import math
 from datetime import date, datetime, timedelta, timezone
 
@@ -775,3 +776,116 @@ def test_kalshi_round_trip_accepts_a_python_int_float_or_decimal_notional(reg, n
     reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
     assert reg.round_trip_cost_bps("kalshi", "event_contract", notional, quantity=100, price=0.5,
                                    as_of="2026-02-01T00:00:00Z", series_ticker="Q") == pytest.approx(700)
+
+
+# ---- Guard: a caller's decimal context never reaches the Kalshi fee ---------------------------------------
+# State: the thread's decimal context at the call. Values: a 3-digit context trapping Inexact (the
+#   verifier's), and a 1-digit context trapping every signal. Pre: none on the caller. Post: fee_for,
+#   round_trip_cost_bps and fill_fee_mismatch give the same answers as under the default context.
+HOSTILE_CONTEXTS = [
+    lambda: decimal.Context(prec=3, traps=[decimal.Inexact]),
+    lambda: decimal.Context(prec=1, traps=[decimal.Inexact, decimal.Rounded, decimal.Clamped, decimal.Subnormal,
+                                           decimal.Underflow, decimal.Overflow, decimal.InvalidOperation,
+                                           decimal.DivisionByZero, decimal.FloatOperation]),
+]
+
+
+@pytest.mark.parametrize("make_context", HOSTILE_CONTEXTS, ids=["prec3-inexact", "prec1-all-traps"])
+@pytest.mark.parametrize("price", [0.1234, Decimal("0.1234"), 1 - 0.7])
+def test_kalshi_fee_ignores_the_callers_decimal_context(reg, make_context, price):
+    from valedia_trader.data_and_fees.kalshi_series_fees import FeeCoefficients, fill_fee_mismatch
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    kwargs = dict(quantity=7, price=price, as_of="2026-02-01T00:00:00Z", series_ticker="Q")
+    fee = reg.fee_for("kalshi", "event_contract", "taker", **kwargs)
+    trip = reg.round_trip_cost_bps("kalshi", "event_contract", 0, **kwargs)
+    check = fill_fee_mismatch(FeeCoefficients(0.0, 0.07), [(price, 7, True, Decimal("0.06"))])
+    with decimal.localcontext(make_context()):
+        assert reg.fee_for("kalshi", "event_contract", "taker", **kwargs) == fee
+        assert reg.round_trip_cost_bps("kalshi", "event_contract", 0, **kwargs) == trip
+        assert fill_fee_mismatch(FeeCoefficients(0.0, 0.07), [(price, 7, True, Decimal("0.06"))]) == check
+
+
+def test_kalshi_notional_ignores_the_callers_decimal_context():
+    # The verifier's case on the helper itself: 7 x 0.1234 = 0.8638 needs 4 digits.
+    with decimal.localcontext(decimal.Context(prec=3, traps=[decimal.Inexact])):
+        assert venue_registry._kalshi_notional(Decimal(7), Decimal("0.1234")) == 0.8638
+
+
+# ---- Guard: a stored Kalshi record is plain JSON ----------------------------------------------------------
+def _gen():
+    yield 1
+
+
+BAD_VALUES = [_gen(), {1, 2}, (1, 2), MappingProxyType({"a": 1}), {1: "x"}, np.float64(1.0), object(),
+              b"x", datetime(2026, 1, 1, tzinfo=timezone.utc), [_gen()], {"deep": [{"x": {3}}]}]
+
+
+@pytest.mark.parametrize("where", ["series", "change"])
+@pytest.mark.parametrize("bad", BAD_VALUES, ids=lambda v: type(v).__name__)
+def test_kalshi_record_with_a_non_json_value_refuses_and_drops_the_old_entry(reg, where, bad):
+    good_series = {"ticker": "Q", "fee_type": "quadratic"}
+    reg.register_kalshi_series(good_series, [], effective_from="2026-01-01T00:00:00Z")
+    series, history = dict(good_series), []
+    if where == "series":
+        series["extra"] = bad
+    else:
+        history = [{"series_ticker": "Q", "scheduled_ts": "2025-06-01T00:00:00Z", "fee_type": "quadratic",
+                    "fee_multiplier": 1, "extra": bad}]
+    for store in (lambda: reg.register_kalshi_series(series, history, effective_from="2026-01-01T00:00:00Z"),
+                  lambda: reg.load_kalshi_series(series, history, observed_at="2026-01-01T00:00:00Z")):
+        with pytest.raises(UnverifiedFeeError, match="Kalshi fee record"):
+            store()
+        with pytest.raises(UnverifiedFeeError, match="no Kalshi fee schedule"):
+            reg.fee_for("kalshi", "event_contract", "taker", quantity=1, price=0.5, series_ticker="Q")
+        reg.register_kalshi_series(good_series, [], effective_from="2026-01-01T00:00:00Z")
+
+
+def test_kalshi_record_cycle_or_deep_nesting_refuses(reg):
+    cycle = {"ticker": "Q", "fee_type": "quadratic", "loop": []}
+    cycle["loop"].append(cycle["loop"])
+    deep = {"ticker": "Q", "fee_type": "quadratic", "nest": []}
+    node = deep["nest"]
+    for _ in range(100):
+        node.append([])
+        node = node[0]
+    for series in (cycle, deep):
+        with pytest.raises(UnverifiedFeeError, match="nested deeper"):
+            reg.register_kalshi_series(series, [], effective_from="2026-01-01T00:00:00Z")
+
+
+def test_kalshi_record_of_plain_json_values_is_stored(reg):
+    series = {"ticker": "Q", "fee_type": "quadratic", "fee_multiplier": 1, "title": "x", "open": True,
+              "note": None, "tags": ["a", {"b": [1, 2.5, Decimal("0.1")]}]}
+    reg.register_kalshi_series(MappingProxyType(series), [], effective_from="2026-01-01T00:00:00Z")
+    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
+                       series_ticker="Q").commission == 1.75
+
+
+# ---- Guard: the Kalshi round-trip base is the snapped tick ------------------------------------------------
+@pytest.mark.parametrize("notional", [0, None])
+def test_kalshi_round_trip_base_uses_the_snapped_tick(reg, notional):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    wrong = []
+    for c in range(1, 100):
+        for price, written in ((1 - c * 0.01, f"0.{100 - c:02d}"), (c * 0.01, f"0.{c:02d}")):
+            for count in (1, 100, 625):
+                trip = [reg.round_trip_cost_bps("kalshi", "event_contract", notional, quantity=count, price=p,
+                                                as_of="2026-02-01T00:00:00Z", series_ticker="Q")
+                        for p in (price, Decimal(written))]
+                if trip[0] != trip[1]:
+                    wrong.append((repr(price), count, trip))
+    assert wrong == []
+    assert (reg.round_trip_cost_bps("kalshi", "event_contract", notional, quantity=100, price=1 - 0.7,
+                                    as_of="2026-02-01T00:00:00Z", series_ticker="Q")
+            == reg.round_trip_cost_bps("kalshi", "event_contract", notional, quantity=100, price=Decimal("0.3"),
+                                       as_of="2026-02-01T00:00:00Z", series_ticker="Q"))
+
+
+@pytest.mark.parametrize("where", ["series", "change"])
+def test_kalshi_record_with_a_non_string_top_level_key_refuses(reg, where):
+    series = {"ticker": "Q", "fee_type": "quadratic"}
+    history = [{"series_ticker": "Q", "scheduled_ts": "2025-06-01T00:00:00Z", "fee_type": "quadratic",
+                "fee_multiplier": 1}]
+    (series if where == "series" else history[0])[1] = "x"
+    with pytest.raises(UnverifiedFeeError, match="non-string key"):
+        reg.register_kalshi_series(series, history, effective_from="2026-01-01T00:00:00Z")
