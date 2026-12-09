@@ -1097,7 +1097,9 @@ def test_g4_early_close_flags_that_differ_under_one_condition_are_different_term
 
 def test_g4_identical_label_with_a_number_that_is_not_the_slot_is_reviewed():
     pair(strike(subtitle="Top 10"), strike(68, subtitle="Top 10"), REVIEW, "G4")
-    pair(strike(subtitle="Top ten"), strike(68, subtitle="Top ten"))
+    # Round 10: a spelled-out number could stand for any strike, so it reviews too; plain words still pair.
+    pair(strike(subtitle="Top ten"), strike(68, subtitle="Top ten"), REVIEW, "G4")
+    pair(strike(subtitle="Top seed"), strike(68, subtitle="Top seed"))
 
 
 VENUE = {"settlement_bounds_type": "default", "price_level_structure": "linear_cent",
@@ -1497,14 +1499,20 @@ def test_date_pair_clock_differs_by_minutes_only_is_reviewed():
 
 VERIFIER_PLACEHOLDERS = ["Ｎ/Ａ", "Н/А", "N/A-26", "TBD-26", "0", "x", "xxx", "test", "sample", "dummy", "undefined",
                          "pending"]
-NON_ASCII_TICKER = ("UNPARSED_NEEDS_REVIEW", "G1", "A ticker holds a non-ASCII letter")
+NON_ASCII_TICKER = ("UNPARSED_NEEDS_REVIEW", "G1", "A ticker is not printable ASCII")
+
+
+def identity_expectation(field, value):
+    """Round 10: tickers face the ASCII allowlist before the placeholder test; titles only the placeholder test."""
+    from valedia_trader.research_loop.arbiter import _ascii_name
+    if field != "series title" and _ascii_name(value) is None:
+        return NON_ASCII_TICKER
+    return IDENTITY_PLACEHOLDER
 
 
 @pytest.mark.parametrize("value", VERIFIER_PLACEHOLDERS)
 @pytest.mark.parametrize("field", ["event_ticker", "series_ticker", "series ticker", "series title"])
 def test_verifier_placeholder_spellings_are_reviewed_per_identity_field(field, value):
-    if field == "series title" and value == "Н/А":
-        pytest.skip("titles may hold non-ASCII text; the Cyrillic look-alike is refused on tickers only")
     if field == "event_ticker":
         left, right, series = strike(event_ticker=value), strike(68, event_ticker=value), SERIES
     elif field == "series title":
@@ -1512,14 +1520,14 @@ def test_verifier_placeholder_spellings_are_reviewed_per_identity_field(field, v
     else:  # the two series tickers agree, so only the placeholder or ASCII test can refuse them
         left, right = strike(series_ticker=value), strike(68, series_ticker=value)
         series = SERIES | {"ticker": value}
-    expected = NON_ASCII_TICKER if value == "Н/А" else IDENTITY_PLACEHOLDER
-    assert compare_terms(left, right, series, series, "strike") == expected
+    # Round 10: the Cyrillic look-alike title now maps to N/A and reviews as a placeholder.
+    assert compare_terms(left, right, series, series, "strike") == identity_expectation(field, value)
 
 
 @pytest.mark.parametrize("value", VERIFIER_PLACEHOLDERS)
 def test_verifier_placeholder_spellings_are_placeholders_in_every_other_field(value):
     from valedia_trader.research_loop.arbiter import _placeholder_name
-    assert _placeholder_name(value) is (value != "Н/А")
+    assert _placeholder_name(value)  # round 10: the Cyrillic look-alike maps to N/A
     # Round 9: the Cyrillic look-alike is not a listed placeholder, but its non-ASCII letters refuse it here too.
     assert_refused_in_every_name_field(value)
 
@@ -1535,7 +1543,7 @@ def test_placeholder_name_whole_and_leading_word_rules(value, placeholder):
     assert _placeholder_name(value) is placeholder
 
 
-@pytest.mark.parametrize("ticker", ["KXFЕD", "KXFED-26Ａ", "KXΦED"])
+@pytest.mark.parametrize("ticker", ["KXFЕD", "KXFED-26Ä", "KXΦED"])
 def test_ticker_with_a_non_ascii_letter_is_reviewed(ticker):
     left, right = strike(series_ticker=ticker), strike(68, series_ticker=ticker)
     series = SERIES | {"ticker": ticker}
@@ -1546,11 +1554,17 @@ def test_ticker_with_a_non_ascii_letter_is_reviewed(ticker):
 
 # Round 9: symbols around placeholders, look-alike letters outside tickers, two test gaps, documented false reviews.
 def assert_refused_in_every_name_field(value):
+    from valedia_trader.research_loop.arbiter import _ascii_name
     good = NEON_N4_GOOD
+    ascii_text = _ascii_name(value) is not None
     bounds = [market | {"settlement_bounds_type": value} for market in good]
-    assert _fed(*bounds) == ("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
+    assert _fed(*bounds) == (("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
+                             if ascii_text else
+                             ("UNPARSED_NEEDS_REVIEW", "G1", "The settlement_bounds_type is not printable ASCII"))
     early = [market | {"can_close_early": True, "early_close_condition": value} for market in good]
-    assert _fed(*early) == ("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
+    assert _fed(*early) == (("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
+                            if ascii_text else
+                            ("UNPARSED_NEEDS_REVIEW", "G1", "The early-close condition is not printable ASCII"))
     series = NEON_FED_SERIES | {"settlement_sources": [{"name": value, "url": "https://www.federalreserve.gov/x"}]}
     assert _fed(*good, series, series) == ("UNPARSED_NEEDS_REVIEW", "G1", "Missing or unrecognized settlement sources")
     for path in (f"/terms/{value}", f"/terms/{value}/kxfed.pdf", f"/{value}.pdf"):
@@ -1578,13 +1592,13 @@ def test_symbols_around_a_placeholder_in_identity_fields_are_reviewed(field, val
     else:
         left, right = strike(series_ticker=value), strike(68, series_ticker=value)
         series = SERIES | {"ticker": value}
-    assert compare_terms(left, right, series, series, "strike") == IDENTITY_PLACEHOLDER
+    assert compare_terms(left, right, series, series, "strike") == identity_expectation(field, value)
 
 
 @pytest.mark.parametrize("value", ["Н/А", "Ν/Α", "н/а", "ν/α", "NОAA", "inclusivе", "kxfеd"])
 def test_look_alike_letters_refuse_names_codes_and_terms_segments(value):
-    from valedia_trader.research_loop.arbiter import _non_ascii_letter
-    assert _non_ascii_letter(value)
+    from valedia_trader.research_loop.arbiter import _ascii_name
+    assert _ascii_name(value) is None
     assert_refused_in_every_name_field(value)
 
 
@@ -1635,3 +1649,163 @@ def test_documented_false_review_titles_and_sources():
 def test_invisible_format_characters_do_not_hide_a_placeholder(value):
     from valedia_trader.research_loop.arbiter import _placeholder_name
     assert _placeholder_name(value)
+
+
+# Round 10: an ASCII allowlist for names, contiguous URL runs, look-alike numbers, look-alike titles, length.
+VERIFIER_R10_NAMES = ["N/Ⓐ", "NⒶ", "TⒷD", "№ne", "🄽/A", "Ⓝ/A", "‮A/N"]
+
+
+@pytest.mark.parametrize("value", VERIFIER_R10_NAMES)
+def test_letter_like_symbols_and_bidi_controls_refuse_every_name_field(value):
+    assert_refused_in_every_name_field(value)
+
+
+@pytest.mark.parametrize("value", VERIFIER_R10_NAMES)
+@pytest.mark.parametrize("field", ["event_ticker", "series_ticker", "series ticker"])
+def test_letter_like_symbols_and_bidi_controls_refuse_tickers(field, value):
+    if field == "event_ticker":
+        left, right, series = strike(event_ticker=value), strike(68, event_ticker=value), SERIES
+    else:
+        left, right = strike(series_ticker=value), strike(68, series_ticker=value)
+        series = SERIES | {"ticker": value}
+    assert compare_terms(left, right, series, series, "strike")[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+    assert compare_terms(left, right, series, series, "strike") == identity_expectation(field, value)
+
+
+@pytest.mark.parametrize("value", ["KX​FED", "KX­FED", "KX⁦FED", "KXFED‍", "KX\u0007FED"])
+def test_control_and_format_characters_refuse_names(value):
+    from valedia_trader.research_loop.arbiter import _ascii_name
+    assert _ascii_name(value) is None
+    left, right = strike(series_ticker=value), strike(68, series_ticker=value)
+    series = SERIES | {"ticker": value}
+    assert compare_terms(left, right, series, series, "strike") == NON_ASCII_TICKER
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": value, "url": "https://www.federalreserve.gov/x"}]}
+    assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+
+
+@pytest.mark.parametrize("path", ["/terms/%E2%80%AEA%2FN.pdf", "/terms/%E2%80%8Bkxfed.pdf", "/terms/kx%C2%ADfed.pdf",
+                                  "/terms/%D0%9D%2F%D0%90.pdf", "/terms/%E2%93%9D%2FA.pdf", "/terms/%FF.pdf"])
+def test_percent_decoded_terms_url_segments_must_be_ascii_names(path):
+    series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
+    assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+
+
+def test_fullwidth_ticker_normalises_but_is_compared_as_written():
+    from valedia_trader.research_loop.arbiter import _ascii_name
+    assert _ascii_name("KXFED-26Ａ") == "KXFED-26A"
+    left, right = strike(event_ticker="KXHIGHNY-26NOV11"), strike(68, event_ticker="KXHIGHNY-26NOV1１")
+    assert compare_terms(left, right, SERIES, SERIES, "strike") == (
+        "UNPARSED_NEEDS_REVIEW", "G1", "Markets are not from one event of the supplied series")
+
+
+@pytest.mark.parametrize("path", ["/terms/t/b/d.pdf", "/terms/to/be/determined.pdf", "/terms/n/o/n/e.pdf",
+                                  "/t/b/d", "/terms/n/a/kxfed.pdf", "/terms/p/l/a/c/e/h/o/l/d/e/r", "/x/kxfed.pdf",
+                                  "/terms/T/B/D-26.pdf"])
+def test_placeholder_spelled_across_contiguous_terms_url_segments_refuses(path):
+    series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
+    assert _fed(*NEON_N4_GOOD, series, series)[:2] == ("UNPARSED_NEEDS_REVIEW", "G1")
+
+
+@pytest.mark.parametrize("path", ["/terms/kxfed.pdf", "/contract_terms/FED.pdf", "/terms/a/b/kxfed.pdf",
+                                  "/terms/2026/06/kxfed.pdf", "/n/terms/kxfed.pdf"])
+def test_real_terms_url_paths_still_pass(path):
+    series = NEON_FED_SERIES | {"contract_terms_url": f"https://kalshi.com{path}"}
+    assert _fed(*NEON_N4_GOOD, series, series) == SAME_VERDICT
+
+
+@pytest.mark.parametrize("label", ["above six percent", "above ⁶%", "above Ⅵ%", "above VI%", "above V%",
+                                   "above ٦%", "above ½%", "above 5½%", "above 𝟲%", "above half a percent",
+                                   "above Five%", "above ⑥%"])
+def test_look_alike_numbers_in_labels_are_reviewed(label):
+    for field in ("subtitle", "yes_sub_title", "no_sub_title"):
+        left = _neon_fed(5, "above 5%", "No") | {field: label}
+        right = _neon_fed(6, "above 6%", "No") | {field: label}
+        assert _fed(left, right)[:2] == ("UNPARSED_NEEDS_REVIEW", "G4"), field
+
+
+@pytest.mark.parametrize("title", ["Fed above ６%?", "Fed above six?", "Super Bowl LX Fed", "Fed in Ⅻ", "Fed at ²"])
+def test_look_alike_numbers_in_titles_are_reviewed(title):
+    left, right = _neon_fed(5, "above 5%", "No") | {"title": title}, _neon_fed(6, "above 6%", "No") | {"title": title}
+    assert _fed(left, right) == ("UNPARSED_NEEDS_REVIEW", "G4",
+                                 "Market titles or subject labels do not establish the same subject")
+
+
+@pytest.mark.parametrize("rule", ["If the federal funds rate is above {n}% in Ⅱ, the market resolves to yes.",
+                                  "If the federal funds rate is above {n}%, the market resolves to yes, in two weeks."])
+def test_look_alike_numbers_in_rules_are_reviewed(rule):
+    left = _neon_fed(5, "above 5%", "No") | {"rules_primary": rule.format(n=5)}
+    right = _neon_fed(6, "above 6%", "No") | {"rules_primary": rule.format(n=6)}
+    assert _fed(left, right)[:2] == ("UNPARSED_NEEDS_REVIEW", "G2")
+
+
+def test_superscript_strike_in_the_rule_is_reviewed():
+    left = _neon_fed(5, "above 5%", "No") | {"rules_primary": "If the federal funds rate is above ⁵%, the market resolves to yes."}
+    assert _fed(left, _neon_fed(6, "above 6%", "No"))[:2] == ("UNPARSED_NEEDS_REVIEW", "G2")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("title", "Fed decision in December"), ("title", "São Paulo high"), ("title", "Zürich"), ("subtitle", "Zürich"),
+    ("title", "Fed decision, mid-year"), ("subtitle", "Seasonal mix"), ("title", "Ｆｅｄ decision"),
+])
+def test_ordinary_titles_and_labels_still_pair(field, value):
+    left = _neon_fed(5, "above 5%", "No") | {field: value}
+    right = _neon_fed(6, "above 6%", "No") | {field: value}
+    assert _fed(left, right) == SAME_VERDICT
+
+
+def test_fullwidth_slot_token_still_collides_with_the_mask():
+    left, right = strike(title="Highest ＜strike＞ in Central Park?"), strike(68, title="Highest ＜strike＞ in Central Park?")
+    assert compare_terms(left, right, SERIES, SERIES, "strike") == (
+        "UNPARSED_NEEDS_REVIEW", "G2", "The title contains a reserved slot token")
+
+
+@pytest.mark.parametrize("title", ["Н/А", "N/Aᵀᴹ", "N/Aª", "Ν/Α", "н/а", "ТВD", "N/A™", "Ⓝ/A"])
+def test_look_alike_placeholder_titles_are_reviewed(title):
+    series = NEON_FED_SERIES | {"title": title}
+    assert _fed(*NEON_N4_GOOD, series, series) == IDENTITY_PLACEHOLDER
+    left, right = (market | {"title": title} for market in NEON_N4_GOOD)
+    assert _fed(left, right) == ("UNPARSED_NEEDS_REVIEW", "G4",
+                                 "Market titles or subject labels do not establish the same subject")
+
+
+@pytest.mark.parametrize("title", ["Москва high", "São Paulo high", "Zürich", "Αθήνα rate", "Naïve forecast"])
+def test_non_ascii_titles_that_are_not_placeholders_still_pair(title):
+    series = NEON_FED_SERIES | {"title": title}
+    assert _fed(*NEON_N4_GOOD, series, series) == SAME_VERDICT
+
+
+TOO_LONG = ("UNPARSED_NEEDS_REVIEW", "G5", "A text field is longer than 512 characters")
+
+
+def test_text_fields_longer_than_512_characters_are_reviewed():
+    long_title = "Fed decision " + "x" * 500  # 513 characters
+    assert len(long_title) == 513
+    left, right = (market | {"title": long_title} for market in NEON_N4_GOOD)
+    assert _fed(left, right) == TOO_LONG
+    ok_title = long_title[:512]
+    left, right = (market | {"title": ok_title} for market in NEON_N4_GOOD)
+    assert _fed(left, right) == SAME_VERDICT
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": "Fed" * 200, "url": "https://www.federalreserve.gov/x"}]}
+    assert _fed(*NEON_N4_GOOD, series, series) == TOO_LONG
+    left = NEON_N4_GOOD[0] | {"custom_strike": {"k" * 513: 5}}
+    assert _fed(left, NEON_N4_GOOD[1]) == TOO_LONG
+
+
+@pytest.mark.parametrize("value", ["a" * 16000, "n/" * 8000, "x " * 8000, "Ⓐ" * 16000, "N/A" + "-" * 15997,
+                                   "na" + "." * 15998, "т" * 16000])
+def test_placeholder_name_is_linear(value):
+    import time
+    from valedia_trader.research_loop.arbiter import _placeholder_name
+    assert len(value) == 16000
+    started = time.perf_counter()
+    _placeholder_name(value)
+    assert time.perf_counter() - started < 0.1
+
+
+@pytest.mark.parametrize("url", ["https://www.federalreserve.gov/x​", "https://www.federalreserve.gov/x‮",
+                                 "https://www.federalreserve.gov/x\x7f", "https://www.federalreserve.gov/x\x85"])
+def test_source_url_with_a_control_or_format_character_is_reviewed(url):
+    # Source URLs get no segment allowlist, so the URL check itself must refuse Cc and Cf characters.
+    series = NEON_FED_SERIES | {"settlement_sources": [{"name": "Federal Reserve", "url": url}]}
+    assert _fed(*NEON_N4_GOOD, series, series) == (
+        "UNPARSED_NEEDS_REVIEW", "G1", "Missing or unrecognized settlement sources")

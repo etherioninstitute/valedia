@@ -5,11 +5,16 @@ market's event (the event's series) before calling. Without it every pair is UNP
 The rule, title and label templates cover synthetic Stage 0 wording only; templates for real Kalshi wording are a
 later task, and until then real rows also end in review.
 
-The placeholder rules trade some false reviews for safety: a leading listed word, a whole-value word such as
-"0" or "test", or any non-ASCII letter in a ticker, source name, bounds type, early-close condition or terms-URL
-segment sends the pair to review, so real values such as the title "None of the above", the source "NA Weather"
-or the URL segments /docs/0.9/ and na-kxfed.pdf refuse too. These rules will be revisited with the real-wording
-templates.
+The placeholder and text rules trade some false reviews for safety, and will be revisited with the real-wording
+templates:
+- Placeholders: a leading listed word, or a whole-value word such as "0" or "test", sends the pair to review, so
+  real values such as the title "None of the above", the source "NA Weather" or the URL segments /docs/0.9/ and
+  na-kxfed.pdf refuse too.
+- Names and codes (tickers, source names, settlement_bounds_type, early_close_condition, terms-URL segments) must be
+  printable ASCII after NFKC, so an accented source name or a curly apostrophe in an early-close condition refuses.
+- Titles, labels and rules are compared after NFKC and must write numbers in ASCII digits only, so a spelled-out
+  number ("one", "half"), an uppercase Roman-numeral-like word ("DC", "MILD") or any other numeral refuses.
+- Any text field longer than 512 characters refuses.
 """
 
 from __future__ import annotations
@@ -110,6 +115,34 @@ def _text(value: object) -> str | None:
     return " ".join(value.casefold().split()) if isinstance(value, str) else None
 
 
+# Numbers in titles, labels and rules must be ASCII digits: words and Roman numerals could stand for any strike.
+_SPELLED_NUMBER = re.compile(
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen"
+    r"|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million"
+    r"|billion|trillion|half|quarter)\b", re.IGNORECASE)
+_ROMAN_NUMERAL = re.compile(
+    r"\b[IVXLCDM]{2,}\b"
+    r"|(?<![A-Za-z])(?:\$\s*[IVXLCDM]|[IVXLCDM]\s*(?:%|(?i:degrees|bps|percent|points)))(?![A-Za-z])")
+
+
+def _other_numeral(char: str) -> bool:
+    return unicodedata.category(char)[0] == "N" and not "0" <= char <= "9"
+
+
+def _compared_text(value: object) -> str | None:
+    """A title, label or rule as compared: NFKC, case folded, spaces collapsed. None (review) when a number is
+    written in anything but ASCII digits, before or after NFKC: other scripts' digits, superscripts, fullwidth
+    digits, Roman numerals, or words."""
+    if not isinstance(value, str):
+        return None
+    text = unicodedata.normalize("NFKC", value)
+    if any(_other_numeral(char) for char in value) or any(_other_numeral(char) for char in text):
+        return None
+    if _SPELLED_NUMBER.search(text) or _ROMAN_NUMERAL.search(text):
+        return None
+    return " ".join(text.casefold().split())
+
+
 def _nonblank(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
@@ -122,6 +155,12 @@ _PLACEHOLDER_NAMES = frozenset((
 # Words that are placeholders only as the whole value: "Test" is one, "Testing Fed" and KXTEST2026 are not.
 _PLACEHOLDER_WHOLE = _PLACEHOLDER_NAMES | {"test", "sample", "dummy", "undefined", "pending", "xxx", "x", "0"}
 _SEPARATORS = re.compile(r"[\W_]+")
+_LONGEST_PLACEHOLDER = max(map(len, _PLACEHOLDER_WHOLE))
+# Cyrillic and Greek letters that read as Latin ones; Cyrillic Н maps to N so the Russian Н/А reads as N/A.
+_CONFUSABLES = str.maketrans(
+    "АВСЕНКМОРТХУавсенкмортхуΑΒΕΗΚΜΝΟΡΤΧΥαβεηκμνορτχυ",
+    "ABCENKMOPTXYabcenkmoptxyABEHKMNOPTXYabehkmnoptxy",
+)
 # Names reserved for documentation, testing or private networks never host real contract terms.
 _RESERVED_TLDS = frozenset(("test", "invalid", "local", "localdomain", "internal", "lan", "home", "arpa", "onion"))
 # Any label, not only the top one: example.io, example.co.uk and localhost.localdomain are not real hosts.
@@ -131,31 +170,39 @@ _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _HOST_TLD = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
 
 
-def _marks_to_spaces(text: str) -> str:
-    """Every punctuation or symbol character (Unicode P* and S*) becomes a space."""
-    return "".join(" " if unicodedata.category(char)[0] in "PS" else char for char in text)
+def _placeholder_text(text: str) -> bool:
+    """Placeholder test on normalised, case-folded text, in linear time: a listed name as the whole value once
+    separators are dropped, or a listed name followed by a separator and more."""
+    if _SEPARATORS.sub("", text) in _PLACEHOLDER_WHOLE:
+        return True
+    prefix, start = "", 0
+    for separator in _SEPARATORS.finditer(text):
+        prefix += text[start:separator.start()]
+        start = separator.end()
+        if len(prefix) > _LONGEST_PLACEHOLDER:
+            return False
+        if prefix and start < len(text) and prefix in _PLACEHOLDER_NAMES:
+            return True
+    return False
 
 
 def _placeholder_name(value: str) -> bool:
-    """The one placeholder test. Punctuation and symbols become separators before and after NFKC (so N/A™ stays
-    N/A, and fullwidth or bold N/A becomes N/A), then case is folded and separators dropped: a listed name as the
-    whole value (N/A, n.a, t.b.d, TODO, test), or a listed name followed by a separator and more (N/A-26, TBD-26)."""
-    text = _marks_to_spaces(unicodedata.normalize("NFKC", _marks_to_spaces(value))).casefold()
-    if _SEPARATORS.sub("", text) in _PLACEHOLDER_WHOLE:
-        return True
-    return any(_SEPARATORS.sub("", text[:separator.start()]) in _PLACEHOLDER_NAMES - {""}
-               for separator in _SEPARATORS.finditer(text) if separator.end() < len(text))
+    """The one placeholder test (N/A, n.a, t.b.d, TODO, test; N/A-26, TBD-26). It reads the value after NFKC
+    (fullwidth, circled or bold letters, № become plain ones) and after mapping Cyrillic and Greek look-alikes, and
+    also with every compatibility character dropped (so N/A™, N/Aᵀᴹ and N/Aª still read as N/A)."""
+    plain = "".join(char for char in value if unicodedata.normalize("NFKC", char) == char)
+    return any(_placeholder_text(unicodedata.normalize("NFKC", variant).translate(_CONFUSABLES).casefold())
+               for variant in (value, plain))
 
 
-def _non_ascii_letter(value: str) -> bool:
-    """Kalshi tickers and the fields below are ASCII; a look-alike letter (Cyrillic Н/А, Greek Ν/Α) would slip
-    past the placeholder list."""
-    return any(not char.isascii() and char.isalpha() for char in value)
-
-
-def _suspect_name(value: str) -> bool:
-    """A placeholder, or text holding a non-ASCII letter: for names and codes, never for titles or labels."""
-    return _placeholder_name(value) or _non_ascii_letter(value)
+def _ascii_name(value: str) -> str | None:
+    """A name or code (ticker, source name, bounds type, early-close condition, terms-URL segment) as NFKC
+    printable ASCII. None when it holds a control or format character (bidi, zero-width) or when NFKC leaves
+    anything outside 0x20-0x7E: an allowlist, so look-alike letters and new symbols cannot slip through."""
+    if any(unicodedata.category(char) in ("Cc", "Cf") for char in value):
+        return None
+    text = unicodedata.normalize("NFKC", value)
+    return text if all(" " <= char <= "~" for char in text) else None
 
 
 def _real_host(host: str) -> bool:
@@ -179,7 +226,7 @@ def _sources(series: _Row) -> set[tuple[str, str]] | None:
         if not isinstance(source, Mapping) or source.keys() != {"name", "url"}:
             return None
         name, url = _nonblank(source["name"]), _https_url(source["url"])
-        if name is None or _suspect_name(name) or url is None:
+        if name is None or _ascii_name(name) is None or _placeholder_name(name) or url is None:
             return None
         out.add((name, url))
     return out
@@ -207,14 +254,20 @@ def _terms_url(value: object) -> str | None:
     url = _https_url(value)
     if url is None:
         return None
-    path = unquote(urlsplit(url).path).casefold()
+    path = unquote(urlsplit(url).path)
     segments = [segment for segment in path.split("/") if segment]
-    if not segments or re.search(r"(?:^|/)n/a(?:[/.]|$)", path):
+    if not segments or any(_ascii_name(segment) is None for segment in segments):
         return None
-    # Each segment, and each two neighbours joined (N/A™ spans two), whole and without its extension (tbd.pdf).
-    parts = [*segments, *(f"{first}/{second}" for first, second in zip(segments, segments[1:]))]
-    if any(_suspect_name(name) for part in parts for name in (part, part.rsplit(".", 1)[0])):
+    if re.search(r"(?:^|/)n/a(?:[/.]|$)", path.casefold()):
         return None
+    # Every contiguous run of segments (t/b/d.pdf, to/be/determined.pdf), with and without the last extension.
+    for start in range(len(segments)):
+        for end in range(start, len(segments)):
+            run = segments[start:end + 1]
+            if _placeholder_name("/".join(run)) or _placeholder_name("/".join([*run[:-1], run[-1].rsplit(".", 1)[0]])):
+                return None
+            if len("/".join(run)) > 4 * _LONGEST_PLACEHOLDER:
+                break
     return url
 
 
@@ -326,7 +379,7 @@ class _Rule(NamedTuple):
 
 
 def _parse_rule(market: _Row, value: Decimal | date, kind: str) -> _Rule | None:
-    primary, secondary = _text(market.get("rules_primary")), _text(market.get("rules_secondary"))
+    primary, secondary = _compared_text(market.get("rules_primary")), _compared_text(market.get("rules_secondary"))
     if not primary or secondary is None:
         return None
     slots = _spans(primary, value)
@@ -402,8 +455,11 @@ def _label(text: str, value: Decimal | date, rule: _Rule, negated: bool = False)
 
 def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_value: Decimal | date,
                   rule: _Rule) -> bool:
-    left_title, right_title = _text(left.get("title")), _text(right.get("title"))
+    left_title, right_title = _compared_text(left.get("title")), _compared_text(right.get("title"))
     if not left_title or not right_title:
+        return False
+    # The placeholder test reads the title as written: NFKC alone would turn N/Aᵀᴹ into n/atm.
+    if _placeholder_name(left.get("title")) or _placeholder_name(right.get("title")):
         return False
     if rule.occurrence is not None:
         dateless = _DATELESS_TITLE[rule.occurrence]
@@ -418,7 +474,7 @@ def _same_subject(left: _Row, right: _Row, left_value: Decimal | date, right_val
         labels = []
         for market, value in ((left, left_value), (right, right_value)):
             supplied = market.get(field)
-            label = None if supplied is None else _text(supplied)
+            label = None if supplied is None else _compared_text(supplied)
             negated = field == "no_sub_title"
             if supplied is not None and (label is None or (label := _label(label, value, rule, negated)) is None):
                 return False
@@ -436,7 +492,7 @@ def _mask_collision_gate(left: _Row, right: _Row) -> Verdict | None:
     # Supplied text that already holds a slot token would compare equal to a masked value.
     for field in _MASKED_FIELDS:
         for market in (left, right):
-            text = _text(market.get(field))
+            text = _compared_text(market.get(field))
             if text is not None and any(token in text for token in _MASK_TOKENS):
                 return Verdict("UNPARSED_NEEDS_REVIEW", "G2", f"The {field} contains a reserved slot token")
     return None
@@ -458,11 +514,13 @@ def _identity_gate(left: _Row, right: _Row, left_series: _Row, right_series: _Ro
     series = left_series.get("ticker"), right_series.get("ticker")
     titles = _text(left_series.get("title")), _text(right_series.get("title"))
     identity = (*event, *market_series, *series, *titles)
-    if any(_nonblank(value) is None or _placeholder_name(value) for value in identity):
+    if any(_nonblank(value) is None for value in identity):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Missing or placeholder event, series or series title identity")
     # Titles may hold non-ASCII text; tickers may not.
-    if any(_non_ascii_letter(value) for value in (*event, *market_series, *series)):
-        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "A ticker holds a non-ASCII letter")
+    if any(_ascii_name(value) is None for value in (*event, *market_series, *series)):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "A ticker is not printable ASCII")
+    if any(_placeholder_name(value) for value in identity):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Missing or placeholder event, series or series title identity")
     if (event[0] != event[1] or market_series[0] != market_series[1] or series[0] != series[1]
             or titles[0] != titles[1] or market_series[0] != series[0]):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "Markets are not from one event of the supplied series")
@@ -486,9 +544,13 @@ def _venue_fields_gate(left: _Row, right: _Row) -> Verdict | None:
             if None in values:
                 return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"Invalid {field}")
         # The bounds type may decide inclusivity, so a blank one is no evidence.
-        elif field == "settlement_bounds_type" and any(_nonblank(value) is None or _suspect_name(value)
-                                                       for value in values):
-            return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
+        elif field == "settlement_bounds_type":
+            if any(_nonblank(value) is None for value in values):
+                return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
+            if any(_ascii_name(value) is None for value in values):
+                return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "The settlement_bounds_type is not printable ASCII")
+            if any(_placeholder_name(value) for value in values):
+                return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Blank, placeholder or invalid settlement_bounds_type")
         if not _same_plain(*values):
             return Verdict("UNPARSED_NEEDS_REVIEW", "G4", f"Market {field} values differ")
     return None
@@ -499,7 +561,11 @@ def _early_close_gate(left: _Row, right: _Row) -> Verdict | None:
     conditions = _text(left.get("early_close_condition")), _text(right.get("early_close_condition"))
     if any(type(flag) is not bool for flag in flags):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or invalid early-close flag")
-    if None in conditions or any(flag and _suspect_name(condition) for flag, condition in zip(flags, conditions)):
+    if None in conditions:
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
+    if any(_ascii_name(market.get("early_close_condition")) is None for market in (left, right)):
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G1", "The early-close condition is not printable ASCII")
+    if any(flag and _placeholder_name(condition) for flag, condition in zip(flags, conditions)):
         return Verdict("UNPARSED_NEEDS_REVIEW", "G4", "Missing or placeholder early-close condition")
     if flags[0] != flags[1] or conditions[0] != conditions[1]:
         return Verdict("DIFFERENT_TERMS", "G4", "Early-close flags or conditions differ")
@@ -528,6 +594,8 @@ def compare_terms(
         # Read every field once through the row's own get(), as plain JSON values; the gates see only those.
         left_market, right_market = (_snapshot(row, _MARKET_FIELDS) for row in rows[:2])
         left_series, right_series = (_snapshot(row, _SERIES_FIELDS) for row in rows[2:])
+    except _TooLong:
+        return Verdict("UNPARSED_NEEDS_REVIEW", "G5", f"A text field is longer than {_MAX_TEXT} characters")
     except Exception:
         return Verdict("UNPARSED_NEEDS_REVIEW", "G5", "A market or series row cannot be read")
     try:
@@ -547,12 +615,19 @@ _MARKET_FIELDS = (
 _SERIES_FIELDS = ("ticker", "title", "settlement_sources", "contract_terms_url")
 _STRIKE_FIELDS = ("functional_strike", "custom_strike", "floor_strike", "cap_strike")
 _PLAIN_SCALARS = (str, int, float, bool, type(None), Decimal)
+_MAX_TEXT = 512
+
+
+class _TooLong(ValueError):
+    """A text value longer than _MAX_TEXT: refused, which also keeps every text check cheap."""
 
 
 def _plain(value: object, depth: int = 0) -> object:
     """A copy built only from exact JSON-like builtins; anything else (a subclass, a cycle) raises."""
     if depth > 16:
         raise ValueError("value nests too deeply")
+    if type(value) is str and len(value) > _MAX_TEXT:
+        raise _TooLong
     if type(value) in _PLAIN_SCALARS:
         return value
     if type(value) is list:
@@ -560,6 +635,8 @@ def _plain(value: object, depth: int = 0) -> object:
     if type(value) is dict:
         if any(type(key) not in _PLAIN_SCALARS for key in value):
             raise TypeError("mapping key is not a plain scalar")
+        if any(type(key) is str and len(key) > _MAX_TEXT for key in value):
+            raise _TooLong
         return {key: _plain(item, depth + 1) for key, item in value.items()}
     raise TypeError("value is not plain JSON")
 
