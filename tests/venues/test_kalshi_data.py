@@ -263,6 +263,25 @@ def test_series_gives_its_fee_fields():
     assert c.series("S") == {"ticker": "S", "title": None, "fee_type": None, "fee_multiplier": None}
 
 
+# Neon round 2, finding 6.5, documented: series() reports an omitted multiplier as None, so feeding its
+# output to the fee registry refuses (fail closed). A raw record that omits the key means 1; callers who
+# want that must pass the raw API record, not series() output.
+def test_series_output_with_omitted_multiplier_is_refused_by_the_fee_registry():
+    from valedia_trader.data_and_fees.venue_registry import UnverifiedFeeError, VenueRegistry
+    c, _ = client({("/series/S", ()): {"series": {"ticker": "S", "fee_type": "quadratic"}}})
+    record = c.series("S")
+    assert record["fee_multiplier"] is None
+    reg = VenueRegistry()
+    try:
+        with pytest.raises(UnverifiedFeeError, match="invalid Kalshi fee multiplier"):
+            reg.load_kalshi_series(record, [], observed_at="2026-06-01T00:00:00Z")
+        reg.load_kalshi_series({"ticker": "S", "fee_type": "quadratic"}, [], observed_at="2026-06-01T00:00:00Z")
+        assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.5,
+                           as_of="2026-06-02T00:00:00Z", series_ticker="S").total == 1.75
+    finally:
+        reg.close()
+
+
 @pytest.mark.parametrize("ticker", ["", "  ", None, 123])
 def test_fee_changes_refuses_blank_or_invalid_ticker_before_transport(ticker):
     c, _ = client({})

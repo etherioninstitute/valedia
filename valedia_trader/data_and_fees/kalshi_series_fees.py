@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime, time, timezone
-from decimal import ROUND_CEILING, Context, Decimal, localcontext
+from decimal import ROUND_CEILING, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, localcontext
 from sys import float_info
 from typing import NamedTuple
 
@@ -23,7 +24,9 @@ class FeeCoefficients(NamedTuple):
 _FEE_TYPES = ("quadratic", "quadratic_with_maker_fees", "quadratic_with_combo_maker_fees")
 _MAX_FILL_NUMBER = Decimal(str(float_info.max))
 _CENT = Decimal("0.01")
+MAX_DECIMAL_PLACES = 18      # a Decimal price, count, fee or coefficient may carry at most this many places
 _COEF_CONTEXT = Context(prec=60)
+_SUB_MICROSECOND = re.compile(r"\d{2}:\d{2}:\d{2}[.,]\d{7}")
 
 
 class _Schedule(NamedTuple):
@@ -33,7 +36,10 @@ class _Schedule(NamedTuple):
 
 
 def utc_instant(value: date | str, *, require_offset: bool = False) -> datetime:
-    """Normalize offset-aware timestamps to UTC. Dates alone mean midnight UTC."""
+    """Normalize offset-aware timestamps to UTC. Dates alone mean midnight UTC unless require_offset.
+
+    A fraction of a second finer than a microsecond refuses: Python would silently truncate it.
+    """
     try:
         if isinstance(value, (date, str)):
             if not require_offset and not isinstance(value, datetime):
@@ -43,7 +49,10 @@ def utc_instant(value: date | str, *, require_offset: bool = False) -> datetime:
                     pass
                 else:
                     return datetime.combine(day, time.min, tzinfo=timezone.utc)
-            stamp = datetime.fromisoformat(str(value))
+            text = str(value)
+            if _SUB_MICROSECOND.search(text):
+                raise UnverifiedFeeError("invalid Kalshi fee timestamp: finer than a microsecond")
+            stamp = datetime.fromisoformat(text)
             if stamp.tzinfo is not None:
                 return stamp.astimezone(timezone.utc)
     except (ValueError, OverflowError):
@@ -51,23 +60,25 @@ def utc_instant(value: date | str, *, require_offset: bool = False) -> datetime:
     raise UnverifiedFeeError("invalid Kalshi fee timestamp or missing UTC offset")
 
 
-def validate_series_record(series: Mapping, fee_changes: Sequence[Mapping], *, effective_from: date | str) -> str:
+def validate_series_record(series: Mapping, fee_changes: Sequence[Mapping], *, effective_from: date | str,
+                           documented_baseline: bool = False) -> str:
     """Check everything about a series record that does not depend on the lookup time; return its ticker.
 
-    Refuses a missing ticker, a malformed snapshot schedule, an invalid baseline time and a malformed,
-    foreign, offset-free or duplicated fee-change time. A change's own fee fields are checked when a
-    lookup needs that change.
+    Refuses a missing ticker, a malformed snapshot schedule, a baseline time without a UTC offset, a
+    malformed, foreign, offset-free or duplicated fee-change time, and a record whose history
+    contradicts its snapshot at the baseline (see resolve_series_fees). Other changes' fee fields are
+    checked when a lookup needs that change.
     """
-    return _parse_record(series, fee_changes, effective_from)[0]
+    return _parse_record(series, fee_changes, effective_from, documented_baseline)[0]
 
 
 def _parse_record(series: Mapping, fee_changes: Sequence[Mapping], effective_from: date | str,
-                  ) -> tuple[str, _Schedule, datetime, dict[datetime, Mapping]]:
+                  documented_baseline: bool) -> tuple[str, _Schedule, datetime, dict[datetime, Mapping]]:
     ticker = series.get("ticker") if isinstance(series, Mapping) else None
     if not isinstance(ticker, str) or not ticker.strip():
         raise UnverifiedFeeError("missing Kalshi series ticker")
     snapshot = _validate_schedule(series, ticker, default_multiplier=1)
-    baseline = utc_instant(effective_from)
+    baseline = utc_instant(effective_from, require_offset=True)
     if not isinstance(fee_changes, (list, tuple)):
         raise UnverifiedFeeError(f"missing or invalid Kalshi fee history for {ticker}")
     by_time: dict[datetime, Mapping] = {}
@@ -78,6 +89,11 @@ def _parse_record(series: Mapping, fee_changes: Sequence[Mapping], effective_fro
         if effective in by_time:
             raise UnverifiedFeeError(f"duplicate Kalshi fee change time for {ticker}")
         by_time[effective] = change
+    # The change in force at the baseline must agree with the snapshot. A disagreement, or a change that
+    # cannot be checked, means the history or the snapshot is wrong, so the whole record refuses.
+    in_force = max((effective for effective in by_time if effective <= baseline), default=None)
+    if in_force is not None and (not documented_baseline or in_force == baseline):
+        _require_agreement(ticker, snapshot, in_force, by_time[in_force])
     return ticker, snapshot, baseline, by_time
 
 
@@ -86,32 +102,30 @@ def resolve_series_fees(series: Mapping, fee_changes: Sequence[Mapping], *, as_o
     """Resolve the fee fields in a series record and its historical changes.
 
     By default effective_from is the time the snapshot was observed. The change in force at that
-    instant must agree with the snapshot; if it does not, an unrecorded change lies between them, so
-    every lookup from that change on refuses. From the observation on, the active change must also
-    agree with the snapshot. Set documented_baseline for a record whose start time is independently
-    known: it supersedes older history from that time, and a change at exactly that time must agree
-    with it. Changes apply inclusively from scheduled_ts, which needs a UTC offset. Date-only lookup and
-    baseline inputs mean midnight UTC, which can precede a snapshot observed later that same day.
-    A missing fee_multiplier key in the raw series record means 1. Null or a missing multiplier on a
-    change leaves the applicable schedule unverified.
+    instant must agree with the snapshot, or the whole record refuses for every lookup. A change
+    scheduled after the observation refuses every lookup from that change on, even one that reverts to
+    the snapshot's schedule: the snapshot never saw it, so the series must be observed again. Set
+    documented_baseline for a record whose start time is independently known: it supersedes older
+    history from that time, a change at exactly that time must agree with it (or the whole record
+    refuses), and later changes apply. Changes apply inclusively from scheduled_ts. scheduled_ts and
+    effective_from need a UTC offset; a date-only lookup means midnight UTC, which can precede a
+    snapshot observed later that same day. A missing fee_multiplier key in the raw series record means
+    1. Null or a missing multiplier on a change leaves the applicable schedule unverified.
     """
-    ticker, snapshot, baseline, by_time = _parse_record(series, fee_changes, effective_from)
+    ticker, snapshot, baseline, by_time = _parse_record(series, fee_changes, effective_from, documented_baseline)
     when = utc_instant(as_of)
-
-    in_force = max((effective for effective in by_time if effective <= baseline), default=None)
-    if (in_force is not None and in_force <= when
-            and (not documented_baseline or in_force == baseline)):
-        _require_agreement(ticker, snapshot, in_force, by_time[in_force])
-
     active = max((effective for effective in by_time if effective <= when), default=None)
     if active is None:
         if when < baseline:
             raise UnverifiedFeeError(f"no historical Kalshi fee schedule for {ticker} at {when.isoformat()}")
         return snapshot.coefficients
-    if documented_baseline and active < baseline <= when:
+    if not documented_baseline and active > baseline:
+        raise UnverifiedFeeError(
+            f"Kalshi fee change for {ticker} at {active.isoformat()} is after the snapshot observed at "
+            f"{baseline.isoformat()}; observe the series again"
+        )
+    if when >= baseline and (not documented_baseline or active < baseline):
         return snapshot.coefficients
-    if not documented_baseline and when >= baseline:
-        return _require_agreement(ticker, snapshot, active, by_time[active]).coefficients
     return _validate_schedule(by_time[active], ticker, default_multiplier=None).coefficients
 
 
@@ -170,11 +184,13 @@ def _fill_decimal(value: int | float | Decimal) -> Decimal:
     amount = value if isinstance(value, Decimal) else Decimal(str(value))
     if not amount.is_finite() or amount.copy_abs() > _MAX_FILL_NUMBER:
         raise ValueError("invalid Kalshi fill or coefficient: expected a finite, representable number")
+    if amount.as_tuple().exponent < -MAX_DECIMAL_PLACES and isinstance(value, Decimal):
+        raise ValueError(f"invalid Kalshi fill or coefficient: more than {MAX_DECIMAL_PLACES} decimal places")
     return amount
 
 
 def _fills(fills: Iterable[tuple[float, float, bool, float]]):
-    if fills is None or isinstance(fills, (str, bytes, Mapping)):
+    if fills is None or isinstance(fills, (str, bytes, bytearray, memoryview, Mapping)):
         raise ValueError("invalid Kalshi fills: expected an iterable of (price, count, is_taker, fee_cost)")
     try:
         rows = iter(fills)
@@ -190,24 +206,33 @@ def fill_fee_mismatch(coefficients: FeeCoefficients, fills: Iterable[tuple[float
     """Check (price, count, is_taker, fee_cost) fills belonging to one order.
 
     Report a difference above $0.0101, or any fee on a zero-rate maker fill. Counts are whole
-    contracts. Round up to the cent once per order, after summing unrounded fill fees. Confirm this
-    partial-fill rounding against a real multi-fill order before live use.
+    contracts and fees are never negative. A Decimal input may carry at most MAX_DECIMAL_PLACES decimal
+    places, and a sum that cannot be held exactly refuses (ValueError) rather than round. Round up to the
+    cent once per order, after summing unrounded fill fees. Confirm this partial-fill rounding against a
+    real multi-fill order before live use.
     """
     if not isinstance(coefficients, (tuple, list)) or len(coefficients) != 2:
         raise ValueError("invalid Kalshi fee coefficients: expected (maker_coef, taker_coef)")
     maker, taker = map(_fill_decimal, coefficients)
     if maker < 0 or taker <= 0:
         raise ValueError("invalid Kalshi fee coefficients: maker must be nonnegative and taker positive")
-    # A finite coefficient times a finite count can have over 600 integer digits.
+    # A finite coefficient times a finite count can have over 600 integer digits. Every step before the
+    # one cent ceiling must be exact: Inexact is trapped, so no precision limit can move a cent.
+    exact = Context(prec=1024, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
+    paid = raw = Decimal(0)
+    zero_rate_maker_paid = False
+    try:
+        with localcontext(exact):
+            for price, count, is_taker, fee_cost in _fills(fills):
+                p, n, fee = map(_fill_decimal, (price, count, fee_cost))
+                if (not 0 < p < 1 or n <= 0 or n != n.to_integral_value() or fee < 0
+                        or not isinstance(is_taker, bool)):
+                    raise ValueError("invalid Kalshi fill for fee check")
+                zero_rate_maker_paid |= not is_taker and maker == 0 and fee != 0
+                paid += fee
+                raw += (taker if is_taker else maker) * n * p * (1 - p)
+    except Inexact:
+        raise ValueError("invalid Kalshi fills: the fee sum cannot be computed exactly") from None
     with localcontext(Context(prec=1024)):
-        paid = raw = Decimal(0)
-        zero_rate_maker_paid = False
-        for price, count, is_taker, fee_cost in _fills(fills):
-            p, n, fee = map(_fill_decimal, (price, count, fee_cost))
-            if not 0 < p < 1 or n <= 0 or n != n.to_integral_value() or not isinstance(is_taker, bool):
-                raise ValueError("invalid Kalshi fill for fee check")
-            zero_rate_maker_paid |= not is_taker and maker == 0 and fee != 0
-            paid += fee
-            raw += (taker if is_taker else maker) * n * p * (1 - p)
         theoretical = raw.quantize(_CENT, rounding=ROUND_CEILING)
         return zero_rate_maker_paid or abs(paid - theoretical) > Decimal("0.0101")

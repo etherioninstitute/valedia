@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 
 from valedia_trader.data_and_fees.kalshi_series_fees import (
-    UnverifiedFeeError, resolve_series_fees, utc_instant, validate_series_record,
+    MAX_DECIMAL_PLACES, UnverifiedFeeError, resolve_series_fees, utc_instant, validate_series_record,
 )
 
 __all__ = ["VenueRegistry", "FeeBreakdown", "UnverifiedFeeError", "PreCloseAction", "REFRESH_PLAN",
@@ -145,19 +145,33 @@ def _whole_contracts(quantity) -> bool:
 
 def _kalshi_price(price) -> Decimal:
     """A dollar price strictly between 0 and 1 as the decimal it was written as (0.1, not its binary value)."""
+    refusal = "the Kalshi fee needs a real, finite price strictly between 0 and 1"
     if isinstance(price, Decimal):
         exact = price
-    elif _is_number(price) and math.isfinite(price):
-        exact = Decimal(str(float(price)))
+    elif _is_number(price):
+        try:
+            as_float = float(price)
+        except OverflowError:
+            raise ValueError(refusal) from None
+        if not math.isfinite(as_float):
+            raise ValueError(refusal)
+        exact = Decimal(str(as_float))
     else:
-        raise ValueError("the Kalshi fee needs a real, finite price strictly between 0 and 1")
+        raise ValueError(refusal)
     if not exact.is_finite() or not 0 < exact < 1:
-        raise ValueError("the Kalshi fee needs a real, finite price strictly between 0 and 1")
+        raise ValueError(refusal)
+    if exact.as_tuple().exponent < -MAX_DECIMAL_PLACES and isinstance(price, Decimal):
+        raise ValueError(f"the Kalshi fee needs a price with at most {MAX_DECIMAL_PLACES} decimal places")
     return exact
 
 
 def _kalshi_fee(rate: float, count: Decimal, price: Decimal) -> float:
-    """rate x count x P x (1 - P), computed exactly and rounded up to the cent once."""
+    """rate x count x P x (1 - P), computed exactly and rounded up to the cent once.
+
+    Exact at prec 1024: the rate has at most 17 significant digits, the count at most 309, the price at
+    most 18 decimal places (Decimal) or 17 significant digits down to 1e-340 (float), so the product
+    needs under 700 digits and never rounds before the ceiling.
+    """
     with localcontext(Context(prec=1024)):
         raw = Decimal(repr(float(rate))) * count * price * (1 - price)
         fee = raw.quantize(_CENT, rounding=ROUND_CEILING)
@@ -208,14 +222,18 @@ class VenueRegistry:
 
     # ------------------------------------------------------------------ fees
     def register_kalshi_series(self, series: dict, fee_changes: list[dict], *, effective_from: date | str) -> None:
-        """Register raw fields for a baseline with an independently documented effective time."""
+        """Register raw fields for a baseline with an independently documented effective time.
+
+        effective_from needs a UTC offset. A record that fails validation raises and removes any earlier
+        entry for the same ticker."""
         self._store_kalshi_series(series, fee_changes, effective_from, documented_baseline=True)
 
     def load_kalshi_series(self, series: dict, fee_changes: list[dict], *, observed_at: date | str) -> None:
         """Load an already-read raw series snapshot and fee history for this registry instance.
 
-        Use the snapshot's observation time and preserve the raw fee_multiplier key's presence.
-        A date-only lookup is at UTC midnight and cannot look ahead to a snapshot later that day.
+        Use the snapshot's observation time, with a UTC offset (a date alone refuses), and preserve the
+        raw fee_multiplier key's presence. A date-only lookup is at UTC midnight and cannot look ahead to
+        a snapshot later that day. A fee change scheduled after observed_at needs a new observation.
         A record that fails validation raises and removes any earlier entry for the same ticker.
         """
         self._store_kalshi_series(series, fee_changes, observed_at, documented_baseline=False)
@@ -227,10 +245,11 @@ class VenueRegistry:
             raise UnverifiedFeeError("missing Kalshi series ticker")
         # A refresh that fails validation drops the old entry: a stale schedule must not keep pricing.
         try:
-            validate_series_record(series, fee_changes, effective_from=effective_from)
+            validate_series_record(series, fee_changes, effective_from=effective_from,
+                                   documented_baseline=documented_baseline)
             # Plain dict copies, so any Mapping (a read-only view included) can be stored and resolved.
-            stored = deepcopy((dict(series), [dict(change) for change in fee_changes], utc_instant(effective_from),
-                               documented_baseline))
+            stored = deepcopy((dict(series), [dict(change) for change in fee_changes],
+                               utc_instant(effective_from, require_offset=True), documented_baseline))
         except Exception:
             self._kalshi_schedules.pop(ticker, None)
             raise
@@ -329,7 +348,12 @@ class VenueRegistry:
                          price=price, as_of=as_of, series_ticker=series_ticker)
         b = self.fee_for(venue, product, liquidity_out, notional=notional, quantity=quantity,
                          price=price, as_of=as_of, series_ticker=series_ticker)
-        base = notional if notional else (quantity or 0.0) * (price or 0.0)
+        if notional:
+            base = float(notional)
+        elif quantity is None or price is None:
+            base = 0.0
+        else:                                   # both legs already validated quantity and price
+            base = float(quantity) * float(price)
         if base <= 0:
             raise ValueError("round trip needs a positive notional")
         return (a.total + b.total) / base * 1e4
