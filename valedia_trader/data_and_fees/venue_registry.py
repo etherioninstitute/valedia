@@ -7,6 +7,9 @@ Rules this module enforces:
   beyond the registry and never use a venue-wide Kalshi fee row. A series whose fee_multiplier is null
   (as KalshiData.series() reports an omitted multiplier) refuses; only a raw API record that omits the
   key means 1.
+* Known limits, accepted: coefficients are floats (about 4e15 contracts before one could move a cent);
+  the commission is returned as a float (exact cents only below about $9e13); register_kalshi_series
+  trusts the caller's documented baseline time.
 * Seeded numbers are transcribed from constants the owner already curated in the legacy modules;
   every row names its source. Venues without a sourced number are present but unverified.
 """
@@ -148,11 +151,14 @@ def _whole_contracts(quantity) -> bool:
 
 
 def _kalshi_price(price) -> Decimal:
-    """A dollar price strictly between 0 and 1 as the decimal it was written as (0.1, not its binary value)."""
-    refusal = "the Kalshi fee needs a real, finite price strictly between 0 and 1"
-    if isinstance(price, Decimal):
+    """A dollar price strictly between 0 and 1 as the decimal it was written as (0.1, not its binary value).
+
+    Only Python int, float and Decimal are accepted, as in fill_fee_mismatch; numpy scalars, strings and
+    other Real subclasses refuse with ValueError."""
+    refusal = "the Kalshi fee needs a Python int, float or Decimal price, finite and strictly between 0 and 1"
+    if type(price) is Decimal:
         exact = price
-    elif _is_number(price):
+    elif type(price) in (int, float):           # exact types only: a numpy float32 0.1 is 0.100000001...
         try:
             as_float = float(price)
         except OverflowError:
@@ -305,9 +311,11 @@ class VenueRegistry:
                 quantity: float | None = None, price: float | None = None, as_of=None,
                 series_ticker: str | None = None) -> FeeBreakdown:
         """Fee for one fill. `liquidity` is 'maker' or 'taker'. bps models need `notional`; per_contract
-        needs `quantity` (an int or float, never a bool). Kalshi event contracts also need a registered
-        `series_ticker`, a whole positive number of contracts and a dollar price in (0, 1). For Kalshi,
-        the breakdown date records the lookup date."""
+        needs `quantity`. Every venue but Kalshi runs exactly main's code. Kalshi event contracts need a
+        registered `series_ticker`, a whole positive number of contracts (int or float, never a bool) and
+        a dollar price in (0, 1) given as a Python int, float or Decimal (numpy scalars refuse: a float32
+        0.1 is not 0.1). A date-only `as_of` on a day a fee change takes effect refuses. For Kalshi, the
+        breakdown date records the lookup date."""
         if liquidity not in ("maker", "taker"):
             raise ValueError("liquidity must be 'maker' or 'taker'")
         if venue == "kalshi":
@@ -317,7 +325,9 @@ class VenueRegistry:
                 raise UnverifiedFeeError(f"no Kalshi fee schedule for {product}/{series_ticker}")
             series, changes, baseline, documented_baseline = self._kalshi_schedules[series_ticker]
             when = datetime.now(timezone.utc) if as_of is None else utc_instant(as_of)
-            maker, taker = resolve_series_fees(series, changes, as_of=when, effective_from=baseline,
+            # Pass as_of itself, so the resolver can tell a date-only lookup from a midnight timestamp.
+            maker, taker = resolve_series_fees(series, changes, as_of=when if as_of is None else as_of,
+                                              effective_from=baseline,
                                               documented_baseline=documented_baseline)
             model, extra_bps, fixed, mult = "kalshi_quadratic", 0.0, 0.0, 1.0
             source, row_as_of = f"Kalshi series {series_ticker} fee schedule", when.date()
@@ -329,7 +339,7 @@ class VenueRegistry:
                 raise ValueError("a bps fee needs a non-negative notional")
             commission, extra = notional * rate * 1e-4, notional * extra_bps * 1e-4 + fixed
         elif model == "per_contract":
-            if not _is_number(quantity) or quantity < 0:
+            if quantity is None or quantity < 0:
                 raise ValueError("a per-contract fee needs a non-negative quantity")
             commission, extra = quantity * rate, fixed
             notional = notional if notional is not None else float("nan")
@@ -341,12 +351,11 @@ class VenueRegistry:
             commission = _kalshi_fee(rate, count, exact_price)
             extra = fixed
             notional = float(count * exact_price)
-        else:
-            if not _is_number(quantity) or quantity < 0 or price is None or not 0.0 < price < 1.0:
+        else:                                   # non-Kalshi venue on the quadratic model: main's code
+            if quantity is None or quantity < 0 or price is None or not 0.0 < price < 1.0:
                 raise ValueError("the Kalshi fee needs contracts and a price strictly between 0 and 1")
             raw = mult * rate * quantity * price * (1.0 - price)
-            commission = math.ceil(raw * 100.0 - 1e-9) / 100.0 if raw > 0 else 0.0
-            extra = fixed
+            commission, extra = math.ceil(raw * 100.0 - 1e-9) / 100.0 if raw > 0 else 0.0, fixed
             notional = quantity * price
         total = commission + extra
         bps = total / notional * 1e4 if notional and math.isfinite(notional) and notional > 0 else float("nan")
@@ -362,7 +371,9 @@ class VenueRegistry:
                          price=price, as_of=as_of, series_ticker=series_ticker)
         b = self.fee_for(venue, product, liquidity_out, notional=notional, quantity=quantity,
                          price=price, as_of=as_of, series_ticker=series_ticker)
-        if notional:
+        if venue != "kalshi":                   # every other venue keeps main's base unchanged
+            base = notional if notional else (quantity or 0.0) * (price or 0.0)
+        elif notional:
             try:
                 base = float(notional)
             except OverflowError:

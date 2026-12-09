@@ -680,3 +680,73 @@ def test_docs_say_a_series_with_a_null_multiplier_refuses_and_it_does():
     assert "fee_multiplier" in validate_series_record.__doc__
     with pytest.raises(UnverifiedFeeError, match="invalid Kalshi fee multiplier"):
         resolve(multiplier=None)
+
+
+# ---- Guard: a date-only lookup on a day a change takes effect refuses ------------------------------------
+# State: the change instants (plus a documented baseline) and a lookup given as a date alone.
+# Transitions: one lookup. Values: change instants at and either side of 00:00 and 23:59:59 of the day, in
+#   UTC and in New York (EST and the 23-hour DST day), the previous day, and a day with no change.
+# Pre: a date-only lookup is allowed only if no instant falls inside that calendar date in UTC or in
+#   America/New_York. Refusal: UnverifiedFeeError naming the date and the instant.
+# Post: an allowed date-only lookup returns what a 00:00 UTC lookup returns. A lookup with a time is
+#   never affected. Invariant: a date-only lookup never silently straddles a change.
+DAY_EDGES = [
+    # (change instant, lookup date, refuses?)
+    ("2026-02-28T23:59:59Z", "2026-03-01", False),     # before both days
+    ("2026-03-01T00:00:00Z", "2026-03-01", True),      # UTC 00:00
+    ("2026-03-01T04:59:59Z", "2026-03-01", True),      # UTC day, before the New York day
+    ("2026-03-01T05:00:00Z", "2026-03-01", True),      # New York 00:00 EST
+    ("2026-03-01T23:59:59Z", "2026-03-01", True),      # UTC 23:59:59
+    ("2026-03-02T00:00:00Z", "2026-03-01", True),      # past the UTC day, New York 19:00
+    ("2026-03-02T04:59:59Z", "2026-03-01", True),      # New York 23:59:59 EST
+    ("2026-03-02T05:00:00Z", "2026-03-01", False),     # New York 00:00 the next day
+    ("2026-03-01T04:59:59Z", "2026-02-28", True),      # New York 23:59:59 of the day before
+    ("2026-03-01T05:00:00Z", "2026-02-28", False),
+    ("2026-03-09T03:59:59Z", "2026-03-08", True),      # New York 23:59:59 EDT on the 23-hour DST day
+    ("2026-03-09T04:00:00Z", "2026-03-08", False),     # New York 00:00 EDT 03-09
+    ("2026-03-08T04:59:59Z", "2026-03-08", True),      # UTC day, New York 23:59:59 EST 03-07
+    ("2026-03-20T12:00:00Z", "2026-03-01", False),     # a day with no change
+]
+
+
+@pytest.mark.parametrize("instant,day,refuses", DAY_EDGES)
+@pytest.mark.parametrize("as_date", [False, True], ids=["string", "date"])
+def test_date_only_lookup_refuses_on_any_change_day_in_utc_or_new_york(instant, day, refuses, as_date):
+    history = [change(scheduled_ts="2026-01-01T00:00:00Z", fee_type="quadratic", fee_multiplier=1),
+               change(scheduled_ts=instant, fee_type="quadratic", fee_multiplier=1)]
+    lookup = date.fromisoformat(day) if as_date else day
+    kwargs = dict(changes=history, effective_from="2026-12-01T00:00:00Z")
+    if refuses:
+        with pytest.raises(UnverifiedFeeError, match="date-only") as exc:
+            resolve(as_of=lookup, **kwargs)
+        assert day in str(exc.value)
+    else:
+        assert resolve(as_of=lookup, **kwargs) == pytest.approx((0.0, 0.07))
+    # The same instant given with a time is never refused for this reason.
+    assert resolve(as_of=f"{day}T00:00:00Z", **kwargs) == pytest.approx((0.0, 0.07))
+
+
+def test_date_only_lookup_on_the_verifiers_change_day_refuses():
+    series = {"ticker": "KXTEST", "fee_type": "quadratic", "fee_multiplier": 2}
+    history = [change(scheduled_ts="2026-01-01T00:00:00Z", fee_type="quadratic", fee_multiplier=1),
+               change(scheduled_ts="2026-03-01T05:00:00Z", fee_type="quadratic", fee_multiplier=2)]
+    with pytest.raises(UnverifiedFeeError, match="date-only"):
+        resolve_series_fees(series, history, as_of="2026-03-01", effective_from="2026-06-01T00:00:00Z")
+    assert resolve_series_fees(series, history, as_of="2026-03-02",
+                               effective_from="2026-06-01T00:00:00Z") == pytest.approx((0.0, 0.14))
+
+
+def test_date_only_lookup_on_a_documented_baseline_day_refuses():
+    kwargs = dict(effective_from="2026-03-01T15:00:00Z", documented_baseline=True)
+    with pytest.raises(UnverifiedFeeError, match="date-only"):
+        resolve(as_of="2026-03-01", **kwargs)
+    assert resolve(as_of="2026-03-02", **kwargs) == pytest.approx((0.0, 0.07))
+    # An observed baseline is not a change: its day is decided by the existing before/after rule.
+    with pytest.raises(UnverifiedFeeError, match="no historical"):
+        resolve(as_of="2026-03-01", effective_from="2026-03-01T15:00:00Z")
+
+
+def test_known_limits_are_documented():
+    import valedia_trader.data_and_fees.kalshi_series_fees as module
+    for phrase in ("4e15 contracts", "9e13", "documented baseline"):
+        assert phrase in module.__doc__

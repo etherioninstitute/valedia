@@ -1,15 +1,22 @@
-"""Resolve recorded Kalshi series fee schedules and check fills for one order."""
+"""Resolve recorded Kalshi series fee schedules and check fills for one order.
+
+Known limits, accepted: coefficients are floats built once from exact decimals (about 4e15 contracts
+before their rounding could move a cent); fee_for in the registry returns its commission as a float, so
+cents are exact only below about $9e13; a documented baseline (register_kalshi_series) is trusted as the
+caller states it.
+"""
 from __future__ import annotations
 
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import (
     ROUND_CEILING, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow, localcontext,
 )
 from sys import float_info
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 from valedia_trader.core import legacy
 
@@ -26,6 +33,7 @@ class FeeCoefficients(NamedTuple):
 _FEE_TYPES = ("quadratic", "quadratic_with_maker_fees", "quadratic_with_combo_maker_fees")
 _MAX_FILL_NUMBER = Decimal(str(float_info.max))
 _CENT = Decimal("0.01")
+_NEW_YORK = ZoneInfo("America/New_York")
 MAX_DECIMAL_PLACES = 18      # a Decimal price, count, fee or coefficient may carry at most this many places
 _COEF_CONTEXT = Context(prec=60)
 _SUB_MICROSECOND = re.compile(r"[.,]\d{7}")   # any fraction past 6 digits, basic or extended ISO
@@ -61,6 +69,20 @@ def utc_instant(value: date | str, *, require_offset: bool = False) -> datetime:
     except (ValueError, OverflowError):
         pass
     raise UnverifiedFeeError("invalid Kalshi fee timestamp or missing UTC offset")
+
+
+def _date_only(value) -> date | None:
+    """The calendar date of a date-only lookup (a date, or an ISO date string), else None."""
+    if isinstance(value, datetime):
+        return None
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
 
 
 def validate_series_record(series: Mapping, fee_changes: Sequence[Mapping], *, effective_from: datetime | str,
@@ -113,7 +135,8 @@ def resolve_series_fees(series: Mapping, fee_changes: Sequence[Mapping], *, as_o
     history from that time, a change at exactly that time must agree with it (or the whole record
     refuses), and later changes apply. Changes apply inclusively from scheduled_ts. scheduled_ts and
     effective_from need a UTC offset; a date-only lookup means midnight UTC, which can precede a
-    snapshot observed later that same day. effective_from is a timezone-aware datetime or an ISO string
+    snapshot observed later that same day, and it refuses outright when any change (or a documented
+    baseline) takes effect at any instant of that calendar date in UTC or in America/New_York. effective_from is a timezone-aware datetime or an ISO string
     with an offset; a date alone refuses.
 
     fee_multiplier: a series whose fee_multiplier is null or not a positive finite number refuses. This
@@ -123,6 +146,21 @@ def resolve_series_fees(series: Mapping, fee_changes: Sequence[Mapping], *, as_o
     """
     ticker, snapshot, baseline, by_time = _parse_record(series, fee_changes, effective_from, documented_baseline)
     when = utc_instant(as_of)
+    day = _date_only(as_of)
+    if day is not None:
+        # A date alone means 00:00 UTC, which would pick the old schedule on a day a change takes effect.
+        # Refuse when any change (or a documented baseline) takes effect on that calendar date in UTC or
+        # in New York.
+        instants = list(by_time) + ([baseline] if documented_baseline else [])
+        for zone in (timezone.utc, _NEW_YORK):
+            start = datetime.combine(day, time.min, tzinfo=zone)
+            end = datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone)
+            hit = next((t for t in sorted(instants) if start <= t < end), None)
+            if hit is not None:
+                raise UnverifiedFeeError(
+                    f"date-only Kalshi fee lookup for {ticker} on {day.isoformat()} is ambiguous: a fee "
+                    f"change takes effect at {hit.isoformat()}; give a time with a UTC offset"
+                )
     active = max((effective for effective in by_time if effective <= when), default=None)
     if active is None:
         if when < baseline:

@@ -147,8 +147,8 @@ def test_kalshi_refuses_non_real_bool_non_finite_or_out_of_range_price(reg, pric
         reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price, series_ticker="A")
 
 
-@pytest.mark.parametrize("price", [0.5, Decimal("0.5"), Decimal("0.50"), np.float64(0.5)])
-def test_kalshi_accepts_finite_in_range_price_of_any_real_or_decimal_type(reg, price):
+@pytest.mark.parametrize("price", [0.5, Decimal("0.5"), Decimal("0.50")])
+def test_kalshi_accepts_a_python_float_or_decimal_price(reg, price):
     reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
     fee = reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price, series_ticker="A")
     assert (fee.commission, fee.bps) == (1.75, pytest.approx(1.75 / 50 * 1e4))
@@ -221,12 +221,6 @@ def test_registry_docs_and_annotations_match_the_offset_and_multiplier_rules():
         assert "fee_multiplier is null" in doc
 
 
-@pytest.mark.parametrize("quantity", [None, True, "10", Decimal("10"), object()])
-def test_per_contract_fee_refuses_bool_and_non_numeric_quantity_with_value_error(reg, quantity):
-    with pytest.raises(ValueError, match="non-negative quantity"):
-        reg.fee_for("alpaca", "option", "taker", quantity=quantity)
-
-
 def test_kalshi_fees_use_series_and_trade_date_for_both_legs(reg):
     reg.register_kalshi_series({"ticker": "A", "fee_type": "quadratic"}, [
         {"series_ticker": "A", "scheduled_ts": "2026-06-01T12:00:00Z",
@@ -238,10 +232,14 @@ def test_kalshi_fees_use_series_and_trade_date_for_both_legs(reg):
         return reg.round_trip_cost_bps("kalshi", "event_contract", 50, quantity=100, price=0.5,
                                        liquidity_in="maker", as_of=as_of, series_ticker=ticker)
 
-    assert trip("A", "2026-06-01") == pytest.approx(350)      # date-only means midnight UTC
+    assert trip("A", "2026-06-01T00:00:00Z") == pytest.approx(350)
+    with pytest.raises(UnverifiedFeeError, match="date-only"):  # a change takes effect that day
+        trip("A", "2026-06-01")
     assert trip("A", "2026-06-01T12:00:00Z") == pytest.approx(1050)
     assert trip("B", "2026-06-01T12:00:00Z") == pytest.approx(350)
     with pytest.raises(UnverifiedFeeError, match="no historical"):
+        trip("A", "2025-12-30")
+    with pytest.raises(UnverifiedFeeError, match="date-only"):  # New York's 12-31 holds the baseline
         trip("A", "2025-12-31")
     with pytest.raises(UnverifiedFeeError, match="no Kalshi fee schedule"):
         trip("UNKNOWN", "2026-06-01")
@@ -610,3 +608,90 @@ def test_registry_persists_to_disk(tmp_path):
     assert again.fee_for("okx", "spot", "maker", notional=10_000, as_of="2026-02-01").total == pytest.approx(8.0)
     assert math.isclose(again.fee_for("kraken", "spot", "taker", notional=10_000).total, 26.0)
     again.close()
+
+
+# Guard: a Kalshi price must be an exact Python int, float or Decimal. A numpy float32 0.1 is really
+# 0.100000001490116..., which would price 100 contracts at 0.64 instead of 0.63.
+@pytest.mark.parametrize("price", [np.float32(0.1), np.float64(0.1), np.int64(1), np.float32(0.5)])
+def test_kalshi_refuses_numpy_scalar_prices(reg, price):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    with pytest.raises(ValueError, match="Python int, float or Decimal"):
+        reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=price, series_ticker="Q")
+
+
+def test_kalshi_python_float_point_one_prices_at_the_exact_cent(reg):
+    reg.register_kalshi_series({"ticker": "Q", "fee_type": "quadratic"}, [], effective_from="2026-01-01T00:00:00Z")
+    assert reg.fee_for("kalshi", "event_contract", "taker", quantity=100, price=0.1,
+                       series_ticker="Q").commission == 0.63                # 0.07 x 100 x 0.09
+
+
+# Guard: a date-only lookup through the registry keeps its date-only meaning (the verifier's case).
+def test_kalshi_date_only_lookup_on_a_change_day_refuses_through_the_registry(reg):
+    history = [{"series_ticker": "A", "scheduled_ts": "2026-01-01T00:00:00Z", "fee_type": "quadratic",
+                "fee_multiplier": 1},
+               {"series_ticker": "A", "scheduled_ts": "2026-03-01T05:00:00Z", "fee_type": "quadratic",
+                "fee_multiplier": 2}]
+    reg.load_kalshi_series({"ticker": "A", "fee_type": "quadratic", "fee_multiplier": 2}, history,
+                           observed_at="2026-06-01T00:00:00Z")
+    kwargs = dict(quantity=100, price=0.5, series_ticker="A")
+    for as_of in ("2026-03-01", date(2026, 3, 1)):
+        with pytest.raises(UnverifiedFeeError, match="date-only"):
+            reg.fee_for("kalshi", "event_contract", "taker", as_of=as_of, **kwargs)
+    assert reg.fee_for("kalshi", "event_contract", "taker", as_of="2026-02-28", **kwargs).total == 1.75
+    assert reg.fee_for("kalshi", "event_contract", "taker", as_of="2026-03-02", **kwargs).total == 3.50
+    assert reg.fee_for("kalshi", "event_contract", "taker", as_of="2026-03-01T04:59:59Z", **kwargs).total == 1.75
+
+
+# ---- Differential: every non-Kalshi venue behaves exactly as on main 04b7217 ------------------------------
+# Expected values below are main's outputs, recorded by running this same table against a copy of main.
+# ("fee" | "trip", venue, product, liquidity-or-notional, kwargs, expected); expected is a number, "nan",
+# or the name of the exception main raises.
+DIFF_CASES = [
+    ("fee", "alpaca", "option", "taker", dict(quantity=True), 0.65),
+    ("fee", "alpaca", "option", "taker", dict(quantity=10), 6.5),
+    ("fee", "alpaca", "option", "taker", dict(quantity=np.float32(2.5)), 1.625),
+    ("fee", "alpaca", "option", "taker", dict(quantity=math.nan), "nan"),
+    ("fee", "alpaca", "option", "taker", dict(quantity="10"), "TypeError"),
+    ("fee", "alpaca", "option", "taker", dict(quantity=Decimal("10")), "TypeError"),
+    ("fee", "alpaca", "option", "taker", dict(quantity=None), "ValueError"),
+    ("fee", "alpaca", "option", "taker", dict(quantity=-1), "ValueError"),
+    ("fee", "kraken", "spot", "taker", dict(notional=10_000), 26.0),
+    ("fee", "kraken", "spot", "taker", dict(notional=True), 0.0026000000000000003),
+    ("fee", "polymarket", "kq", "taker", dict(quantity=True, price=0.5, as_of="2026-06-01"), 0.02),
+    ("fee", "polymarket", "kq", "taker", dict(quantity=100, price=0.5, as_of="2026-06-01"), 1.75),
+    ("fee", "polymarket", "kq", "taker", dict(quantity=10, price=np.float32(0.1), as_of="2026-06-01"), 0.07),
+    ("fee", "polymarket", "kq", "taker", dict(quantity="1", price=0.5, as_of="2026-06-01"), "TypeError"),
+    ("trip", "kraken", "spot", 10_000, {}, 52.0),
+    ("trip", "kraken", "spot", math.inf, {}, "ValueError"),
+    ("trip", "kraken", "spot", math.nan, {}, "ValueError"),
+    ("trip", "kraken", "spot", "1000", {}, "TypeError"),
+    ("trip", "kraken", "spot", Decimal("1000"), {}, "TypeError"),
+    ("trip", "kraken", "spot", np.float32(1000.5), {}, np.float32(52.0)),
+    ("trip", "alpaca", "option", 0, dict(quantity=10, price=2.0), 6500.0),
+    ("trip", "alpaca", "option", None, dict(quantity=True, price=2.0), 6500.0),
+    ("trip", "alpaca", "option", 0, dict(quantity=10), "ValueError"),
+    ("trip", "alpaca", "option", math.inf, dict(quantity=10), 0.0),
+]
+
+
+def _diff_outcome(reg, case):
+    kind, venue, product, arg, kwargs, _ = case
+    reg.upsert_fee("polymarket", "kq", "kalshi_quadratic", 0.0175, 0.07, effective_from="2026-01-01",
+                   known_at="2026-01-01", source="test fixture", as_of="2026-01-01", verified=True)
+    try:
+        if kind == "fee":
+            got = reg.fee_for(venue, product, arg, **kwargs).total
+        else:
+            got = reg.round_trip_cost_bps(venue, product, arg, **kwargs)
+    except Exception as exc:                       # the exception type is part of main's behaviour
+        return type(exc).__name__
+    if isinstance(got, float) and math.isnan(got):
+        return "nan"
+    return got
+
+
+@pytest.mark.parametrize("case", DIFF_CASES, ids=[f"{c[0]}-{c[1]}-{i}" for i, c in enumerate(DIFF_CASES)])
+def test_non_kalshi_venues_match_main_exactly(reg, case):
+    got = _diff_outcome(reg, case)
+    print(f"DIFF {case[0]} {case[1]} {case[2]} {case[3]!r} {case[4]!r} -> {got!r}")
+    assert got == case[5] and type(got) is type(case[5])
