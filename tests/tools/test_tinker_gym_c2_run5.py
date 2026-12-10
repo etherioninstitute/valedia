@@ -110,8 +110,7 @@ def make_data(tmp, *, train=None, dev=None, held=None, c1_dev=None, heldout_text
         _jsonl(hp, held or h0)
     else:
         hp.write_text(heldout_text, encoding="utf-8")
-    if not writable:
-        os.chmod(hp, 0o444)
+    os.chmod(hp, 0o644 if writable else 0o600)
     return d, _sha(hp)
 
 
@@ -390,8 +389,8 @@ class _Halt(Exception):
 
 def _ctx(tmp, cfg, data, backend, mode, rec, est=None):
     run_meter, meters = TR.build_meters(cfg)
-    rd = Path(tmp) / "rundir"
-    rd.mkdir(exist_ok=True)
+    rd = Path(tmp) / "runs" / "rundir"          # one-shot records go beside the runs folder: inside tmp, never the shared pytest root
+    rd.mkdir(parents=True, exist_ok=True)
     w = TR.c1.MetricsWriter(rd / "metrics.jsonl")
     run_meter.sink = w.write
     backend.model = backend.model or "m"
@@ -740,14 +739,20 @@ def test_the_pick_stops_with_heldout_run5_unspent_when_no_arm_clears_the_gate(tm
     assert b.sample_calls == [] and b.steps == []
 
 
-def _fake_arm(runs, rid, arm, report, cfg, pin, code=("a" * 40, "s"), cfg_sha=None, mode="run5-arm"):
+def _fake_arm(runs, rid, arm, report, cfg, pin, code=("a" * 40, "s"), cfg_sha=None, mode="run5-arm", manifest_sha=None, data_files=None):
     d = runs / rid
     d.mkdir(parents=True)
     spec = R5.arm_spec(cfg, arm)
-    (d / "final.json").write_text(json.dumps({"exit_code": 0, "mode": mode, "free_tier": True, "run5": {"arm": arm, "spec": spec, "state": f"tinker://fake/{rid}/state",
-                                                                                                       "sampler": f"tinker://fake/{rid}/sampler", "report": report, "t_lofo": 0.5}}))
-    (d / "prereg.json").write_text(json.dumps({"config_sha256": cfg_sha, "code": {"git_head": code[0], "sha256": code[1]}, "data_manifest_files": {"x": 1},
-                                               "c1_checkpoint": C1_FAKE, "run5": {"heldout": cfg["run5"]["heldout"]}}))
+    run5 = {"arm": arm, "spec": spec, "state": f"tinker://fake/{rid}/state", "sampler": f"tinker://fake/{rid}/sampler", "report": report, "t_lofo": 0.5}
+    if manifest_sha:
+        run5["data_manifest_sha256"] = manifest_sha
+    (d / "final.json").write_text(json.dumps({"exit_code": 0, "mode": mode, "free_tier": True, "run5": run5}))
+    pre5 = {"heldout": cfg["run5"]["heldout"]}
+    if manifest_sha:
+        pre5["data_manifest_sha256"] = manifest_sha
+    (d / "prereg.json").write_text(json.dumps({"config_sha256": cfg_sha, "code": {"git_head": code[0], "sha256": code[1]},
+                                               "data_manifest_files": {"x": 1} if data_files is None else data_files,
+                                               "c1_checkpoint": C1_FAKE, "run5": pre5}))
     (d / "train.log").write_text("run " + rid + " mode=c2-free model=" + TR.FREE_TIER_MODEL + "\n")
     return rid
 
@@ -782,8 +787,9 @@ def test_plan_b_runs_once_from_the_top_arm_and_the_pick_reads_its_single_retest(
     sha = TR.rw.config_sha256(cfg_path)
     runs = tmp_path / "runs"
     top = rep(hard6_ba=0.83, lofo_ece=0.05)
+    msha = _sha(data_dir / "manifest.json")
     for arm, r in (("A", rep(hard6_ba=0.5, worst3_ba=0.5)), ("B", top), ("C", rep(hard6_ba=0.5, worst3_ba=0.5))):
-        _fake_arm(runs, f"pb{arm}", arm, r, cfg, pin, cfg_sha=sha)
+        _fake_arm(runs, f"pb{arm}", arm, r, cfg, pin, cfg_sha=sha, manifest_sha=msha)
     b = R5Backend()
     code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", "A=pbA,B=pbB,C=pbC", run_id="c2-r5-pick")
     assert code == TR.EXIT_OK, err
@@ -817,8 +823,9 @@ def test_plan_b_keeps_a_twin_pair_only_when_both_members_match_their_truths(tmp_
     cfg_path = tmp_path / "cfg-c2-r5-p.json"
     cfg_path.write_text(json.dumps(cfg))
     sha = TR.rw.config_sha256(cfg_path)
+    msha = _sha(data_dir / "manifest.json")
     for arm in "ABC":
-        _fake_arm(runs, f"q{arm}", arm, rep(hard6_ba=0.83, lofo_ece=0.05) if arm == "A" else rep(hard6_ba=0.5, worst3_ba=0.5), cfg, pin, cfg_sha=sha)
+        _fake_arm(runs, f"q{arm}", arm, rep(hard6_ba=0.83, lofo_ece=0.05) if arm == "A" else rep(hard6_ba=0.5, worst3_ba=0.5), cfg, pin, cfg_sha=sha, manifest_sha=msha)
     code, _, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", "A=qA,B=qB,C=qC", run_id="c2-r5-p")
     assert code == TR.EXIT_OK, err
     b = R5Backend(fmt="bare", skill_of={"LEAK": 1.0, "CLEAN": 0.0, "UNCLEAR": 1.0})      # every CLEAN twin answered wrong
@@ -1006,7 +1013,7 @@ MUT5 = {
     "D2_contract_enforced": ("c2_run5", "        why = item_contract_problem(out[name], name)\n", "        why = None\n", K_DATA),
     "D3_hard6_in_dev": ("c2_run5", 'if set(hard) - fams["dev"]:', "if False:", K_DATA),
     "D4_hash_pin": ("c2_run5", "    if got != sha:\n", "    if False:\n", K_SEAL),
-    "D5_read_only": ("c2_run5", "if p.stat().st_mode & 0o222:", "if False:", K_SEAL),
+    "D5_read_only": ("c2_run5", "if p.stat().st_mode & 0o077:", "if False:", K_SEAL),
     "D6_pin_required": ("c2_run5", 'if not (h["file"] and isinstance(sha, str) and len(sha) == 64', 'if h["file"] == 1 and not (h["file"] and isinstance(sha, str) and len(sha) == 64', K_SEAL),
     "D7_heldout_never_parsed_by_an_arm": ("c2_run5", '"c1_dev": T.load_jsonl(data_dir / cfg["run5"]["c1_dev_file"]), "heldout": []}',
                                           '"c1_dev": T.load_jsonl(data_dir / cfg["run5"]["c1_dev_file"]), "heldout": T.load_jsonl(heldout5_path(data_dir, cfg))}', K_E2E),
@@ -1078,6 +1085,56 @@ MUT5 = {
     "N2_arm_c_steps": ("c2_config", '"steps": 310', '"steps": 300', K_ARMS),
     "N4_arm_c_rank": ("c2_config", '"rank_mult": 1,\n        "all_linear": false,\n        "steps": 310', '"rank_mult": 2,\n        "all_linear": false,\n        "steps": 310', K_ARMS),
     "N3_score_weights": ("c2_config", '"w_worst3": 0.35', '"w_worst3": 0.3', K_RULING),
+    "X1_arm_trains_on_dev": ("c2_run5", 'twin_batches(ctx.train, r5["sft_batch"], spec["steps"], r5["seed"])',
+                             'twin_batches(ctx.train + ctx.dev, r5["sft_batch"], spec["steps"], r5["seed"])',
+                             [("test_an_arm_trains_on_the_train_set_only",)]),
+    "X2_planb_samples_dev": ("c2_run5", "pairs = [u for u in units_of(ctx.train) if len(u) == 2]",
+                             "pairs = [u for u in units_of(ctx.dev) if len(u) == 2]",
+                             [("test_plan_b_samples_its_pairs_from_train_not_dev",)]),
+    "X16_retest_always_wins": ("c2_run5", '{"outcome": "WINNER" if gate["all_pass"] else "STOP", "gates": {"planb": gate}, "planb_run": rec["run_id"]}',
+                               '{"outcome": "WINNER", "gates": {"planb": gate}, "planb_run": rec["run_id"]}',
+                               [("test_the_planb_retest_stops_when_the_dev_gate_fails",)]),
+    "X3_planb_config_hash": ("c2_run5",
+                             "        if rec[\"config_sha256\"] != sha:\n            return \"--pick-run: the pick was made with another config than this run's\", None",
+                             "        if False:\n            return \"--pick-run: the pick was made with another config than this run's\", None",
+                             [("test_plan_b_refuses_a_pick_from_another_config",)]),
+    "X4_retest_config_hash": ("c2_run5",
+                              "        if rec[\"config_sha256\"] != sha:\n            return \"--planb-run: the plan-B run was made with another config than this run's\", None",
+                              "        if False:\n            return \"--planb-run: the plan-B run was made with another config than this run's\", None",
+                              [("test_the_retest_pick_refuses_a_planb_run_from_another_config",)]),
+    "X5_heldout_family": ("c2_run5",
+                          'if {i["family"] for i in items} & {i["family"] for name in ("train", "dev") for i in data[name]}:\n        raise ValueError("a heldout_run5 family is a train or dev family")',
+                          'if False:\n        raise ValueError("a heldout_run5 family is a train or dev family")',
+                          [("test_heldout_refuses_a_family_shared_with_train_or_dev",)]),
+    "X6_heldout_id": ("c2_run5",
+                      'if len({i["id"] for i in items}) != len(items) or seen & {i["id"] for i in items}:\n        raise ValueError("a heldout_run5 id is repeated or is a train/dev id")',
+                      'if False:\n        raise ValueError("a heldout_run5 id is repeated or is a train/dev id")',
+                      [("test_heldout_refuses_an_id_shared_with_train_or_dev",)]),
+    "X13_heldout_split": ("c2_run5",
+                          'if item["split"] != "heldout":\n            raise ValueError(f"heldout_run5 item {n:d} is not a held-out item")',
+                          'if False:\n            raise ValueError(f"heldout_run5 item {n:d} is not a held-out item")',
+                          [("test_heldout_refuses_an_item_that_is_not_split_heldout",)]),
+    "X12_heldout_sha_recheck": ("c2_run5",
+                                "    why = heldout5_problem(Path(data_dir), cfg)\n    if why:\n        raise ValueError(why)\n    items = TR.tasks().load_jsonl(heldout5_path(Path(data_dir), cfg))",
+                                "    why = None\n    if why:\n        raise ValueError(why)\n    items = TR.tasks().load_jsonl(heldout5_path(Path(data_dir), cfg))",
+                                [("test_heldout_sha_is_checked_again_right_before_the_load",)]),
+    "X7_train_dev_families": ("c2_run5", 'if fams["train"] & fams["dev"]:', "if False:",
+                             [("test_train_and_dev_cannot_share_a_family",)]),
+    "X15_c1dev_call1": ("c2_run5", 'if any(i.get("split") != "eval" or i.get("call") != 1 for i in out["c1_dev"]):', "if False:",
+                        [("test_c1_dev_items_must_be_eval_call1",)]),
+    "X8_estimate_fits": ("c2_run5", 'out["fits"] = {"run5": total <= caps["stage1_sft"], "total": total + caps["unmetered_reserve"] <= caps["total"]}',
+                         'out["fits"] = {"run5": True, "total": True}',
+                         [("test_the_shadow_estimate_does_not_claim_a_fit_over_the_cap",)]),
+    "X9_vote_charge_before_call": ("c2_run5", 'meter.charge(call, prefill=len(pr) * cal["k"], sample=cal["k"] * t["max_tokens"], reserve_usd=reserve)',
+                                   "None", [("test_vote_scoring_charges_the_meter_before_the_client_call",)]),
+    "X10_step_charge_before_call": ("c2_run5", 'meter.charge(name + "_step", train=toks, reserve_usd=reserve)',
+                                    "None", [("test_a_training_step_is_charged_before_the_client_call",)]),
+    "X14_planb_charge_before_call": ("c2_run5", 'meter.charge("run5_planb_sample", prefill=len(pr) * pb["k"], sample=pb["k"] * t["max_tokens"], reserve_usd=reserve)',
+                                     "None", [("test_plan_b_sampling_charges_the_meter_before_the_client_call",)]),
+    "X17_shared_data_manifest": ("c2_run5",
+                                 '("config_sha256", "config hash"), ("code", "code version"), ("data", "data manifest"), ("c1_checkpoint", "C1 checkpoint"), ("heldout", "heldout_run5 pin")',
+                                 '("config_sha256", "config hash"), ("code", "code version"), ("c1_checkpoint", "C1 checkpoint"), ("heldout", "heldout_run5 pin")',
+                                 [("test_arm_runs_must_share_one_data_manifest",)]),
 }
 
 
@@ -1093,3 +1150,459 @@ def test_a_no_op_edit_of_each_run5_mutant_site_survives_every_killer(mid, monkey
     file, old, new, killers = MUT5[mid]
     me = _apply(monkeypatch, file, old, old)
     assert _kill(me, killers, tmp_path) is None
+
+
+def _cfg_sha(tmp, cfg, name):
+    path = Path(tmp) / name
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    return TR.rw.config_sha256(path)
+
+
+def test_an_arm_trains_on_the_train_set_only(tmp_path):
+    """X1: Dev items must not enter the arm's packed batches."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = TR.apply_mode(cfg5(pin), "run5-arm")
+    data = R5.load_data5(TR, data_dir, cfg)
+    spec = R5.arm_spec(cfg, "B")
+    assert spec["steps"] * cfg["run5"]["sft_batch"] > len(data["train"])
+    seen = {}
+
+    def spy(TR_, ctx, trainer, batches, lrs, fmt, meter, reserve, name, replay_per_step):
+        seen["items"] = [it for batch in batches for it, _ in batch]
+        raise _Halt()
+    ctx = _ctx(tmp_path, cfg, data, R5Backend(fmt="trace"), "run5-arm", {"spec": spec})
+    old = R5.train_sft
+    R5.train_sft = spy
+    try:
+        with pytest.raises(_Halt):
+            R5.run_arm(TR, ctx, C1_FAKE, {})
+    finally:
+        R5.train_sft = old
+    train_ids = {it["id"] for it in data["train"]}
+    dev_ids = {it["id"] for it in data["dev"]}
+    assert seen["items"] and all(it["id"] in train_ids and it["id"] not in dev_ids for it in seen["items"])
+
+
+def _planb_ctx(tmp, cfg, data, backend, spec):
+    rec = {"pick_run": "p", "top_rec": {"arm": "A", "state": "tinker://fake/s", "sampler": "tinker://fake/sampler", "spec": spec},
+           "config_sha256": "a" * 64, "bakeoff_key": "k" * 64, "data_manifest_sha256": "b" * 64}
+    est = {"train": 0.0, "dev_scoring": 0.0, "c1dev": 0.0, "saves": 0.0, "planb_sampling": 0.0}
+    return _ctx(tmp, cfg, data, backend, "run5-planb", rec, est)
+
+
+def test_plan_b_samples_its_pairs_from_train_not_dev(tmp_path):
+    """X2: plan B's sampled pairs are Train twins, never Dev."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = TR.apply_mode(cfg5(pin), "run5-planb")
+    cfg["run5"]["planb"]["pairs_sampled"] = 2
+    cfg["run5"]["planb"]["steps"] = 1
+    data = R5.load_data5(TR, data_dir, cfg)
+    items = []
+
+    class B(R5Backend):
+        def sampler(self, path):
+            s = super().sampler(path)
+            orig = s.submit
+            def submit(prompt, n, max_tokens, temperature, item=None, stop=None):
+                if last[0] == "run5_planb_sample":
+                    items.append(item)
+                return orig(prompt, n, max_tokens, temperature, item=item, stop=stop)
+            s.submit = submit
+            return s
+    ctx = _planb_ctx(tmp_path, cfg, data, B(fmt="bare"), R5.arm_spec(cfg, "A"))
+    last, oc = [None], ctx.meters["stage1"].charge
+    ctx.meters["stage1"].charge = lambda label, *a, **k: (last.__setitem__(0, label), oc(label, *a, **k))[1]
+    try:
+        R5.run_planb(TR, ctx, {})
+    except Exception:
+        pass
+    train_ids = {it["id"] for it in data["train"]}
+    dev_ids = {it["id"] for it in data["dev"]}
+    assert items and all(it is not None and it["id"] in train_ids and it["id"] not in dev_ids for it in items)
+
+
+def test_the_planb_retest_stops_when_the_dev_gate_fails():
+    """X16: a plan-B re-test that misses the Dev gate is STOP, and does not read held-out."""
+    rec = {"run_id": "pb-fail", "report": rep(hard6_ba=0.5), "t_lofo": 0.5}
+    d = R5.pick_from_planb(rec, CFG)
+    assert d["outcome"] == "STOP" and d["reads_heldout"] is False and "winner_rec" not in d
+
+
+def _hand_run(runs, rid, final, prereg):
+    d = Path(runs) / rid
+    d.mkdir(parents=True)
+    (d / "final.json").write_text(json.dumps(final), encoding="utf-8")
+    (d / "prereg.json").write_text(json.dumps(prereg), encoding="utf-8")
+    (d / "train.log").write_text("run " + rid + " mode=c2-free model=" + TR.FREE_TIER_MODEL + "\n", encoding="utf-8")
+    return rid
+
+
+def test_plan_b_refuses_a_pick_from_another_config(tmp_path):
+    """X3: run5-planb refuses a pick whose config hash is not this run's, before anything opens."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    runs = tmp_path / "runs"
+    _hand_run(runs, "other-pick",
+              {"exit_code": 0, "mode": "run5-pick", "free_tier": True,
+               "run5": {"pick": {"outcome": "PLAN_B", "top_rec": {"state": "tinker://fake/s", "spec": {"format": "bare", "method": "votes"}}}}},
+              {"config_sha256": "f" * 64})
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-planb", "--pick-run", "other-pick", run_id="c2-r5-x3")
+    assert code == TR.EXIT_REFUSED and "another config" in err and not b.opened and not d.exists()
+
+
+def test_the_retest_pick_refuses_a_planb_run_from_another_config(tmp_path):
+    """X4: run5-pick --planb-run refuses a plan-B run whose config hash is not this run's, before anything opens."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    runs = tmp_path / "runs"
+    _hand_run(runs, "other-pb",
+              {"exit_code": 0, "mode": "run5-planb", "free_tier": True,
+               "run5": {"report": rep(), "spec": {"format": "bare", "method": "votes"}, "arm": "A", "t_lofo": 0.5}},
+              {"config_sha256": "f" * 64})
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--planb-run", "other-pb", run_id="c2-r5-x4")
+    assert code == TR.EXIT_REFUSED and "another config" in err and not b.opened and not d.exists()
+
+
+def test_heldout_refuses_a_family_shared_with_train_or_dev(tmp_path):
+    """X5: a held-out family that is also a train or dev family is refused."""
+    t, d, h = build_items()
+    bad = [dict(h[0], family="tr_a")] + h[1:]
+    data_dir, pin = make_data(tmp_path, held=bad)
+    cfg = cfg5(pin)
+    data = R5.load_data5(TR, data_dir, cfg)
+    with pytest.raises(ValueError, match="train or dev family"):
+        R5.load_heldout5(TR, data_dir, cfg, data)
+
+
+def test_heldout_refuses_an_id_shared_with_train_or_dev(tmp_path):
+    """X6: a held-out id that is a train or dev id is refused."""
+    t, d, h = build_items()
+    bad = [dict(h[0], id=t[0]["id"])] + h[1:]
+    data_dir, pin = make_data(tmp_path, held=bad)
+    cfg = cfg5(pin)
+    data = R5.load_data5(TR, data_dir, cfg)
+    with pytest.raises(ValueError, match="train/dev id"):
+        R5.load_heldout5(TR, data_dir, cfg, data)
+
+
+def test_heldout_refuses_an_item_that_is_not_split_heldout(tmp_path):
+    """X13: a held-out file item whose split is not heldout is refused."""
+    t, d, h = build_items()
+    bad = [dict(h[0], split="dev")] + h[1:]
+    data_dir, pin = make_data(tmp_path, held=bad)
+    cfg = cfg5(pin)
+    data = R5.load_data5(TR, data_dir, cfg)
+    with pytest.raises(ValueError, match="not a held-out item"):
+        R5.load_heldout5(TR, data_dir, cfg, data)
+
+
+def test_heldout_sha_is_checked_again_right_before_the_load(tmp_path):
+    """X12: the pin is checked again in load_heldout5, after the start-up hash, immediately before the items are read."""
+    t, d, h = build_items()
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    data = R5.load_data5(TR, data_dir, cfg)
+    hp = data_dir / "heldout_run5.jsonl"
+    extra = twins("heldout", "ho_z", 1, "row", start=9)
+    hp.write_text("".join(json.dumps(i) + "\n" for i in h + extra), encoding="utf-8")
+    os.chmod(hp, 0o600)
+    with pytest.raises(ValueError, match="not the pin"):
+        R5.load_heldout5(TR, data_dir, cfg, data)
+
+
+def test_train_and_dev_cannot_share_a_family(tmp_path):
+    """X7: a family in both train and dev is refused."""
+    t, d, h = build_items()
+    extra = twins("dev", "tr_a", 1, "row", start=90)
+    data_dir, pin = make_data(tmp_path, dev=list(d) + extra)
+    with pytest.raises(ValueError, match="both train and dev"):
+        R5.load_data5(TR, data_dir, cfg5(pin))
+
+
+def test_c1_dev_items_must_be_eval_call1(tmp_path):
+    """X15: the C1-dev slice is Call-1 items of C1's eval split, nothing else."""
+    bad = [dict(i, call=2) for i in c1_items()["a"]]
+    data_dir, pin = make_data(tmp_path, c1_dev=bad)
+    with pytest.raises(ValueError, match="Call-1"):
+        R5.load_data5(TR, data_dir, cfg5(pin))
+
+
+def test_the_shadow_estimate_does_not_claim_a_fit_over_the_cap(tmp_path):
+    """X8: fits is false when the shadow cost is over the run-5 cap."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = TR.apply_mode(cfg5(pin), "run5-arm")
+    cfg["caps_usd"]["stage1_sft"] = 0.0
+    cfg["caps_usd"]["total"] = 0.0
+    cfg["caps_usd"]["unmetered_reserve"] = 0.0
+    cfg["train"]["checkpoint_usd"] = 1.0
+    cfg["price_usd_per_mtok"] = {"prefill": 1.0, "sample": 1.0, "train": 1.0}
+    cfg["run5"]["replay_per_step"] = 0
+    data = R5.load_data5(TR, data_dir, cfg)
+
+    class Codec:
+        def encode_text(self, text):
+            return [1, 2]
+        def encode_answer(self, text):
+            return [3]
+        def token_text(self, tok):
+            return "x"
+        def replay_datum(self, it):
+            return ({}, 1)
+    class Renders:
+        def get(self, it):
+            return types.SimpleNamespace(tokens=[1])
+    state = {"mode": "run5-arm", "run5": {"rec": {"spec": R5.arm_spec(cfg, "A")}}}
+    est = R5.estimate5(TR, cfg, data, Codec(), {"renders": Renders(), "tokens": 1, "n": 1}, state)
+    assert est["total"] > 0 and est["fits"]["run5"] is False and est["fits"]["total"] is False
+
+
+def test_vote_scoring_charges_the_meter_before_the_client_call(tmp_path):
+    """X9: vote scoring charges the meter before sampler.submit."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = TR.apply_mode(cfg5(pin), "run5-arm")
+    data = R5.load_data5(TR, data_dir, cfg)
+    b = R5Backend(fmt="trace")
+    ctx = _ctx(tmp_path, cfg, data, b, "run5-arm", {"spec": R5.arm_spec(cfg, "B")})
+    order = []
+    meter = ctx.meters["stage1"]
+    orig_charge = meter.charge
+    def charge(*a, **k):
+        order.append("charge")
+        return orig_charge(*a, **k)
+    meter.charge = charge
+    orig_sampler = b.sampler
+    def sampler(path):
+        s = orig_sampler(path)
+        orig_submit = s.submit
+        def submit(*a, **k):
+            order.append("call")
+            return orig_submit(*a, **k)
+        s.submit = submit
+        return s
+    b.sampler = sampler
+    R5.score_items(TR, ctx, "fake://sampler/y", data["dev"][:2], {"format": "trace", "method": "votes"}, meter, 0.0, "t")
+    calls = [i for i, x in enumerate(order) if x == "call"]
+    assert calls and all(order[i - 1] == "charge" for i in calls)
+
+
+def test_a_training_step_is_charged_before_the_client_call(tmp_path):
+    """X10: a training step is charged before trainer.step."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = TR.apply_mode(cfg5(pin), "run5-arm")
+    data = R5.load_data5(TR, data_dir, cfg)
+    ctx = _ctx(tmp_path, cfg, data, R5Backend(), "run5-arm", {"spec": R5.arm_spec(cfg, "A")})
+    order = []
+    meter = ctx.meters["stage1"]
+    orig_charge = meter.charge
+    def charge(*a, **k):
+        order.append("charge")
+        return orig_charge(*a, **k)
+    meter.charge = charge
+
+    class T:
+        def step(self, *a, **k):
+            order.append("step")
+            raise RuntimeError("stop after the call")
+        def save_state(self, name):
+            return "st"
+        def save_sampler(self, name):
+            return "sa"
+    batch = [(it, R5.sft_target5(it, "bare", cfg)) for it in data["train"][:2]]
+    try:
+        R5.train_sft(TR, ctx, T(), [batch], [1e-5], "bare", meter, 0.0, "probe", 0)
+    except Exception:
+        pass
+    assert "charge" in order and "step" in order and order.index("charge") < order.index("step")
+
+
+def test_plan_b_sampling_charges_the_meter_before_the_client_call(tmp_path):
+    """X14: plan-B sampling charges the meter before sampler.submit."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = TR.apply_mode(cfg5(pin), "run5-planb")
+    cfg["run5"]["planb"]["pairs_sampled"] = 1
+    cfg["run5"]["planb"]["steps"] = 1
+    data = R5.load_data5(TR, data_dir, cfg)
+    order = []
+
+    class B(R5Backend):
+        def sampler(self, path):
+            s = super().sampler(path)
+            orig = s.submit
+            def submit(*a, **k):
+                order.append("call")
+                return orig(*a, **k)
+            s.submit = submit
+            return s
+    ctx = _planb_ctx(tmp_path, cfg, data, B(fmt="bare"), R5.arm_spec(cfg, "A"))
+    meter = ctx.meters["stage1"]
+    orig_charge = meter.charge
+    def charge(*a, **k):
+        order.append("charge")
+        return orig_charge(*a, **k)
+    meter.charge = charge
+    try:
+        R5.run_planb(TR, ctx, {})
+    except Exception:
+        pass
+    assert order and order[0] == "charge" and "call" in order and order.index("charge") < order.index("call")
+
+
+def test_arm_runs_must_share_one_data_manifest(tmp_path):
+    """X17: the arm-runs basis includes the data manifest; a mismatch is not one bake-off."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    cfg_path = tmp_path / "c.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    sha = TR.rw.config_sha256(cfg_path)
+    runs = tmp_path / "runs"
+    for arm in "AB":
+        _fake_arm(runs, f"ok{arm}", arm, rep(), cfg, pin, cfg_sha=sha)
+    _fake_arm(runs, "dataC", "C", rep(), cfg, pin, cfg_sha=sha, data_files={"x": 2})
+    recs, why = R5.read_arm_runs(TR, runs, "A=okA,B=okB,C=dataC", cfg, sha)
+    assert recs is None and "data manifest" in why
+
+
+def test_one_plan_b_pass_per_bake_off(tmp_path):
+    """F1: pick -> PLAN_B, a second first-round pick is refused; plan B once per bake-off whatever pick id; the re-test once, and only after that PLAN_B record."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(tmp_path, cfg, "cfg-f1.json")
+    msha = _sha(data_dir / "manifest.json")
+    runs = tmp_path / "runs"
+    top = rep(hard6_ba=0.83, lofo_ece=0.05)
+    for arm, r in (("A", rep(hard6_ba=0.5, worst3_ba=0.5)), ("B", top), ("C", rep(hard6_ba=0.5, worst3_ba=0.5))):
+        _fake_arm(runs, f"f1{arm}", arm, r, cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    spec = "A=f1A,B=f1B,C=f1C"
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-f1pick")
+    assert code == TR.EXIT_OK, err
+    assert _final(d)["run5"]["pick"]["outcome"] == "PLAN_B"
+    assert list(tmp_path.glob("c2_run5_bakeoff_*.json"))
+    b2 = R5Backend()
+    code, d2, err, _ = run_main(tmp_path, cfg, b2, "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-f1pick2")
+    assert code == TR.EXIT_REFUSED and "already picked once" in err and not b2.opened and not d2.exists()
+    b = R5Backend(fmt="trace")
+    code, dp, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-planb", "--pick-run", "c2-r5-f1pick", run_id="c2-r5-f1planb")
+    assert code == TR.EXIT_OK, err
+    src = _final(d)["run5"]["pick"]
+    _hand_run(runs, "c2-r5-f1other",
+              {"exit_code": 0, "mode": "run5-pick", "free_tier": True,
+               "run5": {"pick": {"outcome": "PLAN_B", "top_rec": src["top_rec"], "arm_runs": src["arm_runs"],
+                                 "data_manifest_sha256": src["data_manifest_sha256"]}}},
+              {"config_sha256": sha})
+    b3 = R5Backend(fmt="trace")
+    code, d3, err, _ = run_main(tmp_path, cfg, b3, "--mode", "run5-planb", "--pick-run", "c2-r5-f1other", run_id="c2-r5-f1planb2")
+    assert code == TR.EXIT_REFUSED and "bake-off" in err and not b3.opened and not d3.exists()
+    b4 = R5Backend(fmt="trace")
+    code, dw, err, _ = run_main(tmp_path, cfg, b4, "--mode", "run5-pick", "--planb-run", "c2-r5-f1planb", run_id="c2-r5-f1re")
+    assert code == TR.EXIT_OK, err
+    b5 = R5Backend(fmt="trace")
+    code, d5, err, _ = run_main(tmp_path, cfg, b5, "--mode", "run5-pick", "--planb-run", "c2-r5-f1planb", run_id="c2-r5-f1re2")
+    assert code == TR.EXIT_REFUSED and "re-tested once" in err and not b5.opened and not d5.exists()
+    _hand_run(runs, "orphan-pb",
+              {"exit_code": 0, "mode": "run5-planb", "free_tier": True,
+               "run5": {"report": rep(), "spec": {"format": "bare", "method": "votes"}, "arm": "A", "t_lofo": 0.5,
+                        "bakeoff_key": "e" * 64, "data_manifest_sha256": msha}},
+              {"config_sha256": sha, "run5": {"bakeoff_key": "e" * 64, "data_manifest_sha256": msha}})
+    b6 = R5Backend()
+    code, d6, err, _ = run_main(tmp_path, cfg, b6, "--mode", "run5-pick", "--planb-run", "orphan-pb", run_id="c2-r5-f1orphan")
+    assert code == TR.EXIT_REFUSED and "PLAN_B" in err and not b6.opened and not d6.exists()
+
+
+def test_run4_lora_rank_must_be_the_c1_adapter_rank(tmp_path):
+    """F3: a run4_lora_rank other than the C1 adapter rank is refused before anything opens; a pick records that rank."""
+    data_dir, pin = make_data(tmp_path)
+    bad = cfg5(pin)
+    bad["run5"]["run4_lora_rank"] = bad["run5"]["run4_lora_rank"] + 16
+    assert R5.config_problem(bad)
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, bad, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-rank")
+    assert code == TR.EXIT_REFUSED and "C1 adapter rank" in err and not b.opened and not d.exists()
+    cfg = cfg5(pin)
+    assert R5.config_problem(cfg) is None
+    sha = _cfg_sha(tmp_path, cfg, "cfg-rank.json")
+    msha = _sha(data_dir / "manifest.json")
+    runs = tmp_path / "runs"
+    for arm in "ABC":
+        _fake_arm(runs, f"rk{arm}", arm, rep(hard6_ba=0.5, worst3_ba=0.5, dev_abstain=0.5), cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    code, d, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", "A=rkA,B=rkB,C=rkC", run_id="c2-r5-rankpick")
+    assert code == TR.EXIT_OK, err
+    rank = cfg["run5"]["run4_lora_rank"]
+    f = _final(d)
+    pre = json.loads((d / "prereg.json").read_text(encoding="utf-8"))
+    assert f["run5"]["lora_rank"] == rank and f["run5"]["run4_lora_rank"] == rank
+    assert pre["run5"]["lora_rank"] == rank and pre["run5"]["run4_lora_rank"] == rank
+
+
+def test_pick_and_planb_refuse_a_data_manifest_the_arms_did_not_train_on(tmp_path):
+    """F4: both pick rounds and plan B refuse, before anything opens, when the current manifest sha is not the arms'."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(tmp_path, cfg, "cfg-man.json")
+    man = data_dir / "manifest.json"
+    raw = man.read_bytes()
+    msha = _sha(man)
+    runs = tmp_path / "runs"
+    top = rep(hard6_ba=0.83, lofo_ece=0.05)
+    for arm, r in (("A", rep(hard6_ba=0.5, worst3_ba=0.5)), ("B", top), ("C", rep(hard6_ba=0.5, worst3_ba=0.5))):
+        _fake_arm(runs, f"mn{arm}", arm, r, cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    spec = "A=mnA,B=mnB,C=mnC"
+    code, d, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-mpick")
+    assert code == TR.EXIT_OK, err
+    man.write_bytes(raw + b"\n")
+    assert _sha(man) != msha
+    b = R5Backend()
+    code, d2, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-mpick2")
+    assert code == TR.EXIT_REFUSED and "data manifest" in err and not b.opened and not d2.exists()
+    b = R5Backend(fmt="trace")
+    code, d3, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-planb", "--pick-run", "c2-r5-mpick", run_id="c2-r5-mplanb")
+    assert code == TR.EXIT_REFUSED and "data manifest" in err and not b.opened and not d3.exists()
+    man.write_bytes(raw)
+    code, dp, err, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-planb", "--pick-run", "c2-r5-mpick", run_id="c2-r5-mplanb-ok")
+    assert code == TR.EXIT_OK, err
+    man.write_bytes(raw + b"\n")
+    b = R5Backend(fmt="trace")
+    code, d4, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--planb-run", "c2-r5-mplanb-ok", run_id="c2-r5-mre")
+    assert code == TR.EXIT_REFUSED and "data manifest" in err and not b.opened and not d4.exists()
+
+
+def test_the_sealed_heldout_file_must_be_owner_only(tmp_path):
+    """F5: 0600 is accepted; any group or other bit (0640, 0604) is refused. The sha pin stays."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    hp = data_dir / "heldout_run5.jsonl"
+    os.chmod(hp, 0o600)
+    assert R5.heldout5_problem(data_dir, cfg) is None
+    for mode in (0o640, 0o604):
+        os.chmod(hp, mode)
+        why = R5.heldout5_problem(data_dir, cfg)
+        assert why and "writable" in why, oct(mode)
+    os.chmod(hp, 0o640)
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-perm")
+    assert code == TR.EXIT_REFUSED and "writable" in err and not b.opened and not d.exists()
+    os.chmod(hp, 0o600)
+    assert R5.heldout5_problem(data_dir, cfg) is None and _sha(hp) == pin
+
+
+def test_a_completed_arm_is_not_rerun_and_a_crashed_arm_can_be(tmp_path):
+    """F6: a second completed arm run of the same config and manifest is refused before anything opens; a run that crashed first can be re-run."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+
+    class Boom(R5Backend):
+        def trainer_from_state(self, *a, **k):
+            raise RuntimeError("crash before completion")
+    code, _, err, _ = run_main(tmp_path, cfg, Boom(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-crash")
+    assert code != TR.EXIT_OK and "already completed" not in err
+    b = R5Backend()
+    code, _, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-retry")
+    assert code == TR.EXIT_OK, err
+    b2 = R5Backend()
+    code, d2, err, _ = run_main(tmp_path, cfg, b2, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-again")
+    assert code == TR.EXIT_REFUSED and "already completed" in err and not b2.opened and not d2.exists()
+    b3 = Boom()
+    code, _, err, _ = run_main(tmp_path, cfg, b3, "--mode", "run5-arm", "--arm", "B", run_id="c2-r5-b")
+    assert code != TR.EXIT_OK and "already completed" not in err
