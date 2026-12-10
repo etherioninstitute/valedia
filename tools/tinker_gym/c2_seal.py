@@ -36,7 +36,10 @@ typing, dataclasses (and `from types import SimpleNamespace`, `from scipy.signal
 `__`; no attribute starting with `_` or with a frame / code / generator prefix (`f_ tb_ gi_ cr_ ag_ co_`); no string constant containing `__`; no use of
 exec, eval, compile, open, __import__, getattr, setattr, delattr, globals, locals, vars, breakpoint, input, memoryview, help, exit, quit; no name,
 import or attribute naming sys, os, inspect, ctypes, gc, signal, threading, subprocess, socket, importlib, builtins, io, pathlib, shutil, pickle, marshal
-(nor the attributes in FORBIDDEN_ATTRS, among them format, format_map, eval, query and ctypeslib). Every snippet of the repo's own splits passes it.
+(nor the attributes in FORBIDDEN_ATTRS, among them format, format_map, eval, query and ctypeslib). Every name in FORBIDDEN_NAMES is also forbidden as an
+attribute, and so are the numpy/pandas deserializers, writers and readers (load, loads, save, DataSource, lib, anything starting with read_, ...); the same
+names are faults in `from X import name` and `import X.name`. A keyword named allow_pickle, converters or engine is a fault. A PEP-263 cookie on line 1 or 2
+that does not name utf-8 is a fault. Every snippet of the repo's own splits passes it.
 
 Seed rule: S = int(sha256(module file bytes)[0:8], 16). S seeds every random stream of the draw (`c2/sealed5/<S>/<family>`, the shuffle) and the detectors'
 synthetic frames (the `data.seed` of c2_config.json is replaced by S; every other `data` constant is c2_config.json's).
@@ -45,7 +48,8 @@ Shortcut AUC: leave-one-leak-family-out logistic regression (scikit-learn Logist
 training folds) predicting LEAK vs CLEAN from surface features of the snippet alone: its character length, its line count and 256 hashed token-unigram
 counts (tokens: `[A-Za-z_][A-Za-z0-9_]*`, `\\d+(?:\\.\\d+)?`, or any other single non-space character; bucket = first 8 bytes of BLAKE2b(token) mod 256).
 The pooled out-of-fold AUC must be <= 0.58. Per family (`shortcut_family`): within each leak family, the AUC of LEAK vs CLEAN scored by character
-length alone, and by token count alone, must each be within [0.25, 0.75] (a shortcut either way); n = the families outside it.
+length alone, and by token count alone, must each be within [0.25, 0.75] (a shortcut either way), and the same two scores on the pooled set of every leak
+family (a pooled breach counts as one more); n = the families outside it.
 """
 from __future__ import annotations
 
@@ -132,6 +136,14 @@ FORBIDDEN_ATTRS = FORBIDDEN_MODULES | frozenset({"ctypeslib", "f2py", "distutils
                                                  "ForwardRef", "attrgetter", "methodcaller", "operator", "multiprocessing", "posix", "resource", "mmap",
                                                  "fcntl", "select", "tempfile", "weakref", "runpy", "types", "asyncio", "concurrent", "pty", "termios",
                                                  "platform", "sysconfig", "site", "syslog"})
+# numpy/pandas deserializers, writers and readers. to_numpy, to_list, to_dict and tolist stay allowed; read_* is every pandas reader.
+_IO_ATTRS = frozenset({"load", "loads", "dump", "dumps", "fromfile", "tofile", "memmap", "DataSource", "lib", "save", "savez", "savez_compressed",
+                       "savetxt", "loadtxt", "genfromtxt", "fromregex", "pickle", "HDFStore", "ExcelFile", "ExcelWriter", "to_pickle", "to_csv", "to_json",
+                       "to_parquet", "to_hdf", "to_sql", "to_excel", "to_feather", "to_clipboard", "to_html", "to_latex", "to_markdown", "to_string",
+                       "to_stata", "to_xml", "to_orc", "to_records"})
+FORBIDDEN_ATTRS = FORBIDDEN_ATTRS | _IO_ATTRS
+FORBIDDEN_KEYWORDS = frozenset({"allow_pickle", "converters", "engine"})
+_CODING_COOKIE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
 FRAME_PREFIXES = ("f_", "tb_", "gi_", "cr_", "ag_", "co_")
 
 # Locations: the git binary is looked up and run with a clean environment.
@@ -350,17 +362,32 @@ def _name_bad(n: str) -> bool:
 
 
 def _attr_bad(a: str) -> bool:
-    return a.startswith("_") or a in FORBIDDEN_ATTRS or a.startswith(FRAME_PREFIXES)
+    """Attribute, `from X import` name, and `import X.name` segment."""
+    bad = a.startswith("_") or a in FORBIDDEN_ATTRS or a.startswith(FRAME_PREFIXES)
+    bad = bad or a in FORBIDDEN_NAMES
+    bad = bad or a.startswith("read_")
+    return bad
+
+
+def _encoding_cookie_fault(src: str) -> int:
+    """1 when line 1 or 2 (one leading UTF-8 BOM stripped) is a PEP-263 cookie naming an encoding other than utf-8."""
+    text = src[1:] if src.startswith("\ufeff") else src
+    for line in text.splitlines()[:2]:
+        m = _CODING_COOKIE.match(line)
+        if m and m.group(1).lower().replace("-", "").replace("_", "") != "utf8":
+            return 1
+    return 0
 
 
 @functools.lru_cache(maxsize=None)
 def static_faults(src: str) -> int:
-    """The number of nodes of `src` that break the static allowlist (module docstring); 1 when it does not parse. Pure `ast`: nothing is run."""
+    """The number of nodes of `src` that break the static allowlist (module docstring); 1 when it does not parse. Pure `ast`: nothing is run.
+    A PEP-263 cookie on line 1 or 2 that does not name utf-8 counts as one fault."""
     try:
         tree = ast.parse(src)
     except Exception:  # noqa: BLE001
         return 1
-    bad = 0
+    bad = _encoding_cookie_fault(src)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
@@ -389,7 +416,7 @@ def static_faults(src: str) -> int:
         elif isinstance(node, ast.arg):
             bad += _name_bad(node.arg)
         elif isinstance(node, ast.keyword):
-            bad += node.arg is not None and node.arg.startswith("__")
+            bad += node.arg is not None and (node.arg.startswith("__") or node.arg in FORBIDDEN_KEYWORDS)
         elif isinstance(node, ast.Constant):
             v = node.value
             bad += (isinstance(v, str) and "__" in v) or (isinstance(v, bytes) and b"__" in v)
@@ -785,7 +812,7 @@ def shortcut_auc(items: list) -> float | None:
 
 def shortcut_family_faults(items: list) -> tuple[int, int]:
     """(the leak families where LEAK vs CLEAN is told apart by character length alone or by token count alone: an in-family AUC outside [0.25, 0.75],
-    the number of leak families). A family without both labels counts as over."""
+    plus one when the pooled set of every leak family is told apart the same way, the number of leak families). A family without both labels counts as over."""
     from sklearn.metrics import roc_auc_score
     pairs = [it for it in items if it["truth"] in ("LEAK", "CLEAN")]
     fams = sorted({it["family"] for it in pairs})
@@ -798,6 +825,12 @@ def shortcut_family_faults(items: list) -> tuple[int, int]:
             continue
         for score in ([len(it["code"]) for it in sub], [len(_TOKEN.findall(it["code"])) for it in sub]):
             auc = float(roc_auc_score(y, score))
+            if max(auc, 1.0 - auc) > SHORTCUT_FAMILY_MAX:
+                over += 1
+                break
+    if len({it["truth"] for it in pairs}) >= 2:
+        for score in ([len(it["code"]) for it in pairs], [len(_TOKEN.findall(it["code"])) for it in pairs]):
+            auc = float(roc_auc_score([it["truth"] == "LEAK" for it in pairs], score))
             if max(auc, 1.0 - auc) > SHORTCUT_FAMILY_MAX:
                 over += 1
                 break

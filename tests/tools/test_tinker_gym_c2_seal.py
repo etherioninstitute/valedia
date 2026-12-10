@@ -716,6 +716,55 @@ def test_the_parent_checks_every_returned_snippet_itself(tmp_path, capfd, monkey
     assert sha is None and res["static_allowlist"] == (False, N_ITEMS) and len(S.LAST_CHILD_PIDS) == 1
 
 
+S1_FORBIDDEN = [
+    "import numpy\nx = numpy.load(buf, allow_pickle=True)\n",
+    "import pandas\nx = pandas.read_pickle('p.pkl')\n",
+    "import numpy\nf = numpy.lib.npyio.DataSource().open('/etc/hosts')\n",
+    "import numpy\nx = numpy.loads(b'abc')\n",
+    "import numpy as np\nnp.load(b)\n",
+    "import pandas as pd\npd.read_csv('x')\n",
+    "x = y.open('f')\n",
+    "x = y.getattr(z, 'a')\n",
+    "import numpy\nnumpy.save('f', 1)\n",
+    "f(allow_pickle=True)\n",
+    "f(converters=None)\n",
+    "f(engine='c')\n",
+    "from numpy import load\n",
+    "from pandas import read_pickle\n",
+    "import numpy.lib\n",
+    "x = y.DataSource().read()\n",
+]
+
+
+@pytest.mark.parametrize("src", S1_FORBIDDEN)
+def test_deserialization_readers_forbidden_attributes_and_imports_fail_the_allowlist(src):
+    assert S.static_faults(src) >= 1
+
+
+def test_ordinary_numpy_pandas_generator_code_still_passes_the_allowlist():
+    src = ("import numpy as np\nimport pandas as pd\n"
+           "a = np.arange(5).tolist()\ns = pd.Series([1, 2]).shift(1).to_numpy()\nd = pd.DataFrame({'a': [1]}).to_dict()\n")
+    assert S.static_faults(src) == 0
+
+
+def test_numpy_load_allow_pickle_at_module_level_fails_static_allowlist_and_writes_nothing(tmp_path, capfd):
+    source = "import numpy\nx = numpy.load(buf, allow_pickle=True)\n" + FAKE_GOOD
+    code, res, sha, out = run(tmp_path, capfd, source)
+    assert code != 0 and sha is None and failed_run(res) == {"static_allowlist"} and res["static_allowlist"][1] >= 1
+    assert S.LAST_CHILD_PIDS == [] and not (out / S.OUT_NAME).exists()
+
+
+def test_a_non_utf8_coding_cookie_on_line_1_or_2_or_after_a_bom_is_a_fault():
+    assert S.static_faults("# -*- coding: utf-7 -*-\nx = 1\n") >= 1
+    assert S.static_faults("# comment\n# coding: utf-7\nx = 1\n") >= 1
+    assert S.static_faults("# coding: utf-8\nx = 1\n") == 0
+    assert S.static_faults("# coding=UTF_8\nx = 1\n") == 0
+    assert S.static_faults("# coding: utf8\nx = 1\n") == 0
+    assert S.static_faults("# coding: UTF-8\nx = 1\n") == 0
+    assert S.static_faults("\ufeff# -*- coding: utf-7 -*-\nx = 1\n") >= 1
+    assert S.static_faults("\ufeff# coding: utf-8\nx = 1\n") >= 1          # a BOM never parses as text: refused whatever the cookie (fail closed)
+
+
 # ===================================================================================================== each check fails
 
 def test_location_fails_for_a_module_or_an_out_folder_inside_a_git_tree(tmp_path, capfd):
@@ -1083,7 +1132,7 @@ def test_snippet_disjoint_fails_when_a_snippet_is_in_another_split(tmp_path, cap
 def test_shortcut_auc_fails_when_leak_twins_are_longer_and_passes_when_twins_share_their_tokens(tmp_path, capfd):
     code, res, sha, _o = run(tmp_path / "long", capfd, FAKE_GOOD.replace('_PAD = ""', '_PAD = " " * 3000'))   # (whitespace: the tokens are the same, the length is not)
     assert sha is None and res["shortcut_auc"][0] is False and res["shortcut_auc"][1] > 580
-    assert failed_run(res) == {"shortcut_auc", "shortcut_family"} and res["shortcut_family"] == (False, 8)          # (every family is longer: both see it)
+    assert failed_run(res) == {"shortcut_auc", "shortcut_family"} and res["shortcut_family"] == (False, 9)          # (8 families longer, plus the pooled set)
     code, res, sha, _o = run(tmp_path / "honest", capfd)
     assert sha and res["shortcut_auc"] == (True, 500)
 
@@ -1160,6 +1209,20 @@ def test_shortcut_family_input_table(label, rows, n):
     assert over == n and fams == len([f for f, v in rows.items() if v]), label
     single = [{"truth": "LEAK", "family": "fz", "code": "x"}, {"truth": "LEAK", "family": "fz", "code": "y"}]
     assert S.shortcut_family_faults(single) == (1, 1)
+
+
+def test_pooled_length_shortcut_across_families_is_a_fault_and_a_balanced_pool_is_not():
+    """Each family alone is balanced on length and tokens; across families LEAK snippets are longer."""
+    def rows(fam, truth, n, k):
+        return [{"truth": truth, "family": fam, "code": "x" + " " * (n - 1)} for _ in range(k)]
+    fa = rows("fa", "LEAK", 10, 1) + rows("fa", "CLEAN", 10, 4) + rows("fa", "LEAK", 11, 1) + rows("fa", "CLEAN", 11, 4)
+    fb = rows("fb", "LEAK", 100, 4) + rows("fb", "CLEAN", 100, 1) + rows("fb", "LEAK", 101, 4) + rows("fb", "CLEAN", 101, 1)
+    assert S.shortcut_family_faults(fa) == (0, 1) and S.shortcut_family_faults(fb) == (0, 1)
+    over, fams = S.shortcut_family_faults(fa + fb)
+    assert fams == 2 and over >= 1
+    balanced = (rows("fa", "LEAK", 10, 1) + rows("fa", "CLEAN", 10, 1) + rows("fa", "LEAK", 11, 1) + rows("fa", "CLEAN", 11, 1)
+                + rows("fb", "LEAK", 100, 1) + rows("fb", "CLEAN", 100, 1) + rows("fb", "LEAK", 101, 1) + rows("fb", "CLEAN", 101, 1))
+    assert S.shortcut_family_faults(balanced) == (0, 2)
 
 
 # =========================================================================================== frames and the item checks
