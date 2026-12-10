@@ -231,6 +231,16 @@ def heldout5_path(data_dir: Path, cfg: dict) -> Path:
     return p if p.is_absolute() else Path(data_dir) / p
 
 
+def _heldout_pin(cfg: dict) -> str | None:
+    """The held-out sha256 pin from the config, or None when it is not 64 hex."""
+    r5 = cfg.get("run5") if isinstance(cfg, dict) else None
+    h = r5.get("heldout") if isinstance(r5, dict) else None
+    sha = h.get("sha256") if isinstance(h, dict) else None
+    if isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha):
+        return sha
+    return None
+
+
 def heldout5_problem(data_dir: Path, cfg: dict) -> str | None:
     """Why the sealed heldout_run5 file is not usable (hashed only, never parsed): no pin in the config, a missing file, one that is not owner-only, another hash."""
     h = cfg["run5"]["heldout"]
@@ -262,7 +272,7 @@ def load_data5(TR, data_dir: Path, cfg: dict) -> dict:
     if why:
         raise ValueError(why)
     T = TR.tasks()
-    manifest = T.loads_json((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest = T.loads_json(_manifest_text_once(data_dir))
     files = manifest.get("files") if isinstance(manifest, dict) else None
     names = (*DATA_FILES, cfg["run5"]["c1_dev_file"])
     for name in names:
@@ -649,7 +659,8 @@ def _canonical_entry_name(root: Path, typed: str) -> str | None:
 
 
 def _recorded_run_id(root: Path, typed: str, final) -> str | None:
-    """The run id the run recorded in its state and final files (the directory entry name if those files record none). Never the typed text."""
+    """The run id recorded in the state and final files. The directory entry name only when those files record none.
+    None when the recorded ids disagree with each other or with the folder name. Never the typed text."""
     canonical = _canonical_entry_name(root, typed)
     ids = _run_ids_of(final)
     try:
@@ -659,11 +670,10 @@ def _recorded_run_id(root: Path, typed: str, final) -> str | None:
     if state_path is not None:
         ids.extend(_run_ids_of(_load_json_file(state_path)))
     if isinstance(canonical, str):
-        spelled = [i for i in ids if i.casefold() == canonical.casefold()]
-        if len(set(spelled)) > 1:
+        if ids and (len(set(ids)) != 1 or any(i != canonical for i in ids)):
             return None
-        if spelled:
-            return spelled[0]
+        if ids:
+            return ids[0]
         return canonical
     if ids and all(i == ids[0] for i in ids):
         return ids[0]
@@ -797,15 +807,63 @@ def read_planb_run(TR, root: Path, rid: str) -> tuple[dict | None, str | None]:
     return out, None
 
 
-def _manifest_sha(data_dir) -> str | None:
-    """sha256 of manifest.json, or None when it cannot be read. That sha is the arms' data manifest."""
+_MANIFEST_ONCE: dict = {}
+
+
+def _manifest_cache_begin() -> None:
+    """Drop the invocation's manifest snapshot. The next read is the one read for that invocation."""
+    _MANIFEST_ONCE.clear()
+
+
+def _manifest_cache_key(data_dir):
+    try:
+        return os.path.realpath(Path(data_dir) / "manifest.json")
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _read_manifest_text(data_dir):
     try:
         p = Path(data_dir) / "manifest.json"
         if p.is_symlink() or not p.is_file():
             return None
-        return _sha(p)
-    except (OSError, TypeError):
+        return p.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, TypeError, ValueError):
         return None
+
+
+def _manifest_text_once(data_dir):
+    """Manifest text for this invocation. The first read is reused, so a swap between check and load is not a second read."""
+    key = _manifest_cache_key(data_dir)
+    if key is None:
+        return None
+    if key in _MANIFEST_ONCE:
+        return _MANIFEST_ONCE[key]
+    text = _read_manifest_text(data_dir)
+    _MANIFEST_ONCE[key] = text
+    return text
+
+
+def _content_sha_text(text) -> str | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        obj = json.loads(text)
+    except (ValueError, TypeError, UnicodeError):
+        return None
+    import hashlib
+    canonical = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def manifest_content_sha(data_dir) -> str | None:
+    """sha256 of the canonical JSON of manifest.json, or None when it cannot be read. Not the raw bytes."""
+    return _content_sha_text(_manifest_text_once(data_dir))
+
+
+def _manifest_sha(data_dir) -> str | None:
+    """Content sha of manifest.json, or None when it cannot be read. That sha is the arms' data manifest."""
+    return manifest_content_sha(data_dir)
 
 
 def _no_manifest_sha(data_dir) -> bool:
@@ -833,9 +891,9 @@ def bakeoff_key(arm_runs: dict, config_sha: str, manifest_sha: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def arm_done_path(root: Path, config_sha: str, manifest_sha: str, arm: str) -> Path:
-    """A completed arm's one-shot record, keyed on (config hash, data manifest sha, arm id)."""
-    return Path(root).parent / f"c2_run5_arm_{arm}_{config_sha}_{manifest_sha}.json"
+def arm_done_path(root: Path, pin: str, config_sha: str, manifest_sha: str, arm: str) -> Path:
+    """A completed arm's one-shot record, keyed on (held-out pin, config hash, data content sha, arm)."""
+    return Path(root).parent / f"c2_run5_arm_{arm}_{pin}_{config_sha}_{manifest_sha}.json"
 
 
 def bakeoff_pick_path(root: Path, key: str) -> Path:
@@ -853,6 +911,71 @@ def bakeoff_retest_path(root: Path, key: str) -> Path:
     return Path(root).parent / f"c2_run5_retest_{key}.json"
 
 
+def _history_unreadable() -> str:
+    return "the history cannot be read"
+
+
+def pin_pick_path(root: Path, pin: str) -> Path:
+    """First-round pick record: one per held-out pin, beside the runs folder."""
+    return Path(root).parent / f"c2_run5_pin_pick_{pin}.json"
+
+
+def pin_planb_path(root: Path, pin: str) -> Path:
+    """Plan B record: one per held-out pin."""
+    return Path(root).parent / f"c2_run5_pin_planb_{pin}.json"
+
+
+def pin_retest_path(root: Path, pin: str) -> Path:
+    """Re-test record: one per held-out pin."""
+    return Path(root).parent / f"c2_run5_pin_retest_{pin}.json"
+
+
+def _load_decision(path: Path):
+    """(record, None) if the decision file is absent or valid JSON; (None, refusal) if it cannot be read."""
+    path = Path(path)
+    try:
+        if not os.path.lexists(path):
+            return None, None
+        if path.is_symlink() or not path.is_file():
+            return None, _history_unreadable()
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None, _history_unreadable()
+    if not isinstance(rec, dict):
+        return None, _history_unreadable()
+    return rec, None
+
+
+def _pin_chain_problem(root: Path, pin: str, kind: str) -> str | None:
+    """One decision chain per held-out pin. None when this step may run."""
+    pick, why = _load_decision(pin_pick_path(root, pin))
+    if why:
+        return why
+    planb, why = _load_decision(pin_planb_path(root, pin))
+    if why:
+        return why
+    retest, why = _load_decision(pin_retest_path(root, pin))
+    if why:
+        return why
+    if kind == "pick":
+        if pick is not None or planb is not None or retest is not None:
+            return "a first-round pick already ran for this held-out pin"
+        return None
+    if (isinstance(pick, dict) and pick.get("outcome") == "STOP") or (isinstance(retest, dict) and retest.get("outcome") == "STOP"):
+        return "after a STOP nothing further runs on this held-out pin"
+    if kind == "planb":
+        if planb is not None:
+            return "plan B already ran once for this held-out pin"
+        if not (isinstance(pick, dict) and pick.get("outcome") == "PLAN_B"):
+            return "plan B runs only after this held-out pin's first-round pick ended PLAN_B"
+        return None
+    if retest is not None:
+        return "a re-test already ran for this held-out pin"
+    if planb is None:
+        return "the re-test runs only after this held-out pin's plan B"
+    return None
+
+
 def _planb_pick_record(root: Path, key) -> bool:
     """True when this bake-off's first-round pick record exists and its outcome is PLAN_B."""
     if not isinstance(key, str) or not key:
@@ -868,36 +991,47 @@ def _planb_pick_record(root: Path, key) -> bool:
 
 
 def _write_arm_done(TR, ctx, spec: dict) -> None:
-    """A COMPLETED arm only: a crash before this leaves no record, so that run can be repeated. If the record is already present, this run was not recorded."""
+    """The arm's one-shot record, written before any Dev row, score or event. A crash before this leaves the arm re-runnable.
+    If the record is already present, this run was not recorded."""
     rec = ctx.state["run5"]["rec"]
     sha, msha = rec.get("config_sha256"), rec.get("data_manifest_sha256")
-    if not (isinstance(sha, str) and sha and isinstance(msha, str) and msha):
+    pin = _heldout_pin(ctx.cfg)
+    if not (isinstance(pin, str) and pin and isinstance(sha, str) and sha and isinstance(msha, str) and msha):
         return
-    path = arm_done_path(ctx.run_dir.parent, sha, msha, spec["arm"])
+    path = arm_done_path(ctx.run_dir.parent, pin, sha, msha, spec["arm"])
     try:
         if os.path.lexists(path):
             raise FileExistsError
-        TR.write_heldout_read(path, {"arm": spec["arm"], "run_id": ctx.state.get("run_id"), "config_sha256": sha, "data_manifest_sha256": msha})
+        TR.write_heldout_read(path, {"arm": spec["arm"], "run_id": ctx.state.get("run_id"), "config_sha256": sha,
+                                     "data_manifest_sha256": msha, "heldout_sha256": pin, "dev_seen": True})
     except FileExistsError:
         raise RuntimeError("this arm run was not recorded: the completed-arm record was already present") from None
 
 
 def _write_pick_record(TR, ctx, pk: dict) -> None:
-    """The pick's one-shot record, written as it finishes and before its outcome is printed. One first-round record per bake-off; one re-test record.
-    A crash after this record is written leaves the bake-off closed for good; recovery is a manual owner step."""
+    """The pick's one-shot records, written before its outcome is printed. The pin record is the decision gate; the bake-off record is additional.
+    A crash after the pin record is written leaves that held-out pin closed for good; recovery is a manual owner step."""
     key = pk.get("bakeoff_key")
-    if not isinstance(key, str) or not key:
-        return
+    pin = _heldout_pin(ctx.cfg)
+    parent = ctx.run_dir.parent
     if "arm_runs" in pk:
-        path = bakeoff_pick_path(ctx.run_dir.parent, key)
-        rec = {"bakeoff_key": key, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"), "arm_runs": pk.get("arm_runs"),
-               "data_manifest_sha256": pk.get("data_manifest_sha256")}
-    elif "planb_run" in pk:
-        path = bakeoff_retest_path(ctx.run_dir.parent, key)
-        rec = {"bakeoff_key": key, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"), "planb_run": pk.get("planb_run")}
-    else:
+        if pin:
+            TR.write_heldout_read(pin_pick_path(parent, pin),
+                                  {"heldout_sha256": pin, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"),
+                                   "arm_runs": pk.get("arm_runs"), "bakeoff_key": key, "data_manifest_sha256": pk.get("data_manifest_sha256")})
+        if isinstance(key, str) and key:
+            TR.write_heldout_read(bakeoff_pick_path(parent, key),
+                                  {"bakeoff_key": key, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"), "arm_runs": pk.get("arm_runs"),
+                                   "data_manifest_sha256": pk.get("data_manifest_sha256")})
         return
-    TR.write_heldout_read(path, rec)
+    if "planb_run" in pk:
+        if pin:
+            TR.write_heldout_read(pin_retest_path(parent, pin),
+                                  {"heldout_sha256": pin, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"),
+                                   "planb_run": pk.get("planb_run"), "bakeoff_key": key})
+        if isinstance(key, str) and key:
+            TR.write_heldout_read(bakeoff_retest_path(parent, key),
+                                  {"bakeoff_key": key, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"), "planb_run": pk.get("planb_run")})
 
 
 def planb_record_path(root: Path, pick_run: str) -> Path:
@@ -940,6 +1074,7 @@ def pick_from_planb(rec: dict, cfg: dict) -> dict:
 def arg_problems(args) -> list[str]:
     """The run-5 flags: every run-5 mode is --free-tier only (never --paid, never a dry run); --arm with run5-arm alone; run5-pick takes --arm-runs or
     --planb-run; run5-planb takes --pick-run."""
+    _manifest_cache_begin()
     out, mode = [], args.mode
     arm, arm_runs, pick, planb = (getattr(args, k, None) for k in ("arm", "arm_runs", "pick_run", "planb_run"))
     if mode not in RUN5_MODES:
@@ -1059,16 +1194,31 @@ def _recorded_bakeoff(run_dir: Path) -> tuple[str | None, str | None]:
     return "pick", key
 
 
-def _earlier_same_bakeoff(root: Path, key: str, kind: str) -> bool:
-    """True when a run folder directly inside `root` already recorded this bake-off key for this kind of step."""
-    if not isinstance(key, str) or not key:
-        return False
+def _run_history_problem(run_dir: Path) -> str | None:
+    """Refusal when a run folder that could hold a pick, plan-B or re-test record cannot be read or parsed."""
+    for name in ("final.json", "prereg.json"):
+        path = Path(run_dir) / name
+        try:
+            if path.is_symlink():
+                return _history_unreadable()
+            if not os.path.lexists(path):
+                continue
+            if not path.is_file():
+                return _history_unreadable()
+            json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            return _history_unreadable()
+    return None
+
+
+def _history_scan_problem(root: Path) -> str | None:
+    """None when the runs folder and every direct run folder can be listed, read and parsed. Else a refusal."""
     root = Path(root)
     try:
         names = os.listdir(root)
         root_real = os.path.realpath(root)
     except OSError:
-        return False
+        return _history_unreadable()
     for name in names:
         entry = root / name
         try:
@@ -1077,18 +1227,51 @@ def _earlier_same_bakeoff(root: Path, key: str, kind: str) -> bool:
             if os.path.dirname(os.path.realpath(entry)) != root_real:
                 continue
         except OSError:
-            continue
+            return _history_unreadable()
+        why = _run_history_problem(entry)
+        if why:
+            return why
+    return None
+
+
+def _earlier_same_bakeoff(root: Path, key: str, kind: str):
+    """A refusal when history cannot be read, or a run folder already recorded this bake-off key for this kind.
+    False when history is readable and no such run exists."""
+    if not isinstance(key, str) or not key:
+        return False
+    why = _history_scan_problem(root)
+    if why:
+        return why
+    root = Path(root)
+    try:
+        names = os.listdir(root)
+        root_real = os.path.realpath(root)
+    except OSError:
+        return _history_unreadable()
+    for name in names:
+        entry = root / name
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if os.path.dirname(os.path.realpath(entry)) != root_real:
+                continue
+        except OSError:
+            return _history_unreadable()
         got_kind, got_key = _recorded_bakeoff(entry)
         if got_kind == kind and got_key == key:
-            return True
+            if kind == "planb":
+                return "an earlier plan-B run for this bake-off already exists: deleting the one-shot record does not reopen it"
+            if kind == "retest":
+                return "an earlier re-test run for this bake-off already exists: deleting the one-shot record does not reopen it"
+            return "an earlier pick for this bake-off already exists: deleting the one-shot record does not reopen it"
     return False
 
 
-def _completed_arm_problem(root: Path, config_sha: str, manifest_sha, arm: str, run_id) -> str | None:
+def _completed_arm_problem(root: Path, pin, config_sha: str, manifest_sha, arm: str, run_id) -> str | None:
     """Refusal if this arm's completed-arm record is missing or names another run, else None."""
-    if not (isinstance(config_sha, str) and config_sha and isinstance(manifest_sha, str) and isinstance(arm, str) and isinstance(run_id, str) and run_id):
+    if not (isinstance(pin, str) and pin and isinstance(config_sha, str) and config_sha and isinstance(manifest_sha, str) and isinstance(arm, str) and isinstance(run_id, str) and run_id):
         return "the named arm run has no completed-arm record for this config and data manifest"
-    path = arm_done_path(root, config_sha, manifest_sha, arm)
+    path = arm_done_path(root, pin, config_sha, manifest_sha, arm)
     try:
         if path.is_symlink() or not path.is_file():
             return "the named arm run has no completed-arm record for this config and data manifest"
@@ -1100,12 +1283,12 @@ def _completed_arm_problem(root: Path, config_sha: str, manifest_sha, arm: str, 
     return None
 
 
-def _arms_match_done(root: Path, config_sha: str, arm_runs, manifest_sha, per_arm: dict | None = None) -> str | None:
+def _arms_match_done(root: Path, pin, config_sha: str, arm_runs, manifest_sha, per_arm: dict | None = None) -> str | None:
     if not isinstance(arm_runs, dict) or not arm_runs:
         return "the named arm run has no completed-arm record for this config and data manifest"
     for arm, rid in arm_runs.items():
         msha = per_arm.get(arm) if isinstance(per_arm, dict) and isinstance(per_arm.get(arm), str) else manifest_sha
-        why = _completed_arm_problem(root, config_sha, msha, str(arm), rid)
+        why = _completed_arm_problem(root, pin, config_sha, msha, str(arm), rid)
         if why:
             return why
     return None
@@ -1148,15 +1331,19 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
     if _no_manifest_sha(getattr(args, "data_dir", None)):
         return "the data manifest sha cannot be computed (missing, symlink or unreadable): no run-5 run starts", None
     manifest_sha = _manifest_sha(getattr(args, "data_dir", None))
+    pin = _heldout_pin(cfg)
     if mode == "run5-arm":
         try:
             spec = arm_spec(cfg, args.arm)
         except (ValueError, KeyError) as exc:
             return TR._exc_text(exc, 160), None
         sha_arm = TR.rw.config_sha256(args.config)
-        if os.path.lexists(arm_done_path(root, sha_arm, manifest_sha, args.arm)):
+        if pin and os.path.lexists(arm_done_path(root, pin, sha_arm, manifest_sha, args.arm)):
             return "this arm already completed once for this config and data manifest (its record is beside the runs folder)", None
         return None, {"arm": args.arm, "spec": spec, "config_sha256": sha_arm, "data_manifest_sha256": manifest_sha}
+    hist = _history_scan_problem(root)
+    if hist:
+        return hist, None
     sha = TR.rw.config_sha256(args.config)
     if mode == "run5-planb":
         rec, why = read_pick_run(TR, root, args.pick_run)
@@ -1174,11 +1361,16 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         bkey = rec.get("bakeoff_key")
         if isinstance(bkey, str) and bkey and os.path.lexists(planb_bakeoff_path(root, bkey)):
             return "plan B already ran once for this bake-off (its record is beside the runs folder): a second pass is refused", None
-        if isinstance(bkey, str) and bkey and _earlier_same_bakeoff(root, bkey, "planb"):
-            return "an earlier plan-B run for this bake-off already exists: deleting the one-shot record does not reopen it", None
-        why = _arms_match_done(root, sha, _pick_arm_runs(rec), rec.get("data_manifest_sha256"))
+        planb_hist = _earlier_same_bakeoff(root, bkey, "planb") if isinstance(bkey, str) and bkey else False
+        if planb_hist:
+            return planb_hist, None
+        why = _arms_match_done(root, pin, sha, _pick_arm_runs(rec), rec.get("data_manifest_sha256"))
         if why:
             return why, None
+        if pin:
+            pin_planb = _pin_chain_problem(root, pin, "planb")
+            if pin_planb:
+                return pin_planb, None
         return None, rec
     if args.planb_run is not None:
         rec, why = read_planb_run(TR, root, args.planb_run)
@@ -1196,9 +1388,10 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
             return "the re-test pick needs the first-round PLAN_B record of this bake-off", None
         if os.path.lexists(bakeoff_retest_path(root, bkey)):
             return "this bake-off was already re-tested once (its record is beside the runs folder)", None
-        if isinstance(bkey, str) and bkey and _earlier_same_bakeoff(root, bkey, "retest"):
-            return "an earlier re-test run for this bake-off already exists: deleting the one-shot record does not reopen it", None
-        why = _arms_match_done(root, sha, _planb_arm_runs(TR, root, rec), rec.get("data_manifest_sha256"))
+        retest_hist = _earlier_same_bakeoff(root, bkey, "retest") if isinstance(bkey, str) and bkey else False
+        if retest_hist:
+            return retest_hist, None
+        why = _arms_match_done(root, pin, sha, _planb_arm_runs(TR, root, rec), rec.get("data_manifest_sha256"))
         if why:
             return why, None
         pick = pick_from_planb(rec, cfg)
@@ -1210,7 +1403,7 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
             return why, None
         shas = {r.get("data_manifest_sha256") for r in recs.values() if isinstance(r.get("data_manifest_sha256"), str)}
         if len(shas) > 1:
-            return "the data manifest is not the one the arm runs trained on", None
+            return "the data manifest is not the one the arm runs trained on: the arm runs recorded different manifest shas", None
         if len(shas) != 1 or any(not isinstance(r.get("data_manifest_sha256"), str) or len(r["data_manifest_sha256"]) != 64 for r in recs.values()):
             return "an arm run recorded no data manifest sha", None
         msha = next(iter(shas), None)
@@ -1222,15 +1415,19 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         if isinstance(msha, str):
             pick["data_manifest_sha256"] = msha
             pick["bakeoff_key"] = bakeoff_key(pick["arm_runs"], sha, msha)
-        why = _arms_match_done(root, sha, pick.get("arm_runs"), msha, {a: r.get("data_manifest_sha256") for a, r in recs.items()})
+        why = _arms_match_done(root, pin, sha, pick.get("arm_runs"), msha, {a: r.get("data_manifest_sha256") for a, r in recs.items()})
         if why:
             return why, None
     if pick["reads_heldout"] and os.path.lexists(TR.heldout_read_path(root, cfg["run5"]["heldout"]["sha256"])):
         return "heldout_run5 was already read once (its record is beside the runs folder): a second read is refused", None
     if args.planb_run is None and isinstance(pick.get("bakeoff_key"), str) and os.path.lexists(bakeoff_pick_path(root, pick["bakeoff_key"])):
         return "this bake-off was already picked once (its record is beside the runs folder): a second first-round pick is refused", None
-    if args.planb_run is None and isinstance(pick.get("bakeoff_key"), str) and _earlier_same_bakeoff(root, pick["bakeoff_key"], "pick"):
-        return "an earlier pick for this bake-off already exists: deleting the one-shot record does not reopen it", None
+    pick_hist = _earlier_same_bakeoff(root, pick.get("bakeoff_key"), "pick") if args.planb_run is None and isinstance(pick.get("bakeoff_key"), str) else False
+    if pick_hist:
+        return pick_hist, None
+    pin_gate = _pin_chain_problem(root, pin, "retest" if args.planb_run is not None else "pick") if pin else None
+    if pin_gate:
+        return pin_gate, None
     return None, {"pick": pick}
 
 
@@ -1580,15 +1777,15 @@ def run_arm(TR, ctx, c1_state: str, result: dict) -> dict:
     result["run5"] = {"arm": spec["arm"], "spec": spec, "run_id": ctx.state.get("run_id"), **saved,
                       "data_manifest_sha256": ctx.state["run5"]["rec"].get("data_manifest_sha256")}
     result["stopped_at"] = "run5_dev"
-    dev = _dev_phase(TR, ctx, saved["sampler"], spec, meter, est["c1dev"], "arm" + spec["arm"])
-    result["stopped_at"] = None
-    ok = dev["dev_gate"]["all_pass"]
-    result["run5"].update(dev, verdict=f"RUN5 ARM {TR._n(spec['arm'])} done: Dev Stop Gate {'PASS' if ok else 'FAIL'} (scored on Dev and C1-dev only; heldout_run5 hashed, never read); run5-pick decides")
     try:
         _write_arm_done(TR, ctx, spec)
     except RuntimeError:
         result["run5"]["verdict"] = "this arm run was not recorded: the completed-arm record was already present"
         raise
+    dev = _dev_phase(TR, ctx, saved["sampler"], spec, meter, est["c1dev"], "arm" + spec["arm"])
+    result["stopped_at"] = None
+    ok = dev["dev_gate"]["all_pass"]
+    result["run5"].update(dev, verdict=f"RUN5 ARM {TR._n(spec['arm'])} done: Dev Stop Gate {'PASS' if ok else 'FAIL'} (scored on Dev and C1-dev only; heldout_run5 hashed, never read); run5-pick decides")
     return result
 
 
@@ -1602,6 +1799,11 @@ def run_planb(TR, ctx, result: dict) -> dict:
     spec = top["spec"]
     est = ctx.state["run5"]["est"]
     meter = ctx.meters["stage1"]
+    pin = _heldout_pin(ctx.cfg)
+    if pin:
+        TR.write_heldout_read(pin_planb_path(ctx.run_dir.parent, pin),
+                              {"heldout_sha256": pin, "pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "outcome": "PLAN_B",
+                               "bakeoff_key": rec.get("bakeoff_key")})
     TR.write_heldout_read(planb_record_path(ctx.run_dir.parent, rec["pick_run"]), {"pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "top": top})
     bkey = rec.get("bakeoff_key")
     if isinstance(bkey, str) and bkey:
