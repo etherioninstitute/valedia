@@ -64,6 +64,7 @@ def _load(name: str):
 
 c1 = _load("c1_train")
 rw = _load("c2_reward")
+r5 = _load("c2_run5")                    # run 5 (Carbon tinker-run5-design-2): its rules and run bodies; it takes this module as `TR` (no import cycle)
 _n, _safe_line, _exc_text = c1._n, c1._safe_line, c1._exc_text               # C1's escapers: a name goes through `_n`, a whole message through `_safe_line` at the sink
 
 
@@ -297,6 +298,8 @@ def records_model(root: Path, path: str) -> str | None:
 
 def loaded_paths(state: dict, c1_state: str) -> list[tuple[str, str]]:
     """(what, path) for every state and sampler path the run will load from another run: --seed-runs the two picks and their Stage-1 sampler; a pilot or a --defer-heldout seed its Stage 1; any other run the C1 state."""
+    if state.get("mode") in RUN5_MODES:
+        return r5.loads(state, c1_state)
     if state.get("mode") in PROBE_MODES:
         return [("the probed seed's Stage-1 sampler", state["probe_of"]["sampler"])]
     if state.get("stage1_only"):
@@ -607,6 +610,21 @@ _CONFIG_RANGES = {
     "pilot.budget_usd": (0, 100, _R_USD), "pilot.lr_sft_max_exclusive": (0, 0.1, "a learning rate"), "pilot.lr_rl_max_exclusive": (0, 0.1, "a learning rate"),
     "pilot.kl_nudge_above": (0, 100, "a KL value: the winner's mean KL above which run 4 takes kl_coef_nudged"), "pilot.kl_coef_nudged": (0, 10, "a KL coefficient"),
     **{f"pilot.{k}_caps.{c}": (0, 25, _R_USD) for k in ("seed", "small", "big") for c in ("total", "stage1_sft", "rl_arm", "unmetered_reserve")},
+    **{f"run5.arms.{a}.{k}": v for a in ("A", "B", "C") for k, v in (("rank_mult", (1, 8, "a multiple of the Run-4 LoRA rank")), ("steps", (1, 10000, _R_COUNT)),
+                                                                     ("peak_lr", (0, 0.001, "a learning rate")))},
+    "run5.run4_lora_rank": (1, 1024, "the LoRA rank of run 4"), "run5.wsd.warmup_frac": (0, 1, _R_FRAC), "run5.wsd.cooldown_frac": (0, 1, _R_FRAC), "run5.wsd.floor_mult": (0, 1, _R_FRAC),
+    "run5.sft_batch": (2, 10000, _R_COUNT), "run5.replay_per_step": (0, 10000, _R_COUNT), "run5.seed": (0, 2 ** 63, _R_SEED),
+    **{f"run5.sft_probability.{v}": (0, 1, _R_FRAC) for v in ("LEAK", "CLEAN", "UNCLEAR")},
+    "run5.calibration.k": (1, 64, "samples per item"), "run5.calibration.temperature": (0, 10, "a sampling temperature"), "run5.calibration.vote_alpha": (0, 10, "a pseudo-count"),
+    "run5.calibration.vote_eps": (0, 1, _R_FRAC), "run5.calibration.t_min": (0.001, 1000, "a calibration temperature"), "run5.calibration.t_max": (0.001, 1000, "a calibration temperature"),
+    "run5.calibration.t_points": (2, 100000, "points of the temperature grid"), "run5.dev_hard6_size": (1, 100, "a number of families"),
+    **{f"run5.gates.{k}": (0, 1, _R_FRAC) for k in ("valid_json_min", "call1_margin", "dev_ba_min", "hard6_ba_min", "worst3_ba_min", "min_family_ba_min", "recall_gap_max",
+                                                    "recall_each_min", "dev_abstain_min", "lofo_ece_max", "lofo_brier_below")},
+    **{f"run5.score.{k}": (0, 10, "a weight of the winner score S") for k in ("w_hard6", "w_worst3", "w_abstain", "w_ece")},
+    "run5.score.tie_within": (0, 1, "a margin of the winner score S"), "run5.score.worst_k": (1, 100, "a number of families"),
+    "run5.planb.margin": (0, 1, _R_FRAC), "run5.planb.steps": (1, 10000, _R_COUNT), "run5.planb.k": (1, 64, "samples per item"), "run5.planb.temperature": (0, 10, "a sampling temperature"),
+    "run5.planb.anchor_share": (0, 0.9, _R_FRAC), "run5.planb.pairs_sampled": (1, 1000000, _R_COUNT), "run5.planb.lr_mult": (0, 1, _R_FRAC),
+    **{f"run5.caps_usd.{k}": (0, 25, _R_USD) for k in ("total", "arm", "unmetered_reserve")},
     "pilot.tie_within": (0, 1, _R_FRAC), "pilot.min8_margin": (0, 1, _R_FRAC), "pilot.run4_steps_big": (1, 1000, "RL steps of run 4"), "pilot.run4_steps_small": (1, 1000, "RL steps of run 4"),
 }
 _CONFIG_TEXT_MAX = 200                                 # the longest text of the committed config is run 4's seed rule, 196 characters (a test counts it); its model id is 31 characters
@@ -740,6 +758,9 @@ def check_config(cfg: dict) -> None:
         raise ValueError("lr_sft or lr_rl is at or above the pilot ceiling (lr_sft_max_exclusive, lr_rl_max_exclusive)")
     if sum(exact(pf[f"{k}_caps"]["total"]) for k in ("seed", "small", "big")) > exact(pf["budget_usd"]):      # (the three bookings before run 4 hold the closed ledger under its stop after the pilots)
         raise ValueError("the seed's and the two pilots' caps (pilot.seed_caps, small_caps, big_caps totals) exceed pilot.budget_usd")
+    why = r5.config_problem(cfg)                                            # run 5's own rules (Carbon tinker-run5-design-2), whatever the mode: the committed file holds them
+    if why:
+        raise ValueError(why)
     for k in ("c1_train_count", "c1_eval_count"):                          # (null: C1's own default count; a number: C1's generator takes clean and leaky twins, so an even one)
         n = cfg["forgetting_eval"][k]
         if n is not None and n % 2:
@@ -778,6 +799,8 @@ def apply_pilot_pick(cfg: dict, lr_rl: float | None, winner_kl: float | None) ->
 
 
 MODES = ("run4", "seed", "pilot", "seed-probe", "dev-diagnostic")
+RUN5_MODES = r5.RUN5_MODES                                      # the run-5 bake-off (free tier only): an arm, plan B, the pick and its one held-out read
+MODES = (*MODES, *RUN5_MODES)
 PROBE_MODES = ("seed-probe", "dev-diagnostic")                   # the free modes that read a finished seed's Stage-1 sampler on dev items only (--probe-seed-run): nothing trained, booked or held out
 RUN_SHAPE_KEYS = ("lr_rl", "prompts_per_step", "rl_max_steps", "replay_per_step", "kl_coef", "unclear_share", "dev_n", "dev_unclear_n", "sft_examples", "lr_sft", "trace_adv_weight", "rl_seed")      # what final.json records of the run's shape (`state["shape"]`)
 
@@ -787,7 +810,13 @@ def apply_mode(cfg: dict, mode: str, lr_rl: float | None = None, rl_steps: int |
     checks only, booked at `pilot.seed_caps`. `pilot`: an RL pilot from a seed's Stage 1, at `lr_rl` (one of `pilot.lr_rl_grid`) in the batch rule's shape, `rl_steps` steps (default `pilot.rl_steps`) with no stop before the last,
     booked at `pilot.big_caps` or `pilot.small_caps` by its batch. The control arm stays off. A ValueError (one refusal) for anything else; `check_config` holds the result."""
     if mode not in MODES:
-        raise ValueError("--mode must be one of run4, seed, pilot, seed-probe, dev-diagnostic")
+        raise ValueError("--mode must be one of run4, seed, pilot, seed-probe, dev-diagnostic, run5-arm, run5-pick, run5-planb")
+    if mode in RUN5_MODES:                                              # run 5: its own caps (run5.caps_usd), the RL flags refused by r5.arg_problems
+        if pick:
+            raise ValueError("--pilot-winner and --pilot-kl are for run 4, not for the run-5 modes")
+        out = r5.run5_cfg(cfg)
+        check_config(out)
+        return out
     if mode == "run4":
         if lr_rl is not None or rl_steps is not None:
             raise ValueError("--lr-rl and --rl-steps are for --mode pilot (run 4 takes --pilot-winner and --pilot-kl)")
@@ -840,6 +869,7 @@ def mode_arg_problems(args) -> list[str]:
         out.append("--mode dev-diagnostic is a --free-tier run (it books nothing): --paid and a dry run are refused")
     if (args.mode in PROBE_MODES) != (probe is not None):
         out.append("--mode seed-probe and --mode dev-diagnostic take --probe-seed-run (the seed run whose Stage-1 sampler they read), and only those two modes take it")
+    out.extend(r5.arg_problems(args))
     return out
 
 
@@ -890,7 +920,7 @@ def committed_config_bytes() -> bytes | None:
     return git_show(CONFIG_PATH.name)
 
 
-CODE_FILES = ("c2_train.py", "c2_reward.py", "c2_tasks.py", "c1_train.py")      # always checked, whether or not a scan finds them
+CODE_FILES = ("c2_train.py", "c2_reward.py", "c2_tasks.py", "c1_train.py", "c2_run5.py")      # always checked, whether or not a scan finds them
 
 
 def repo_root() -> Path | None:
@@ -1566,6 +1596,10 @@ class FakeCodec:
 
     def encode_prompt(self, item: dict) -> list:
         text = build_prompt(item) if "question" in item and item.get("family") != "kalshi_traps" else str(item.get("question"))
+        return self.encode_text(text)
+
+    def encode_text(self, text: str) -> list:
+        """The pseudo-tokens of one user message `text` (run 5's prompts come in as text: c2_run5.prompt_text)."""
         factor, self.burst = (self.burst or self.inflate), None
         return [256 + (i % 7) for i in range(max(2, int(len(text) / c1.CHARS_PER_TOKEN_ESTIMATE)) * factor)]
 
@@ -1869,7 +1903,11 @@ class _TinkerCodec:
         self._c1 = c1.CookbookCodec(model)
 
     def encode_prompt(self, item: dict) -> list:
-        mi = self.renderer.build_generation_prompt([{"role": "user", "content": build_prompt(item)}], effort=self.effort)
+        return self.encode_text(build_prompt(item))
+
+    def encode_text(self, text: str) -> list:
+        """The generation prompt of one user message `text` (run 5's prompts come in as text: c2_run5.prompt_text)."""
+        mi = self.renderer.build_generation_prompt([{"role": "user", "content": text}], effort=self.effort)
         return [t for ch in mi.chunks for t in ch.tokens]
 
     def encode_answer(self, text: str) -> list:
@@ -1995,6 +2033,7 @@ class Ctx:
     c1_renders: Any = None
     throttle: Any = None                 # a ThrottleWatch on the free id (None on the paid id and in a dry run without --free-tier)
     retention: Any = None                # the run's SamplerRetention
+    run5: Any = None                     # a run-5 run's own data beside the items: {"c1_dev": the C1-dev slice}
 
     def prompt(self, item: dict) -> list:
         return self.codec.encode_prompt(item)
@@ -2844,6 +2883,8 @@ def run_all(ctx: Ctx, c1_state: str, arms: tuple[str, ...], result: dict | None 
     result = {} if result is None else result
     result.setdefault("arms", {})
     mode = ctx.state.get("mode", "run4")
+    if mode in RUN5_MODES:
+        return r5.run(sys.modules[__name__], ctx, c1_state, result)
     if mode == "seed":
         return run_seed(ctx, c1_state, result)
     if mode == "pilot":
@@ -3193,6 +3234,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--defer-heldout", action="store_true", help="--free-tier run 4: the RL arm from --stage1-state / --stage1-sampler with --rl-seed, the pick recorded, no held-out item loaded; --seed-runs reads the held-out set once")
     ap.add_argument("--heldout-seed-run", default=None, help="--free-tier run 4 (Carbon tinker-run4-pilots-1 ruling A): the Stage-1 seed run whose Stage-1 sampler is the run-4 result, no RL; read once on held-out; with --heldout-probe-run")
     ap.add_argument("--heldout-probe-run", default=None, help="with --heldout-seed-run: the seed probe run (--mode seed-probe) of that seed; it must pass the valid-JSON rule")
+    ap.add_argument("--arm", default=None, choices=r5.ARMS, help="--mode run5-arm (--free-tier): the bake-off arm A, B or C (Carbon tinker-run5-design-2 items 9-11)")
+    ap.add_argument("--arm-runs", default=None, help="--mode run5-pick: the three arm runs as A=id,B=id,C=id (read-only); the pick applies items 13-15 and reads heldout_run5 once for a winner")
+    ap.add_argument("--pick-run", default=None, help="--mode run5-planb: the run5-pick run that ended in PLAN_B (item 15)")
+    ap.add_argument("--planb-run", default=None, help="--mode run5-pick: the run5-planb run whose single Dev re-test decides the held-out read or STOP")
     ap.add_argument("--seed-runs", default=None, help="--free-tier run 4: two --defer-heldout run ids (A,B); the dev pick takes ONE checkpoint across them, then the single held-out read (reference and final evaluation)")
     return ap
 
@@ -3209,7 +3254,8 @@ def _prereg(args, cfg: dict, data: dict, est: dict, c1_state: str, run_id: str, 
             "plan_sha256": hashlib.sha256(PLAN_PATH.read_bytes()).hexdigest() if PLAN_PATH.exists() else None,
             "data_manifest_files": data["manifest"]["files"], "gates": cfg["gates"], "run2": cfg["run2"], "run3": cfg["run3"], "run4": cfg["run4"], "collapse": cfg["collapse"], "caps_usd": cfg["caps_usd"],
             "caps": {"cost_cap_usd": cfg["caps_usd"]["total"], "unmetered_reserve_usd": cfg["caps_usd"]["unmetered_reserve"]},      # C1's shape (close_evidence reads it), beside C2's own caps_usd
-            "estimate": est, "reward": cfg["reward"], "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            "estimate": est, "reward": cfg["reward"], "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            **({"run5": r5.prereg_block(cfg, args)} if getattr(args, "mode", "run4") in RUN5_MODES else {})}
 
 
 def build_meters(cfg: dict):
@@ -3464,7 +3510,9 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             problems.append(_exc_text(exc, 240))
     free_read = getattr(args, "free_tier", False) and args.mode == "run4" and not getattr(args, "defer_heldout", False)       # a free run that reads the held-out set (--seed-runs, or a one-seed run 4): once, behind its one-shot record (`_run`)
     try:
-        if getattr(args, "defer_heldout", False) or free_read:   # one RL seed of the two-seed run 4: the held-out file is hashed, never loaded (the --seed-runs step reads it once); a free reader loads the items only after its record is written
+        if args.mode in RUN5_MODES:                              # run 5: its own data folder contract; heldout_run5 hashed against run5.heldout, never parsed here
+            data = r5.load_data5(sys.modules[__name__], Path(args.data_dir), cfg)
+        elif getattr(args, "defer_heldout", False) or free_read:   # one RL seed of the two-seed run 4: the held-out file is hashed, never loaded (the --seed-runs step reads it once); a free reader loads the items only after its record is written
             data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=False)
         else:
             data = load_data(Path(args.data_dir), cfg["heldout_pin"]["sha256"], heldout_items=args.mode == "run4")
@@ -3529,6 +3577,11 @@ def main(argv: list[str] | None = None, *, backend=None, environ=None, cwd: Path
             if why:
                 problems.append(why)
             args.stage1_only_rec = None if why else stage1_only_problem(root, args.heldout_seed_run, args.heldout_probe_run, cfg)[0]
+        if args.mode in RUN5_MODES:                              # the arm, the PLAN_B pick plan B reads, or the arm runs the pick reads (read-only), and the one-shot records
+            why = r5.start_refusal(sys.modules[__name__], root, args, cfg)
+            if why:
+                problems.append(why)
+            args.run5_rec = None if why else r5.start_check(sys.modules[__name__], root, args, cfg)[1]
         if args.seed_runs is not None:
             why = seed_runs_problem(root, args.seed_runs)
             if why:
@@ -3633,6 +3686,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             state["probe_of"] = getattr(args, "probe_rec", None)
         if getattr(args, "heldout_seed_run", None) is not None:
             state["stage1_only"] = getattr(args, "stage1_only_rec", None)
+        if state["mode"] in RUN5_MODES:
+            state["run5"] = r5.state_block(args)
     args.c2_state = state                                           # (`_run_guarded` reads `ledger_partial` from it)
     code, token, reserved, started = EXIT_ERROR, None, False, datetime.now(timezone.utc).isoformat(timespec="seconds")
     result: dict = {}
@@ -3678,7 +3733,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 raise _Stop()
         if free:                                                    # the free id: the paid start checks that need no ledger (provenance, the C1 checkpoint's life; a --seed-runs pick never loads the C1 state, so its life is not asked)
             prov = code_provenance()
-            why = "; ".join(prov["problems"]) or (None if state.get("stage1_only") or getattr(args, "seed_runs", None) is not None or state["mode"] in PROBE_MODES else checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"]))
+            why = "; ".join(prov["problems"]) or (None if state.get("stage1_only") or getattr(args, "seed_runs", None) is not None or state["mode"] in PROBE_MODES else checkpoint_problem(backend.checkpoint_status(c1_state), cfg["preflight"]["c1_checkpoint_min_hours_left"]) if state["mode"] not in ("run5-pick", "run5-planb") else None)
             if why:
                 state["status"] = _safe_line(f"refused: {why}")
                 _say(state["status"])
@@ -3708,10 +3763,22 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
                 _say(state["status"])
                 code = EXIT_REFUSED
                 raise _Stop()
+        if free and state["mode"] in RUN5_MODES:                   # run 5's single held-out read (item 16, r5.read_heldout5): a pick with a winner writes heldout_run5's one-shot record, then loads its items
+            why = r5.read_heldout5(sys.modules[__name__], args, cfg, data, state, run_dir, run_id)
+            heldout_rec = r5.heldout5_record(state)                 # (written: removed again if the run ends before its session opens, as the run-4 reader's)
+            if why:
+                state["status"] = why                               # (a `_safe_line` line, built by r5.read_heldout5 with `_exc_text`)
+                _say(state["status"])
+                code = EXIT_REFUSED
+                raise _Stop()
         codec = backend.codec(model)                                # the tokenizer (bundled with the cookbook: offline)
         c1s = build_c1_call1(cfg, codec, slices)                    # real prompt lengths of C1's Call-1 slice (offline)
-        est = estimate(cfg, data, codec, c1s)
-        if state["mode"] != "run4":                                  # a seed or a pilot: what its own caps must hold (`mode_fits`)
+        if state["mode"] in RUN5_MODES:                              # run 5: its own estimate (item by item, the worst case); its codec checks sit at the answer-budget check below
+            est = r5.estimate5(sys.modules[__name__], cfg, data, codec, c1s, state)
+            state["run5"]["est"] = {k: v for k, v in est.items() if isinstance(v, float)}
+        else:
+            est = estimate(cfg, data, codec, c1s)
+        if state["mode"] != "run4" and state["mode"] not in RUN5_MODES:     # a seed or a pilot: what its own caps must hold (`mode_fits`)
             if state["mode"] in PROBE_MODES:
                 est["probe"] = probe_cost(cfg, data, codec, state["mode"])
             est["seed_extra"] = seed_extra_cost(cfg, est, c1s)
@@ -3738,15 +3805,15 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
             _say(state["status"])
             code = EXIT_REFUSED
             raise _Stop()
-        worst = {"fits": est["fits"]} if state["mode"] in PROBE_MODES else worst_case_costs(cfg, data, codec, c1s)      # the data's own size, item by item (the probe's estimate is already item by item): refused before anything is booked
-        if state["mode"] not in ("run4", *PROBE_MODES):
+        worst = {"fits": est["fits"]} if state["mode"] in PROBE_MODES else worst_case_costs(cfg, data, codec, c1s) if state["mode"] not in RUN5_MODES else {"fits": est["fits"]}      # the data's own size, item by item (the probe's estimate is already item by item): refused before anything is booked
+        if state["mode"] not in ("run4", *PROBE_MODES, *RUN5_MODES):
             worst["fits"] = mode_fits(cfg, worst, state["mode"], worst=True)
         if not all(worst["fits"].values()):
             state["status"] = f"refused: the data's own size would pass a cap: {worst['fits']}"
             _say(state["status"])
             code = EXIT_REFUSED
             raise _Stop()
-        why = answer_budget_problem(cfg, data, codec)               # the longest answer the run teaches, in the run's own tokens: refused before anything is booked
+        why = answer_budget_problem(cfg, data, codec) if state["mode"] not in RUN5_MODES else r5.preflight_problem(sys.modules[__name__], backend, codec, cfg, state, data, c1s)      # (run 5: Arm A's logit plan, C1-dev apart from slice b, its own targets) the longest answer the run teaches, in the run's own tokens: refused before anything is booked
         if why:
             state["status"] = _safe_line(f"refused: {why}")
             _say(state["status"])
@@ -3796,6 +3863,8 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         opened = True                                               # (from here a free reader's held-out-read record stays, whatever the ending)
         backend.open()
         ctx = make_ctx(cfg, data, backend, codec, run_meter, meters, writer, run_dir, state, c1s)
+        if state["mode"] in RUN5_MODES:
+            ctx.run5 = {"c1_dev": data["c1_dev"]}
         if getattr(ctx, "throttle", None) is not None:                                # the SDK's retry sleeps, counted toward the throttle limit
             backoff_held = attach_backoff_log(ctx.throttle)
         try:
@@ -3967,6 +4036,9 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
             final["gate_table"] = ev.get("gates")
             final["verdict"] = prefix + ("STAGE-1 SEED, NO RL (Carbon tinker-run4-pilots-1 ruling A: the pilots stopped; run 4 is the Stage-1 seed, read once on held-out): gates "
                                          + ("PASS" if ok else "FAIL" if ok is not None else "not read") + "; the calibration gate's Brier-below-the-Stage-1-reference part is n/a, the model is that reference")
+        elif state.get("mode") in RUN5_MODES:
+            final["run5"] = result.get("run5")
+            final["verdict"] = prefix + r5.verdict_text(result)
         elif state.get("mode") == "dev-diagnostic":
             final["verdict"] = prefix + "DEV DIAGNOSTIC done: the seed's Stage-1 sampler answered every dev item once (no gate verdict: the held-out items were not loaded, only the file's hash was checked)"
         elif state.get("mode") in ("seed", "pilot", "seed-probe"):

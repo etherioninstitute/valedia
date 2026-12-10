@@ -1,0 +1,1274 @@
+"""Run 5 of C2: the three-arm Stage-1 bake-off (Carbon tinker-run5-design-2, the FINAL design, items 8-16; Neon neon-run5-plan-1).
+
+Three arms are trained from the same C1 state on the same frozen Train set with a WSD schedule (item 8): A, bare JSON at the Run-4 LoRA rank (item 9);
+B, the compact trace JSON on the C2 prompts at the same rank (item 10); C, the trace JSON for 310 steps at the same rank (item 11 as the Lead amendment
+of RUN5_DESIGN.md has it: a C1-state LoRA cannot be widened). Each arm is
+scored at its cooled endpoint on Dev and the C1-dev slice only, calibrated by one leave-one-dev-family-out temperature (item 12), and judged by the Dev
+Stop Gate (item 13). `run5-pick` reads the arm runs (read-only), takes the winner by score S (item 14) or plan B (item 15) or stops, and the winner is
+read ONCE on heldout_run5 against the unchanged held-out gates (item 16), behind the one-shot record of c2_train.py.
+
+c2_train.py owns the run: its start checks, the run folder, prereg.json, the meters, the free-tier close line and final.json. This module holds the
+run-5 rules (pure functions, tested on their own) and the three run bodies, each of which takes the c2_train module as `TR` (no import cycle).
+
+The data contract the run-5 data ticket fills (none of it exists in the Run-4 data, so every run-5 mode refuses on it until then):
+  * --data-dir holds train.jsonl, dev.jsonl, replay.jsonl (the C1 replay, C1's train mix) and run5.c1_dev_file (the C1-dev slice: C1 Call-1 items of
+    C1's eval split, none of them in C1's held-out Call-1 slice b), each with its sha256 in manifest.json.
+  * every C2 item carries meta.scope, one of row, win, grp, glob (what the decisive read spans); meta.miss (true or false) is optional and defaults to
+    truth == UNCLEAR; a LEAK or CLEAN item never has miss true. `off` is derived from the truth (LEAK >0, CLEAN <=0, UNCLEAR ?).
+  * a LEAK/CLEAN twin names its twin by `twin` (the other item's id, in the same split file, the opposite truth, the same family and meta.scope);
+    every other item has twin null.
+  * run5.dev_hard6 names the six Dev-Hard6 families (item 7: label_rolling, visible_callable, qcut_bucket and the three fresh OOD leak families), each
+    a family of dev.jsonl; run5.heldout names the sealed heldout_run5 file (absolute, or relative to --data-dir) and its sha256 (the seal ticket).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import time
+import types
+from datetime import datetime, timezone
+from decimal import ROUND_CEILING, Decimal
+from pathlib import Path
+
+ARMS = ("A", "B", "C")
+ARM_ORDER = {"A": 0, "B": 1, "C": 2}                       # the simpler arm first: item 14's last tie-break
+VERDICTS3 = ("LEAK", "CLEAN", "UNCLEAR")                   # the order of every probability vector p
+TIE_ORDER = ("UNCLEAR", "LEAK", "CLEAN")                   # argmax(p) on an exact tie: abstain first (nothing tells the verdicts apart)
+TO_RUN4 = {"LEAK": "FAIL_LEAK", "CLEAN": "PASS", "UNCLEAR": "ABSTAIN"}      # what c2_train's metrics and grader read
+SCOPES = ("row", "win", "grp", "glob")
+OFFS = ("<=0", ">0", "?")
+OFF_OF = {"LEAK": ">0", "CLEAN": "<=0", "UNCLEAR": "?"}
+FORMATS = ("bare", "trace")
+KEYS = {"bare": ("verdict", "probability"), "trace": ("miss", "scope", "off", "verdict", "probability")}
+RUN5_MODES = ("run5-arm", "run5-pick", "run5-planb")
+VERDICT_PREFIX = '{"verdict": "'                           # how a bare answer begins: Arm A's verdict logits are read right after it
+DATA_FILES = ("train.jsonl", "dev.jsonl", "replay.jsonl")
+DEV_SLICE_NAME = "a_call1_indist"                          # the slice name C1's evaluate_slices scores with its Call-1 metrics (c1.SLICE_A)
+
+_GUIDE_HEAD = ("You audit backtest code for look-ahead bias.\n"
+               "A decision is made at the close of bar t and may use only information that was available then; fills and labels follow the same rule.\n")
+_GUIDE_TAIL = ("verdict: LEAK, CLEAN or UNCLEAR, by net effect on the used output.\n"
+               "A cancelled shift or unused line is CLEAN.\n"
+               "UNCLEAR if a binding, horizon or window is not shown.\n"
+               "probability: your probability, 0 to 1, that the verdict is right.")
+GUIDES = {
+    "bare": _GUIDE_HEAD + 'Reply in JSON: {"verdict", "probability"}.\n' + _GUIDE_TAIL,
+    "trace": (_GUIDE_HEAD + 'Reply in JSON: {"miss", "scope", "off", "verdict", "probability"}.\n'
+              "miss: true if the binding that decides it is not shown.\n"
+              "scope: row, win, grp or glob, what the decisive read spans.\n"
+              'off: "<=0", ">0" or "?", the decisive read\'s offset past bar t.\n' + _GUIDE_TAIL),
+}
+
+
+def _num(x) -> bool:
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+def _ceil(frac: float, n: int) -> int:
+    """ceil(frac * n) in exact decimal arithmetic (0.1 * 230 is 23 steps, not 24 from a float's 23.000000000000004)."""
+    return int((Decimal(repr(float(frac))) * n).to_integral_value(rounding=ROUND_CEILING))
+
+
+def _add(a: float, b: float) -> float:
+    return float(Decimal(repr(float(a))) + Decimal(repr(float(b))))
+
+
+# ------------------------------------------------------------------------------------------------ the arms, the schedule, the targets
+
+def arm_spec(cfg: dict, arm: str) -> dict:
+    """What an arm trains (items 9-11): its answer format, LoRA rank (the Run-4 rank: config_problem holds rank_mult at 1), steps, peak rate and the scoring method of
+    item 12 (Arm A: the verdict logits, or the k-vote fallback when run5.calibration.arm_a_method is votes; B and C: k votes)."""
+    if arm not in ARMS:
+        raise ValueError("--arm is one of A, B, C")
+    r5, a = cfg["run5"], cfg["run5"]["arms"][arm]
+    if a["format"] not in FORMATS:
+        raise ValueError("run5.arms format must be bare or trace")
+    method = r5["calibration"]["arm_a_method"] if a["format"] == "bare" else "votes"
+    if method not in ("logprobs", "votes"):
+        raise ValueError("run5.calibration.arm_a_method must be logprobs or votes")
+    return {"arm": arm, "format": a["format"], "lora_rank": r5["run4_lora_rank"], "rank_mult": a["rank_mult"],
+            "all_linear": a["all_linear"], "steps": a["steps"], "peak_lr": a["peak_lr"], "method": method}
+
+
+def wsd_lr(step: int, total: int, peak: float, warmup_frac: float, cooldown_frac: float, floor_mult: float) -> float:
+    """The rate of step `step` (0 .. total-1) of a WSD schedule (item 8): a linear warmup over the first ceil(warmup_frac * total) steps up to `peak`,
+    `peak` held, then a cosine over the last ceil(cooldown_frac * total) steps from `peak` down to floor_mult * peak, reached at the last step."""
+    if not (isinstance(total, int) and total >= 1 and isinstance(step, int) and 0 <= step < total):
+        raise ValueError("a WSD step lies in 0 .. total-1")
+    w, c = _ceil(warmup_frac, total), _ceil(cooldown_frac, total)
+    if w + c > total:
+        raise ValueError("the WSD warmup and cooldown overlap")
+    if step < w:
+        return peak * (step + 1) / w
+    if step >= total - c:
+        u = (step - (total - c) + 1) / c
+        return peak * (floor_mult + (1.0 - floor_mult) * 0.5 * (1.0 + math.cos(math.pi * u)))
+    return peak
+
+
+def schedule(cfg: dict, spec: dict) -> list[float]:
+    w = cfg["run5"]["wsd"]
+    return [wsd_lr(i, spec["steps"], spec["peak_lr"], w["warmup_frac"], w["cooldown_frac"], w["floor_mult"]) for i in range(spec["steps"])]
+
+
+def trace_fields(item: dict) -> dict:
+    """The trace of an item, derived from its metadata and truth (the data contract): scope = meta.scope; miss = meta.miss, else truth == UNCLEAR; off from
+    the truth. A ValueError names what the item lacks."""
+    meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+    truth, scope = item.get("truth"), meta.get("scope")
+    if truth not in OFF_OF:
+        raise ValueError("truth must be LEAK, CLEAN or UNCLEAR")
+    if not (isinstance(scope, str) and scope in SCOPES):
+        raise ValueError("meta.scope must be one of row, win, grp, glob")
+    miss = meta.get("miss", truth == "UNCLEAR")
+    if not isinstance(miss, bool):
+        raise ValueError("meta.miss must be true or false")
+    if miss and truth != "UNCLEAR":
+        raise ValueError("a LEAK or CLEAN item cannot miss its deciding binding (meta.miss true)")
+    return {"miss": miss, "scope": scope, "off": OFF_OF[truth]}
+
+
+def prompt_text(item: dict, fmt: str) -> str:
+    """The run-5 prompt of a C2 item: its question and the answer guide of the arm's format (the C1 replay prompts are C1's own, untouched)."""
+    return item["question"] + "\n\n" + GUIDES[fmt]
+
+
+def answer5(fmt: str, verdict: str, probability: float, fields: dict | None = None) -> str:
+    p = round(float(probability), 2)
+    if fmt == "bare":
+        return json.dumps({"verdict": verdict, "probability": p})
+    return json.dumps({"miss": fields["miss"], "scope": fields["scope"], "off": fields["off"], "verdict": verdict, "probability": p})
+
+
+def sft_target5(item: dict, fmt: str, cfg: dict) -> str:
+    """The Stage-1 target of an item in an arm's format: the truth as the verdict, run5.sft_probability[truth] as the stated probability (not scored:
+    item 12 calibrates from logits or votes), and for the trace format the derived trace."""
+    v = item["truth"]
+    return answer5(fmt, v, cfg["run5"]["sft_probability"][v], trace_fields(item) if fmt == "trace" else None)
+
+
+def _no_dup(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("a key appears twice")
+    return dict(pairs)
+
+
+def parse5(text, fmt: str) -> dict:
+    """A run-5 answer, strictly: one JSON object with exactly the format's keys (no key twice), verdict LEAK/CLEAN/UNCLEAR, probability a number in [0, 1],
+    and for the trace format miss true/false, scope and off from their lists. A ValueError otherwise (an invalid answer)."""
+    if not isinstance(text, str):
+        raise ValueError("no answer text")
+    try:
+        obj = json.loads(text.strip(), object_pairs_hook=_no_dup)
+    except (ValueError, RecursionError):
+        raise ValueError("not one JSON object") from None
+    if not isinstance(obj, dict) or sorted(obj) != sorted(KEYS[fmt]):
+        raise ValueError("the keys are not the format's")
+    v, p = obj["verdict"], obj["probability"]
+    if not (isinstance(v, str) and v in VERDICTS3):
+        raise ValueError("verdict is not LEAK, CLEAN or UNCLEAR")
+    if not (_num(p) and 0.0 <= p <= 1.0):
+        raise ValueError("probability is not a number in [0, 1]")
+    if fmt == "trace":
+        if not isinstance(obj["miss"], bool):
+            raise ValueError("miss is not true or false")
+        if not (isinstance(obj["scope"], str) and obj["scope"] in SCOPES):
+            raise ValueError("scope is not row, win, grp or glob")
+        if not (isinstance(obj["off"], str) and obj["off"] in OFFS):
+            raise ValueError("off is not <=0, >0 or ?")
+    return obj
+
+
+def matches_truth(text, item: dict, fmt: str) -> bool:
+    """Plan B's filter (item 15): a sampled answer whose verdict is the item's truth and, in the trace format, whose trace is the derived one."""
+    try:
+        obj = parse5(text, fmt)
+    except ValueError:
+        return False
+    if obj["verdict"] != item["truth"]:
+        return False
+    return fmt == "bare" or {k: obj[k] for k in ("miss", "scope", "off")} == trace_fields(item)
+
+
+# ------------------------------------------------------------------------------------------------ the data contract
+
+def item_contract_problem(items: list[dict], split: str) -> str | None:
+    """Why the C2 items of one split break the run-5 data contract (meta.scope and the twin links), else None."""
+    by_id = {it["id"]: it for it in items}
+    for n, it in enumerate(items, 1):
+        try:
+            f = trace_fields(it)
+        except ValueError as exc:
+            return f"{split} item {n:d}: {exc}"
+        tw = it.get("twin")
+        if tw is None:
+            continue
+        other = by_id.get(tw) if isinstance(tw, str) else None
+        if other is None:
+            return f"{split} item {n:d}: its twin is not an item of the same split"
+        if other.get("twin") != it["id"]:
+            return f"{split} item {n:d}: its twin does not name it back"
+        if {it["truth"], other["truth"]} != {"LEAK", "CLEAN"}:
+            return f"{split} item {n:d}: a twin pair is one LEAK and one CLEAN item"
+        if other.get("family") != it.get("family"):
+            return f"{split} item {n:d}: a twin pair lies in one family"
+        if trace_fields(other)["scope"] != f["scope"]:
+            return f"{split} item {n:d}: a twin pair has one meta.scope"
+    return None
+
+
+def _sha(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def heldout5_path(data_dir: Path, cfg: dict) -> Path:
+    f = cfg["run5"]["heldout"]["file"]
+    p = Path(f)
+    return p if p.is_absolute() else Path(data_dir) / p
+
+
+def heldout5_problem(data_dir: Path, cfg: dict) -> str | None:
+    """Why the sealed heldout_run5 file is not usable (hashed only, never parsed): no pin in the config, a missing file, a writable one, another hash."""
+    h = cfg["run5"]["heldout"]
+    sha = h["sha256"]
+    if not (h["file"] and isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)):
+        return "run5.heldout names no sealed file and 64-hex sha256 yet (the seal ticket sets them): no run-5 run starts before the held-out set is locked"
+    p = heldout5_path(data_dir, cfg)
+    try:
+        if p.is_symlink() or not p.is_file():
+            return "the sealed heldout_run5 file is missing or is not a plain file"
+        if p.stat().st_mode & 0o222:
+            return "the sealed heldout_run5 file is writable: a sealed file is read-only"
+        got = _sha(p)
+    except OSError as exc:
+        return f"the sealed heldout_run5 file cannot be hashed ({type(exc).__name__})"
+    if got != sha:
+        return "the sealed heldout_run5 file's hash is not the pin in run5.heldout.sha256"
+    return None
+
+
+def load_data5(TR, data_dir: Path, cfg: dict) -> dict:
+    """The run-5 data (a ValueError is one refusal): the held-out file hashed against its pin and never parsed; train, dev, the C1 replay and the C1-dev
+    slice each checked against manifest.json; every item audited as c2_train audits its own; splits, unique ids, disjoint train/dev families; the
+    data contract (meta.scope, twins); Dev-Hard6 inside dev."""
+    data_dir = Path(data_dir)
+    why = heldout5_problem(data_dir, cfg)
+    if why:
+        raise ValueError(why)
+    T = TR.tasks()
+    manifest = T.loads_json((data_dir / "manifest.json").read_text(encoding="utf-8"))
+    files = manifest.get("files") if isinstance(manifest, dict) else None
+    names = (*DATA_FILES, cfg["run5"]["c1_dev_file"])
+    for name in names:
+        rec = files.get(name) if isinstance(files, dict) else None
+        if not (isinstance(rec, dict) and isinstance(rec.get("sha256"), str)):
+            raise ValueError(f"manifest.json lists no sha256 for {TR._n(name)}")
+        if _sha(data_dir / name) != rec["sha256"]:
+            raise ValueError(f"{TR._n(name)} does not match the manifest")
+    out = {"manifest": manifest, "train": T.load_jsonl(data_dir / "train.jsonl"), "dev": T.load_jsonl(data_dir / "dev.jsonl"),
+           "replay": T.load_jsonl(data_dir / "replay.jsonl"), "c1_dev": T.load_jsonl(data_dir / cfg["run5"]["c1_dev_file"]), "heldout": []}
+    for name in ("train", "dev", "replay", "c1_dev"):
+        if not out[name]:
+            raise ValueError(f"{TR._n(name)} has no items")
+    for name in ("train", "dev"):
+        for n, item in enumerate(out[name], 1):
+            why = TR._audit_item_problem(item)
+            if why:
+                raise ValueError(f"{TR._n(name)} item {n:d}: {why}")
+            if item["split"] != name:
+                raise ValueError(f"{TR._n(name)} item {n:d} sits in the wrong split file")
+    for name in ("replay", "c1_dev"):
+        for n, item in enumerate(out[name], 1):
+            why = TR._replay_item_problem(item)
+            if why:
+                raise ValueError(f"{TR._n(name)} item {n:d}: {why}")
+    if any(i["split"] != "train" or i["family"] != "kalshi_traps" for i in out["replay"]):
+        raise ValueError("the C1 replay holds a non-train or non-kalshi_traps item")
+    if any(i.get("split") != "eval" or i.get("call") != 1 for i in out["c1_dev"]):
+        raise ValueError("the C1-dev slice holds an item that is not a Call-1 item of C1's eval split")
+    ids = [i["id"] for name in ("train", "dev", "replay", "c1_dev") for i in out[name]]
+    if len(set(ids)) != len(ids):
+        raise ValueError("an item id appears in more than one place")
+    fams = {name: {i["family"] for i in out[name]} for name in ("train", "dev")}
+    if fams["train"] & fams["dev"]:
+        raise ValueError(f"a family is in both train and dev: {TR._n(sorted(fams['train'] & fams['dev'])[:3])}")
+    for name in ("train", "dev"):
+        why = item_contract_problem(out[name], name)
+        if why:
+            raise ValueError("run-5 data contract: " + why)
+    hard = cfg["run5"]["dev_hard6"]
+    if len(set(hard)) != cfg["run5"]["dev_hard6_size"] or len(hard) != len(set(hard)):
+        raise ValueError(f"run5.dev_hard6 must name {cfg['run5']['dev_hard6_size']:d} distinct families (item 7; the data ticket adds the fresh OOD ones)")
+    if set(hard) - fams["dev"]:
+        raise ValueError(f"a Dev-Hard6 family is not a dev family: {TR._n(sorted(set(hard) - fams['dev'])[:3])}")
+    return out
+
+
+def load_heldout5(TR, data_dir: Path, cfg: dict, data: dict) -> list[dict]:
+    """The heldout_run5 items, for the single read only (after its one-shot record is written): the hash again, then every item audited, split heldout,
+    ids and families apart from train and dev."""
+    why = heldout5_problem(Path(data_dir), cfg)
+    if why:
+        raise ValueError(why)
+    items = TR.tasks().load_jsonl(heldout5_path(Path(data_dir), cfg))
+    if not items:
+        raise ValueError("heldout_run5 has no items")
+    for n, item in enumerate(items, 1):
+        why = TR._audit_item_problem(item)
+        if why:
+            raise ValueError(f"heldout_run5 item {n:d}: {why}")
+        if item["split"] != "heldout":
+            raise ValueError(f"heldout_run5 item {n:d} is not a held-out item")
+    seen = {i["id"] for name in ("train", "dev") for i in data[name]}
+    if len({i["id"] for i in items}) != len(items) or seen & {i["id"] for i in items}:
+        raise ValueError("a heldout_run5 id is repeated or is a train/dev id")
+    if {i["family"] for i in items} & {i["family"] for name in ("train", "dev") for i in data[name]}:
+        raise ValueError("a heldout_run5 family is a train or dev family")
+    return items
+
+
+def read_heldout5(TR, args, cfg: dict, data: dict, state: dict, run_dir: Path, run_id: str) -> str | None:
+    """Item 16's single held-out read, where c2_train's own free reader takes its record: heldout_run5's one-shot record (TR.heldout_read_path beside the
+    runs folder, for run5.heldout.sha256), written at once and only once (a race loser gets FileExistsError and refuses), its path kept in
+    state["run5"]["heldout_record"] (heldout5_record), then the items into data["heldout"]. A refusal line, or None. Any other run-5 run: None."""
+    if state["mode"] != "run5-pick" or not state["run5"]["rec"]["pick"]["reads_heldout"]:
+        return None
+    sha = cfg["run5"]["heldout"]["sha256"]
+    path = TR.heldout_read_path(run_dir.parent, sha)
+    rec = {"run_id": run_id, "heldout_sha256": sha, "run5_winner": state["run5"]["rec"]["pick"]["winner_rec"],
+           "written_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    try:
+        TR.write_heldout_read(path, rec)
+    except OSError as exc:                                          # (FileExistsError: another reader wrote it first; its record is not this run's to remove)
+        return TR._safe_line(f"refused: the heldout_run5-read record cannot be written ({TR._exc_text(exc, 160)}): heldout_run5 is not read")
+    state["run5"]["heldout_record"] = str(path)
+    try:
+        data["heldout"] = load_heldout5(TR, Path(args.data_dir), cfg, data)
+    except (ValueError, OSError, KeyError) as exc:
+        return TR._safe_line(f"refused: {TR._exc_text(exc)}")
+    return None
+
+
+def heldout5_record(state: dict) -> Path | None:
+    """The heldout_run5-read record this run wrote (read_heldout5), else None: c2_train removes it again if the run ends before its session opens."""
+    rec = (state.get("run5") or {}).get("heldout_record")
+    return Path(rec) if rec else None
+
+
+# ------------------------------------------------------------------------------------------------ twin co-packing
+
+
+def units_of(items: list[dict]) -> list[tuple]:
+    """The packing units of `items`: a twin pair whose two items are both in `items` is ONE unit, every other item a unit of its own (in the items' order)."""
+    by_id = {it["id"]: it for it in items}
+    seen, out = set(), []
+    for it in items:
+        if it["id"] in seen:
+            continue
+        tw = it.get("twin")
+        if tw is not None and tw != it["id"] and tw in by_id and tw not in seen:
+            out.append((it, by_id[tw]))
+            seen.update((it["id"], tw))
+        else:
+            out.append((it,))
+            seen.add(it["id"])
+    return out
+
+
+def twin_batches(items: list[dict], batch: int, steps: int, seed) -> list[list[dict]]:
+    """`steps` micro-batches of at most `batch` items, the twins of a pair always in the SAME micro-batch (item 5): the units shuffled by (seed, epoch),
+    each epoch every unit once; a pair that does not fit the last slot of a batch leaves it to the next single item in the queue, else to the next batch."""
+    units = units_of(items)
+    if batch < 2 or steps < 1 or len(items) < batch:
+        raise ValueError("twin packing needs a batch of at least 2, at least one step and at least one batch of items")
+    out, cur, queue, epoch = [], [], [], 0
+    while len(out) < steps:
+        if not queue:
+            queue = list(units)
+            random.Random(f"c2/run5/pack/{seed}/{epoch}").shuffle(queue)
+            epoch += 1
+        u = queue.pop(0)
+        if len(cur) + len(u) > batch:
+            j = next((i for i, x in enumerate(queue) if len(x) == 1), None)
+            if j is not None and len(cur) + 1 == batch:
+                cur.extend(queue.pop(j))
+            out.append(cur)
+            cur = []
+            queue.insert(0, u)
+            continue
+        cur.extend(u)
+        if len(cur) == batch:
+            out.append(cur)
+            cur = []
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ item 12: the calibration
+
+def softmax(scores: list[float], t: float) -> list[float]:
+    m = max(s / t for s in scores)
+    e = [math.exp(s / t - m) for s in scores]
+    z = math.fsum(e)
+    return [x / z for x in e]
+
+
+def argmax3(p: list[float]) -> str:
+    """The verdict of p (in VERDICTS3 order); an exact tie goes by TIE_ORDER (UNCLEAR first)."""
+    best = max(p)
+    for v in TIE_ORDER:
+        if p[VERDICTS3.index(v)] == best:
+            return v
+    raise ValueError("no verdict")
+
+
+def vote_scores(counts: list[int], k: int, alpha: float, eps: float) -> list[float]:
+    """log(q + eps) of the smoothed vote shares q = (count + alpha) / (k + 3 alpha) (item 12; counts in VERDICTS3 order, invalid samples count for none)."""
+    return [math.log((c + alpha) / (k + 3 * alpha) + eps) for c in counts]
+
+
+def t_grid(cal: dict) -> list[float]:
+    lo, hi, n = cal["t_min"], cal["t_max"], cal["t_points"]
+    return [math.exp(math.log(lo) + i * (math.log(hi) - math.log(lo)) / (n - 1)) for i in range(n)]
+
+
+def nll(rows: list[dict], t: float) -> float:
+    return -math.fsum(math.log(max(softmax(r["scores"], t)[VERDICTS3.index(r["truth"])], 1e-300)) for r in rows) / len(rows)
+
+
+def fit_t(rows: list[dict], grid: list[float]) -> float:
+    """The T of the grid with the least NLL over `rows` (a tie: the T nearest 1)."""
+    if not rows:
+        raise ValueError("no rows to fit a temperature on")
+    return min(grid, key=lambda t: (nll(rows, t), abs(math.log(t))))
+
+
+def lofo(rows: list[dict], grid: list[float]) -> dict:
+    """Leave-one-dev-family-out (item 12): for each dev family, T fitted on the OTHER families and applied to its own items (the out-of-fold p every Dev
+    LOFO metric is measured on); T_LOFO, the frozen temperature, is the same fit on all dev families. At least two families."""
+    fams = sorted({r["family"] for r in rows})
+    if len(fams) < 2:
+        raise ValueError("leave-one-family-out needs at least two dev families")
+    folds, oof = {}, {}
+    for f in fams:
+        tf = fit_t([r for r in rows if r["family"] != f], grid)
+        folds[f] = tf
+        for r in rows:
+            if r["family"] == f:
+                oof[r["id"]] = softmax(r["scores"], tf)
+    t_all = fit_t(rows, grid)
+    edge = any(t in (grid[0], grid[-1]) for t in (t_all, *folds.values()))
+    return {"t_lofo": t_all, "t_folds": folds, "oof": oof, "t_at_grid_edge": edge}
+
+
+def calibrated_row(TR, raw: dict, p: list[float], item: dict, rcfg) -> dict:
+    """A row c2_train's metrics read: argmax(p) as the verdict (mapped to PASS/FAIL_LEAK/ABSTAIN), p[LEAK] as p_leak, max(p) as the confidence, and the
+    reward the run-4 grader gives that verdict and p_leak with no evidence (as the best-constant policies are graded)."""
+    v3 = argmax3(p)
+    v4 = TO_RUN4[v3]
+    reward = TR.rw.grade_answer(TR.rw.answer_text(v4, p[0], ""), item, rcfg)["reward"]
+    return {"id": raw["id"], "truth": raw["truth"], "family": raw["family"], "verdict": v4, "verdict3": v3, "p": p, "p_leak": p[0],
+            "confidence": max(p), "reward": reward}
+
+
+# ------------------------------------------------------------------------------------------------ items 13-15: the gate, the score, the pick
+
+def dev_report(TR, raw_rows: list[dict], items: dict, cfg: dict, rcfg, valid_json, call1) -> dict:
+    """The Dev numbers items 13-14 read, from the raw scores of every dev item: the LOFO fit, then the out-of-fold calibrated rows; BA, the recalls and
+    abstention come from argmax(p) (a temperature does not move it); ECE and Brier are c2_train's own (p_leak over the LEAK/CLEAN items, as the held-out
+    gates measure them) on the out-of-fold p. Families with no LEAK/CLEAN items (the UNCLEAR families) have no BA."""
+    r5 = cfg["run5"]
+    fit = lofo(raw_rows, t_grid(r5["calibration"]))
+    rows = [calibrated_row(TR, r, fit["oof"][r["id"]], items[r["id"]], rcfg) for r in raw_rows]
+    below = rcfg.confident_miss_p_below
+    m = TR.eval_metrics(rows, below)
+    hard = set(r5["dev_hard6"])
+    mh = TR.eval_metrics([r for r in rows if r["family"] in hard], below)
+    fam = {f: v["balanced_accuracy"] for f, v in m["by_family"].items() if v["balanced_accuracy"] is not None}
+    k = r5["score"]["worst_k"]
+    low = sorted(fam.values())[:k]
+    clear = [r for r in rows if r["truth"] != "UNCLEAR"]
+    return {"n": len(rows), "valid_json": valid_json, "call1_c1dev": call1, "dev_ba": m["balanced_accuracy"], "hard6_ba": mh["balanced_accuracy"],
+            "worst3_ba": math.fsum(low) / k if len(low) == k else None, "min_family_ba": min(fam.values()) if fam else None,
+            "recall_leak": m["recall_leak"], "recall_clean": m["recall_clean"], "dev_abstain": m["abstain_unclear"], "abstain_clear": m["abstain_clear"],
+            "lofo_ece": m["ece"], "lofo_brier": m["brier"], "confident_miss": m["confident_miss_rate"],
+            "top_label_ece": TR.ece([r["confidence"] for r in rows], [1.0 if r["verdict3"] == r["truth"] else 0.0 for r in rows]) if rows else None,
+            "clear_n": len(clear), "family_ba": fam, "t_lofo": fit["t_lofo"], "t_folds": fit["t_folds"], "t_at_grid_edge": fit["t_at_grid_edge"]}
+
+
+def call1_floor(cfg: dict) -> float:
+    """Item 13's Call-1 floor: the Run-4 gate (gates.call1_heldout_ba_min) plus run5.gates.call1_margin, in exact decimals."""
+    return _add(cfg["gates"]["call1_heldout_ba_min"], cfg["run5"]["gates"]["call1_margin"])
+
+
+def dev_gate(rep: dict, cfg: dict) -> dict:
+    """Item 13, every part required; a number that is missing or not finite fails its part."""
+    g = cfg["run5"]["gates"]
+    floor = call1_floor(cfg)
+
+    def ge(x, lo):
+        return _num(x) and x >= lo
+    rl, rc = rep.get("recall_leak"), rep.get("recall_clean")
+    gates = {
+        "valid_json": {"pass": ge(rep.get("valid_json"), g["valid_json_min"]), "value": rep.get("valid_json"), "need": f">= {g['valid_json_min']}"},
+        "call1": {"pass": ge(rep.get("call1_c1dev"), floor), "value": rep.get("call1_c1dev"), "need": f">= {floor} (Run-4 gate + {g['call1_margin']}) on C1-dev"},
+        "dev_ba": {"pass": ge(rep.get("dev_ba"), g["dev_ba_min"]), "value": rep.get("dev_ba"), "need": f">= {g['dev_ba_min']}"},
+        "hard6_ba": {"pass": ge(rep.get("hard6_ba"), g["hard6_ba_min"]), "value": rep.get("hard6_ba"), "need": f">= {g['hard6_ba_min']}"},
+        "worst3_ba": {"pass": ge(rep.get("worst3_ba"), g["worst3_ba_min"]), "value": rep.get("worst3_ba"), "need": f">= {g['worst3_ba_min']}"},
+        "min_family_ba": {"pass": ge(rep.get("min_family_ba"), g["min_family_ba_min"]), "value": rep.get("min_family_ba"), "need": f">= {g['min_family_ba_min']}"},
+        "recall_balance": {"pass": _num(rl) and _num(rc) and abs(rl - rc) <= g["recall_gap_max"] and rl >= g["recall_each_min"] and rc >= g["recall_each_min"],
+                           "recall_leak": rl, "recall_clean": rc, "need": f"|leak - clean| <= {g['recall_gap_max']}, each >= {g['recall_each_min']}"},
+        "dev_abstain": {"pass": ge(rep.get("dev_abstain"), g["dev_abstain_min"]), "value": rep.get("dev_abstain"), "need": f">= {g['dev_abstain_min']}"},
+        "lofo_ece": {"pass": _num(rep.get("lofo_ece")) and rep["lofo_ece"] <= g["lofo_ece_max"], "value": rep.get("lofo_ece"), "need": f"<= {g['lofo_ece_max']}"},
+        "lofo_brier": {"pass": _num(rep.get("lofo_brier")) and rep["lofo_brier"] < g["lofo_brier_below"], "value": rep.get("lofo_brier"), "need": f"< {g['lofo_brier_below']}"},
+    }
+    ok = all(v["pass"] for v in gates.values())
+    return {"gates": gates, "all_pass": ok}
+
+
+def score_s(rep: dict, cfg: dict) -> float | None:
+    """Item 14's S = 0.45 Dev-Hard6 BA + 0.35 worst-3 BA + 0.20 dev abstain - 0.50 Dev LOFO ECE (the weights from run5.score); None when a part is missing."""
+    w = cfg["run5"]["score"]
+    parts = (rep.get("hard6_ba"), rep.get("worst3_ba"), rep.get("dev_abstain"), rep.get("lofo_ece"))
+    if not all(_num(x) for x in parts):
+        return None
+    h, w3, a, ece = parts
+    return float(w["w_hard6"] * h + w["w_worst3"] * w3 + w["w_abstain"] * a - w["w_ece"] * ece)
+
+
+def best_arm(reps: dict, cfg: dict) -> str | None:
+    """The arm with the highest S; arms within run5.score.tie_within of the top go to the lower Dev LOFO Brier, then the simpler arm (A, B, C)."""
+    scored = {a: score_s(r, cfg) for a, r in reps.items()}
+    scored = {a: s for a, s in scored.items() if s is not None}
+    if not scored:
+        return None
+    top = max(scored.values())
+    near = [a for a, s in scored.items() if top - s <= cfg["run5"]["score"]["tie_within"] + 1e-12]
+    return min(near, key=lambda a: (reps[a]["lofo_brier"] if _num(reps[a].get("lofo_brier")) else math.inf, ARM_ORDER[a]))
+
+
+def planb_allowed(rep: dict, gate: dict, cfg: dict) -> bool:
+    """Item 15's condition for the top arm when no arm clears item 13: valid_json, Call-1 and dev_abstain pass, Dev-Hard6 or worst-3 is missed, and each of
+    those two that is missed falls short by at most run5.planb.margin."""
+    G, g, m = gate["gates"], cfg["run5"]["gates"], cfg["run5"]["planb"]["margin"]
+    if not (G["valid_json"]["pass"] and G["call1"]["pass"] and G["dev_abstain"]["pass"]):
+        return False
+    missed = []
+    if not G["hard6_ba"]["pass"]:
+        missed.append((rep.get("hard6_ba"), g["hard6_ba_min"]))
+    if not G["worst3_ba"]["pass"]:
+        missed.append((rep.get("worst3_ba"), g["worst3_ba_min"]))
+    return bool(missed) and all(_num(v) and lo - v <= m + 1e-12 for v, lo in missed)
+
+
+def decide(reps: dict, cfg: dict) -> dict:
+    """Items 13-15 over the arms' Dev reports: WINNER (the best arm by S among those that pass item 13), else PLAN_B (the top arm by S meets item 15's
+    condition), else STOP (heldout_run5 unspent)."""
+    gates = {a: dev_gate(r, cfg) for a, r in reps.items()}
+    s = {a: score_s(r, cfg) for a, r in reps.items()}
+    passing = {a: r for a, r in reps.items() if gates[a]["all_pass"]}
+    if passing:
+        return {"outcome": "WINNER", "winner": best_arm(passing, cfg), "top": None, "gates": gates, "S": s}
+    top = best_arm(reps, cfg)
+    if top is not None and planb_allowed(reps[top], gates[top], cfg):
+        return {"outcome": "PLAN_B", "winner": None, "top": top, "gates": gates, "S": s}
+    return {"outcome": "STOP", "winner": None, "top": top, "gates": gates, "S": s}
+
+
+def heldout_gates(TR, metrics: dict, call1, g6, valid_json, cfg: dict) -> dict:
+    """Item 16: the unchanged held-out gates (c2_train's stage1_only_gates: BA, confident misses, ECE and Brier below C1's, Call-1 on C1's held-out slice b,
+    abstention, beating the best constant; the Brier-below-the-Stage-1-reference part is n/a, the winner is a Stage-1 checkpoint) and valid JSON at
+    pilot.valid_json_min, the run-4 rule."""
+    out = TR.stage1_only_gates(metrics, call1, cfg["gates"], g6)
+    vmin = cfg["pilot"]["valid_json_min"]
+    out["gates"]["valid_json"] = {"pass": _num(valid_json) and valid_json >= vmin, "value": valid_json, "need": f">= {vmin}"}
+    ok = all(v["pass"] for v in out["gates"].values())
+    out.update(all_pass=ok, verdict="C2 GATES PASS" if ok else "C2 GATES FAIL", run5=True)
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ the records the pick and plan B read
+
+def _read_run(TR, root: Path, rid: str):
+    d = TR.c1.c0().checked_subdir(root, rid)
+    return (json.loads((d / "final.json").read_text(encoding="utf-8")), json.loads((d / "prereg.json").read_text(encoding="utf-8")))
+
+
+def arm_run_problem(final, arm: str) -> str | None:
+    """Why a final.json is not a finished run5-arm run of `arm`, else None."""
+    if not isinstance(final, dict):
+        return "its final.json is no object"
+    if final.get("exit_code") != 0 or final.get("mode") != "run5-arm" or final.get("free_tier") is not True:
+        return "it is not a --free-tier run5-arm run that ended with exit 0"
+    r = final.get("run5")
+    if not (isinstance(r, dict) and r.get("arm") == arm and isinstance(r.get("spec"), dict) and isinstance(r.get("report"), dict)):
+        return "its final.json records no Dev report for its arm"
+    if not (isinstance(r.get("sampler"), str) and r["sampler"] and isinstance(r.get("state"), str) and r["state"]):
+        return "its final.json records no sampler and state"
+    if not (_num(r.get("t_lofo")) and r["t_lofo"] > 0):
+        return "its final.json records no T_LOFO above 0"
+    return None
+
+
+def _same_basis(pre: dict) -> dict:
+    code = pre.get("code") if isinstance(pre.get("code"), dict) else {}
+    r5 = pre.get("run5") if isinstance(pre.get("run5"), dict) else {}
+    return {"config_sha256": pre.get("config_sha256"), "code": (code.get("git_head"), code.get("sha256")), "data": pre.get("data_manifest_files"),
+            "c1_checkpoint": pre.get("c1_checkpoint"), "heldout": r5.get("heldout")}
+
+
+def read_arm_runs(TR, root: Path, spec: str, cfg: dict, config_sha: str) -> tuple[dict | None, str | None]:
+    """The arm runs --arm-runs names (A=id,B=id,C=id; READ-ONLY): ({arm: record}, None) or (None, the one refusal). Every arm of run5.bakeoff_arms once,
+    distinct runs, each a finished run5-arm run of its arm, all on one config (this run's), one code version, one data manifest, one C1 checkpoint and one
+    held-out pin."""
+    want = list(cfg["run5"]["bakeoff_arms"])
+    pairs = [x.split("=", 1) for x in spec.split(",")] if spec else []
+    if not pairs or any(len(p) != 2 or not p[1] for p in pairs):
+        return None, "--arm-runs is a comma list of ARM=run-id"
+    arms = [p[0] for p in pairs]
+    if sorted(arms) != sorted(want) or len(set(arms)) != len(arms):
+        return None, "--arm-runs names each arm of run5.bakeoff_arms exactly once (" + TR._n(",".join(want)) + ")"
+    if len({p[1].casefold() for p in pairs}) != len(pairs):
+        return None, "--arm-runs names a run twice"
+    recs, basis = {}, []
+    for arm, rid in pairs:
+        try:
+            f, pre = _read_run(TR, root, rid)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return None, f"--arm-runs: run {TR._n(rid)} cannot be read ({TR._exc_text(exc, 120)})"
+        why = arm_run_problem(f, arm)
+        if why is None and not isinstance(pre, dict):
+            why = "its prereg.json is no object"
+        if why:
+            return None, f"--arm-runs: run {TR._n(rid)}: {why}"
+        basis.append(_same_basis(pre))
+        recs[arm] = {"run_id": rid, **{k: f["run5"][k] for k in ("arm", "spec", "state", "sampler", "report", "t_lofo")}}
+    for key, what in (("config_sha256", "config hash"), ("code", "code version"), ("data", "data manifest"), ("c1_checkpoint", "C1 checkpoint"), ("heldout", "heldout_run5 pin")):
+        if basis[0][key] in (None, (None, None)) or any(b[key] != basis[0][key] for b in basis):
+            return None, f"--arm-runs: the arm runs do not share one {what}: they are not one bake-off"
+    if basis[0]["config_sha256"] != config_sha:
+        return None, "--arm-runs: the arm runs were made with another config than this run's"
+    return recs, None
+
+
+def read_pick_run(TR, root: Path, rid: str) -> tuple[dict | None, str | None]:
+    """The run5-pick run whose outcome was PLAN_B (READ-ONLY): its top arm's record, or the refusal."""
+    try:
+        f, pre = _read_run(TR, root, rid)
+    except (ValueError, RuntimeError, OSError) as exc:
+        return None, f"--pick-run: run {TR._n(rid)} cannot be read ({TR._exc_text(exc, 120)})"
+    r = f.get("run5") if isinstance(f, dict) else None
+    pk = r.get("pick") if isinstance(r, dict) else None
+    if not (isinstance(f, dict) and f.get("exit_code") == 0 and f.get("mode") == "run5-pick" and f.get("free_tier") is True and isinstance(pk, dict)):
+        return None, f"--pick-run: run {TR._n(rid)} is not a --free-tier run5-pick run that ended with exit 0"
+    top = pk.get("top_rec")
+    if pk.get("outcome") != "PLAN_B" or not (isinstance(top, dict) and isinstance(top.get("state"), str) and isinstance(top.get("spec"), dict)):
+        return None, f"--pick-run: run {TR._n(rid)} did not end in PLAN_B (item 15): plan B runs only on that outcome"
+    return {"pick_run": rid, "top_rec": top, "decision": pk, "config_sha256": pre.get("config_sha256") if isinstance(pre, dict) else None}, None
+
+
+def read_planb_run(TR, root: Path, rid: str) -> tuple[dict | None, str | None]:
+    """The run5-planb run (READ-ONLY): its re-test of item 13, or the refusal."""
+    try:
+        f, pre = _read_run(TR, root, rid)
+    except (ValueError, RuntimeError, OSError) as exc:
+        return None, f"--planb-run: run {TR._n(rid)} cannot be read ({TR._exc_text(exc, 120)})"
+    r = f.get("run5") if isinstance(f, dict) else None
+    if not (isinstance(f, dict) and f.get("exit_code") == 0 and f.get("mode") == "run5-planb" and f.get("free_tier") is True and isinstance(r, dict)
+            and isinstance(r.get("report"), dict) and isinstance(r.get("spec"), dict)):
+        return None, f"--planb-run: run {TR._n(rid)} is not a --free-tier run5-planb run that ended with exit 0 with a Dev re-test"
+    return {"run_id": rid, **{k: r.get(k) for k in ("arm", "spec", "state", "sampler", "report", "t_lofo", "from_pick")},
+            "config_sha256": pre.get("config_sha256") if isinstance(pre, dict) else None}, None
+
+
+def planb_record_path(root: Path, pick_run: str) -> Path:
+    """Plan B's one-shot record (item 15: ONE pass): beside the runs folder, one per PLAN_B pick."""
+    return Path(root).parent / f"c2_run5_planb_{pick_run.casefold()}.json"
+
+
+def winner_rec(rec: dict, source: str) -> dict:
+    return {"source": source, "run_id": rec["run_id"], "arm": rec.get("arm"), "sampler": rec["sampler"], "state": rec.get("state"),
+            "format": rec["spec"]["format"], "method": rec["spec"]["method"], "t_lofo": rec["t_lofo"]}
+
+
+def pick_from_arms(recs: dict, cfg: dict) -> dict:
+    """The pick of `run5-pick --arm-runs` (items 13-15 recomputed from the recorded Dev numbers with this config's thresholds, never the runs' own flags)."""
+    d = decide({a: r["report"] for a, r in recs.items()}, cfg)
+    out = {"outcome": d["outcome"], "gates": d["gates"], "S": d["S"], "arm_runs": {a: r["run_id"] for a, r in recs.items()}}
+    if d["outcome"] == "WINNER":
+        out.update(winner=d["winner"], winner_rec=winner_rec(recs[d["winner"]], "arm"), t_lofo=recs[d["winner"]]["t_lofo"])
+    elif d["outcome"] == "PLAN_B":
+        top = recs[d["top"]]
+        out.update(top=d["top"], top_rec={"run_id": top["run_id"], "arm": d["top"], "state": top["state"], "sampler": top["sampler"], "spec": top["spec"]})
+    else:
+        out.update(top=d["top"])
+    out["reads_heldout"] = out["outcome"] == "WINNER"
+    return out
+
+
+def pick_from_planb(rec: dict, cfg: dict) -> dict:
+    """The pick of `run5-pick --planb-run` (item 15's single re-test): the plan-B checkpoint wins if it clears item 13, else STOP."""
+    gate = dev_gate(rec["report"], cfg)
+    out = {"outcome": "WINNER" if gate["all_pass"] else "STOP", "gates": {"planb": gate}, "planb_run": rec["run_id"]}
+    if gate["all_pass"]:
+        out.update(winner="planb", winner_rec=winner_rec(rec, "planb"), t_lofo=rec["t_lofo"])
+    out["reads_heldout"] = out["outcome"] == "WINNER"
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ the CLI pieces c2_train calls
+
+def arg_problems(args) -> list[str]:
+    """The run-5 flags: every run-5 mode is --free-tier only (never --paid, never a dry run); --arm with run5-arm alone; run5-pick takes --arm-runs or
+    --planb-run; run5-planb takes --pick-run."""
+    out, mode = [], args.mode
+    arm, arm_runs, pick, planb = (getattr(args, k, None) for k in ("arm", "arm_runs", "pick_run", "planb_run"))
+    if mode not in RUN5_MODES:
+        if arm is not None or arm_runs is not None or pick is not None or planb is not None:
+            out.append("--arm, --arm-runs, --pick-run and --planb-run are for the run-5 modes")
+        return out
+    if args.paid:
+        out.append("the run-5 modes are free-tier only: --paid is refused (a paid run needs the owner's yes and another ticket)")
+    if not getattr(args, "free_tier", False):
+        out.append("the run-5 modes are --free-tier runs (they book nothing): a dry run is refused")
+    if (mode == "run5-arm") != (arm is not None):
+        out.append("--arm A|B|C goes with --mode run5-arm, and only with it")
+    if mode == "run5-pick" and (arm_runs is None) == (planb is None):
+        out.append("--mode run5-pick takes --arm-runs A=id,B=id,C=id or --planb-run id: one of them")
+    if mode != "run5-pick" and (arm_runs is not None or planb is not None):
+        out.append("--arm-runs and --planb-run are for --mode run5-pick")
+    if (mode == "run5-planb") != (pick is not None):
+        out.append("--pick-run goes with --mode run5-planb, and only with it")
+    for flag, v in (("--stage1-state", args.stage1_state), ("--stage1-sampler", args.stage1_sampler), ("--seed-runs", getattr(args, "seed_runs", None)),
+                    ("--heldout-seed-run", getattr(args, "heldout_seed_run", None)), ("--pilot-winner", getattr(args, "pilot_winner", None)),
+                    ("--lr-rl", getattr(args, "lr_rl", None)), ("--rl-steps", getattr(args, "rl_steps", None))):
+        if v is not None:
+            out.append(flag + " is not a run-5 flag")
+    if getattr(args, "defer_heldout", False):
+        out.append("--defer-heldout is not a run-5 flag")
+    return out
+
+
+def config_problem(cfg: dict) -> str | None:
+    """Why the config's run5 section breaks run 5's own rules (beside the types and ranges c2_train checks), else None."""
+    r5 = cfg["run5"]
+    if any(r5["arms"][a]["format"] not in FORMATS for a in ARMS):
+        return "run5.arms format must be bare or trace"
+    if r5["calibration"]["arm_a_method"] not in ("logprobs", "votes"):
+        return "run5.calibration.arm_a_method must be logprobs or votes"
+    if any(r5["arms"][a]["rank_mult"] != 1 for a in ARMS):          # (RUN5_DESIGN.md, Lead amendment 2026-12-09: every arm trains from the C1 state)
+        return "run5.arms rank_mult must be 1: every arm trains from the C1 state, and a from-state client keeps the state's own LoRA rank (Lead amendment)"
+    if any(r5["arms"][a]["all_linear"] is not False for a in ARMS):
+        return "run5.arms all_linear must be false: a from-state client keeps the state's own LoRA modules (Lead amendment)"
+    if not (r5["bakeoff_arms"] and len(set(r5["bakeoff_arms"])) == len(r5["bakeoff_arms"]) and set(r5["bakeoff_arms"]) <= set(ARMS)):
+        return "run5.bakeoff_arms must be distinct arms of A, B, C"
+    w = r5["wsd"]
+    if not (w["warmup_frac"] + w["cooldown_frac"] < 1 and 0 < w["floor_mult"] <= 1):
+        return "run5.wsd: warmup and cooldown together under 1, floor_mult in (0, 1]"
+    if not (r5["calibration"]["t_min"] < 1 < r5["calibration"]["t_max"] and r5["calibration"]["vote_alpha"] > 0 and r5["calibration"]["vote_eps"] > 0):
+        return "run5.calibration: t_min < 1 < t_max, vote_alpha and vote_eps above 0"
+    if any(r5["arms"][a]["peak_lr"] <= 0 for a in ARMS) or not 0 < r5["planb"]["lr_mult"] <= 1:
+        return "run5: every peak_lr above 0 and planb.lr_mult in (0, 1]"
+    c = r5["caps_usd"]
+    if Decimal(repr(float(c["arm"]))) + Decimal(repr(float(c["unmetered_reserve"]))) >= Decimal(repr(float(c["total"]))):
+        return "run5.caps_usd: arm + unmetered_reserve must stay under total"
+    return None
+
+
+def run5_cfg(cfg: dict) -> dict:
+    """The config a run-5 run uses: the committed one with its caps from run5.caps_usd (the whole run on the stage1 meter; the RL and control arms at 0)."""
+    out = json.loads(json.dumps(cfg))
+    c = cfg["run5"]["caps_usd"]
+    out["caps_usd"].update(total=c["total"], stage1_sft=c["arm"], rl_arm=0.0, control_arm=0.0, unmetered_reserve=c["unmetered_reserve"])
+    return out
+
+
+def start_refusal(TR, root: Path, args, cfg: dict) -> str | None:
+    """start_check's refusal alone, or None (c2_train adds it to its start problems as it adds stage1_only_refusal's)."""
+    return start_check(TR, root, args, cfg)[0]
+
+
+def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | None]:
+    """The start check of a run-5 run on the free id (read-only): (the one refusal, None) or (None, the run's record). run5-arm: its arm. run5-planb: the
+    PLAN_B pick and no earlier plan-B pass for it. run5-pick: the pick (items 13-15) and, when it reads heldout_run5, no earlier read."""
+    mode = args.mode
+    if mode == "run5-arm":
+        try:
+            return None, {"arm": args.arm, "spec": arm_spec(cfg, args.arm)}
+        except (ValueError, KeyError) as exc:
+            return TR._exc_text(exc, 160), None
+    sha = TR.rw.config_sha256(args.config)
+    if mode == "run5-planb":
+        rec, why = read_pick_run(TR, root, args.pick_run)
+        if why:
+            return why, None
+        if rec["config_sha256"] != sha:
+            return "--pick-run: the pick was made with another config than this run's", None
+        if os.path.lexists(planb_record_path(root, args.pick_run)):
+            return "plan B already ran once for this pick (its record is beside the runs folder): item 15 allows ONE pass", None
+        return None, rec
+    if args.planb_run is not None:
+        rec, why = read_planb_run(TR, root, args.planb_run)
+        if why:
+            return why, None
+        if rec["config_sha256"] != sha:
+            return "--planb-run: the plan-B run was made with another config than this run's", None
+        pick = pick_from_planb(rec, cfg)
+    else:
+        recs, why = read_arm_runs(TR, root, args.arm_runs, cfg, sha)
+        if why:
+            return why, None
+        pick = pick_from_arms(recs, cfg)
+    if pick["reads_heldout"] and os.path.lexists(TR.heldout_read_path(root, cfg["run5"]["heldout"]["sha256"])):
+        return "heldout_run5 was already read once (its record is beside the runs folder): a second read is refused", None
+    return None, {"pick": pick}
+
+
+def loads(state: dict, c1_state: str) -> list[tuple[str, str]]:
+    """Every path a run-5 run loads from another run (c2_train's model binding checks each): the arm, the C1 state; plan B, the top arm's state and
+    sampler; the pick, the winner's sampler when it reads heldout_run5, else nothing."""
+    r = state["run5"]
+    if state["mode"] == "run5-arm":
+        return [("the C1 state", c1_state)]
+    if state["mode"] == "run5-planb":
+        top = r["rec"]["top_rec"]
+        return [("plan B's top-arm state", top["state"]), ("plan B's top-arm sampler", top["sampler"])]
+    pk = r["rec"]["pick"]
+    return [("the winner's sampler", pk["winner_rec"]["sampler"])] if pk["reads_heldout"] else []
+
+
+def prereg_block(cfg: dict, args) -> dict:
+    """What prereg.json records of a run-5 run (item 6): the amendment notes, the arm, its schedule, rank and scoring method, the T_LOFO method, every
+    threshold of items 13-16, plan B's shape and the held-out pin."""
+    r5 = cfg["run5"]
+    rec = getattr(args, "run5_rec", None) or {}
+    spec = rec.get("spec")
+    return {"amendment": r5["amendment"], "mode": args.mode, "arm": getattr(args, "arm", None), "spec": spec,
+            "schedule": None if spec is None else {"kind": "WSD", **r5["wsd"], "steps": spec["steps"], "peak_lr": spec["peak_lr"],
+                                                   "warmup_steps": _ceil(r5["wsd"]["warmup_frac"], spec["steps"]), "cooldown_steps": _ceil(r5["wsd"]["cooldown_frac"], spec["steps"])},
+            "sft": {"batch": r5["sft_batch"], "replay_per_step": r5["replay_per_step"], "seed": r5["seed"], "twin_copacking": True, "sft_probability": r5["sft_probability"]},
+            "t_lofo_method": {**r5["calibration"], "fit": "one T > 0 by least NLL over the log-spaced grid; Dev LOFO ECE/Brier on out-of-fold p (each family by the T of the others)"},
+            "dev_gate": {**r5["gates"], "call1_floor": call1_floor(cfg)}, "score": r5["score"], "planb": r5["planb"], "dev_hard6": r5["dev_hard6"],
+            "heldout_gates": {k: cfg["gates"][k] for k in ("heldout_ba_min", "confident_miss_max", "ece_max", "call1_heldout_ba_min", "abstain_unclear_min",
+                                                          "abstain_clear_max", "c1_pit_audit_heldout_brier", "beats_best_constant_margin")},
+            "heldout_valid_json_min": cfg["pilot"]["valid_json_min"], "heldout": r5["heldout"], "pick": rec.get("pick"),
+            "pick_run": rec.get("pick_run")}
+
+
+def state_block(args) -> dict:
+    rec = getattr(args, "run5_rec", None) or {}
+    return {"arm": getattr(args, "arm", None), "rec": rec}
+
+
+# ------------------------------------------------------------------------------------------------ preflight and cost (offline: before anything is opened)
+
+def logit_plan(codec) -> dict:
+    """Arm A's verdict-logit plan (item 12): the shared prefix tokens of the three bare answers up to the verdict, and each verdict's own tokens through its
+    closing quote; z_v is the summed log-probability of those tokens after the prompt and the prefix. A ValueError when the codec's tokens do not split so."""
+    parts = {}
+    for v in VERDICTS3:
+        toks = list(codec.encode_answer(answer5("bare", v, 0.5)))
+        texts = [codec.token_text(x) for x in toks]
+        head = "".join(texts).find(VERDICT_PREFIX)
+        if head < 0:
+            raise ValueError("a bare answer's tokens do not spell its verdict key")
+        a = head + len(VERDICT_PREFIX)
+        b = a + len(v) + 1
+        pos, start, end = 0, None, None
+        for i, s in enumerate(texts):
+            nxt = pos + len(s)
+            if start is None and nxt > a:
+                start = i
+            if nxt >= b:
+                end = i + 1
+                break
+            pos = nxt
+        if start is None or end is None:
+            raise ValueError("a bare answer's tokens do not hold its verdict")
+        parts[v] = (toks[:start], toks[start:end])
+    if len({tuple(p) for p, _ in parts.values()}) != 1 or len({tuple(t) for _, t in parts.values()}) != 3:
+        raise ValueError("the three bare answers do not share one prefix before distinct verdict tokens")
+    return {"prefix": parts["LEAK"][0], "tokens": {v: parts[v][1] for v in VERDICTS3}}
+
+
+def preflight_problem(TR, backend, codec, cfg: dict, state: dict, data: dict, c1s: dict) -> str | None:
+    """The run-5 checks that need the codec, before the run folder exists: Arm A's logit plan, the C1-dev slice apart from
+    C1's held-out slice b, every target inside the answer budget."""
+    mode, r = state["mode"], state["run5"]
+    spec = r["rec"].get("spec") or (r["rec"].get("top_rec") or {}).get("spec") or ((r["rec"].get("pick") or {}).get("winner_rec") or {})
+    if mode in ("run5-arm", "run5-planb") or (mode == "run5-pick" and r["rec"]["pick"]["reads_heldout"]):
+        if spec.get("method") == "logprobs":
+            try:
+                logit_plan(codec)
+            except ValueError as exc:
+                return "Arm A's verdict logits cannot be read with this codec (" + TR._exc_text(exc, 160) + "): set run5.calibration.arm_a_method to votes (item 12's fallback) by an amendment"
+    b_ids = {i["id"] for i in c1s["slices"][TR.c1.SLICE_B]}
+    if b_ids & {i["id"] for i in data["c1_dev"]}:
+        return "the C1-dev slice shares items with C1's held-out Call-1 slice b (the held-out Call-1 gate): they must be apart"
+    if mode in ("run5-arm", "run5-planb"):
+        fmt, mt = spec["format"], cfg["train"]["max_tokens"]
+        longest = max(len(codec.encode_answer(sft_target5(it, fmt, cfg))) for it in data["train"] + data["dev"])
+        if longest > mt:
+            return f"the longest run-5 target takes {longest:d} tokens, over train.max_tokens {mt:d}"
+    return None
+
+
+def estimate5(TR, cfg: dict, data: dict, codec, c1s: dict, state: dict) -> dict:
+    """The shadow cost (paid rates; the free id books nothing) of a run-5 run, item by item at the worst case (every sample to max_tokens): the exact
+    training tokens of the packed batches and replay, the two saves, the Dev scoring of the arm's method, the C1-dev slice; the per-arm totals beside it
+    (item 7 of the ticket: the shadow estimate per arm); and what must fit the run5 caps."""
+    r5, t, p = cfg["run5"], cfg["train"], cfg["price_usd_per_mtok"]
+    ck, mt, cal = t["checkpoint_usd"], t["max_tokens"], r5["calibration"]
+    caps = cfg["caps_usd"]
+
+    def usd(prefill=0, sample=0, train=0):
+        return (prefill * p["prefill"] + sample * p["sample"] + train * p["train"]) / 1e6
+    plen = {}
+
+    def prompt_len(it, fmt):
+        key = (it["id"], fmt)
+        if key not in plen:
+            plen[key] = len(codec.encode_text(prompt_text(it, fmt)))
+        return plen[key]
+    rctx = types.SimpleNamespace(cfg=cfg, replay=data["replay"])
+
+    def train_cost(spec, items, steps):
+        toks = 0
+        for i, batch in enumerate(twin_batches(items, r5["sft_batch"], steps, r5["seed"])):
+            toks += sum(prompt_len(it, spec["format"]) + len(codec.encode_answer(sft_target5(it, spec["format"], cfg))) for it in batch)
+            toks += sum(codec.replay_datum(it)[1] for it in TR.replay_batch(rctx, 1000 + i, r5["replay_per_step"]))
+        return usd(train=toks)
+
+    def scoring(items, spec):
+        tot = 0.0
+        try:
+            lp = logit_plan(codec) if spec["method"] == "logprobs" else None
+        except ValueError:                                          # (no logit plan: preflight_problem refuses the run; the estimate prices the k votes)
+            lp = None
+        if lp is not None:
+            for it in items:
+                n = prompt_len(it, spec["format"])
+                tot += usd(prefill=n, sample=mt) + math.fsum(usd(prefill=n + len(lp["prefix"]) + len(lp["tokens"][v])) for v in VERDICTS3)
+            return tot
+        for it in items:
+            tot += usd(prefill=prompt_len(it, spec["format"]) * cal["k"], sample=cal["k"] * mt)
+        return tot
+    renders = c1s["renders"]
+    c1dev = usd(prefill=sum(len(renders.get(it).tokens) for it in data["c1_dev"]), sample=len(data["c1_dev"]))
+    out = {"mean_prompt_tokens": 0.0}
+    mode, r = state["mode"], state["run5"]
+    if mode == "run5-arm":
+        for a in ARMS:
+            s = arm_spec(cfg, a)
+            out[f"arm_{a}_usd"] = train_cost(s, data["train"], s["steps"]) + 2 * ck + scoring(data["dev"], s) + c1dev
+        spec = r["rec"]["spec"]
+        out["train"] = train_cost(spec, data["train"], spec["steps"])
+        out["dev_scoring"], out["c1dev"], out["saves"] = scoring(data["dev"], spec), c1dev, 2 * ck
+        total = out["train"] + out["dev_scoring"] + out["c1dev"] + out["saves"]
+    elif mode == "run5-planb":
+        spec, pb = r["rec"]["top_rec"]["spec"], r5["planb"]
+        n_pairs = min(pb["pairs_sampled"], sum(1 for u in units_of(data["train"]) if len(u) == 2))
+        mean_p = math.fsum(prompt_len(it, spec["format"]) for it in data["train"]) / len(data["train"])
+        out["planb_sampling"] = 2 * n_pairs * usd(prefill=mean_p * pb["k"], sample=pb["k"] * mt)
+        longest = max(len(codec.encode_answer(sft_target5(it, spec["format"], cfg))) for it in data["train"])
+        rep = max((codec.replay_datum(it)[1] for it in data["replay"]), default=0)
+        maxp = max(prompt_len(it, spec["format"]) for it in data["train"])
+        out["train"] = pb["steps"] * usd(train=r5["sft_batch"] * (maxp + max(longest, mt)) + planb_anchor_n(cfg) * rep)
+        out["dev_scoring"], out["c1dev"], out["saves"] = scoring(data["dev"], spec), c1dev, 2 * ck
+        total = out["planb_sampling"] + out["train"] + out["dev_scoring"] + out["c1dev"] + out["saves"]
+    else:
+        pk = r["rec"]["pick"]
+        if pk["reads_heldout"]:
+            w = pk["winner_rec"]
+            out["heldout_scoring"] = scoring(data["heldout"], {"format": w["format"], "method": w["method"]})
+            out["call1_heldout"] = usd(prefill=c1s["tokens"], sample=c1s["n"])
+            total = out["heldout_scoring"] + out["call1_heldout"]
+        else:
+            total = 0.0
+    out["total"] = total
+    dev_fmt = (r["rec"].get("spec") or {}).get("format", "bare")
+    out["mean_prompt_tokens"] = math.fsum(prompt_len(it, dev_fmt) for it in data["dev"]) / len(data["dev"])
+    out["fits"] = {"run5": total <= caps["stage1_sft"], "total": total + caps["unmetered_reserve"] <= caps["total"]}
+    return out
+
+
+def planb_anchor_n(cfg: dict) -> int:
+    """C1 replay items per plan-B step: the least whole number that is at least run5.planb.anchor_share of the step's items beside run5.sft_batch twins."""
+    s, b = Decimal(repr(cfg["run5"]["planb"]["anchor_share"])), cfg["run5"]["sft_batch"]
+    return int((s * b / (1 - s)).to_integral_value(rounding=ROUND_CEILING))
+
+
+# ------------------------------------------------------------------------------------------------ the run bodies
+
+def open_trainer(backend, state_path: str, ttl: int, spec: dict):
+    """The trainer from a state, at the state's own LoRA rank and modules (every arm and plan B: config_problem refuses anything else)."""
+    return backend.trainer_from_state(state_path, ttl)
+
+
+def train_sft(TR, ctx, trainer, batches: list[list[tuple]], lrs: list[float], fmt: str, meter, reserve: float, name: str, replay_per_step: int) -> dict:
+    """SFT steps over `batches` of (item, answer text), each step's C1 replay beside them, at the rate `lrs[i]` of step i; each step charged before it is
+    sent; then the state and the sampler saved. A throttle stop saves the state (c2_train's handling); a cap propagates."""
+    t = ctx.cfg["train"]
+    steps = 0
+    try:
+        for i, batch in enumerate(batches):
+            datums, toks = [], 0
+            for it, text in batch:
+                pr = ctx.codec.encode_text(prompt_text(it, fmt))
+                an = ctx.codec.encode_answer(text)
+                datums.append(TR.sft_datum(pr, an))
+                toks += len(pr) + len(an)
+            rep = TR.replay_batch(ctx, 1000 + i, replay_per_step) if replay_per_step else []
+            for it in rep:
+                d, n = ctx.codec.replay_datum(it)
+                datums.append(d)
+                toks += n
+            meter.charge(name + "_step", train=toks, reserve_usd=reserve)
+            began = time.monotonic()
+            TR.c1.check_step_metrics(trainer.step(datums, "cross_entropy", lrs[i], **TR._adam(t)))
+            steps += 1
+            if getattr(ctx, "throttle", None) is not None:
+                ctx.throttle.note_step(time.monotonic() - began)
+            ctx.writer.write({"kind": "run5_step", "phase": name, "step": steps, "lr": lrs[i], "n": len(batch), "replay": len(rep), "tokens": toks, "spent_usd": meter.spent})
+        ck = ctx.run_meter.checkpoint_usd
+        meter.charge_checkpoint("save_state", reserve_usd=max(0.0, reserve - 2 * ck))
+        state = trainer.save_state(name)
+        meter.charge_checkpoint("save_sampler", reserve_usd=max(0.0, reserve - 2 * ck))
+        sampler = trainer.save_sampler(name + "-sampler")
+    except Exception as exc:                                        # (a cap and every other error pass through unchanged)
+        stop = exc if isinstance(exc, TR.ThrottleStop) else TR.as_throttle_stop(ctx, exc)
+        if stop is None:
+            raise
+        stop.saved = TR.throttle_save(ctx, trainer, meter, f"{name}-throttle-step{steps:04d}")
+        ctx.state["throttle"] = {"stage": name, "step": steps, "reason": stop.reason, "saved_state": stop.saved, **ctx.throttle.record()}
+        if stop is exc:
+            raise
+        raise stop from exc
+    ctx.writer.write({"kind": "run5_saved", "phase": name, "state": state, "sampler": sampler, "steps": steps})
+    return {"state": state, "sampler": sampler, "steps": steps}
+
+
+def score_items(TR, ctx, sampler_path: str, items: list[dict], spec: dict, meter, reserve: float, call: str, window: int = 16) -> tuple[list[dict], float]:
+    """Item 12's raw scores of every item (VERDICTS3 order): Arm A by logits, z_v the log-probability of each verdict's tokens after the prompt and the
+    shared prefix, with one greedy answer for valid JSON; votes (B, C, and A's fallback), k answers at the calibration temperature, log(q + eps) of the
+    smoothed shares. Returns (rows, valid JSON share of every sampled answer). Every call is charged before it is made."""
+    t, cal, fmt = ctx.cfg["train"], ctx.cfg["run5"]["calibration"], spec["format"]
+    sampler = ctx.backend.sampler(sampler_path)
+    kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}
+    plan = logit_plan(ctx.codec) if spec["method"] == "logprobs" else None
+    rows, pending, tally = [], [], [0, 0]
+
+    def drain():
+        while pending:
+            it, fut, lps = pending.pop(0)
+            counts = [0, 0, 0]
+            for s in fut.result():
+                tally[1] += 1
+                text, clean = ctx.codec.decode(s.tokens)
+                try:
+                    if not clean:
+                        raise ValueError("unfinished")
+                    v = parse5(text, fmt)["verdict"]
+                except ValueError:
+                    continue
+                tally[0] += 1
+                counts[VERDICTS3.index(v)] += 1
+            if lps is not None:
+                scores = [math.fsum(f.result()) for f in lps]
+            else:
+                scores = vote_scores(counts, cal["k"], cal["vote_alpha"], cal["vote_eps"])
+            rows.append({"id": it["id"], "truth": it["truth"], "family": it["family"], "scores": scores, "votes": counts})
+    began = time.monotonic()
+    try:
+        for it in items:
+            pr = ctx.codec.encode_text(prompt_text(it, fmt))
+            if plan is not None:
+                meter.charge(call, prefill=len(pr), sample=t["max_tokens"], reserve_usd=reserve)
+                fut = sampler.submit(pr, 1, t["max_tokens"], 0.0, item=it, **kw)
+                lps = []
+                for v in VERDICTS3:
+                    seq = list(pr) + list(plan["prefix"]) + list(plan["tokens"][v])
+                    meter.charge(call + "_logprobs", prefill=len(seq), reserve_usd=reserve)
+                    lps.append(sampler.logprobs(seq, len(plan["tokens"][v])))
+                pending.append((it, fut, lps))
+            else:
+                meter.charge(call, prefill=len(pr) * cal["k"], sample=cal["k"] * t["max_tokens"], reserve_usd=reserve)
+                pending.append((it, sampler.submit(pr, cal["k"], t["max_tokens"], cal["temperature"], item=it, **kw), None))
+            if len(pending) >= window:
+                drain()
+                TR.throttle_check(ctx, call, began)
+                began = time.monotonic()
+        drain()
+    except Exception as exc:
+        stop = TR.as_throttle_stop(ctx, exc, call)
+        if stop is None:
+            raise
+        raise stop from exc
+    TR.throttle_check(ctx, call, began)
+    return rows, (tally[0] / tally[1] if tally[1] else None)
+
+
+def c1dev_call1(TR, ctx, sampler_path: str, meter, reserve: float) -> float:
+    """Call-1 BA on the C1-dev slice (item 13), through C1's evaluate_slices and scorer, as c2_train scores C1's held-out slice."""
+    began = time.monotonic()
+    try:
+        scorer = ctx.backend.scorer(sampler_path)
+        res = TR.c1.evaluate_slices({DEV_SLICE_NAME: ctx.run5["c1_dev"]}, scorer, ctx.c1_renders, meter, reserve_usd=reserve)
+    except Exception as exc:
+        stop = TR.as_throttle_stop(ctx, exc, "c1dev_eval")
+        if stop is None:
+            raise
+        raise stop from exc
+    TR.throttle_check(ctx, "c1dev_eval", began)
+    return float(res["slices"][DEV_SLICE_NAME]["balanced_accuracy"])
+
+
+def _dev_phase(TR, ctx, sampler: str, spec: dict, meter, reserve_dev: float, tag: str) -> dict:
+    """Dev + C1-dev at the cooled endpoint (item 8): the raw scores, the C1-dev Call-1, the LOFO report, item 13's gate and item 14's S."""
+    raw, valid = score_items(TR, ctx, sampler, ctx.dev, spec, meter, reserve_dev, "run5_dev")
+    call1 = c1dev_call1(TR, ctx, sampler, meter, 0.0)
+    items = {it["id"]: it for it in ctx.dev}
+    rep = dev_report(TR, raw, items, ctx.cfg, ctx.rcfg, valid, call1)
+    gate, s = dev_gate(rep, ctx.cfg), score_s(rep, ctx.cfg)
+    (ctx.run_dir / f"run5_dev_rows_{tag}.json").write_text(json.dumps(raw), encoding="utf-8")
+    ctx.writer.write({"kind": "run5_dev", "tag": tag, "report": {k: v for k, v in rep.items() if k not in ("family_ba", "t_folds")}, "dev_gate_pass": gate["all_pass"], "S": s})
+    return {"report": rep, "dev_gate": gate, "S": s, "t_lofo": rep["t_lofo"]}
+
+
+def verdict_text(result: dict) -> str:
+    """final.json's verdict of a run-5 run: the verdict its run body recorded (fixed words, PASS/FAIL, a `:.4g` number, `_n` of an arm or a run source),
+    else a fixed line."""
+    v = (result.get("run5") or {}).get("verdict")
+    return v if isinstance(v, str) else "RUN5: no verdict recorded"
+
+
+def run(TR, ctx, c1_state: str, result: dict) -> dict:
+    mode = ctx.state["mode"]
+    if mode == "run5-arm":
+        return run_arm(TR, ctx, c1_state, result)
+    if mode == "run5-planb":
+        return run_planb(TR, ctx, result)
+    return run_pick(TR, ctx, result)
+
+
+def run_arm(TR, ctx, c1_state: str, result: dict) -> dict:
+    """`--mode run5-arm --arm X` (item 8): SFT from the C1 state on the frozen Train set (twins co-packed, WSD), saved at the cooled endpoint, scored on
+    Dev and C1-dev only. heldout_run5 is hashed at the start and never read; no one-shot record is written."""
+    cfg, r5 = ctx.cfg, ctx.cfg["run5"]
+    spec = ctx.state["run5"]["rec"]["spec"]
+    est = ctx.state["run5"]["est"]
+    meter = ctx.meters["stage1"]
+    ttl = int(cfg["train"]["state_ttl_hours"] * 3600)
+    reserve = est["dev_scoring"] + est["c1dev"] + est["saves"]
+    result["stopped_at"] = "run5_train"
+    trainer = open_trainer(ctx.backend, c1_state, ttl, spec)
+    batches = [[(it, sft_target5(it, spec["format"], cfg)) for it in b] for b in twin_batches(ctx.train, r5["sft_batch"], spec["steps"], r5["seed"])]
+    saved = train_sft(TR, ctx, trainer, batches, schedule(cfg, spec), spec["format"], meter, reserve, f"c2-run5-arm{spec['arm']}", r5["replay_per_step"])
+    result["run5"] = {"arm": spec["arm"], "spec": spec, **saved}
+    result["stopped_at"] = "run5_dev"
+    dev = _dev_phase(TR, ctx, saved["sampler"], spec, meter, est["c1dev"], "arm" + spec["arm"])
+    result["stopped_at"] = None
+    ok = dev["dev_gate"]["all_pass"]
+    result["run5"].update(dev, verdict=f"RUN5 ARM {TR._n(spec['arm'])} done: Dev Stop Gate {'PASS' if ok else 'FAIL'} (scored on Dev and C1-dev only; heldout_run5 hashed, never read); run5-pick decides")
+    return result
+
+
+def run_planb(TR, ctx, result: dict) -> dict:
+    """`--mode run5-planb --pick-run P` (item 15): ONE 60-step Stage-2 twin-consistent pass from the top arm's state: k answers per member of the sampled
+    Train twins, a pair kept when each member has an answer matching its truth (and trace), SFT on those answers with the C1 replay as the anchor, then
+    item 13 re-tested once on Dev and C1-dev."""
+    cfg, r5, pb = ctx.cfg, ctx.cfg["run5"], ctx.cfg["run5"]["planb"]
+    rec = ctx.state["run5"]["rec"]
+    top = rec["top_rec"]
+    spec = top["spec"]
+    est = ctx.state["run5"]["est"]
+    meter = ctx.meters["stage1"]
+    TR.write_heldout_read(planb_record_path(ctx.run_dir.parent, rec["pick_run"]), {"pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "top": top})
+    t = cfg["train"]
+    kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}
+    pairs = [u for u in units_of(ctx.train) if len(u) == 2]
+    random.Random(f"c2/run5/planb/{r5['seed']}").shuffle(pairs)
+    pairs = pairs[: pb["pairs_sampled"]]
+    sampler = ctx.backend.sampler(top["sampler"])
+    reserve = est["train"] + est["dev_scoring"] + est["c1dev"] + est["saves"]
+    result["stopped_at"] = "run5_planb_sampling"
+    kept, pending = [], []
+
+    def drain():
+        while pending:
+            pair, futs = pending.pop(0)
+            got = []
+            for it, fut in zip(pair, futs):
+                texts = [ctx.codec.decode(s.tokens) for s in fut.result()]
+                got.append(next((x for x, clean in texts if clean and matches_truth(x, it, spec["format"])), None))
+            if all(g is not None for g in got):
+                kept.extend([(pair[0], got[0]), (pair[1], got[1])])
+    began = time.monotonic()
+    try:
+        for a, b in pairs:
+            futs = []
+            for it in (a, b):
+                pr = ctx.codec.encode_text(prompt_text(it, spec["format"]))
+                meter.charge("run5_planb_sample", prefill=len(pr) * pb["k"], sample=pb["k"] * t["max_tokens"], reserve_usd=reserve)
+                futs.append(sampler.submit(pr, pb["k"], t["max_tokens"], pb["temperature"], item=it, **kw))
+            pending.append(((a, b), futs))
+            if len(pending) >= 8:
+                drain()
+                TR.throttle_check(ctx, "run5_planb_sample", began)
+                began = time.monotonic()
+        drain()
+    except Exception as exc:                                        # (a cap and every other error pass through unchanged)
+        stop = TR.as_throttle_stop(ctx, exc, "run5_planb_sample")
+        if stop is None:
+            raise
+        raise stop from exc
+    TR.throttle_check(ctx, "run5_planb_sample", began)
+    result["run5"] = {"arm": top["arm"], "from_pick": rec["pick_run"], "pairs_sampled": len(pairs), "pairs_kept": len(kept) // 2}
+    if len(kept) < r5["sft_batch"]:
+        result["stopped_at"] = None
+        result["run5"].update(spec=spec, report={}, verdict="RUN5 PLAN B: too few Train twins matched both truths to fill one step; no training; item 15 says STOP (heldout_run5 unspent)")
+        return result
+    by_id = {it["id"]: text for it, text in kept}
+    batches = [[(it, by_id[it["id"]]) for it in bt] for bt in twin_batches([it for it, _ in kept], r5["sft_batch"], pb["steps"], f"planb/{r5['seed']}")]
+    lr = spec["peak_lr"] * pb["lr_mult"]
+    result["stopped_at"] = "run5_planb_train"
+    trainer = ctx.backend.trainer_from_state(top["state"], int(t["state_ttl_hours"] * 3600))
+    saved = train_sft(TR, ctx, trainer, batches, [lr] * len(batches), spec["format"], meter, est["dev_scoring"] + est["c1dev"] + est["saves"],
+                      "c2-run5-planb", planb_anchor_n(cfg))
+    result["stopped_at"] = "run5_planb_dev"
+    dev = _dev_phase(TR, ctx, saved["sampler"], spec, meter, est["c1dev"], "planb")
+    result["stopped_at"] = None
+    ok = dev["dev_gate"]["all_pass"]
+    result["run5"].update(spec=spec, lr=lr, **saved, **dev, verdict=f"RUN5 PLAN B done: Dev Stop Gate re-test {'PASS' if ok else 'FAIL'}; run5-pick --planb-run reads it ({'the held-out read' if ok else 'STOP, heldout_run5 unspent'})")
+    return result
+
+
+def run_pick(TR, ctx, result: dict) -> dict:
+    """`--mode run5-pick` (items 13-16): the pick the start check made from the arm runs (or the plan-B run) is recorded with the frozen T_LOFO; a WINNER
+    is read ONCE on heldout_run5 (its one-shot record was written before the items were loaded) and judged by the unchanged held-out gates."""
+    pk = ctx.state["run5"]["rec"]["pick"]
+    result["run5"] = {"pick": pk}
+    if not pk["reads_heldout"]:
+        why = "PLAN B (item 15): run5-planb --pick-run this run, once" if pk["outcome"] == "PLAN_B" else "STOP (no arm cleared the Dev Stop Gate)"
+        result["run5"]["verdict"] = f"RUN5 PICK: {why}; heldout_run5 NOT read (unspent)"
+        return result
+    w = pk["winner_rec"]
+    meter = ctx.meters["stage1"]
+    result["stopped_at"] = "run5_heldout_eval"
+    raw, valid = score_items(TR, ctx, w["sampler"], ctx.heldout, {"format": w["format"], "method": w["method"]}, meter, 0.0, "run5_heldout_eval")
+    items = {it["id"]: it for it in ctx.heldout}
+    rows = [calibrated_row(TR, r, softmax(r["scores"], w["t_lofo"]), items[r["id"]], ctx.rcfg) for r in raw]
+    m = TR.eval_metrics(rows, ctx.rcfg.confident_miss_p_below)
+    call1 = TR.call1_heldout_ba(ctx, w["sampler"], meter, 0.0)
+    g6 = TR.g6_report(rows, ctx.heldout, ctx.rcfg, ctx.cfg["gates"])
+    out = heldout_gates(TR, m, call1, g6, valid, ctx.cfg)
+    result["stopped_at"] = None
+    (ctx.run_dir / "heldout_rows_run5.json").write_text(json.dumps(rows), encoding="utf-8")
+    ctx.writer.write({"kind": "final_eval", "name": "run5_" + str(w.get("arm") or w["source"]), "heldout": m, "call1_heldout_ba": call1, "valid_json": valid, **out})
+    result["run5"].update(heldout={"metrics": m, "call1_heldout_ba": call1, "valid_json": valid, "beats_best_constant": g6, **out})
+    result["run5"]["verdict"] = (f"RUN5 PICK: winner {TR._n(w.get('arm') or w['source'])} ({TR._n(w['source'])}) read ONCE on heldout_run5 with the frozen T_LOFO {w['t_lofo']:.4g}: gates "
+                                 + ("PASS" if out["all_pass"] else "FAIL"))
+    return result

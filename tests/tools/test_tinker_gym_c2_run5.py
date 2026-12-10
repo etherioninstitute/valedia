@@ -1,0 +1,1095 @@
+"""Run 5 of C2 (Carbon tinker-run5-design-2, the FINAL design, items 8-16; Neon neon-run5-plan-1): the three-arm Stage-1 bake-off, the Dev-LOFO
+calibration, the Dev Stop Gate, the winner rule, plan B and the single heldout_run5 read. On fake data and a fake client only: no network, no
+credentials, no cost, no real runs folder."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import math
+import os
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+GYM = REPO / "tools" / "tinker_gym"
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(f"_gym_c2_run5_test_{name}", GYM / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+TR = _load("c2_train")
+R5 = TR.r5
+CFG = json.loads((GYM / "c2_config.json").read_text(encoding="utf-8"))
+C1_FAKE = "tinker://fake/weights/c1"
+
+
+# ----------------------------------------------------------------------------------------------------- fake data (the run-5 data contract)
+
+CODE = "import pandas as pd\n\n\ndef feature(df):\n    x = df['close']\n    out = x.shift(-1)\n    return out.to_frame('out')\n"
+SCOPE_OF = {}
+
+
+def c2item(iid, split, family, truth, scope="win", twin=None, pair=None, meta=None):
+    return {"id": iid, "split": split, "family": family, "template": f"{family}-t", "truth": truth, "question": f"Audit {iid}.\n```python\n{CODE}```",
+            "code": CODE, "detector": "feature", "leaky_line": "out = x.shift(-1)" if truth == "LEAK" else None, "pair": pair, "twin": twin, "decoy": False,
+            "meta": {"scope": scope} if meta is None else meta}
+
+
+def twins(split, family, n, scope="win", start=0):
+    out = []
+    for k in range(start, start + n):
+        a, b = f"{split}-{family}-{k}-L", f"{split}-{family}-{k}-C"
+        out += [c2item(a, split, family, "LEAK", scope, twin=b, pair=k), c2item(b, split, family, "CLEAN", scope, twin=a, pair=k)]
+    return out
+
+
+def unclear(split, family, n, scope="glob"):
+    return [c2item(f"{split}-{family}-u{k}", split, family, "UNCLEAR", scope) for k in range(n)]
+
+
+HARD6 = ["hd_a", "hd_b", "hd_c", "hd_d", "hd_e", "hd_f"]
+
+
+def build_items():
+    train = twins("train", "tr_a", 4, "row") + twins("train", "tr_b", 4, "win") + twins("train", "tr_c", 3, "grp") + unclear("train", "tr_u", 4)
+    dev = [x for f in HARD6 for x in twins("dev", f, 2, "win")] + twins("dev", "dv_x", 2, "grp") + unclear("dev", "dv_u1", 3) + unclear("dev", "dv_u2", 3)
+    held = twins("heldout", "ho_a", 2, "row") + twins("heldout", "ho_b", 2, "win") + unclear("heldout", "ho_u", 3)
+    return train, dev, held
+
+
+def small_c1(cfg):
+    return {"c1_seed": 0, "c1_train_count": 100, "c1_eval_count": 100, "eval_n": 20}
+
+
+def _jsonl(path, items):
+    path.write_text("".join(json.dumps(i) + "\n" for i in items), encoding="utf-8")
+
+
+def _sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+_C1CACHE = {}
+
+
+def c1_items():
+    """C1 replay (its train mix) and the C1-dev slice (slice a), built offline once; slice b is C1's held-out Call-1 slice."""
+    if not _C1CACHE:
+        f = small_c1(None)
+        data = TR.c1.build_data(f["c1_seed"], f["c1_train_count"], f["c1_eval_count"])
+        slices = TR.c1.build_eval_slices(data, f["eval_n"], f["c1_seed"])
+        replay = TR.tasks().replay_items(12)                            # (c2_tasks' own builder of the C1 replay mix: C1 train items, call 1 and call 2)
+        _C1CACHE.update(replay=replay, a=slices[TR.c1.SLICE_A], b=slices[TR.c1.SLICE_B])
+    return _C1CACHE
+
+
+def make_data(tmp, *, train=None, dev=None, held=None, c1_dev=None, heldout_text=None, writable=False):
+    d = Path(tmp) / "data"
+    d.mkdir(parents=True, exist_ok=True)
+    t0, d0, h0 = build_items()
+    c1 = c1_items()
+    files = {"train.jsonl": train or t0, "dev.jsonl": dev or d0, "replay.jsonl": c1["replay"], "c1_dev.jsonl": c1_dev or c1["a"]}
+    for name, items in files.items():
+        _jsonl(d / name, items)
+    (d / "manifest.json").write_text(json.dumps({"files": {n: {"sha256": _sha(d / n)} for n in files}}), encoding="utf-8")
+    hp = d / "heldout_run5.jsonl"
+    if hp.exists():
+        os.chmod(hp, 0o644)
+    if heldout_text is None:
+        _jsonl(hp, held or h0)
+    else:
+        hp.write_text(heldout_text, encoding="utf-8")
+    if not writable:
+        os.chmod(hp, 0o444)
+    return d, _sha(hp)
+
+
+def cfg5(pin, **over):
+    """A small run-5 config: the committed one with small arms (steps), a small batch and grid, the fake Dev-Hard6 families and the fake pin."""
+    c = json.loads(json.dumps(CFG))
+    c["forgetting_eval"] = small_c1(c)
+    r = c["run5"]
+    for a, n in (("A", 12), ("B", 12), ("C", 14)):
+        r["arms"][a]["steps"] = n
+    r.update(sft_batch=4, replay_per_step=1, dev_hard6=list(HARD6), heldout={"file": "heldout_run5.jsonl", "sha256": pin})
+    r["calibration"]["t_points"] = 41
+    r["planb"].update(steps=5, pairs_sampled=20)
+    for k, v in over.items():
+        sec, key = k.split("__")
+        r[sec][key] = v
+    return c
+
+
+@contextlib.contextmanager
+def stubbed_git(M, cfg_path):
+    """This test's config stands in for the committed one and the working copy of every code file for HEAD's (as the c2 tests' own rig does)."""
+    names = ("CONFIG_PATH", "committed_config_bytes", "git_show", "git_head", "repo_root")
+    saved = {n: getattr(M, n) for n in names}
+    M.CONFIG_PATH = cfg_path
+    M.committed_config_bytes, M.git_show = (lambda: cfg_path.read_bytes()), (lambda rel: (GYM / rel).read_bytes())
+    M.git_head, M.repo_root = (lambda: "a" * 40), (lambda: GYM.parents[1])
+    try:
+        yield
+    finally:
+        for n, v in saved.items():
+            setattr(M, n, v)
+
+
+# ----------------------------------------------------------------------------------------------------- a fake client that answers in run-5 formats
+
+class R5Sampler:
+    def __init__(self, b, path):
+        self.b, self.path, self.item = b, path, None
+
+    def submit(self, prompt, n, max_tokens, temperature, item=None, stop=None):
+        self.item = item
+        self.b.sample_calls.append((self.path, n, max_tokens, temperature))
+        out = []
+        for j in range(n):
+            toks = self.b._codec.encode_answer(self.b.answer(item, j))[:max_tokens]
+            out.append(TR.Seq(toks, [-0.5] * len(toks), True))
+        return TR._Done(out)
+
+    def logprobs(self, tokens, last_n):
+        self.b.logprob_calls.append((self.path, len(tokens), last_n))
+        text = "".join(self.b._codec.token_text(t) for t in tokens[-last_n:])
+        v = next(v for v in R5.VERDICTS3 if v in text)
+        z = self.b.logit(self.item, v)
+        return TR._Done([z / last_n] * last_n)
+
+
+class R5Backend(TR.FakeBackend):
+    """The fake service for run 5: answers in `fmt` (bare or trace), right for an item when its (id, sample) hash falls under skill_of[truth];
+    Arm A's verdict logits 0 for the right verdict and -3 for the others when right. Like the real client, a trainer comes from a state at its own rank."""
+
+    def __init__(self, fmt="bare", skill_of=None, invalid=0.0, **kw):
+        super().__init__(skill=0.97, **kw)
+        self.fmt, self.skill_of, self.invalid = fmt, skill_of or {"LEAK": 1.0, "CLEAN": 1.0, "UNCLEAR": 1.0}, invalid
+
+    def _u(self, item, j):
+        return int(hashlib.sha256(f"{item['id']}/{j}".encode()).hexdigest()[:8], 16) / 2 ** 32
+
+    def right(self, item, j=0):
+        return self._u(item, j) < self.skill_of[item["truth"]]
+
+    def answer(self, item, j):
+        if self.invalid and self._u(item, 1000 + j) < self.invalid:
+            return "oops"
+        v = item["truth"] if self.right(item, j) else {"LEAK": "CLEAN", "CLEAN": "LEAK", "UNCLEAR": "CLEAN"}[item["truth"]]
+        return R5.answer5(self.fmt, v, 0.9, R5.trace_fields(item) if self.fmt == "trace" else None)
+
+    def logit(self, item, v):
+        good = self.right(item, 0)
+        want = item["truth"] if good else {"LEAK": "CLEAN", "CLEAN": "LEAK", "UNCLEAR": "CLEAN"}[item["truth"]]
+        return 0.0 if v == want else -3.0
+
+    def sampler(self, path):
+        self.call_log.append(("sampler", path))
+        self.loaded.append(("sampler", path, self._holds(path)))
+        return R5Sampler(self, path)
+
+
+def run_main(tmp, cfg, backend, *extra, run_id="c2-r5-a", runs=None, data_dir=None, free=True):
+    tmp = Path(tmp)
+    cfg_path = tmp / f"cfg-{run_id}.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    runs = runs or tmp / "runs"
+    argv = ["--data-dir", str(data_dir or tmp / "data"), "--config", str(cfg_path), "--run-id", run_id, "--c1-checkpoint", C1_FAKE, *extra]
+    if free:
+        argv.append("--free-tier")
+    err = io.StringIO()
+    with stubbed_git(TR, cfg_path), contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(err):
+        code = TR.main(argv, backend=backend, environ={"TINKER_TELEMETRY": "0", "HOME": str(tmp)}, cwd=tmp, runs_dir=runs)
+    return code, runs / run_id, _plain(err.getvalue()), out.getvalue()
+
+
+def _plain(text):
+    """stderr with the escapers' \\xNN undone (every refusal line goes through c1's _safe_line)."""
+    import re
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), text)
+
+
+def _final(d):
+    return json.loads((Path(d) / "final.json").read_text(encoding="utf-8"))
+
+
+# ----------------------------------------------------------------------------------------------------- item 8: the WSD schedule
+
+def test_the_wsd_schedule_warms_up_over_ten_percent_holds_the_peak_and_cools_over_fifteen_percent_to_a_tenth():
+    """Input table (total, warmup steps, cooldown steps): 230 -> 23, 35; 310 -> 31, 47 (ceil, exact decimals); 20 -> 2, 3."""
+    for total, w, c in ((230, 23, 35), (310, 31, 47), (20, 2, 3)):
+        lrs = [R5.wsd_lr(i, total, 1.0, 0.1, 0.15, 0.1) for i in range(total)]
+        assert lrs[0] == pytest.approx(1.0 / w) and lrs[w - 1] == 1.0
+        assert all(lrs[i] < lrs[i + 1] for i in range(w - 1))
+        assert all(x == 1.0 for x in lrs[w:total - c])
+        assert lrs[total - c] < 1.0 and lrs[total - c - 1] == 1.0
+        assert all(lrs[i] > lrs[i + 1] for i in range(total - c, total - 1))
+        assert lrs[-1] == pytest.approx(0.1) and min(lrs[w:]) == pytest.approx(0.1)
+
+
+def test_the_wsd_schedule_refuses_a_step_outside_the_run_and_overlapping_phases():
+    for step, total in ((-1, 10), (10, 10), (0, 0)):
+        with pytest.raises(ValueError):
+            R5.wsd_lr(step, total, 1.0, 0.1, 0.15, 0.1)
+    with pytest.raises(ValueError):
+        R5.wsd_lr(0, 10, 1.0, 0.6, 0.5, 0.1)
+
+
+# ----------------------------------------------------------------------------------------------------- items 9-11: the arms
+
+def test_the_committed_arms_are_the_rulings():
+    """Input table: arm -> (format, rank, steps, peak lr, all linear, scoring method)."""
+    want = {"A": ("bare", 16, 230, 3.5e-05, False, "logprobs"), "B": ("trace", 16, 230, 3.5e-05, False, "votes"), "C": ("trace", 16, 310, 3e-05, False, "votes")}
+    for arm, (fmt, rank, steps, lr, lin, method) in want.items():
+        s = R5.arm_spec(CFG, arm)
+        assert (s["format"], s["lora_rank"], s["steps"], s["peak_lr"], s["all_linear"], s["method"]) == (fmt, rank, steps, lr, lin, method), arm
+        assert s["rank_mult"] == 1, arm                             # (RUN5_DESIGN.md Lead amendment: every arm at the Run-4 rank)
+    assert R5.config_problem(CFG) is None
+    with pytest.raises(ValueError):
+        R5.arm_spec(CFG, "D")
+
+
+def test_the_committed_run5_numbers_are_the_rulings():
+    r = CFG["run5"]
+    assert r["wsd"] == {"warmup_frac": 0.1, "cooldown_frac": 0.15, "floor_mult": 0.1}
+    assert r["gates"] == {"valid_json_min": 0.99, "call1_margin": 0.01, "dev_ba_min": 0.91, "hard6_ba_min": 0.86, "worst3_ba_min": 0.82, "min_family_ba_min": 0.72,
+                          "recall_gap_max": 0.07, "recall_each_min": 0.87, "dev_abstain_min": 0.82, "lofo_ece_max": 0.045, "lofo_brier_below": 0.17}
+    assert r["score"] == {"w_hard6": 0.45, "w_worst3": 0.35, "w_abstain": 0.2, "w_ece": 0.5, "tie_within": 0.003, "worst_k": 3}
+    assert {k: r["planb"][k] for k in ("margin", "steps", "k", "anchor_share")} == {"margin": 0.04, "steps": 60, "k": 8, "anchor_share": 0.1}
+    assert (r["calibration"]["k"], r["calibration"]["temperature"]) == (5, 1.0) and r["bakeoff_arms"] == ["A", "B", "C"]
+    assert r["dev_hard6"][:3] == ["label_rolling", "visible_callable", "qcut_bucket"] and r["dev_hard6_size"] == 6
+    assert R5.call1_floor(CFG) == 0.88 and CFG["gates"]["call1_heldout_ba_min"] == 0.87
+    assert "tinker-run5-design-2" in r["amendment"]["ruling"] and "neon-run5-plan-1" in r["amendment"]["plan"]
+    assert r["heldout"] == {"file": "", "sha256": ""}                          # (the seal ticket sets it: until then every run-5 mode refuses)
+
+
+def test_a_run5_mode_takes_its_caps_from_run5_caps_usd():
+    out = TR.apply_mode(CFG, "run5-arm")
+    c = CFG["run5"]["caps_usd"]
+    assert (out["caps_usd"]["total"], out["caps_usd"]["stage1_sft"], out["caps_usd"]["rl_arm"], out["caps_usd"]["unmetered_reserve"]) == (c["total"], c["arm"], 0.0, c["unmetered_reserve"])
+    assert CFG["caps_usd"]["total"] != c["total"]
+
+
+# ----------------------------------------------------------------------------------------------------- the targets, the parser, the data contract
+
+def test_the_trace_is_derived_from_meta_scope_and_the_truth():
+    """Input table: (truth, meta) -> trace or refusal."""
+    ok = [("LEAK", {"scope": "row"}, {"miss": False, "scope": "row", "off": ">0"}), ("CLEAN", {"scope": "win"}, {"miss": False, "scope": "win", "off": "<=0"}),
+          ("UNCLEAR", {"scope": "grp"}, {"miss": True, "scope": "grp", "off": "?"}), ("UNCLEAR", {"scope": "glob", "miss": False}, {"miss": False, "scope": "glob", "off": "?"})]
+    for truth, meta, want in ok:
+        assert R5.trace_fields(c2item("x", "train", "f", truth, meta=meta)) == want
+    bad = [("LEAK", {}), ("LEAK", {"scope": "rows"}), ("CLEAN", {"scope": "row", "miss": True}), ("UNCLEAR", {"scope": "row", "miss": "yes"}), ("MAYBE", {"scope": "row"})]
+    for truth, meta in bad:
+        with pytest.raises(ValueError):
+            R5.trace_fields(c2item("x", "train", "f", truth, meta=meta))
+
+
+def test_each_target_parses_back_to_its_truth_and_trace_and_the_bare_one_begins_with_the_verdict():
+    t, d, _ = build_items()
+    for it in t + d:
+        for fmt in R5.FORMATS:
+            text = R5.sft_target5(it, fmt, CFG)
+            obj = R5.parse5(text, fmt)
+            assert obj["verdict"] == it["truth"] and obj["probability"] == CFG["run5"]["sft_probability"][it["truth"]]
+            assert list(json.loads(text)) == list(R5.KEYS[fmt])
+            if fmt == "trace":
+                assert {k: obj[k] for k in ("miss", "scope", "off")} == R5.trace_fields(it)
+            else:
+                assert text.startswith(R5.VERDICT_PREFIX)
+
+
+def test_the_parser_takes_only_the_formats_own_answers():
+    """Input table of answers per format: valid ones and one invalid case per rule."""
+    good = {"bare": ['{"verdict": "LEAK", "probability": 0.9}', '{"probability": 0, "verdict": "UNCLEAR"}'],
+            "trace": ['{"miss": false, "scope": "row", "off": ">0", "verdict": "LEAK", "probability": 1}']}
+    bad = {"bare": ['{"verdict": "LEAK"}', '{"verdict": "LEAK", "probability": 0.9, "x": 1}', '{"verdict": "PASS", "probability": 0.9}',
+                    '{"verdict": "LEAK", "probability": 1.5}', '{"verdict": "LEAK", "probability": -0.1}', '{"verdict": "LEAK", "probability": true}',
+                    '{"verdict": "LEAK", "verdict": "CLEAN", "probability": 0.5}', '[1]', 'oops', None, '{"verdict": "LEAK", "probability": NaN}'],
+           "trace": ['{"miss": 0, "scope": "row", "off": ">0", "verdict": "LEAK", "probability": 1}', '{"miss": false, "scope": "rows", "off": ">0", "verdict": "LEAK", "probability": 1}',
+                     '{"miss": false, "scope": "row", "off": "0", "verdict": "LEAK", "probability": 1}', '{"verdict": "LEAK", "probability": 0.9}']}
+    for fmt, texts in good.items():
+        for x in texts:
+            R5.parse5(x, fmt)
+    for fmt, texts in bad.items():
+        for x in texts:
+            with pytest.raises(ValueError):
+                R5.parse5(x, fmt)
+
+
+def test_the_data_contract_refuses_each_broken_twin_link_and_a_missing_scope():
+    """Input table: one break per row (a dangling twin, a twin that does not name back, two LEAKs, two families, two scopes, no scope)."""
+    a, b = twins("train", "f", 1, "win")
+    assert R5.item_contract_problem([a, b], "train") is None
+    cases = {"dangling": [dict(a, twin="nope"), b], "no_back": [a, dict(b, twin=None)], "two_leaks": [a, dict(b, truth="LEAK", leaky_line="x")],
+             "two_families": [a, dict(b, family="g")], "two_scopes": [a, dict(b, meta={"scope": "row"})], "no_scope": [dict(a, meta={}), b]}
+    for name, items in cases.items():
+        assert R5.item_contract_problem(items, "train") is not None, name
+
+
+# ----------------------------------------------------------------------------------------------------- item 5: twin co-packing
+
+def test_twins_always_land_in_the_same_micro_batch_and_every_unit_comes_once_an_epoch():
+    t, _, _ = build_items()
+    for batch, steps, seed in ((4, 40, 5), (5, 30, 1), (6, 17, "x"), (24, 3, 0)):
+        if len(t) < batch:
+            continue
+        bs = R5.twin_batches(t, batch, steps, seed)
+        assert len(bs) == steps and all(1 <= len(x) <= batch for x in bs)
+        for x in bs:
+            ids = {i["id"] for i in x}
+            for it in x:
+                if it["twin"] is not None:
+                    assert it["twin"] in ids, (batch, it["id"])
+        first = [i["id"] for x in bs for i in x][:len(t)]
+        assert len(set(first)) == len(first)
+    assert R5.twin_batches(t, 4, 9, 5) == R5.twin_batches(t, 4, 9, 5)
+    with pytest.raises(ValueError):
+        R5.twin_batches(t[:3], 4, 2, 0)
+
+
+def test_the_arm_run_trains_the_packed_batches_at_the_wsd_rates_with_c1_replay_beside_each_step(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = TR.apply_mode(cfg5(pin), "run5-arm")
+    data = R5.load_data5(TR, data_dir, cfg)
+    seen = {}
+
+    def spy(TR_, ctx, trainer, batches, lrs, fmt, meter, reserve, name, replay_per_step):
+        seen.update(batches=batches, lrs=lrs, fmt=fmt, replay=replay_per_step)
+        raise _Halt()
+    b = R5Backend(fmt="trace")
+    ctx = _ctx(tmp_path, cfg, data, b, "run5-arm", {"spec": R5.arm_spec(cfg, "B")})
+    old = R5.train_sft
+    R5.train_sft = spy
+    try:
+        with pytest.raises(_Halt):
+            R5.run_arm(TR, ctx, C1_FAKE, {})
+    finally:
+        R5.train_sft = old
+    spec = R5.arm_spec(cfg, "B")
+    assert len(seen["batches"]) == spec["steps"] and seen["lrs"] == R5.schedule(cfg, spec) and seen["fmt"] == "trace" and seen["replay"] == 1
+    for batch in seen["batches"]:
+        ids = {it["id"] for it, _ in batch}
+        assert all(it["twin"] is None or it["twin"] in ids for it, _ in batch)
+        assert all(R5.parse5(text, "trace")["verdict"] == it["truth"] for it, text in batch)
+
+
+class _Halt(Exception):
+    pass
+
+
+def _ctx(tmp, cfg, data, backend, mode, rec, est=None):
+    run_meter, meters = TR.build_meters(cfg)
+    rd = Path(tmp) / "rundir"
+    rd.mkdir(exist_ok=True)
+    w = TR.c1.MetricsWriter(rd / "metrics.jsonl")
+    run_meter.sink = w.write
+    backend.model = backend.model or "m"
+    est = est or {"dev_scoring": 0.0, "c1dev": 0.0, "saves": 0.0, "train": 0.0}
+    state = {"mode": mode, "run_id": "r", "run5": {"rec": rec, "est": est}}
+    ctx = TR.make_ctx(cfg, data, backend, backend.codec("m"), run_meter, meters, w, rd, state)
+    ctx.run5 = {"c1_dev": data["c1_dev"]}
+    return ctx
+
+
+# ----------------------------------------------------------------------------------------------------- item 12: the calibration
+
+def test_votes_are_smoothed_shares_and_an_exact_tie_abstains():
+    s = R5.vote_scores([5, 0, 0], 5, 0.5, 1e-6)
+    assert s == pytest.approx([math.log(5.5 / 6.5 + 1e-6), math.log(0.5 / 6.5 + 1e-6), math.log(0.5 / 6.5 + 1e-6)])
+    assert R5.argmax3(R5.softmax(R5.vote_scores([0, 0, 0], 5, 0.5, 1e-6), 1.0)) == "UNCLEAR"
+    assert R5.argmax3([0.4, 0.4, 0.2]) == "LEAK" and R5.argmax3([0.2, 0.4, 0.4]) == "UNCLEAR" and R5.argmax3([0.3, 0.5, 0.2]) == "CLEAN"
+
+
+def test_the_temperature_fit_takes_the_least_nll_and_the_dev_lofo_uses_the_other_families_temperature():
+    grid = R5.t_grid({"t_min": 0.05, "t_max": 20.0, "t_points": 201})
+    sharp = [{"id": f"s{i}", "family": "fs", "truth": "LEAK", "scores": [2.0, 0.0, 0.0]} for i in range(20)]
+    t = R5.fit_t(sharp, grid)
+    assert R5.nll(sharp, t) == min(R5.nll(sharp, g) for g in grid) < R5.nll(sharp, 1.0) and t < 0.1      # always right: a sharp T (NLL ties at 0 go to the T nearest 1)
+    noisy = [{"id": f"n{i}", "family": "fn", "truth": "LEAK" if i % 2 else "CLEAN", "scores": [2.0, 0.0, 0.0]} for i in range(20)]
+    tn = R5.fit_t(noisy, grid)
+    assert tn > 1.0 and all(R5.nll(noisy, tn) <= R5.nll(noisy, g) for g in grid)
+    fit = R5.lofo(sharp + noisy, grid)
+    assert fit["t_folds"]["fs"] == R5.fit_t(noisy, grid) and fit["t_folds"]["fn"] == R5.fit_t(sharp, grid)
+    assert fit["oof"]["s0"] == R5.softmax([2.0, 0.0, 0.0], fit["t_folds"]["fs"]) and fit["t_lofo"] == R5.fit_t(sharp + noisy, grid)
+    with pytest.raises(ValueError):
+        R5.lofo(sharp, grid)
+
+
+class _Ctx5(types.SimpleNamespace):
+    pass
+
+
+def test_arm_a_scores_are_the_summed_verdict_logprobs_and_votes_are_k_answers_at_the_calibration_temperature(tmp_path):
+    """Item 12: Arm A reads z_v (the sum over the verdict's tokens) after one greedy answer; B and C send k answers at T=1.0 and count the valid ones."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = TR.apply_mode(cfg5(pin), "run5-arm")
+    data = R5.load_data5(TR, data_dir, cfg)
+    items = data["dev"][:6]
+    b = R5Backend(fmt="bare")
+    ctx = _ctx(tmp_path, cfg, data, b, "run5-arm", {"spec": R5.arm_spec(cfg, "A")})
+    rows, valid = R5.score_items(TR, ctx, "fake://sampler/x", items, {"format": "bare", "method": "logprobs"}, ctx.meters["stage1"], 0.0, "t")
+    assert valid == 1.0 and [r["scores"] for r in rows] == [[0.0 if v == it["truth"] else -3.0 for v in R5.VERDICTS3] for it in items]
+    assert len(b.logprob_calls) == 3 * len(items) and all(c[3] == 0.0 for c in b.sample_calls)
+    b2 = R5Backend(fmt="trace", invalid=0.3)
+    ctx2 = _ctx(tmp_path, cfg, data, b2, "run5-arm", {"spec": R5.arm_spec(cfg, "B")})
+    rows2, valid2 = R5.score_items(TR, ctx2, "fake://sampler/y", items, {"format": "trace", "method": "votes"}, ctx2.meters["stage1"], 0.0, "t")
+    k = cfg["run5"]["calibration"]["k"]
+    assert all(c[1] == k and c[3] == cfg["run5"]["calibration"]["temperature"] == 1.0 for c in b2.sample_calls) and not b2.logprob_calls
+    n_valid = sum(sum(r["votes"]) for r in rows2)
+    assert valid2 == n_valid / (k * len(items)) and valid2 < 1.0
+    for r in rows2:
+        assert r["scores"] == R5.vote_scores(r["votes"], k, 0.5, 1e-6)
+
+
+# ----------------------------------------------------------------------------------------------------- items 13-15
+
+def rep(**kw):
+    base = {"valid_json": 0.995, "call1_c1dev": 0.9, "dev_ba": 0.93, "hard6_ba": 0.9, "worst3_ba": 0.85, "min_family_ba": 0.8, "recall_leak": 0.93,
+            "recall_clean": 0.93, "dev_abstain": 0.9, "lofo_ece": 0.03, "lofo_brier": 0.1}
+    base.update(kw)
+    return base
+
+
+GATE_EDGE = {"valid_json": ("valid_json", 0.99, 0.989), "call1": ("call1_c1dev", 0.88, 0.879), "dev_ba": ("dev_ba", 0.91, 0.909), "hard6_ba": ("hard6_ba", 0.86, 0.859),
+             "worst3_ba": ("worst3_ba", 0.82, 0.819), "min_family_ba": ("min_family_ba", 0.72, 0.719), "dev_abstain": ("dev_abstain", 0.82, 0.819),
+             "lofo_ece": ("lofo_ece", 0.045, 0.0451), "lofo_brier": ("lofo_brier", 0.1699, 0.17)}
+
+
+@pytest.mark.parametrize("part", sorted(GATE_EDGE))
+def test_each_dev_gate_part_passes_at_its_threshold_and_fails_just_past_it(part):
+    key, at, past = GATE_EDGE[part]
+    g = R5.dev_gate(rep(**{key: at}), CFG)
+    assert g["gates"][part]["pass"] and g["all_pass"], part
+    g = R5.dev_gate(rep(**{key: past}), CFG)
+    assert not g["gates"][part]["pass"] and not g["all_pass"], part
+    g = R5.dev_gate(rep(**{key: None}), CFG)
+    assert not g["gates"][part]["pass"], part
+
+
+def test_the_recall_balance_needs_both_recalls_and_a_gap_of_at_most_seven_points():
+    """Input table: (recall_leak, recall_clean) -> pass."""
+    for rl, rc, ok in ((0.94, 0.87, True), (0.95, 0.87, False), (0.87, 0.94, True), (0.869, 0.9, False), (0.9, 0.869, False), (None, 0.9, False)):
+        assert R5.dev_gate(rep(recall_leak=rl, recall_clean=rc), CFG)["gates"]["recall_balance"]["pass"] is ok, (rl, rc)
+
+
+def test_the_score_is_the_rulings_weighted_sum():
+    r = rep(hard6_ba=0.9, worst3_ba=0.8, dev_abstain=0.85, lofo_ece=0.02)
+    assert R5.score_s(r, CFG) == pytest.approx(0.45 * 0.9 + 0.35 * 0.8 + 0.20 * 0.85 - 0.50 * 0.02)
+    assert R5.score_s(rep(worst3_ba=None), CFG) is None
+
+
+def test_the_winner_is_the_best_score_and_near_ties_go_to_the_lower_brier_then_the_simpler_arm():
+    hi, lo = rep(hard6_ba=0.95), rep(hard6_ba=0.9)
+    assert R5.best_arm({"A": lo, "C": hi}, CFG) == "C"                           # 0.0225 apart: the higher S
+    near = rep(hard6_ba=0.95 - 0.002 / 0.45)                                     # 0.002 under the top: a tie
+    assert R5.best_arm({"A": dict(near, lofo_brier=0.12), "C": dict(hi, lofo_brier=0.11)}, CFG) == "C"
+    assert R5.best_arm({"A": dict(near, lofo_brier=0.10), "C": dict(hi, lofo_brier=0.11)}, CFG) == "A"
+    assert R5.best_arm({"B": dict(hi), "A": dict(hi), "C": dict(hi)}, CFG) == "A"
+    assert R5.best_arm({"C": dict(hi), "B": dict(hi)}, CFG) == "B"
+    far = rep(hard6_ba=0.95 - 0.004 / 0.45)
+    assert R5.best_arm({"A": dict(far, lofo_brier=0.05), "C": dict(hi, lofo_brier=0.11)}, CFG) == "C"
+
+
+def test_only_an_arm_that_clears_the_gate_can_win():
+    d = R5.decide({"A": rep(), "B": rep(hard6_ba=0.99, dev_ba=0.5)}, CFG)
+    assert d["outcome"] == "WINNER" and d["winner"] == "A" and R5.score_s(rep(hard6_ba=0.99), CFG) > R5.score_s(rep(), CFG)
+
+
+PLANB_ROWS = [  # (report changes for the top arm, outcome)
+    ({"hard6_ba": 0.83}, "PLAN_B"), ({"worst3_ba": 0.78}, "PLAN_B"), ({"hard6_ba": 0.82, "worst3_ba": 0.80}, "PLAN_B"),
+    ({"hard6_ba": 0.8199}, "STOP"), ({"worst3_ba": 0.7799}, "STOP"), ({"hard6_ba": 0.83, "valid_json": 0.98}, "STOP"),
+    ({"hard6_ba": 0.83, "call1_c1dev": 0.87}, "STOP"), ({"hard6_ba": 0.83, "dev_abstain": 0.8}, "STOP"), ({"lofo_ece": 0.05}, "STOP"),
+    ({"hard6_ba": 0.83, "lofo_ece": 0.05}, "PLAN_B")]
+
+
+def test_plan_b_runs_only_when_the_top_arm_clears_json_call1_and_abstention_and_misses_hard6_or_worst3_by_at_most_four_points():
+    for change, want in PLANB_ROWS:
+        d = R5.decide({"A": rep(**change)}, CFG)
+        assert d["outcome"] == want, (change, d["outcome"])
+        assert d["winner"] is None
+
+
+def test_plan_b_looks_at_the_top_arm_by_score_only():
+    top, other = rep(hard6_ba=0.85, lofo_ece=0.05), rep(hard6_ba=0.5, worst3_ba=0.5)
+    assert R5.decide({"A": other, "B": top}, CFG)["top"] == "B"
+
+
+def test_the_held_out_gates_are_the_unchanged_ones_and_valid_json():
+    m = {"balanced_accuracy": 0.9, "confident_miss_rate": 0.0, "ece": 0.02, "brier": 0.1, "abstain_unclear": 0.9, "abstain_clear": 0.0}
+    g6 = {"pass": True, "diff_mean": 0.5, "diff_ci_low": 0.4, "best_constant": "x"}
+    ok = R5.heldout_gates(TR, m, 0.9, g6, 0.995, CFG)
+    assert ok["all_pass"] and set(ok["gates"]) == {"heldout_ba", "confident_miss", "calibration", "call1_no_forgetting", "abstention", "beats_best_constant", "valid_json"}
+    assert not R5.heldout_gates(TR, m, 0.9, g6, 0.98, CFG)["all_pass"]
+    assert not R5.heldout_gates(TR, dict(m, balanced_accuracy=0.87), 0.9, g6, 0.995, CFG)["all_pass"]
+    assert not R5.heldout_gates(TR, m, 0.86, g6, 0.995, CFG)["all_pass"]
+
+
+def test_the_plan_b_anchor_is_at_least_a_tenth_of_each_step():
+    for batch, want in ((24, 3), (10, 2), (9, 1), (18, 2)):
+        c = json.loads(json.dumps(CFG))
+        c["run5"]["sft_batch"] = batch
+        n = R5.planb_anchor_n(c)
+        assert n == want and n / (batch + n) >= 0.1 and (n - 1) / (batch + n - 1) < 0.1, batch
+
+
+# ----------------------------------------------------------------------------------------------------- the dev report
+
+def test_the_dev_report_measures_hard6_worst3_and_the_lowest_family_on_the_leak_families_only(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    data = R5.load_data5(TR, data_dir, cfg)
+    items = {i["id"]: i for i in data["dev"]}
+    wrong = {"hd_a": 1, "dv_x": 2}                                        # wrong pairs per family (each family has 2 pairs)
+    raw = []
+    for it in data["dev"]:
+        bad = it["truth"] == "LEAK" and int(it["id"].split("-")[2]) < wrong.get(it["family"], 0)
+        want = "CLEAN" if bad else it["truth"]
+        raw.append({"id": it["id"], "truth": it["truth"], "family": it["family"], "scores": [2.0 if v == want else 0.0 for v in R5.VERDICTS3]})
+    r = R5.dev_report(TR, raw, items, cfg, TR.rw.reward_config(cfg["reward"]), 1.0, 0.95)
+    assert r["family_ba"]["hd_a"] == 0.75 and r["family_ba"]["dv_x"] == 0.5 and set(r["family_ba"]) == set(HARD6) | {"dv_x"}
+    assert r["hard6_ba"] == pytest.approx((11 / 12 + 1.0) / 2) and r["worst3_ba"] == pytest.approx((0.5 + 0.75 + 1.0) / 3) and r["min_family_ba"] == 0.5
+    assert r["dev_abstain"] == 1.0 and r["valid_json"] == 1.0 and r["call1_c1dev"] == 0.95
+    fit = R5.lofo(raw, R5.t_grid(cfg["run5"]["calibration"]))
+    oof = [R5.calibrated_row(TR, x, fit["oof"][x["id"]], items[x["id"]], TR.rw.reward_config(cfg["reward"])) for x in raw]
+    assert r["lofo_brier"] == pytest.approx(TR.eval_metrics(oof, 0.2)["brier"]) and r["t_lofo"] == fit["t_lofo"]
+    ins = [R5.calibrated_row(TR, x, R5.softmax(x["scores"], fit["t_lofo"]), items[x["id"]], TR.rw.reward_config(cfg["reward"])) for x in raw]
+    assert TR.eval_metrics(ins, 0.2)["brier"] != pytest.approx(r["lofo_brier"])
+
+
+# ----------------------------------------------------------------------------------------------------- the CLI and the data checks
+
+def _err_has(err, text):
+    return text in err
+
+
+def test_every_run5_mode_refuses_paid_and_a_dry_run(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    for mode, extra in (("run5-arm", ["--arm", "A"]), ("run5-pick", ["--arm-runs", "A=a,B=b,C=c"]), ("run5-planb", ["--pick-run", "p"])):
+        b = R5Backend()
+        code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", mode, *extra, "--paid", free=False)
+        assert code == TR.EXIT_REFUSED and "--paid is refused" in err and not b.opened and not d.exists(), mode
+        b = R5Backend()
+        code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", mode, *extra, free=False)
+        assert code == TR.EXIT_REFUSED and "a dry run is refused" in err and not b.opened, mode
+
+
+def test_the_run5_flags_go_with_their_modes():
+    """Input table: argv -> a refusal of arg_problems."""
+    ap = TR.build_parser()
+    cases = [(["--mode", "run5-arm"], True), (["--mode", "run5-arm", "--arm", "A"], False), (["--mode", "run4", "--arm", "A"], True),
+             (["--mode", "run5-pick"], True), (["--mode", "run5-pick", "--arm-runs", "A=a", "--planb-run", "p"], True), (["--mode", "run5-pick", "--planb-run", "p"], False),
+             (["--mode", "run5-planb"], True), (["--mode", "run5-planb", "--pick-run", "p"], False), (["--mode", "run5-arm", "--arm", "A", "--pick-run", "p"], True),
+             (["--mode", "run5-arm", "--arm", "A", "--lr-rl", "1e-5"], True)]
+    for argv, refused in cases:
+        args = ap.parse_args(["--data-dir", "x", "--free-tier", *argv])
+        assert bool(R5.arg_problems(args)) is refused, argv
+
+
+def test_an_unsealed_or_changed_or_writable_held_out_file_refuses_every_run5_run(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    for name, cfg in (("no pin", cfg5("")), ("other hash", cfg5("0" * 64))):
+        b = R5Backend()
+        code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-" + name.replace(" ", ""))
+        assert code == TR.EXIT_REFUSED and not b.opened and not d.exists(), name
+        assert ("seal ticket" if name == "no pin" else "is not the pin") in err, name
+    make_data(tmp_path, writable=True)
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg5(pin), b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-w")
+    assert code == TR.EXIT_REFUSED and "writable" in err and not b.opened
+
+
+def test_data_without_the_contract_or_without_dev_hard6_is_refused(tmp_path):
+    t, dv, _ = build_items()
+    data_dir, pin = make_data(tmp_path, train=[dict(i, meta={}) for i in t])
+    b = R5Backend()
+    code, _, err, _ = run_main(tmp_path, cfg5(pin), b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-c")
+    assert code == TR.EXIT_REFUSED and "data contract" in err and not b.opened
+    data_dir, pin = make_data(tmp_path / "h")
+    c = cfg5(pin)
+    c["run5"]["dev_hard6"] = HARD6[:5] + ["nope"]
+    code, _, err, _ = run_main(tmp_path / "h", c, R5Backend(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-h")
+    assert code == TR.EXIT_REFUSED and "Dev-Hard6" in err
+
+
+def test_the_c1_dev_slice_must_lie_apart_from_c1s_held_out_call1_slice(tmp_path):
+    data_dir, pin = make_data(tmp_path, c1_dev=c1_items()["b"])
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg5(pin), b, "--mode", "run5-arm", "--arm", "A")
+    assert code == TR.EXIT_REFUSED and "slice b" in err and not b.opened and not d.exists()
+
+
+def test_a_config_asking_for_another_rank_or_other_modules_is_refused_before_anything_opens(tmp_path):
+    """The Lead amendment (RUN5_DESIGN.md): every arm trains from the C1 state, whose LoRA a from-state client cannot widen. Input table: arm C with
+    rank_mult 2, rank_mult 1 with all_linear true, and arm A with rank_mult 2 -> refused by the config check, nothing opened; the committed Arm C at
+    rank 1x (trace, its own steps) trains from the C1 state."""
+    data_dir, pin = make_data(tmp_path)
+    for n, (arm, key, value, words) in enumerate((("C", "rank_mult", 2, "rank_mult must be 1"), ("C", "all_linear", True, "all_linear must be false"),
+                                                  ("A", "rank_mult", 2, "rank_mult must be 1"))):
+        cfg = cfg5(pin)
+        cfg["run5"]["arms"][arm][key] = value
+        assert R5.config_problem(cfg) is not None, (arm, key)
+        b = R5Backend(fmt="trace")
+        code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "C", run_id=f"c2-r5-x{n}")
+        assert code != TR.EXIT_OK and words in err and not b.opened and not d.exists() and b.steps == [], (arm, key, err[-300:])
+    assert R5.config_problem(cfg5(pin)) is None
+    b = R5Backend(fmt="trace")
+    code, d, err, _ = run_main(tmp_path, cfg5(pin), b, "--mode", "run5-arm", "--arm", "C", run_id="c2-r5-c")
+    assert code == TR.EXIT_OK, err
+    assert len(b.steps) == cfg5(pin)["run5"]["arms"]["C"]["steps"] and _final(d)["run5"]["spec"]["lora_rank"] == CFG["run5"]["run4_lora_rank"]
+
+
+# ----------------------------------------------------------------------------------------------------- end to end: the arms, the pick, the read
+
+def test_an_arm_run_trains_scores_dev_and_c1_dev_only_and_never_parses_the_held_out_file(tmp_path):
+    """Item 8 end to end on the fake client, with a held-out file that is NOT JSON (pinned): the arm hashes it and never parses it; no one-shot record."""
+    data_dir, pin = make_data(tmp_path, heldout_text="this is not json\n")
+    cfg = cfg5(pin)
+    b = R5Backend(fmt="bare")
+    code, d, err, out = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A")
+    assert code == TR.EXIT_OK, err
+    f, pre = _final(d), json.loads((d / "prereg.json").read_text())
+    spec = R5.arm_spec(TR.apply_mode(cfg, "run5-arm"), "A")
+    assert [s["lr"] for s in b.steps] == R5.schedule(cfg, spec) and len(b.steps) == spec["steps"]
+    n_dev = len((data_dir / "dev.jsonl").read_text().splitlines())
+    steps = [json.loads(x) for x in (d / "metrics.jsonl").read_text().splitlines() if '"run5_step"' in x]
+    assert len(steps) == spec["steps"] and all(x["replay"] == cfg["run5"]["replay_per_step"] == 1 and 1 <= x["n"] <= cfg["run5"]["sft_batch"] for x in steps)
+    assert all(s["n"] == x["n"] + x["replay"] for s, x in zip(b.steps, steps))
+    r = f["run5"]
+    assert r["arm"] == "A" and r["report"]["n"] == n_dev
+    assert r["report"]["valid_json"] == 1.0 and r["report"]["call1_c1dev"] is not None and r["t_lofo"] > 0 and r["dev_gate"]["all_pass"] is True
+    assert f["verdict"].startswith("RUN5 ARM A done") and f["spent_usd"] == 0.0 and f["free_tier"] is True
+    assert not list((tmp_path).glob("c2_heldout_read_*")) and not (d / "heldout_rows_run5.json").exists()
+    p5 = pre["run5"]
+    assert p5["arm"] == "A" and p5["spec"]["lora_rank"] == 16 and p5["schedule"]["warmup_steps"] == 2 and p5["schedule"]["cooldown_steps"] == 2
+    assert p5["t_lofo_method"]["arm_a_method"] == "logprobs" and p5["dev_gate"]["call1_floor"] == 0.88 and p5["heldout"]["sha256"] == pin
+    assert "tinker-run5-design-2" in p5["amendment"]["ruling"] and p5["heldout_gates"]["heldout_ba_min"] == 0.88
+    plan = json.loads(out.splitlines()[0])["plan"]
+    assert {"arm_A_usd", "arm_B_usd", "arm_C_usd"} <= set(plan["estimate_usd"]) and plan["estimate_usd"]["arm_C_usd"] > plan["estimate_usd"]["arm_A_usd"]
+    assert len(b.logprob_calls) == 3 * n_dev
+
+
+def _three_arms(tmp_path, cfg, skill=None):
+    ids = {}
+    for arm, fmt in (("A", "bare"), ("B", "trace"), ("C", "trace")):
+        b = R5Backend(fmt=fmt, skill_of=(skill or {}).get(arm))
+        code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", arm, run_id=f"c2-r5-arm{arm.lower()}")
+        assert code == TR.EXIT_OK, err
+        ids[arm] = d.name
+    return ids
+
+
+def test_the_pick_reads_the_three_arm_runs_takes_the_winner_and_reads_heldout_run5_once(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    weak = {"LEAK": 1.0, "CLEAN": 1.0, "UNCLEAR": 0.5}                         # B and C abstain less: A wins on S, whatever the gate says of them
+    ids = _three_arms(tmp_path, cfg, skill={"B": weak, "C": weak})
+    reps = {a: _final(tmp_path / "runs" / i)["run5"]["report"] for a, i in ids.items()}
+    passing = {a: r for a, r in reps.items() if R5.dev_gate(r, cfg)["all_pass"]}
+    assert R5.best_arm(passing, cfg) == "A"
+    spec = ",".join(f"{a}={i}" for a, i in ids.items())
+    b = R5Backend(fmt="bare")
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-pick")
+    assert code == TR.EXIT_OK, err
+    f = _final(d)
+    pk = f["run5"]["pick"]
+    assert pk["outcome"] == "WINNER" and pk["winner"] == "A" and pk["reads_heldout"] and f["run5"]["heldout"]["all_pass"] in (True, False)
+    rec = list(tmp_path.glob("c2_heldout_read_*.json"))
+    assert len(rec) == 1 and json.loads(rec[0].read_text())["heldout_sha256"] == pin and b.steps == []
+    rows = json.loads((d / "heldout_rows_run5.json").read_text())
+    arm_a = _final(tmp_path / "runs" / ids["A"])["run5"]
+    assert pk["t_lofo"] == arm_a["t_lofo"] and all(abs(sum(r["p"]) - 1) < 1e-9 for r in rows)
+    t = arm_a["t_lofo"]
+    for r in rows:
+        z = [0.0 if v == r["truth"] else -3.0 for v in R5.VERDICTS3]
+        assert r["p"] == pytest.approx(R5.softmax(z, t))                       # the frozen T_LOFO, never refitted on held-out
+    assert f["verdict"].startswith("RUN5 PICK: winner A")
+    b2 = R5Backend(fmt="bare")
+    code, d2, err, _ = run_main(tmp_path, cfg, b2, "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-pick2")
+    assert code == TR.EXIT_REFUSED and "already read once" in err and not b2.opened
+
+
+def test_the_pick_stops_with_heldout_run5_unspent_when_no_arm_clears_the_gate(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    bad = {"LEAK": 0.5, "CLEAN": 0.5, "UNCLEAR": 0.2}
+    ids = _three_arms(tmp_path, cfg, skill={"A": bad, "B": bad, "C": bad})
+    spec = ",".join(f"{a}={i}" for a, i in ids.items())
+    loaded = []
+    old = R5.load_heldout5
+    R5.load_heldout5 = lambda *a, **k: loaded.append(1) or old(*a, **k)
+    try:
+        b = R5Backend()
+        code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-stop")
+    finally:
+        R5.load_heldout5 = old
+    assert code == TR.EXIT_OK, err
+    f = _final(d)
+    assert f["run5"]["pick"]["outcome"] == "STOP" and "NOT read" in f["verdict"] and loaded == [] and not list(tmp_path.glob("c2_heldout_read_*"))
+    assert b.sample_calls == [] and b.steps == []
+
+
+def _fake_arm(runs, rid, arm, report, cfg, pin, code=("a" * 40, "s"), cfg_sha=None, mode="run5-arm"):
+    d = runs / rid
+    d.mkdir(parents=True)
+    spec = R5.arm_spec(cfg, arm)
+    (d / "final.json").write_text(json.dumps({"exit_code": 0, "mode": mode, "free_tier": True, "run5": {"arm": arm, "spec": spec, "state": f"tinker://fake/{rid}/state",
+                                                                                                       "sampler": f"tinker://fake/{rid}/sampler", "report": report, "t_lofo": 0.5}}))
+    (d / "prereg.json").write_text(json.dumps({"config_sha256": cfg_sha, "code": {"git_head": code[0], "sha256": code[1]}, "data_manifest_files": {"x": 1},
+                                               "c1_checkpoint": C1_FAKE, "run5": {"heldout": cfg["run5"]["heldout"]}}))
+    (d / "train.log").write_text("run " + rid + " mode=c2-free model=" + TR.FREE_TIER_MODEL + "\n")
+    return rid
+
+
+def test_the_pick_refuses_arm_runs_that_are_not_one_bake_off(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    cfg_path = tmp_path / "c.json"
+    cfg_path.write_text(json.dumps(cfg))
+    sha = TR.rw.config_sha256(cfg_path)
+    runs = tmp_path / "runs"
+    for arm in "ABC":
+        _fake_arm(runs, f"ok{arm}", arm, rep(), cfg, pin, cfg_sha=sha)
+    good = "A=okA,B=okB,C=okC"
+    recs, why = R5.read_arm_runs(TR, runs, good, cfg, sha)
+    assert why is None and set(recs) == {"A", "B", "C"}
+    _fake_arm(runs, "codeC", "C", rep(), cfg, pin, code=("b" * 40, "s"), cfg_sha=sha)
+    _fake_arm(runs, "planC", "C", rep(), cfg, pin, cfg_sha=sha, mode="run5-planb")
+    cases = {"A=okA,B=okB,C=codeC": "code version", "A=okA,B=okB,C=planC": "run5-arm", "A=okA,B=okB": "exactly once", "A=okA,B=okA,C=okC": "twice"}
+    for spec, words in cases.items():
+        recs, why = R5.read_arm_runs(TR, runs, spec, cfg, sha)
+        assert recs is None and words in why, spec
+    recs, why = R5.read_arm_runs(TR, runs, good, cfg, "f" * 64)
+    assert recs is None and "another config" in why
+
+
+def test_plan_b_runs_once_from_the_top_arm_and_the_pick_reads_its_single_retest(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    cfg_path = tmp_path / "cfg-c2-r5-pick.json"
+    cfg_path.write_text(json.dumps(cfg))
+    sha = TR.rw.config_sha256(cfg_path)
+    runs = tmp_path / "runs"
+    top = rep(hard6_ba=0.83, lofo_ece=0.05)
+    for arm, r in (("A", rep(hard6_ba=0.5, worst3_ba=0.5)), ("B", top), ("C", rep(hard6_ba=0.5, worst3_ba=0.5))):
+        _fake_arm(runs, f"pb{arm}", arm, r, cfg, pin, cfg_sha=sha)
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", "A=pbA,B=pbB,C=pbC", run_id="c2-r5-pick")
+    assert code == TR.EXIT_OK, err
+    f = _final(d)
+    assert f["run5"]["pick"]["outcome"] == "PLAN_B" and f["run5"]["pick"]["top"] == "B" and "PLAN B" in f["verdict"] and not list(tmp_path.glob("c2_heldout_read_*"))
+    b = R5Backend(fmt="trace")
+    code, dp, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-planb", "--pick-run", "c2-r5-pick", run_id="c2-r5-planb")
+    assert code == TR.EXIT_OK, err
+    fp = _final(dp)
+    spec = R5.arm_spec(cfg, "B")
+    assert b.started_from == ["tinker://fake/pbB/state"] and len(b.steps) == cfg["run5"]["planb"]["steps"]
+    assert all(s["lr"] == pytest.approx(spec["peak_lr"] * cfg["run5"]["planb"]["lr_mult"]) for s in b.steps)
+    assert all(s["n"] <= cfg["run5"]["sft_batch"] + R5.planb_anchor_n(cfg) for s in b.steps)
+    k8 = [c for c in b.sample_calls if c[1] == cfg["run5"]["planb"]["k"]]
+    assert k8 and all(c[3] == cfg["run5"]["planb"]["temperature"] for c in k8) and fp["run5"]["pairs_kept"] > 0
+    assert fp["run5"]["dev_gate"]["all_pass"] is True and (tmp_path / "c2_run5_planb_c2-r5-pick.json").exists()
+    b2 = R5Backend(fmt="trace")
+    code, _, err, _ = run_main(tmp_path, cfg, b2, "--mode", "run5-planb", "--pick-run", "c2-r5-pick", run_id="c2-r5-planb2")
+    assert code == TR.EXIT_REFUSED and "ONE pass" in err and not b2.opened
+    b3 = R5Backend(fmt="trace")
+    code, dw, err, _ = run_main(tmp_path, cfg, b3, "--mode", "run5-pick", "--planb-run", "c2-r5-planb", run_id="c2-r5-final")
+    assert code == TR.EXIT_OK, err
+    fw = _final(dw)
+    assert fw["run5"]["pick"]["outcome"] == "WINNER" and fw["run5"]["pick"]["winner_rec"]["source"] == "planb" and len(list(tmp_path.glob("c2_heldout_read_*"))) == 1
+
+
+def test_plan_b_keeps_a_twin_pair_only_when_both_members_match_their_truths(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    runs = tmp_path / "runs"
+    cfg_path = tmp_path / "cfg-c2-r5-p.json"
+    cfg_path.write_text(json.dumps(cfg))
+    sha = TR.rw.config_sha256(cfg_path)
+    for arm in "ABC":
+        _fake_arm(runs, f"q{arm}", arm, rep(hard6_ba=0.83, lofo_ece=0.05) if arm == "A" else rep(hard6_ba=0.5, worst3_ba=0.5), cfg, pin, cfg_sha=sha)
+    code, _, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", "A=qA,B=qB,C=qC", run_id="c2-r5-p")
+    assert code == TR.EXIT_OK, err
+    b = R5Backend(fmt="bare", skill_of={"LEAK": 1.0, "CLEAN": 0.0, "UNCLEAR": 1.0})      # every CLEAN twin answered wrong
+    code, dp, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-planb", "--pick-run", "c2-r5-p", run_id="c2-r5-pb")
+    assert code == TR.EXIT_OK, err
+    fp = _final(dp)
+    assert fp["run5"]["pairs_kept"] == 0 and b.steps == [] and "STOP" in fp["verdict"]
+
+
+def test_plan_b_refuses_a_pick_that_did_not_end_in_plan_b(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    runs = tmp_path / "runs"
+    d = runs / "stoppick"
+    d.mkdir(parents=True)
+    (d / "final.json").write_text(json.dumps({"exit_code": 0, "mode": "run5-pick", "free_tier": True, "run5": {"pick": {"outcome": "STOP", "top_rec": {"state": "s", "spec": {}}}}}))
+    (d / "prereg.json").write_text("{}")
+    rec, why = R5.read_pick_run(TR, runs, "stoppick")
+    assert rec is None and "PLAN_B" in why
+
+
+# ----------------------------------------------------------------------------------------------------- message safety (the c2 guard, applied to c2_run5.py)
+
+R5_MSG_SAFE_CALLS = {       # c2_train's own message builders (allowlisted in test_tinker_gym_c2's _C2_SAFE_CALLS with the same reasons) and run 5's, each checked here
+    "_audit_item_problem": "c2_train's: returns fixed words and its own literal key names",
+    "_replay_item_problem": "c2_train's: returns fixed words and its own literal key names",
+    "heldout5_problem": "returns fixed words and an exception class name (its pair below)",
+    "item_contract_problem": "returns fixed words, `:d` line numbers and trace_fields' fixed words (its pairs below)",
+    "arm_run_problem": "returns fixed words only",
+}
+R5_MSG_PAIRS = {
+    ("heldout5_problem", "type(exc).__name__"): "an exception class name: a Python identifier",
+    ("item_contract_problem", "exc"): "trace_fields' ValueError: each of its four texts is fixed words",
+    ("item_contract_problem", "split"): "the split name: load_data5, its only caller, passes the literal 'train' or 'dev'",
+    ("arg_problems", "flag"): "a flag name from the loop's own literal tuple",
+    ("read_arm_runs", "what"): "a fixed phrase from the loop's own literal tuple",
+    ("arm_spec", "*"): "returns the arm's spec, not a message (the method is checked to be logprobs or votes the line after)",
+    ("prompt_text", "*"): "returns the model's prompt, not a message",
+    ("verdict_text", "v"): "a verdict a run body recorded: every value stored under a `verdict` key is checked as a message by this test",
+}
+
+
+def _verdicts_as_sinks(src: str) -> str:
+    """The source with, at the end of each function, `status = V` added for every value V stored under a `verdict` key (`x.update(..., verdict=V)`,
+    `x["verdict"] = V`): the shared guard checks an assignment to a target named `status` as a message sink."""
+    import ast
+    tree = ast.parse(src)
+    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        vals = []
+        for node in ast.walk(fn):
+            if isinstance(node, ast.keyword) and node.arg == "verdict":
+                vals.append(node.value)
+            elif isinstance(node, ast.Assign):
+                vals += [node.value for t in node.targets if isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Constant) and t.slice.value == "verdict"]
+        fn.body.extend(ast.Assign(targets=[ast.Name(id="status", ctx=ast.Store())], value=v) for v in vals)
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree)
+
+
+def test_every_message_of_c2_run5_is_escaped_or_allowlisted_with_a_reason():
+    """The shared message guard over c2_run5.py (a mutant's own source when one is applied): every value that reaches a refusal, a raise or a returned
+    message is escaped (`_n`, `_exc_text`), a number, fixed words, or a pair above with its reason; and no allowlist entry is stale."""
+    import ast
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import _message_guard as mg
+    src = getattr(R5, "__mutant_source__", None) or (GYM / "c2_run5.py").read_text(encoding="utf-8")
+    names = {"exc", "exc2", "err", "e", "ex", "error"} | {h.name for h in ast.walk(ast.parse(src)) if isinstance(h, ast.ExceptHandler) and h.name}
+    allow = {"pairs": R5_MSG_PAIRS, "safe_calls": R5_MSG_SAFE_CALLS, "escapers": {"_n", "_exc_text"}, "guards": {"_safe_line", "scrub", "_ascii"},
+             "exc_names": names, "sink_calls": {}}
+    used: set = set()
+    assert mg.unescaped_interpolations(_verdicts_as_sinks(src), allow, used) == []
+    assert mg.stale_entries(allow, used) == []
+
+
+# ----------------------------------------------------------------------------------------------------- the mutants (the 100x method: one per property, named killers)
+
+def _mutant(file, old, new):
+    path = GYM / f"{file}.py"
+    src = path.read_text(encoding="utf-8")
+    assert src.count(old) == 1, (file, old)
+    mod = types.ModuleType(f"_mut_run5_{file}_{abs(hash(old))}")
+    mod.__file__ = str(path)
+    sys.modules[mod.__name__] = mod
+    mod.__mutant_source__ = src.replace(old, new, 1)
+    exec(compile(mod.__mutant_source__, str(path), "exec"), mod.__dict__)
+    return mod
+
+
+def _apply(monkeypatch, file, old, new):
+    me = sys.modules[__name__]
+    if file == "c2_config":
+        text = (GYM / "c2_config.json").read_text(encoding="utf-8")
+        assert text.count(old) == 1, old
+        monkeypatch.setattr(me, "CFG", json.loads(text.replace(old, new, 1)))
+    elif file == "c2_run5":
+        mut = _mutant(file, old, new)
+        monkeypatch.setattr(me, "R5", mut)
+        monkeypatch.setattr(TR, "r5", mut)
+        monkeypatch.setattr(TR, "RUN5_MODES", mut.RUN5_MODES)
+    else:
+        mut = _mutant(file, old, new)
+        mut.r5 = R5
+        monkeypatch.setattr(me, "TR", mut)
+    return me
+
+
+def _kill(me, killers, tmp_path):
+    for k in killers:
+        fn = getattr(me, k[0])
+        args = list(k[1:])
+        try:
+            if "tmp_path" in fn.__code__.co_varnames[:fn.__code__.co_argcount]:
+                sub = tmp_path / f"k{abs(hash(k)) % 10 ** 8}"
+                sub.mkdir()
+                fn(*args, sub) if args else fn(sub)
+            else:
+                fn(*args)
+        except BaseException as exc:                                    # noqa: BLE001 - a failing test, or the mutant breaking the call, is a kill
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            return k[0]
+    return None
+
+
+K_WSD = [("test_the_wsd_schedule_warms_up_over_ten_percent_holds_the_peak_and_cools_over_fifteen_percent_to_a_tenth",)]
+K_ARMS = [("test_the_committed_arms_are_the_rulings",)]
+K_TRACE = [("test_the_trace_is_derived_from_meta_scope_and_the_truth",)]
+K_PARSE = [("test_the_parser_takes_only_the_formats_own_answers",)]
+K_CONTRACT = [("test_the_data_contract_refuses_each_broken_twin_link_and_a_missing_scope",)]
+K_PACK = [("test_twins_always_land_in_the_same_micro_batch_and_every_unit_comes_once_an_epoch",)]
+K_ARMRUN = [("test_the_arm_run_trains_the_packed_batches_at_the_wsd_rates_with_c1_replay_beside_each_step",)]
+K_VOTE = [("test_votes_are_smoothed_shares_and_an_exact_tie_abstains",)]
+K_FIT = [("test_the_temperature_fit_takes_the_least_nll_and_the_dev_lofo_uses_the_other_families_temperature",)]
+K_SCORE12 = [("test_arm_a_scores_are_the_summed_verdict_logprobs_and_votes_are_k_answers_at_the_calibration_temperature",)]
+K_REPORT = [("test_the_dev_report_measures_hard6_worst3_and_the_lowest_family_on_the_leak_families_only",)]
+K_S = [("test_the_score_is_the_rulings_weighted_sum",)]
+K_TIE = [("test_the_winner_is_the_best_score_and_near_ties_go_to_the_lower_brier_then_the_simpler_arm",)]
+K_ONLYPASS = [("test_only_an_arm_that_clears_the_gate_can_win",)]
+K_PLANB = [("test_plan_b_runs_only_when_the_top_arm_clears_json_call1_and_abstention_and_misses_hard6_or_worst3_by_at_most_four_points",)]
+K_HELD = [("test_the_held_out_gates_are_the_unchanged_ones_and_valid_json",)]
+K_ANCHOR = [("test_the_plan_b_anchor_is_at_least_a_tenth_of_each_step",)]
+K_FLAGS = [("test_every_run5_mode_refuses_paid_and_a_dry_run",)]
+K_SEAL = [("test_an_unsealed_or_changed_or_writable_held_out_file_refuses_every_run5_run",)]
+K_DATA = [("test_data_without_the_contract_or_without_dev_hard6_is_refused",)]
+K_C1DEV = [("test_the_c1_dev_slice_must_lie_apart_from_c1s_held_out_call1_slice",)]
+K_ARMC = [("test_a_config_asking_for_another_rank_or_other_modules_is_refused_before_anything_opens",)]
+K_E2E = [("test_an_arm_run_trains_scores_dev_and_c1_dev_only_and_never_parses_the_held_out_file",)]
+K_PICK = [("test_the_pick_reads_the_three_arm_runs_takes_the_winner_and_reads_heldout_run5_once",)]
+K_STOP = [("test_the_pick_stops_with_heldout_run5_unspent_when_no_arm_clears_the_gate",)]
+K_BASIS = [("test_the_pick_refuses_arm_runs_that_are_not_one_bake_off",)]
+K_PLANBRUN = [("test_plan_b_runs_once_from_the_top_arm_and_the_pick_reads_its_single_retest",)]
+K_PLANBKEEP = [("test_plan_b_keeps_a_twin_pair_only_when_both_members_match_their_truths",)]
+K_PLANBFROM = [("test_plan_b_refuses_a_pick_that_did_not_end_in_plan_b",)]
+K_RULING = [("test_the_committed_run5_numbers_are_the_rulings",)]
+K_CAPS = [("test_a_run5_mode_takes_its_caps_from_run5_caps_usd",)]
+K_MSG = [("test_every_message_of_c2_run5_is_escaped_or_allowlisted_with_a_reason",)]
+
+
+def _gate(part):
+    return [("test_each_dev_gate_part_passes_at_its_threshold_and_fails_just_past_it", part)]
+
+
+MUT5 = {
+    # item 8: WSD
+    "W1_warmup_from_step_one": ("c2_run5", "return peak * (step + 1) / w", "return peak * step / w", K_WSD),
+    "W2_cooldown_rounded_up": ("c2_run5", "w, c = _ceil(warmup_frac, total), _ceil(cooldown_frac, total)", "w, c = _ceil(warmup_frac, total), int(cooldown_frac * total)", K_WSD),
+    "W3_cooldown_ends_at_floor": ("c2_run5", "0.5 * (1.0 + math.cos(math.pi * u))", "0.5 * (1.0 + math.cos(math.pi * u * 0.5))", K_WSD),
+    "W4_arm_uses_wsd": ("c2_run5", "saved = train_sft(TR, ctx, trainer, batches, schedule(cfg, spec),", "saved = train_sft(TR, ctx, trainer, batches, [spec[\"peak_lr\"]] * spec[\"steps\"],", K_ARMRUN),
+    # items 9-11: the arms
+    "A1_rank_change_refused": ("c2_run5", 'if any(r5["arms"][a]["rank_mult"] != 1 for a in ARMS):', "if False:", K_ARMC),
+    "A2_arm_a_logits": ("c2_run5", 'method = r5["calibration"]["arm_a_method"] if a["format"] == "bare" else "votes"', 'method = "votes"', K_ARMS),
+    "A3_module_change_refused": ("c2_run5", 'if any(r5["arms"][a]["all_linear"] is not False for a in ARMS):', "if False:", K_ARMC),
+    "A4_arm_steps": ("c2_run5", 'batches = [[(it, sft_target5(it, spec["format"], cfg)) for it in b] for b in twin_batches(ctx.train, r5["sft_batch"], spec["steps"], r5["seed"])]',
+                     'batches = [[(it, sft_target5(it, spec["format"], cfg)) for it in b] for b in twin_batches(ctx.train, r5["sft_batch"], spec["steps"] - 1, r5["seed"])]', K_ARMRUN),
+    "A5_replay_beside": ("c2_run5", "rep = TR.replay_batch(ctx, 1000 + i, replay_per_step) if replay_per_step else []", "rep = []", K_E2E),
+    # the targets and the parser
+    "T1_off_from_truth": ("c2_run5", 'OFF_OF = {"LEAK": ">0", "CLEAN": "<=0", "UNCLEAR": "?"}', 'OFF_OF = {"LEAK": "<=0", "CLEAN": ">0", "UNCLEAR": "?"}', K_TRACE),
+    "T2_miss_default": ("c2_run5", 'miss = meta.get("miss", truth == "UNCLEAR")', 'miss = meta.get("miss", False)', K_TRACE),
+    "T3_decidable_never_misses": ("c2_run5", 'if miss and truth != "UNCLEAR":', "if False:", K_TRACE),
+    "P1_exact_keys": ("c2_run5", "if not isinstance(obj, dict) or sorted(obj) != sorted(KEYS[fmt]):", "if not isinstance(obj, dict) or not set(obj) >= set(KEYS[fmt]):", K_PARSE),
+    "P2_probability_range": ("c2_run5", "if not (_num(p) and 0.0 <= p <= 1.0):", "if not (_num(p) and 0.0 <= p):", K_PARSE),
+    "P3_no_duplicate_key": ("c2_run5", "obj = json.loads(text.strip(), object_pairs_hook=_no_dup)", "obj = json.loads(text.strip())", K_PARSE),
+    # the data contract and the seal
+    "D1_twin_same_scope": ("c2_run5", 'if trace_fields(other)["scope"] != f["scope"]:', "if False:", K_CONTRACT),
+    "D2_contract_enforced": ("c2_run5", "        why = item_contract_problem(out[name], name)\n", "        why = None\n", K_DATA),
+    "D3_hard6_in_dev": ("c2_run5", 'if set(hard) - fams["dev"]:', "if False:", K_DATA),
+    "D4_hash_pin": ("c2_run5", "    if got != sha:\n", "    if False:\n", K_SEAL),
+    "D5_read_only": ("c2_run5", "if p.stat().st_mode & 0o222:", "if False:", K_SEAL),
+    "D6_pin_required": ("c2_run5", 'if not (h["file"] and isinstance(sha, str) and len(sha) == 64', 'if h["file"] == 1 and not (h["file"] and isinstance(sha, str) and len(sha) == 64', K_SEAL),
+    "D7_heldout_never_parsed_by_an_arm": ("c2_run5", '"c1_dev": T.load_jsonl(data_dir / cfg["run5"]["c1_dev_file"]), "heldout": []}',
+                                          '"c1_dev": T.load_jsonl(data_dir / cfg["run5"]["c1_dev_file"]), "heldout": T.load_jsonl(heldout5_path(data_dir, cfg))}', K_E2E),
+    "D8_c1dev_apart_from_b": ("c2_run5", 'if b_ids & {i["id"] for i in data["c1_dev"]}:', "if False:", K_C1DEV),
+    # item 5: twin co-packing
+    "K1_pairs_are_units": ("c2_run5", 'if tw is not None and tw != it["id"] and tw in by_id and tw not in seen:', "if False:", K_PACK),
+    # item 12: the calibration
+    "C1_vote_smoothing": ("c2_run5", "return [math.log((c + alpha) / (k + 3 * alpha) + eps) for c in counts]", "return [math.log(c / k + eps) for c in counts]", K_VOTE),
+    "C2_tie_abstains": ("c2_run5", 'TIE_ORDER = ("UNCLEAR", "LEAK", "CLEAN")', 'TIE_ORDER = ("LEAK", "CLEAN", "UNCLEAR")', K_VOTE),
+    "C3_least_nll": ("c2_run5", "return min(grid, key=lambda t: (nll(rows, t), abs(math.log(t))))", "return min(grid, key=lambda t: (-nll(rows, t), abs(math.log(t))))", K_FIT),
+    "C4_out_of_fold": ("c2_run5", 'tf = fit_t([r for r in rows if r["family"] != f], grid)', "tf = fit_t(rows, grid)", K_FIT),
+    "C5_logprob_sum": ("c2_run5", "scores = [math.fsum(f.result()) for f in lps]", "scores = [f.result()[0] for f in lps]", K_SCORE12),
+    "C6_vote_temperature": ("c2_run5", 'pending.append((it, sampler.submit(pr, cal["k"], t["max_tokens"], cal["temperature"], item=it, **kw), None))',
+                            'pending.append((it, sampler.submit(pr, cal["k"], t["max_tokens"], 0.0, item=it, **kw), None))', K_SCORE12),
+    "C7_lofo_metrics_out_of_fold": ("c2_run5", 'rows = [calibrated_row(TR, r, fit["oof"][r["id"]], items[r["id"]], rcfg) for r in raw_rows]',
+                                    'rows = [calibrated_row(TR, r, softmax(r["scores"], fit["t_lofo"]), items[r["id"]], rcfg) for r in raw_rows]', K_REPORT),
+    "C8_frozen_t_on_heldout": ("c2_run5", 'rows = [calibrated_row(TR, r, softmax(r["scores"], w["t_lofo"]), items[r["id"]], ctx.rcfg) for r in raw]',
+                               'rows = [calibrated_row(TR, r, softmax(r["scores"], 1.0), items[r["id"]], ctx.rcfg) for r in raw]', K_PICK),
+    # item 13: the gate (one mutant per part)
+    "G1_valid_json": ("c2_run5", '"valid_json": {"pass": ge(rep.get("valid_json"), g["valid_json_min"])', '"valid_json": {"pass": ge(rep.get("valid_json"), g["valid_json_min"] + 1e-9)', _gate("valid_json")),
+    "G2_call1_margin": ("c2_run5", 'return _add(cfg["gates"]["call1_heldout_ba_min"], cfg["run5"]["gates"]["call1_margin"])', 'return cfg["gates"]["call1_heldout_ba_min"]', _gate("call1")),
+    "G3_dev_ba": ("c2_run5", '"dev_ba": {"pass": ge(rep.get("dev_ba"), g["dev_ba_min"])', '"dev_ba": {"pass": ge(rep.get("dev_ba"), g["dev_ba_min"] - 0.01)', _gate("dev_ba")),
+    "G4_hard6": ("c2_run5", '"hard6_ba": {"pass": ge(rep.get("hard6_ba"), g["hard6_ba_min"])', '"hard6_ba": {"pass": ge(rep.get("hard6_ba"), g["hard6_ba_min"] - 0.01)', _gate("hard6_ba")),
+    "G5_worst3": ("c2_run5", '"worst3_ba": {"pass": ge(rep.get("worst3_ba"), g["worst3_ba_min"])', '"worst3_ba": {"pass": ge(rep.get("worst3_ba"), g["worst3_ba_min"] - 0.01)', _gate("worst3_ba")),
+    "G6_min_family": ("c2_run5", '"min_family_ba": {"pass": ge(rep.get("min_family_ba"), g["min_family_ba_min"])', '"min_family_ba": {"pass": ge(rep.get("min_family_ba"), g["min_family_ba_min"] - 0.01)', _gate("min_family_ba")),
+    "G7_recall_gap": ("c2_run5", 'abs(rl - rc) <= g["recall_gap_max"]', 'abs(rl - rc) <= g["recall_gap_max"] + 0.01', [("test_the_recall_balance_needs_both_recalls_and_a_gap_of_at_most_seven_points",)]),
+    "G8_recall_each": ("c2_run5", 'rl >= g["recall_each_min"] and rc >= g["recall_each_min"]', 'rl >= g["recall_each_min"]', [("test_the_recall_balance_needs_both_recalls_and_a_gap_of_at_most_seven_points",)]),
+    "G9_dev_abstain": ("c2_run5", '"dev_abstain": {"pass": ge(rep.get("dev_abstain"), g["dev_abstain_min"])', '"dev_abstain": {"pass": ge(rep.get("dev_abstain"), g["dev_abstain_min"] - 0.01)', _gate("dev_abstain")),
+    "G10_lofo_ece": ("c2_run5", 'rep["lofo_ece"] <= g["lofo_ece_max"]', 'rep["lofo_ece"] <= g["lofo_ece_max"] + 0.001', _gate("lofo_ece")),
+    "G11_lofo_brier_strict": ("c2_run5", 'rep["lofo_brier"] < g["lofo_brier_below"]', 'rep["lofo_brier"] <= g["lofo_brier_below"]', _gate("lofo_brier")),
+    # the Dev report
+    "R1_hard6_subset": ("c2_run5", 'mh = TR.eval_metrics([r for r in rows if r["family"] in hard], below)', "mh = TR.eval_metrics(rows, below)", K_REPORT),
+    "R2_worst3_lowest": ("c2_run5", "low = sorted(fam.values())[:k]", "low = sorted(fam.values())[-k:]", K_REPORT),
+    # item 14
+    "S1_weights": ("c2_run5", 'w["w_worst3"] * w3', 'w["w_worst3"] * h', K_S),
+    "S2_tie_window": ("c2_run5", 'near = [a for a, s in scored.items() if top - s <= cfg["run5"]["score"]["tie_within"] + 1e-12]', "near = [a for a, s in scored.items() if s == top]", K_TIE),
+    "S3_simpler_arm": ("c2_run5", "math.inf, ARM_ORDER[a]))", "math.inf, -ARM_ORDER[a]))", K_TIE),
+    "S4_only_passing_win": ("c2_run5", 'return {"outcome": "WINNER", "winner": best_arm(passing, cfg)', 'return {"outcome": "WINNER", "winner": best_arm(reps, cfg)', K_ONLYPASS),
+    # item 15
+    "B1_three_must_pass": ("c2_run5", 'if not (G["valid_json"]["pass"] and G["call1"]["pass"] and G["dev_abstain"]["pass"]):', 'if not (G["valid_json"]["pass"] and G["call1"]["pass"]):', K_PLANB),
+    "B2_margin": ("c2_run5", "lo - v <= m + 1e-12 for v, lo in missed", "lo - v <= 2 * m + 1e-12 for v, lo in missed", K_PLANB),
+    "B3_needs_a_hard6_or_worst3_miss": ("c2_run5", "return bool(missed) and all(", "return all(", K_PLANB),
+    "B4_no_read_without_a_winner": ("c2_run5", '    out["reads_heldout"] = out["outcome"] == "WINNER"\n    return out\n\n\ndef pick_from_planb',
+                                    '    out["reads_heldout"] = out["outcome"] in ("WINNER", "STOP")\n    return out\n\n\ndef pick_from_planb', K_STOP),
+    "B5_planb_once": ("c2_run5", "if os.path.lexists(planb_record_path(root, args.pick_run)):", "if False:", K_PLANBRUN),
+    "B6_planb_only_after_plan_b": ("c2_run5", 'if pk.get("outcome") != "PLAN_B" or not', 'if pk.get("outcome") not in ("PLAN_B", "STOP") or not', K_PLANBFROM),
+    "B7_both_twins_match": ("c2_run5", "if all(g is not None for g in got):", "if any(g is not None for g in got):", K_PLANBKEEP),
+    "B8_anchor_share": ("c2_run5", "return int((s * b / (1 - s)).to_integral_value(rounding=ROUND_CEILING))", "return int((s * b).to_integral_value(rounding=ROUND_CEILING))", K_ANCHOR),
+    "B9_planb_lr": ("c2_run5", 'lr = spec["peak_lr"] * pb["lr_mult"]', 'lr = spec["peak_lr"]', K_PLANBRUN),
+    "B10_planb_steps": ("c2_run5", 'r5["sft_batch"], pb["steps"], f"planb/{r5[\'seed\']}")', 'r5["sft_batch"], pb["steps"] + 1, f"planb/{r5[\'seed\']}")', K_PLANBRUN),
+    # item 16 and the pick's records
+    "H1_valid_json_gate": ("c2_run5", 'vmin = cfg["pilot"]["valid_json_min"]', "vmin = 0.0", K_HELD),
+    "H2_heldout_once": ("c2_run5", 'if pick["reads_heldout"] and os.path.lexists(TR.heldout_read_path(root, cfg["run5"]["heldout"]["sha256"])):', "if False:", K_PICK),
+    "H3_same_basis": ("c2_run5", "if basis[0][key] in (None, (None, None)) or any(b[key] != basis[0][key] for b in basis):", "if basis[0][key] in (None, (None, None)):", K_BASIS),
+    "H4_same_config_as_pick": ("c2_run5", 'if basis[0]["config_sha256"] != config_sha:', "if False:", K_BASIS),
+    "H5_arm_runs_are_arm_runs": ("c2_run5", 'or final.get("mode") != "run5-arm" or', 'or final.get("mode") not in RUN5_MODES or', K_BASIS),
+    # item 6-7 of the ticket: free tier only, prereg, the estimate, the caps
+    "F1_paid_refused": ("c2_run5", '    if args.paid:\n        out.append("the run-5 modes are free-tier only', '    if False:\n        out.append("the run-5 modes are free-tier only', K_FLAGS),
+    "F2_dry_refused": ("c2_run5", '    if not getattr(args, "free_tier", False):\n        out.append("the run-5 modes are --free-tier runs', '    if False:\n        out.append("the run-5 modes are --free-tier runs', K_FLAGS),
+    "F3_estimate_per_arm": ("c2_run5", "        for a in ARMS:\n            s = arm_spec(cfg, a)", "        for a in ARMS[:1]:\n            s = arm_spec(cfg, a)", K_E2E),
+    "F4_prereg_run5": ("c2_train", '**({"run5": r5.prereg_block(cfg, args)} if getattr(args, "mode", "run4") in RUN5_MODES else {})', "**({})", K_E2E),
+    "F5_run5_caps": ("c2_train", "        out = r5.run5_cfg(cfg)\n        check_config(out)\n", "        out = cfg\n        check_config(out)\n", K_CAPS),
+    # message safety
+    "M1_exception_text_unescaped": ("c2_run5", 'with this codec (" + TR._exc_text(exc, 160) + ")', 'with this codec (" + str(exc) + ")', K_MSG),
+    "M3_verdict_arm_unescaped": ("c2_run5", "{TR._n(w['source'])}) read ONCE", "{w['source']}) read ONCE", K_MSG),
+    "M2_run_id_unescaped": ("c2_run5", 'return None, f"--arm-runs: run {TR._n(rid)}: {why}"', 'return None, f"--arm-runs: run {rid}: {why}"', K_MSG),
+    # the committed numbers
+    "N1_gate_values": ("c2_config", '"hard6_ba_min": 0.86', '"hard6_ba_min": 0.85', K_RULING),
+    "N2_arm_c_steps": ("c2_config", '"steps": 310', '"steps": 300', K_ARMS),
+    "N4_arm_c_rank": ("c2_config", '"rank_mult": 1,\n        "all_linear": false,\n        "steps": 310', '"rank_mult": 2,\n        "all_linear": false,\n        "steps": 310', K_ARMS),
+    "N3_score_weights": ("c2_config", '"w_worst3": 0.35', '"w_worst3": 0.3', K_RULING),
+}
+
+
+@pytest.mark.parametrize("mid", sorted(MUT5))
+def test_each_run5_mutant_is_killed(mid, monkeypatch, tmp_path):
+    file, old, new, killers = MUT5[mid]
+    me = _apply(monkeypatch, file, old, new)
+    assert _kill(me, killers, tmp_path) is not None, f"mutant {mid} survived"
+
+
+@pytest.mark.parametrize("mid", sorted(MUT5))
+def test_a_no_op_edit_of_each_run5_mutant_site_survives_every_killer(mid, monkeypatch, tmp_path):
+    file, old, new, killers = MUT5[mid]
+    me = _apply(monkeypatch, file, old, old)
+    assert _kill(me, killers, tmp_path) is None
