@@ -759,6 +759,8 @@ def test_a_non_utf8_coding_cookie_on_line_1_or_2_or_after_a_bom_is_a_fault():
     assert S.static_faults("# comment\n# coding: utf-7\nx = 1\n") >= 1
     assert S.static_faults("# coding: utf-8\nx = 1\n") == 0
     assert S.static_faults("# coding=UTF_8\nx = 1\n") == 0
+    assert S.static_faults("\r# coding: latin-1\nx = 1\n") >= 1          # a lone \r ends line 1 for CPython
+    assert S.static_faults("#coding=latin-1\nx = 1\n") >= 1                # the coding= form
     assert S.static_faults("# coding: utf8\nx = 1\n") == 0
     assert S.static_faults("# coding: UTF-8\nx = 1\n") == 0
     assert S.static_faults("\ufeff# -*- coding: utf-7 -*-\nx = 1\n") >= 1
