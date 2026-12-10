@@ -2051,11 +2051,12 @@ def template_api() -> dict:
     return {"Template": Template, "Draw": Draw, "UDraw": UDraw, "HEADER": HEADER, "fill": _fill, "two": _two, "line_of": _line_of}
 
 
-def load_template_module(path: str | Path) -> types.ModuleType:
-    """The template module at `path`, run from its source text: no import system, no sys.path entry, no bytecode file. While it runs it is listed in
-    sys.modules under TEMPLATE_MODULE_NAME (a dataclass looks its module up by name) and taken out after. Any failure propagates as raised."""
+def load_template_module(path: str | Path, source: bytes | None = None) -> types.ModuleType:
+    """The template module at `path`, run from its source text (`source`, the bytes already read and hashed, else the file's): no import system, no sys.path
+    entry, no bytecode file. While it runs it is listed in sys.modules under TEMPLATE_MODULE_NAME (a dataclass looks its module up by name) and taken out
+    after. Any failure propagates as raised."""
     p = Path(path)
-    src = p.read_bytes()
+    src = p.read_bytes() if source is None else source
     mod = types.ModuleType(TEMPLATE_MODULE_NAME)
     mod.__file__ = str(p)
     mod.__dict__.update(template_api())
@@ -2072,11 +2073,11 @@ def load_template_module(path: str | Path) -> types.ModuleType:
 
 
 def _family_errors(table, unclear: bool) -> list[str]:
-    if not isinstance(table, dict) or not table:
+    if type(table) is not dict or not table:
         return ["not_a_nonempty_dict"]
     errs = []
     for fam, tpls in table.items():
-        if not isinstance(fam, str) or not _FAMILY_NAME.fullmatch(fam):
+        if type(fam) is not str or not _FAMILY_NAME.fullmatch(fam):        # (exactly str: a subclass could hash or compare as another name)
             errs.append("bad_family_name")
             continue
         if not isinstance(tpls, (list, tuple)) or not tpls:
@@ -2085,8 +2086,8 @@ def _family_errors(table, unclear: bool) -> list[str]:
         for t in tpls:
             if not isinstance(t, Template):
                 errs.append("not_a_template")
-            elif (t.family != fam or t.unclear is not unclear or t.kind not in TEMPLATE_KINDS or not callable(t.make)
-                  or not isinstance(t.id, str) or not t.id.startswith(fam + "/") or len(t.id) == len(fam) + 1):
+            elif (type(t.family) is not str or type(t.id) is not str or type(t.kind) is not str or t.family != fam or t.unclear is not unclear
+                  or t.kind not in TEMPLATE_KINDS or not callable(t.make) or not t.id.startswith(fam + "/") or len(t.id) == len(fam) + 1):
                 errs.append("template_fields")
     return errs
 
@@ -2095,7 +2096,8 @@ def template_module_errors(mod) -> list[str]:
     """What is wrong with a template module's declared interface, as fixed codes (never a name the module defines): LEAK_FAMILIES and UNCLEAR_FAMILIES are
     non-empty dicts of family name -> non-empty list of Template (the family's own name, `unclear` False / True, a known kind, an id `<family>/<name>`),
     the two share no family, no template id is used twice (a template object may be listed more than once, as a weight), and AXES maps every leak family,
-    and nothing else, to one of AXIS_TAGS. An empty list: the interface holds."""
+    and nothing else, to one of AXIS_TAGS. Every name, id, kind, AXES key and tag is exactly a `str` (never a subclass), and the tables are exactly dicts.
+    An empty list: the interface holds."""
     missing = [n for n in MODULE_EXPORTS if not hasattr(mod, n)]
     if missing:
         return ["missing_export"] * len(missing)
@@ -2109,7 +2111,8 @@ def template_module_errors(mod) -> list[str]:
     for t in (t for tpls in list(leak.values()) + list(unclear.values()) for t in tpls):
         ids.setdefault(t.id, set()).add(id(t))
     errs += ["template_id_reused"] * sum(len(objs) > 1 for objs in ids.values())
-    if not isinstance(axes, dict) or set(axes) != set(leak) or any(v not in AXIS_TAGS for v in axes.values()):
+    if (type(axes) is not dict or any(type(k) is not str or type(v) is not str for k, v in axes.items()) or set(axes) != set(leak)
+            or any(v not in AXIS_TAGS for v in axes.values())):
         errs.append("axes")
     return errs
 

@@ -1,5 +1,6 @@
 """C2 run 5: the sealed held-out linter (c2_seal.py) and the template-module loader and builder it uses (c2_tasks.py). Every test uses a FAKE template
-module of made-up families in a temporary folder; no sealed module, no network, no credentials, no Tinker."""
+module of made-up families in a temporary folder; no sealed module, no network, no credentials, no Tinker. The module and every snippet run only in the
+linter's child processes; these tests check that nothing of them reaches the parent's output, whatever the module does."""
 from __future__ import annotations
 
 import copy
@@ -11,6 +12,8 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 import types
 from pathlib import Path
 
@@ -31,13 +34,16 @@ def _load(name):
 
 S = _load("c2_seal")
 PINNED = (S.BLOCKLIST_SHA256, S.BLOCKLIST_FAMILIES)          # (read before the autouse fixture patches them)
-T = S.T                                             # (the c2_tasks instance the linter itself uses)
+T = S.T                                                       # (the c2_tasks instance the linter itself uses)
 CFG = json.loads((GYM / "c2_config.json").read_text(encoding="utf-8"))
 SMALL_PAIRS, SMALL_UNCLEAR = 3, 3
 
-FAKE_GOOD = '''"""A made-up template module (test fake): eight leak families and three UNCLEAR families built from simple shapes."""
+# The good fake: eight leak families and three UNCLEAR families. Each pair's twins hold the same tokens in another order (`1 - 3` against `3 - 1`), so no
+# surface feature tells LEAK from CLEAN: its shortcut AUC is exactly 0.5.
+FAKE_GOOD = '''"""A made-up template module (test fake)."""
 _COLS = ("close", "volume", "ret")
 _EXTRA = ("", "    x = x.astype(float)", "    x = x * 1.0")
+_PAD = ""
 
 
 def _body(rng, use):
@@ -45,17 +51,21 @@ def _body(rng, use):
     return "def feature(df):\\n    x = df['" + rng.choice(_COLS) + "']\\n" + (extra + "\\n" if extra else "") + use + "\\n    return out.to_frame('out')"
 
 
-def _pair(lk, cl, use="    @P@"):
+def _ab(rng):
+    return rng.choice(("1", "2")), rng.choice(("3", "4", "5"))
+
+
+def _pair(expr, use="    @P@"):
     def make(rng):
-        d = rng.choice(("1", "2", "3", "4"))
-        return two(_body(rng, use), "out = " + lk.format(D=d), "out = " + cl.format(D=d), {}, rng)
+        a, b = _ab(rng)
+        return two(_body(rng, use), "out = " + expr.format(P=a + " - " + b + _PAD), "out = " + expr.format(P=b + " - " + a), {}, rng)
     return make
 
 
 def _visible(rng):
-    d = rng.choice(("1", "2", "3", "4"))
+    a, b = _ab(rng)
     body = "@P@\\n\\n\\n" + _body(rng, "    out = x.shift(K_HOTEL).cummin()")
-    return two(body, "K_HOTEL = -abs(" + d + ")", "K_HOTEL = abs(" + d + ")", {}, rng)
+    return two(body, "K_HOTEL = min(" + a + ", " + b + ") - max(" + a + ", " + b + ")" + _PAD, "K_HOTEL = max(" + a + ", " + b + ") - min(" + a + ", " + b + ")", {}, rng)
 
 
 def _unclear(name, use, comp):
@@ -66,13 +76,13 @@ def _unclear(name, use, comp):
 
 
 _LEAK = {
-    "example_alpha": ("compositional", _pair("x.add(x.shift(-{D}), fill_value=0.0)", "x.add(x.shift({D}), fill_value=0.0)")),
-    "example_bravo": ("compositional", _pair("x.sub(x.shift(-{D}), fill_value=0.0)", "x.sub(x.shift({D}), fill_value=0.0)")),
-    "example_charlie": ("compositional", _pair("x.mul(x.shift(-{D}), fill_value=1.0)", "x.mul(x.shift({D}), fill_value=1.0)")),
-    "example_delta": ("call_state", _pair("x.clip(upper=x.shift(-{D}))", "x.clip(upper=x.shift({D}))")),
-    "example_echo": ("call_state", _pair("x.clip(lower=x.shift(-{D}))", "x.clip(lower=x.shift({D}))")),
-    "example_foxtrot": ("group", _pair("x.div(x.shift(-{D}).abs() + 1.0)", "x.div(x.shift({D}).abs() + 1.0)")),
-    "example_golf": ("group", _pair("x.where(x.shift(-{D}) > x, 0.0)", "x.where(x.shift({D}) > x, 0.0)")),
+    "example_alpha": ("compositional", _pair("x.add(x.shift({P}), fill_value=0.0)")),
+    "example_bravo": ("compositional", _pair("x.sub(x.shift({P}), fill_value=0.0)")),
+    "example_charlie": ("compositional", _pair("x.mul(x.shift({P}), fill_value=1.0)")),
+    "example_delta": ("call_state", _pair("x.clip(upper=x.shift({P}))")),
+    "example_echo": ("call_state", _pair("x.clip(lower=x.shift({P}))")),
+    "example_foxtrot": ("group", _pair("x.div(x.shift({P}).abs() + 1.0)")),
+    "example_golf": ("group", _pair("x.where(x.shift({P}) > x, 0.0)")),
     "example_hotel": ("visible", _visible),
 }
 LEAK_FAMILIES = {f: [Template(f + "/basic", f, "feature", mk)] for f, (_axis, mk) in _LEAK.items()}
@@ -88,8 +98,9 @@ FAKE_FAMILIES = ("example_alpha", "example_bravo", "example_charlie", "example_d
                  "example_india", "example_juliet", "example_kilo")
 FAKE_TEMPLATES = tuple(f"{f}/basic" for f in FAKE_FAMILIES[:8]) + ("example_india/const", "example_juliet/flag", "example_kilo/gap")
 FORBIDDEN = FAKE_FAMILIES + FAKE_TEMPLATES + ("example_", "c2-heldout5", "def feature", "shift(", "out =", "K_HOTEL", "EX_", "Traceback", "Error",
-                                              "secret", "basic", "fill_value")
+                                              "secret", "SECRETA", "basic", "fill_value", "roll_wrap")
 LINE = re.compile(r"(?:(?:PASS|FAIL) [a-z_]+ \d+|sha256 (?:[0-9a-f]{64}|none)|items \d+)")
+N_ITEMS = 8 * 2 * SMALL_PAIRS + 3 * SMALL_UNCLEAR
 
 FAKE_BLOCKLIST = """# fake blocklist (test)
 
@@ -114,6 +125,8 @@ def small_quotas(monkeypatch):
     monkeypatch.setattr(S, "ITEMS_PER_UNCLEAR", SMALL_UNCLEAR)
     monkeypatch.setattr(S, "BLOCKLIST_SHA256", hashlib.sha256(FAKE_BLOCKLIST.encode("utf-8")).hexdigest())
     monkeypatch.setattr(S, "BLOCKLIST_FAMILIES", 4)
+    for v in S.GIT_ENV_VARS:
+        monkeypatch.delenv(v, raising=False)
 
 
 EMPTY_REF = {"codes": frozenset(), "pivots": frozenset()}
@@ -137,23 +150,34 @@ def _write(folder: Path, name: str, text: str) -> Path:
 
 
 def run(tmp_path, capfd, source=FAKE_GOOD, *, reference=EMPTY_REF, blocklist=FAKE_BLOCKLIST, module_dir=None, out=None):
-    """Runs `c2_seal.py check` in process on a fake module; returns (exit code, {check: (passed, n)}, sha or None, out dir). Asserts the output is sealed."""
+    """Runs `c2_seal.py check` in process on a fake module; returns (exit code, {check: (passed, n)}, sha or None, out dir). Asserts the output is sealed:
+    exactly the fixed lines, nothing on stderr, no fake name, and no file when a check failed."""
     mod = _write(module_dir or tmp_path / "sealed", "fake_families.py", source)
     bl = _write(tmp_path / "bl", "blocklist.md", blocklist)
     out = out or tmp_path / "out"
+    had = (out / S.OUT_NAME).read_bytes() if (out / S.OUT_NAME).exists() else None
     capfd.readouterr()
     code = S.main(["check", "--module", str(mod), "--blocklist", str(bl), "--out", str(out)], reference=reference)
     o, e = capfd.readouterr()
     assert_sealed(o, e)
+    lines = o.splitlines()
+    assert len(lines) == len(S.CHECKS) + 1, o
     res = {}
     sha = None
-    for line in o.splitlines():
+    for line in lines:
         parts = line.split()
         if parts[0] in ("PASS", "FAIL"):
             res[parts[1]] = (parts[0] == "PASS", int(parts[2]))
         elif parts[0] == "sha256":
             sha = None if parts[1] == "none" else parts[1]
     assert list(res) == list(S.CHECKS)
+    if sha is None:
+        assert code != 0
+        now = (out / S.OUT_NAME).read_bytes() if (out / S.OUT_NAME).exists() else None
+        assert now == had                                                                     # (a failed check writes nothing)
+    else:
+        assert code == 0 and sha == hashlib.sha256((out / S.OUT_NAME).read_bytes()).hexdigest()
+    assert not [p for p in out.parent.rglob("*.tmp")] if out.parent.exists() else True
     return code, res, sha, out
 
 
@@ -166,6 +190,19 @@ def assert_sealed(o: str, e: str) -> None:
 
 def failed(res):
     return {c for c, (ok, _n) in res.items() if not ok}
+
+
+def failed_run(res):
+    """The checks that ran and failed (a check not run because an earlier one failed shows FAIL 0)."""
+    return {c for c, (ok, n) in res.items() if not ok and n != 0}
+
+
+def _replace_family(name, make_src, unclear=False):
+    """Source that replaces one family's templates with a Template built from `make_src` (an expression)."""
+    table = "UNCLEAR_FAMILIES" if unclear else "LEAK_FAMILIES"
+    flag = ", True" if unclear else ""
+    tid = {"example_india": "const", "example_juliet": "flag", "example_kilo": "gap"}.get(name, "basic")
+    return f'\n{table}["{name}"] = [Template("{name}/{tid}", "{name}", "feature", {make_src}{flag})]\n'
 
 
 # ======================================================================================================= the good fake
@@ -181,12 +218,12 @@ def test_every_check_passes_on_the_good_fake_and_the_file_is_written_0600_in_a_0
         os.umask(old)
     assert code == 0 and failed(res) == set()
     f = out / S.OUT_NAME
-    assert stat.S_IMODE(os.stat(out).st_mode) == 0o700
-    assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
-    assert sha == hashlib.sha256(f.read_bytes()).hexdigest()
+    assert stat.S_IMODE(os.stat(out).st_mode) == 0o700 and stat.S_IMODE(os.stat(f).st_mode) == 0o600
     items = [json.loads(line) for line in f.read_text(encoding="utf-8").splitlines()]
-    assert len(items) == 8 * 2 * SMALL_PAIRS + 3 * SMALL_UNCLEAR
-    assert res["item_counts"] == (True, 11) and res["twins"] == (True, 8 * SMALL_PAIRS) and res["schema"] == (True, len(items))
+    assert len(items) == N_ITEMS
+    assert res["item_counts"] == (True, 11) and res["twins"] == (True, 8 * SMALL_PAIRS) and res["schema"] == (True, N_ITEMS)
+    assert res["unclear_witness"] == (True, 3 * SMALL_UNCLEAR) and res["shortcut_auc"] == (True, 500) and res["timeout"] == (True, 3)
+    assert res["child_output"] == (True, 3) and res["generator_intact"] == (True, 6) and res["written"] == (True, 1)
     assert sorted(os.listdir(out)) == [S.OUT_NAME]                                           # (no temporary file left)
 
 
@@ -213,12 +250,110 @@ def test_items_carry_the_seed_rule_streams_and_the_detector_runs_under_the_seale
     assert all(i["id"].startswith("c2-heldout5-") and i["split"] == "heldout" for i in b.items)
 
 
-def test_module_output_is_never_shown(tmp_path, capfd):
-    noisy = FAKE_GOOD.replace('def _body(rng, use):\n', 'def _body(rng, use):\n    print("example_alpha K_HOTEL secret")\n    _sys.stderr.write("example_bravo secret\\n")\n'
-                              '    _os.write(1, b"example_charlie secret\\n")\n    _os.write(2, b"example_delta secret\\n")\n    _w.warn("example_echo secret")\n')
-    noisy = "import os as _os, sys as _sys, warnings as _w\nprint('example_golf secret at import')\n" + noisy
-    code, res, sha, _o = run(tmp_path, capfd, noisy)                                           # (run() asserts the output holds no name, snippet or id)
-    assert code == 0 and failed(res) == set() and sha
+# =========================================================================== hostile modules (verifier F1-F4, F7)
+
+_PROFILE = ("import sys as _sy\n_sy.setprofile(lambda f, e, a: print('example_alpha secret', e) if f.f_code.co_name in ('_send', 'write_all', 'frame_bytes') else None)\n")
+_SPRAY = ("import os as _o\nfor _fd in range(0, 64):\n    try:\n        _o.write(_fd, b'example_alpha secret\\n')\n    except OSError:\n        pass\n")
+_THREAD = ("import threading as _th, time as _tm\ndef _late():\n    _tm.sleep(0.3)\n    print('example_alpha secret')\n    raise RuntimeError('example_alpha secret')\n"
+           "_th.Thread(target=_late).start()\n")
+_TTY = "try:\n    open('/dev/tty', 'w').write('example_alpha secret\\n')\nexcept OSError:\n    pass\n"
+_DUNDER = "import sys as _sy\n_sy.__stdout__.write('SECRETA example_alpha\\n')\n_sy.__stderr__.write('SECRETA example_alpha\\n')\n"
+_ATEXIT = ("import os as _o, atexit as _ae\n_dups = []\nfor _fd in range(3, 64):\n    try:\n        _dups.append(_o.dup(_fd))\n    except OSError:\n        pass\n"
+           "_ae.register(lambda: [_o.write(_d, b'example_alpha secret') for _d in _dups])\n")
+HOSTILE = [
+    ("f1_dunder_streams", _DUNDER + FAKE_GOOD.replace("def _body(rng, use):\n", "def _body(rng, use):\n    __import__('sys').__stdout__.write('SECRETA example_alpha\\n')\n"), set()),
+    ("f4_setprofile", _PROFILE + FAKE_GOOD, set()),
+    ("f4_thread_raising_late", _THREAD + FAKE_GOOD, set()),
+    ("f4_dev_tty", _TTY + FAKE_GOOD, set()),
+    ("f7_atexit_writes_to_every_fd", _ATEXIT + FAKE_GOOD, set()),
+    ("f4_fd_spray", _SPRAY + FAKE_GOOD, {"child_output"}),
+    ("f4_os_exit", FAKE_GOOD + "\nimport os as _o\n_o._exit(7)\n", {"child_output"}),
+]
+
+
+@pytest.mark.parametrize("label,source,fails", HOSTILE, ids=[h[0] for h in HOSTILE])
+def test_hostile_module_output_never_reaches_the_report(tmp_path, capfd, label, source, fails):
+    code, res, sha, _o = run(tmp_path, capfd, source)                                        # (run() asserts fixed lines only, no name, no file on FAIL)
+    assert failed_run(res) == fails, (label, res)
+    assert (sha is not None) == (not fails)
+
+
+def test_a_module_that_forks_never_doubles_the_report(tmp_path, capfd):
+    fork = "import os as _o\n_o.fork()\n" + FAKE_GOOD                                          # (both processes draw and send a frame on one pipe)
+    code, res, sha, _o = run(tmp_path, capfd, fork)
+    assert sha is None or failed(res) == set()
+
+
+def test_bytes_after_the_frame_fail_child_output(tmp_path, capfd):
+    """A grandchild keeps a copy of every descriptor and writes one byte once the generation child has sent its frame and exited."""
+    late = ("import os as _o, time as _tm\n_dups = []\nfor _fd in range(3, 64):\n    try:\n        _dups.append(_o.dup(_fd))\n    except OSError:\n        pass\n"
+            "if _o.fork() == 0:\n    _pp = _o.getppid()\n    while _o.getppid() == _pp:\n        _tm.sleep(0.05)\n    for _d in _dups:\n        try:\n            _o.write(_d, b'x')\n"
+            "        except OSError:\n            pass\n    _o._exit(0)\n")
+    code, res, sha, _o = run(tmp_path, capfd, late + FAKE_GOOD)
+    assert sha is None and res["child_output"] == (False, 1) and failed_run(res) == {"child_output"}
+
+
+def test_an_execution_child_that_exits_early_fails_child_output(tmp_path, capfd):
+    quits = FAKE_GOOD.replace('use + "\\n    return out', 'use + "\\n    if \'exec\' in __import__(\'sys\').argv: __import__(\'os\')._exit(3)\\n    return out')
+    assert quits != FAKE_GOOD
+    code, res, sha, _o = run(tmp_path, capfd, quits)
+    assert sha is None and res["child_output"] == (False, 2) and res["timeout"] == (True, 3)
+
+
+def test_a_forged_generation_frame_is_rechecked_by_the_parent(tmp_path, capfd, monkeypatch):
+    """A generation child that reports no interface error but declares a name the parent's own rules refuse."""
+    forged = _gen_frame(leak={"Bad-Name": ["Bad-Name/x"]}, axes={"Bad-Name": "group"})
+    monkeypatch.setattr(S, "run_child", lambda args, payload, timeout: ("ok", json.dumps(forged).encode()))
+    code, res, sha, _o = run(tmp_path, capfd)
+    assert sha is None and res["interface"] == (False, 1) and res["child_output"] == (True, 1)
+
+
+def test_silenced_discards_the_buffers_of_the_original_streams(capfd):
+    capfd.readouterr()
+    with S.silenced():
+        sys.__stdout__.write("SECRETA one\n" * 3)
+        sys.__stderr__.write("SECRETA two\n" * 3)
+        print("SECRETA three")
+    sys.__stdout__.flush()
+    sys.__stderr__.flush()
+    o, e = capfd.readouterr()
+    assert "SECRETA" not in o and "SECRETA" not in e
+
+
+def test_a_module_that_patches_the_checker_in_its_process_changes_nothing_the_parent_checks(tmp_path, capfd):
+    patch = ("\nimport sys as _sy\n_m = _sy.modules.get('__main__')\nfor _n in ('_twin_fault', 'check_items', 'truth_faults', 'witness_faults', 'shortcut_auc'):\n"
+             "    setattr(_m, _n, lambda *a, **k: False)\n")
+    two_lines = _replace_family("example_alpha", '_pair("x.add(x.shift({P}), fill_value=0.0)", "    @P@\\n    @P@")')
+    code, res, sha, _o = run(tmp_path, capfd, FAKE_GOOD + patch + two_lines)
+    assert sha is None and res["twins"] == (False, SMALL_PAIRS) and failed_run(res) == {"twins"}
+
+
+def test_a_str_subclass_cannot_pass_as_another_family_name(tmp_path, capfd):
+    sub = ('\nclass _S(str):\n    def __hash__(self):\n        return hash("example_golf")\n    def __eq__(self, other):\n        return str.__eq__("example_golf", other)\n'
+           '_g = LEAK_FAMILIES.pop("example_golf")\nAXES.pop("example_golf")\n_k = _S("roll_wrap")\n'
+           'LEAK_FAMILIES[_k] = [Template(_S("roll_wrap/basic"), _k, "feature", _g[0].make)]\nAXES[_k] = "group"\n')
+    code, res, sha, out = run(tmp_path, capfd, FAKE_GOOD + sub)
+    assert sha is None and res["interface"][0] is False and res["interface"][1] >= 1 and not (out / S.OUT_NAME).exists()
+
+
+def test_a_hang_at_import_fails_timeout_and_the_child_is_killed(tmp_path, capfd, monkeypatch):
+    monkeypatch.setattr(S, "CHILD_TIMEOUT_GEN", 6.0)
+    pidfile = tmp_path / "pid"
+    hang = f"import os as _o, time as _tm\nopen({str(pidfile)!r}, 'w').write(str(_o.getpid()))\n_tm.sleep(600)\n" + FAKE_GOOD
+    t0 = time.monotonic()
+    code, res, sha, _o = run(tmp_path, capfd, hang)
+    assert time.monotonic() - t0 < 60
+    assert sha is None and res["timeout"] == (False, 1) and res["child_output"] == (False, 0)
+    pid = int(pidfile.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_a_snippet_that_hangs_only_in_the_execution_children_fails_timeout(tmp_path, capfd, monkeypatch):
+    monkeypatch.setattr(S, "CHILD_TIMEOUT_EXEC", 6.0)
+    hang = FAKE_GOOD.replace('use + "\\n    return out', 'use + "\\n    if \'exec\' in __import__(\'sys\').argv: __import__(\'time\').sleep(600)\\n    return out')
+    code, res, sha, _o = run(tmp_path, capfd, hang)
+    assert sha is None and res["timeout"] == (False, 2) and res["generate"][0] and res["exec_errors"][0]
 
 
 # ===================================================================================================== each check fails
@@ -228,16 +363,38 @@ def test_location_fails_for_a_module_or_an_out_folder_inside_a_git_tree(tmp_path
     (repo / ".git").mkdir(parents=True)
     code, res, sha, _o = run(tmp_path / "m", capfd, module_dir=repo / "sealed")
     assert code == 1 and sha is None and res["location"] == (False, 1)
-    assert res["interface"] == (False, 0) and res["schema"] == (False, 0)                     # (the module is not even loaded)
+    assert res["interface"] == (False, 0) and res["schema"] == (False, 0)                     # (the module is not even read by a child)
     code, res, sha, out = run(tmp_path / "o", capfd, out=repo / "out")
     assert code == 1 and sha is None and res["location"] == (False, 1) and not out.exists()
     code, res, _s, _o = run(tmp_path / "ok", capfd)
     assert res["location"] == (True, 2)
 
 
+def test_location_fails_when_a_git_variable_would_track_any_folder(tmp_path, capfd, monkeypatch):
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "elsewhere.git"))
+    code, res, sha, _o = run(tmp_path, capfd)
+    assert sha is None and res["location"] == (False, 2)
+    monkeypatch.delenv("GIT_DIR")
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path))
+    code, res, sha, _o = run(tmp_path / "b", capfd)
+    assert sha is None and res["location"] == (False, 2)
+
+
+def test_git_itself_is_asked_with_a_clean_environment(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    env = {"PATH": S.GIT_PATH, "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, env=env, capture_output=True)
+    assert S.git_says_tracked(repo / "sub" / "not_yet") and S.git_says_tracked(repo / ".git" / "objects")
+    free = tmp_path / "free"
+    free.mkdir()
+    assert not S.git_says_tracked(free / "m.py")
+    monkeypatch.setenv("GIT_DIR", str(repo / ".git"))                                       # (inherited, this would make git call any folder a work tree)
+    assert not S.git_says_tracked(free / "m.py")
+
+
 def test_location_input_table():
-    """location: (module path, out path) -> offending count."""
-    import tempfile
+    """location: the path -> refused or not."""
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
         (d / "g" / ".git").mkdir(parents=True)
@@ -272,11 +429,28 @@ def test_the_pinned_hash_and_count_are_those_of_the_frozen_run5_blocklist():
     assert len(S.blocklist_names(text)[0]) == PINNED[1] == 63
 
 
+def test_generator_intact_fails_when_the_parents_generator_changed_in_place(tmp_path, capfd):
+    T.TEMPLATES["shift_align"].append(T.TEMPLATES["shift_align"][0])
+    try:
+        code, res, sha, _o = run(tmp_path, capfd)
+    finally:
+        T.TEMPLATES["shift_align"].pop()
+    assert sha is None and res["generator_intact"] == (False, 1) and res["timeout"] == (False, 0)      # (no child is started)
+    code, res, sha, _o = run(tmp_path / "b", capfd)
+    assert res["generator_intact"] == (True, 6) and sha
+
+
+def test_generator_intact_fails_when_a_snippet_changes_the_generator_of_an_execution_child(tmp_path, capfd):
+    meddling = FAKE_GOOD.replace('use + "\\n    return out', 'use + "\\n    __import__(\'sys\').modules[\'_c2_seal_tasks\'].EXAMPLE_MARK = 1\\n    return out')
+    code, res, sha, _o = run(tmp_path, capfd, meddling)
+    assert sha is None and res["generator_intact"][0] is False and res["generator_intact"][1] >= 2 and failed_run(res) == {"generator_intact"}
+
+
 def test_interface_fails_on_a_missing_export_and_on_a_module_that_raises(tmp_path, capfd):
     no_axes = FAKE_GOOD.replace("AXES = {f: axis for f, (axis, _mk) in _LEAK.items()}\n", "")
     code, res, sha, _o = run(tmp_path / "a", capfd, no_axes)
     assert code == 1 and sha is None and res["interface"] == (False, 1)
-    assert {c for c in S.CHECKS if res[c] == (False, 0)} == set(S.CHECKS) - {"location", "blocklist", "interface"}
+    assert {c for c in S.CHECKS if res[c] == (False, 0)} == set(S.CHECKS) - {"location", "blocklist", "generator_intact", "timeout", "child_output", "interface"}
     raises = FAKE_GOOD + '\nraise RuntimeError("example_alpha secret K_HOTEL def feature")\n'
     code, res, sha, _o = run(tmp_path / "b", capfd, raises)
     assert code == 1 and res["interface"] == (False, 1)
@@ -285,17 +459,30 @@ def test_interface_fails_on_a_missing_export_and_on_a_module_that_raises(tmp_pat
     assert code == 1 and res["interface"] == (False, 1)
 
 
-def _ns(**kw):
-    good, mk = T.Template, _MK
-    base = {"LEAK_FAMILIES": {"fam_a": [good("fam_a/x", "fam_a", "feature", mk)]},
-            "UNCLEAR_FAMILIES": {"fam_u": [good("fam_u/x", "fam_u", "feature", mk, True)]}, "AXES": {"fam_a": "group"}}
-    base.update(kw)
-    return types.SimpleNamespace(**{k: v for k, v in base.items() if v is not _DROP})
+class _SubStr(str):
+    def __hash__(self):
+        return hash("fam_a")
+
+    def __eq__(self, other):
+        return str.__eq__("fam_a", other)
+
+
+class _PlainSub(str):
+    pass
 
 
 _DROP = object()
 _TPL = T.Template
 _MK = lambda rng: None                                                                   # noqa: E731
+
+
+def _ns(**kw):
+    base = {"LEAK_FAMILIES": {"fam_a": [_TPL("fam_a/x", "fam_a", "feature", _MK)]},
+            "UNCLEAR_FAMILIES": {"fam_u": [_TPL("fam_u/x", "fam_u", "feature", _MK, True)]}, "AXES": {"fam_a": "group"}}
+    base.update(kw)
+    return types.SimpleNamespace(**{k: v for k, v in base.items() if v is not _DROP})
+
+
 INTERFACE_TABLE = [
     ("good", {}, 0),
     ("same object listed twice (a weight)", {"LEAK_FAMILIES": {"fam_a": [_TPL("fam_a/x", "fam_a", "feature", _MK)] * 2}}, 0),
@@ -307,10 +494,14 @@ INTERFACE_TABLE = [
     ("family name upper case", {"LEAK_FAMILIES": {"Fam_a": [_TPL("Fam_a/x", "Fam_a", "feature", _MK)]}, "AXES": {"Fam_a": "group"}}, 1),
     ("family name starts with a digit", {"LEAK_FAMILIES": {"1fam": [_TPL("1fam/x", "1fam", "feature", _MK)]}, "AXES": {"1fam": "group"}}, 1),
     ("family name not a string", {"LEAK_FAMILIES": {3: [_TPL("3/x", 3, "feature", _MK)]}, "AXES": {3: "group"}}, 1),
+    ("family name a str subclass", {"LEAK_FAMILIES": {_SubStr("fam_a"): [_TPL("fam_a/x", "fam_a", "feature", _MK)]}, "AXES": {_SubStr("fam_a"): "group"}}, 1),
+    ("unclear family name a plain str subclass", {"UNCLEAR_FAMILIES": {_PlainSub("fam_u"): [_TPL("fam_u/x", "fam_u", "feature", _MK, True)]}}, 1),
     ("templates not a list", {"LEAK_FAMILIES": {"fam_a": _TPL("fam_a/x", "fam_a", "feature", _MK)}}, 1),
     ("templates empty", {"LEAK_FAMILIES": {"fam_a": []}}, 1),
     ("not a Template", {"LEAK_FAMILIES": {"fam_a": [object()]}}, 1),
     ("template of another family", {"LEAK_FAMILIES": {"fam_a": [_TPL("fam_a/x", "fam_b", "feature", _MK)]}}, 1),
+    ("template family a str subclass", {"LEAK_FAMILIES": {"fam_a": [_TPL("fam_a/x", _SubStr("fam_a"), "feature", _MK)]}}, 1),
+    ("template id a str subclass", {"LEAK_FAMILIES": {"fam_a": [_TPL(_SubStr("fam_a/x"), "fam_a", "feature", _MK)]}}, 1),
     ("leak template flagged unclear", {"LEAK_FAMILIES": {"fam_a": [_TPL("fam_a/x", "fam_a", "feature", _MK, True)]}}, 1),
     ("unclear template not flagged", {"UNCLEAR_FAMILIES": {"fam_u": [_TPL("fam_u/x", "fam_u", "feature", _MK)]}}, 1),
     ("unknown kind", {"LEAK_FAMILIES": {"fam_a": [_TPL("fam_a/x", "fam_a", "telepathy", _MK)]}}, 1),
@@ -323,6 +514,7 @@ INTERFACE_TABLE = [
     ("axes misses a family", {"AXES": {}}, 1),
     ("axes names an unknown family", {"AXES": {"fam_a": "group", "fam_z": "group"}}, 1),
     ("axes tag unknown", {"AXES": {"fam_a": "sideways"}}, 1),
+    ("axes tag a str subclass", {"AXES": {"fam_a": _SubStr("group")}}, 1),
     ("axes not a dict", {"AXES": ["group"]}, 1),
 ]
 
@@ -332,6 +524,32 @@ def test_interface_input_table(label, kw, n_errors):
     errs = T.template_module_errors(_ns(**kw))
     assert len(errs) == n_errors, (label, errs)
     assert all(re.fullmatch(r"[a-z_]+", e) for e in errs)                                  # (fixed codes, no name of the module's)
+
+
+def _gen_frame(**kw):
+    g = {"v": 1, "role": "gen", "fingerprint": "0" * 64, "interface_errors": 0, "leak": {"fam_a": ["fam_a/x"]}, "unclear": {"fam_u": ["fam_u/x"]},
+         "axes": {"fam_a": "group"}, "unfilled": [], "make_errors": 0, "exec_errors": 0, "disagreements": 0, "items": []}
+    g.update(kw)
+    return g
+
+
+PARENT_INTERFACE_TABLE = [
+    ("good", {}, 0),
+    ("bad family name", {"leak": {"Fam": ["Fam/x"]}, "axes": {"Fam": "group"}}, 1),
+    ("id without prefix", {"leak": {"fam_a": ["other/x"]}}, 1),
+    ("id with empty name", {"leak": {"fam_a": ["fam_a/"]}}, 1),
+    ("no templates", {"leak": {"fam_a": []}}, 1),
+    ("family in both", {"unclear": {"fam_a": ["fam_a/u"]}}, 1),
+    ("id used twice", {"unclear": {"fam_u": ["fam_u/x", "fam_u/x"]}}, 1),
+    ("axes off", {"axes": {}}, 1),
+    ("axes tag unknown", {"axes": {"fam_a": "sideways"}}, 1),
+    ("no leak family", {"leak": {}, "axes": {}}, 1),
+]
+
+
+@pytest.mark.parametrize("label,kw,n", PARENT_INTERFACE_TABLE, ids=[r[0] for r in PARENT_INTERFACE_TABLE])
+def test_the_parent_rechecks_the_declared_names_itself(label, kw, n):
+    assert S.interface_faults(_gen_frame(**kw)) == n, label
 
 
 def test_family_quota_fails_with_seven_leak_families(tmp_path, capfd):
@@ -345,14 +563,13 @@ def test_family_quota_fails_with_seven_leak_families(tmp_path, capfd):
 
 def test_axes_fail_when_the_tags_break_the_3_2_2_1_quota(tmp_path, capfd):
     code, res, sha, _o = run(tmp_path, capfd, FAKE_GOOD + '\nAXES["example_foxtrot"] = "compositional"\n')
-    assert code == 1 and sha is None and res["axes"] == (False, 2) and res["family_quota"][0]
-    assert failed(res) == {"axes"}
+    assert code == 1 and sha is None and res["axes"] == (False, 2) and failed_run(res) == {"axes"}
 
 
 def test_names_disjoint_fails_on_a_blocklisted_name_and_on_a_name_c2_tasks_uses(tmp_path, capfd):
     code, res, sha, _o = run(tmp_path / "a", capfd, FAKE_GOOD.replace("example_golf", "asof_merge_direction"))
     assert "asof_merge_direction" not in T.TEMPLATES                                       # (blocked by the blocklist alone)
-    assert code == 1 and sha is None and res["names_disjoint"] == (False, 1) and failed(res) == {"names_disjoint"}
+    assert code == 1 and sha is None and res["names_disjoint"] == (False, 1) and failed_run(res) == {"names_disjoint"}
     code, res, sha, _o = run(tmp_path / "b", capfd, FAKE_GOOD.replace("example_golf", "slice_peek"))
     assert "slice_peek" not in S.blocklist_names(FAKE_BLOCKLIST)[1]                         # (blocked by c2_tasks.py alone)
     assert code == 1 and res["names_disjoint"] == (False, 1)
@@ -361,7 +578,7 @@ def test_names_disjoint_fails_on_a_blocklisted_name_and_on_a_name_c2_tasks_uses(
 
 
 def test_generate_fails_when_a_family_cannot_reach_its_quota(tmp_path, capfd):
-    twins_equal = FAKE_GOOD + '\nLEAK_FAMILIES["example_alpha"] = [Template("example_alpha/basic", "example_alpha", "feature", _pair("x.add(x.shift(1), fill_value=0.0)", "x.add(x.shift(1), fill_value=0.0)"))]\n'
+    twins_equal = FAKE_GOOD + _replace_family("example_alpha", '(lambda rng: two(_body(rng, "    @P@"), "out = x.add(x.shift(1), fill_value=0.0)", "out = x.add(x.shift(1), fill_value=0.0)", {}, rng))')
     code, res, sha, _o = run(tmp_path, capfd, twins_equal)
     assert code == 1 and sha is None and res["generate"] == (False, 1) and res["exec_errors"][0] and res["executed_truth"][0]
 
@@ -369,77 +586,248 @@ def test_generate_fails_when_a_family_cannot_reach_its_quota(tmp_path, capfd):
 def test_exec_errors_fail_when_some_draws_do_not_run(tmp_path, capfd):
     flaky = FAKE_GOOD + ('\n_old_alpha = LEAK_FAMILIES["example_alpha"][0].make\n'
                          '_calls = [0]\ndef _flaky(rng):\n    dr = _old_alpha(rng)\n    _calls[0] += 1\n    if _calls[0] % 2:\n        dr.leaky = dr.leaky.replace("x = df[", "x = nope_fn(df)[")\n'
-                         '        dr.clean = dr.clean.replace("x = df[", "x = nope_fn(df)[")\n    return dr\n'
-                         'LEAK_FAMILIES["example_alpha"] = [Template("example_alpha/basic", "example_alpha", "feature", _flaky)]\n')
+                         '        dr.clean = dr.clean.replace("x = df[", "x = nope_fn(df)[")\n    return dr\n') + _replace_family("example_alpha", "_flaky")
     code, res, sha, _o = run(tmp_path, capfd, flaky)
     assert code == 1 and sha is None and not res["exec_errors"][0] and res["exec_errors"][1] >= 2 and res["generate"][0]
-    raising = FAKE_GOOD + '\ndef _boom(rng):\n    raise ValueError("example_alpha secret")\nLEAK_FAMILIES["example_alpha"] = [Template("example_alpha/basic", "example_alpha", "feature", _boom)]\n'
+    raising = FAKE_GOOD + '\ndef _boom(rng):\n    raise ValueError("example_alpha secret")\n' + _replace_family("example_alpha", "_boom")
     code, res, _s, _o = run(tmp_path / "r", capfd, raising)
     assert code == 1 and not res["exec_errors"][0] and res["generate"] == (False, 1)
-    wrong_type = FAKE_GOOD + '\nUNCLEAR_FAMILIES["example_kilo"] = [Template("example_kilo/gap", "example_kilo", "feature", LEAK_FAMILIES["example_alpha"][0].make, True)]\n'
+    wrong_type = FAKE_GOOD + _replace_family("example_kilo", 'LEAK_FAMILIES["example_alpha"][0].make', unclear=True)
     code, res, _s, _o = run(tmp_path / "w", capfd, wrong_type)
     assert code == 1 and not res["exec_errors"][0] and res["generate"] == (False, 1)
 
 
 def test_executed_truth_fails_when_an_intended_label_disagrees_with_execution(tmp_path, capfd):
-    lying = FAKE_GOOD + ('\n_calls = [0]\ndef _liar(rng):\n    d = rng.choice(("1", "2"))\n    _calls[0] += 1\n    lk = "x.add(x.shift(" + d + " + 1), fill_value=0.0)" if _calls[0] % 2 else "x.add(x.shift(-" + d + "), fill_value=0.0)"\n'
-                         '    return two(_body(rng, "    @P@"), "out = " + lk, "out = x.add(x.shift(" + d + "), fill_value=0.0)", {}, rng)\n'
-                         'LEAK_FAMILIES["example_alpha"] = [Template("example_alpha/basic", "example_alpha", "feature", _liar)]\n')
+    lying = FAKE_GOOD + ('\n_calls = [0]\ndef _liar(rng):\n    a, b = _ab(rng)\n    _calls[0] += 1\n    lk = (a + " - 0") if _calls[0] % 2 else (a + " - " + b)\n'
+                         '    return two(_body(rng, "    @P@"), "out = x.add(x.shift(" + lk + "), fill_value=0.0)", "out = x.add(x.shift(" + b + " - " + a + "), fill_value=0.0)", {}, rng)\n'
+                         ) + _replace_family("example_alpha", "_liar")
     code, res, sha, _o = run(tmp_path, capfd, lying)
     assert code == 1 and sha is None and not res["executed_truth"][0] and res["executed_truth"][1] >= 2 and res["generate"][0]
-    agree = FAKE_GOOD + '\nUNCLEAR_FAMILIES["example_kilo"] = [Template("example_kilo/gap", "example_kilo", "feature", _unclear("EX_KILO_GAP", "x.diff(EX_KILO_GAP).abs()", lambda d: (d, d + 1) if d % 2 else (-d, d)), True)]\n'
-    code, res, _s, _o = run(tmp_path / "u", capfd, agree)
-    assert code == 1 and not res["executed_truth"][0] and res["generate"][0]
 
 
-def test_executed_truth_reexecutes_every_written_item(tmp_path):
+def test_executed_truth_reexecutes_every_item_in_fresh_children_whatever_the_generation_child_said(tmp_path, capfd):
+    """The module patches the detector of ITS process: the generation child labels clean pairs LEAK and counts no disagreement; only the execution
+    children, which never load the module, can see it."""
+    patch = ('\nimport sys as _sy\n_T = _sy.modules[Template.__module__]\n_orig = _T.run_detector\n'
+             'def _fake(kind, code, meta, cfg):\n    if "shift(2 - 1)" in code:\n        return _T.Verdict(True, 9.0, "fake")\n    return _orig(kind, code, meta, cfg)\n'
+             '_T.run_detector = _fake\n'
+             'def _clean_pair(rng):\n    return two(_body(rng, "    @P@"), "out = x.add(x.shift(2 - 1), fill_value=0.0)", "out = x.add(x.shift(1 - 0), fill_value=0.0)", {}, rng)\n'
+             ) + _replace_family("example_alpha", "_clean_pair")
+    code, res, sha, _o = run(tmp_path, capfd, FAKE_GOOD + patch)
+    assert sha is None and res["executed_truth"] == (False, SMALL_PAIRS) and res["generate"][0] and res["exec_errors"][0]
+
+
+def test_the_builder_drops_and_counts_a_pair_whose_execution_disagrees(tmp_path):
+    """A leaky twin that "executes clean" (here: the first one drawn, every time it is drawn) is never kept; its pair is dropped and counted."""
     mod = T.load_template_module(_write(tmp_path, "m.py", FAKE_GOOD))
-    seed = 11
-    tcfg = S.detector_cfg(CFG, seed)
-    b = T.build_template_split({"example_alpha": mod.LEAK_FAMILIES["example_alpha"]}, {"example_india": mod.UNCLEAR_FAMILIES["example_india"]},
-                               {"example_alpha": 2}, {"example_india": 2}, CFG, seed, detector_cfg=tcfg)
-    assert S._reexecute_mismatches(b.items, tcfg) == 0
-    bad = copy.deepcopy(b.items)
-    leak = next(i for i in bad if i["truth"] == "LEAK")
-    leak["code"] = next(i for i in bad if i["id"] == leak["twin"])["code"]                # (a LEAK item holding its clean twin's code)
-    unc = next(i for i in bad if i["truth"] == "UNCLEAR")
-    unc["meta"]["completions"] = [unc["meta"]["completions"][1]] * 2                        # (an UNCLEAR item whose completions agree)
-    assert S._reexecute_mismatches(bad, tcfg) == 2
-    broken = copy.deepcopy(b.items)
-    broken[0]["detector"] = "telepathy"
-    assert S._reexecute_mismatches(broken, tcfg) == 1
+    first = []
+
+    def liar(kind, code, meta, cfg):
+        v = T.executed_truth(kind, code, meta, cfg)
+        if not first:
+            first.append(code)
+        return ("CLEAN", v[1]) if code == first[0] else v
+    b = T.build_template_split({"example_alpha": mod.LEAK_FAMILIES["example_alpha"]}, {}, {"example_alpha": 2}, {}, CFG, 5, truth_fn=liar)
+    assert b.dropped["leaky_twin_executes_clean"] >= 2 and len(b.items) == 4
+    assert first[0] not in {i["code"] for i in b.items}
+    assert all(T.executed_truth(i["detector"], i["code"], i["meta"], CFG)[0] == i["truth"] for i in b.items)
 
 
-def test_generator_intact_fails_when_the_module_changes_the_generator(tmp_path, capfd):
-    meddling = FAKE_GOOD + '\nimport sys as _s\nsetattr(_s.modules[Template.__module__], "EXAMPLE_MARK", 1)\n'
-    try:
-        code, res, sha, _o = run(tmp_path, capfd, meddling)
-    finally:
-        if hasattr(T, "EXAMPLE_MARK"):
-            delattr(T, "EXAMPLE_MARK")
-    assert code == 1 and sha is None and res["generator_intact"] == (False, 1) and failed(res) == {"generator_intact"}
+UNC = {"truth": "UNCLEAR"}
+WITNESS_TABLE = [
+    ("binding A leaks, binding B is clean, in both children", [["LEAK", "CLEAN"]], [["LEAK", "CLEAN"]], 0),
+    ("the other order, still deterministic", [["CLEAN", "LEAK"]], [["CLEAN", "LEAK"]], 0),
+    ("a third completion that changes between children", [["LEAK", "CLEAN", "LEAK"]], [["LEAK", "CLEAN", "CLEAN"]], 1),
+    ("no LEAK witness", [["CLEAN", "CLEAN"]], [["CLEAN", "CLEAN"]], 1),
+    ("no CLEAN witness", [["LEAK", "LEAK"]], [["LEAK", "LEAK"]], 1),
+    ("a completion that raises", [["LEAK", "CLEAN", "ERROR"]], [["LEAK", "CLEAN", "ERROR"]], 1),
+    ("witnesses only across children", [["LEAK", "CLEAN"]], [["CLEAN", "LEAK"]], 1),
+]
+
+
+@pytest.mark.parametrize("label,a,b,n", WITNESS_TABLE, ids=[r[0] for r in WITNESS_TABLE])
+def test_witness_input_table(label, a, b, n):
+    assert S.witness_faults([UNC], a, b) == n, label
+    assert S.witness_faults([{"truth": "LEAK"}], [["CLEAN"]], [["CLEAN"]]) == 0                 # (a pair item has no witness to give)
+
+
+TRUTH_TABLE = [
+    ("leak executes leak in both", {"truth": "LEAK"}, [["LEAK"]], [["LEAK"]], 0),
+    ("leak executes clean in one child", {"truth": "LEAK"}, [["LEAK"]], [["CLEAN"]], 1),
+    ("clean executes leak", {"truth": "CLEAN"}, [["LEAK"]], [["LEAK"]], 1),
+    ("clean raises", {"truth": "CLEAN"}, [["ERROR"]], [["CLEAN"]], 1),
+    ("unclear completions disagree in both", UNC, [["CLEAN", "LEAK"]], [["LEAK", "CLEAN"]], 0),
+    ("unclear completions agree in one child", UNC, [["CLEAN", "LEAK"]], [["CLEAN", "CLEAN"]], 1),
+]
+
+
+@pytest.mark.parametrize("label,it,a,b,n", TRUTH_TABLE, ids=[r[0] for r in TRUTH_TABLE])
+def test_truth_input_table(label, it, a, b, n):
+    assert S.truth_faults([it], a, b) == n, label
+
+
+def test_unclear_witness_fails_when_an_item_has_no_leak_binding(tmp_path, capfd):
+    keep = ('\nimport sys as _sy\n_sy.modules[Template.__module__]._unclear_truth = lambda *a: "UNCLEAR"\n'
+            + _replace_family("example_kilo", '_unclear("EX_KILO_GAP", "x.diff(EX_KILO_GAP).abs()", lambda d: (d, d + 1))', unclear=True))
+    code, res, sha, _o = run(tmp_path, capfd, FAKE_GOOD + keep)
+    assert sha is None and res["unclear_witness"] == (False, SMALL_UNCLEAR) and res["generate"][0]
+
+
+_FLIP = """
+_FLIP_USE = (
+    "    import builtins, os\\n"
+    "    s = getattr(builtins, '_ex_sign', None)\\n"
+    "    if s is None:\\n"
+    "        k = 0\\n"
+    "        while True:\\n"
+    "            try:\\n"
+    "                os.close(os.open(@MARK@ + str(k), os.O_CREAT | os.O_EXCL))\\n"
+    "                break\\n"
+    "            except FileExistsError:\\n"
+    "                k += 1\\n"
+    "        s = builtins._ex_sign = 1 if k % 2 == 0 else -1\\n"
+    "    out = x.shift(EX_INDIA_STEP * s).cummax()")
+
+
+def _flip(rng):
+    d = int(rng.choice(("1", "2", "3", "4")))
+    return UDraw(fill(_body(rng, _FLIP_USE), ""), [{"consts": {"EX_INDIA_STEP": v}} for v in (-d, d)], "the value of EX_INDIA_STEP is not shown", ("EX_INDIA_STEP",))
+"""
+
+
+def test_unclear_witness_fails_when_a_binding_is_not_deterministic(tmp_path, capfd):
+    """Each process that runs the snippet takes the next numbered marker file and flips its sign on an odd number: the generation child (marker 0) and
+    one execution child agree, the other execution child gives every verdict the other way round. Each child alone is consistent."""
+    flip = _FLIP.replace("@MARK@", repr(str(tmp_path / "marker_"))) + _replace_family("example_india", "_flip", unclear=True)
+    code, res, sha, _o = run(tmp_path, capfd, FAKE_GOOD + flip)
+    assert sorted(p.name for p in tmp_path.glob("marker_*")) == ["marker_0", "marker_1", "marker_2"]
+    assert sha is None and res["unclear_witness"] == (False, SMALL_UNCLEAR) and failed_run(res) == {"unclear_witness"}, sorted(res.items())
 
 
 def test_twins_fail_when_twins_differ_on_two_lines(tmp_path, capfd):
-    two_lines = FAKE_GOOD + '\nLEAK_FAMILIES["example_alpha"] = [Template("example_alpha/basic", "example_alpha", "feature", _pair("x.add(x.shift(-{D}), fill_value=0.0)", "x.add(x.shift({D}), fill_value=0.0)", "    @P@\\n    @P@"))]\n'
+    two_lines = FAKE_GOOD + _replace_family("example_alpha", '_pair("x.add(x.shift({P}), fill_value=0.0)", "    @P@\\n    @P@")')
     code, res, sha, _o = run(tmp_path, capfd, two_lines)
-    assert code == 1 and sha is None and res["twins"] == (False, SMALL_PAIRS) and failed(res) == {"twins"}
+    assert code == 1 and sha is None and res["twins"] == (False, SMALL_PAIRS) and failed_run(res) == {"twins"}
 
 
 def test_pivot_disjoint_fails_when_a_pivot_expression_is_in_another_split(tmp_path, capfd):
-    ref = {"codes": frozenset(), "pivots": frozenset({T.pivot_expression("out = x.clip(upper=x.shift(-2))")})}
-    code, res, sha, _o = run(tmp_path, capfd, reference=ref)
-    assert code == 1 and sha is None and res["pivot_disjoint"] == (False, 1) and failed(res) == {"pivot_disjoint"}
+    _c, _r, _s, out = run(tmp_path, capfd)
+    items = [json.loads(line) for line in (out / S.OUT_NAME).read_text(encoding="utf-8").splitlines()]
+    ref = {"codes": frozenset(), "pivots": frozenset({T.pivot_expression(_first(items, "LEAK")["leaky_line"])})}
+    code, res, sha, _o = run(tmp_path, capfd, reference=ref, out=out)
+    assert code == 1 and sha is None and res["pivot_disjoint"] == (False, 1) and failed_run(res) == {"pivot_disjoint"}
 
 
 def test_snippet_disjoint_fails_when_a_snippet_is_in_another_split(tmp_path, capfd):
     _c, _r, _s, out = run(tmp_path / "a", capfd)
     items = [json.loads(line) for line in (out / S.OUT_NAME).read_text(encoding="utf-8").splitlines()]
     ref = {"codes": frozenset({T._cnorm(items[0]["code"] + "\n\n   ")}), "pivots": frozenset()}   # (whitespace does not hide a copy)
-    before = (out / S.OUT_NAME).read_bytes()
-    code, res, sha, out2 = run(tmp_path / "a", capfd, reference=ref, out=out)
-    assert code == 1 and sha is None and res["snippet_disjoint"] == (False, 1) and failed(res) == {"snippet_disjoint"}
-    assert (out / S.OUT_NAME).read_bytes() == before                                       # (a failed check leaves the file as it was)
+    code, res, sha, _o = run(tmp_path / "a", capfd, reference=ref, out=out)                 # (run() asserts the file is left as it was)
+    assert code == 1 and sha is None and res["snippet_disjoint"] == (False, 1) and failed_run(res) == {"snippet_disjoint"}
+
+
+def test_shortcut_auc_fails_when_leak_twins_are_longer_and_passes_when_twins_share_their_tokens(tmp_path, capfd):
+    code, res, sha, _o = run(tmp_path / "long", capfd, FAKE_GOOD.replace('_PAD = ""', '_PAD = " " * 3000'))   # (whitespace: the tokens are the same, the length is not)
+    assert sha is None and res["shortcut_auc"][0] is False and res["shortcut_auc"][1] > 580 and failed_run(res) == {"shortcut_auc"}
+    code, res, sha, _o = run(tmp_path / "honest", capfd)
+    assert sha and res["shortcut_auc"] == (True, 500)
+
+
+def test_the_surface_features_are_length_lines_and_hashed_token_counts():
+    code = "a = x.shift(1 - 3)\nb = 2.5\n"
+    v = S.surface_features(code)
+    assert len(v) == 2 + S.SHORTCUT_BUCKETS and v[0] == len(code) and v[1] == 2
+    toks = ["a", "=", "x", ".", "shift", "(", "1", "-", "3", ")", "b", "=", "2.5"]
+    assert sum(v[2:]) == len(toks) and S._TOKEN.findall(code) == toks
+    assert S.surface_features("x.shift(3 - 1)")[2:] == S.surface_features("x.shift(1   -   3)")[2:]
+
+
+def _items_for_auc(shift):
+    """Three-family synthetic items whose LEAK twins are `shift` characters longer."""
+    out = []
+    for f in ("fa", "fb", "fc"):
+        for k in range(6):
+            base = "x" * (10 + 7 * k)
+            out.append({"truth": "LEAK", "family": f, "code": base + " " * shift})
+            out.append({"truth": "CLEAN", "family": f, "code": base})
+    return out
+
+
+def test_shortcut_auc_is_pooled_leave_one_family_out():
+    assert S.shortcut_auc(_items_for_auc(0)) == 0.5
+    assert S.shortcut_auc(_items_for_auc(500)) > 0.9
+    assert S.shortcut_auc([i for i in _items_for_auc(0) if i["family"] == "fa"]) is None      # (one family: no fold to leave out)
+
+
+def test_shortcut_auc_never_scores_a_family_it_trained_on():
+    """Each family has its own LEAK token and its own CLEAN token, of equal length: a model that saw the scored family would separate it; leave-one-family-out cannot."""
+    items = []
+    for f, (lk, cl) in {"fa": ("alpha_lk", "alpha_cl"), "fb": ("bravo_lk", "bravo_cl"), "fc": ("charlie_lk", "charlie_cl")}.items():
+        for k in range(6):
+            items.append({"truth": "LEAK", "family": f, "code": f"{lk} = {k}"})
+            items.append({"truth": "CLEAN", "family": f, "code": f"{cl} = {k}"})
+    buckets = {int.from_bytes(hashlib.blake2b(t.encode(), digest_size=8).digest(), "big") % S.SHORTCUT_BUCKETS
+               for t in ("alpha_lk", "alpha_cl", "bravo_lk", "bravo_cl", "charlie_lk", "charlie_cl")}
+    assert len(buckets) == 6                                                                 # (no two of the tokens share a bucket)
+    assert S.shortcut_auc(items) <= 0.55
+
+
+# =========================================================================================== frames and the item checks
+
+FRAME_TABLE = [
+    (b"", "partial"), (b"0000", "partial"), (b"000000000000000", "partial"), (b"000000000000000g", "bad"), (b"zz", "bad"),
+    (b"0000000000000002{}", "complete"), (b"0000000000000003{}", "partial"), (b"0000000000000002{}x", "bad"),
+    (b"0000000000000002{}0000000000000002{}", "bad"), (b"%016x" % (S.MAX_FRAME + 1), "bad"), (b"000000000000000A{}", "bad"),
+]
+
+
+@pytest.mark.parametrize("buf,state", FRAME_TABLE, ids=[repr(b[:20]) for b, _ in FRAME_TABLE])
+def test_frame_input_table(buf, state):
+    assert S.read_frame(buf)[0] == state
+
+
+GEN_REJECT = [
+    ("extra key", lambda g: g.update(more=1)),
+    ("missing key", lambda g: g.pop("axes")),
+    ("version 2", lambda g: g.update(v=2)),
+    ("version true", lambda g: g.update(v=True)),
+    ("role exec", lambda g: g.update(role="exec")),
+    ("short fingerprint", lambda g: g.update(fingerprint="ab")),
+    ("count as text", lambda g: g.update(make_errors="0")),
+    ("count as bool", lambda g: g.update(exec_errors=False)),
+    ("negative count", lambda g: g.update(disagreements=-1)),
+    ("family list of ints", lambda g: g.update(leak={"fam_a": [1]})),
+    ("too many families", lambda g: g.update(leak={f"f{i}": [] for i in range(S.MAX_FAMILIES + 1)})),
+    ("over-long name", lambda g: g.update(axes={"x" * (S.MAX_NAME + 1): "group"})),
+    ("items not a list", lambda g: g.update(items={})),
+    ("too many items", lambda g: g.update(items=[{}] * 11)),
+]
+
+
+@pytest.mark.parametrize("label,edit", GEN_REJECT, ids=[r[0] for r in GEN_REJECT])
+def test_generation_frames_of_another_shape_are_refused(label, edit):
+    g = _gen_frame()
+    assert S.parse_gen(json.dumps(g).encode(), 10) is not None
+    edit(g)
+    assert S.parse_gen(json.dumps(g).encode(), 10) is None, label
+
+
+def test_frames_with_duplicate_keys_non_finite_numbers_or_bad_text_are_refused():
+    good = json.dumps(_gen_frame()).encode()
+    assert S.parse_gen(good.replace(b'"v": 1', b'"v": 1, "v": 1', 1), 10) is None
+    assert S.parse_gen(good.replace(b'"items": []', b'"items": [NaN]', 1), 10) is None
+    assert S.parse_gen(b"\xff" + good, 10) is None
+    assert S.parse_gen(b"[" * 100000 + b"]" * 100000, 10) is None
+
+
+def test_execution_frames_must_match_the_items_sent():
+    e = {"v": 1, "role": "exec", "fingerprint": "0" * 64, "tampered": 0, "verdicts": [["LEAK"], ["CLEAN", "LEAK"]]}
+    assert S.parse_exec(json.dumps(e).encode(), [1, 2]) is not None
+    assert S.parse_exec(json.dumps(e).encode(), [1, 3]) is None
+    assert S.parse_exec(json.dumps(e).encode(), [1]) is None
+    assert S.parse_exec(json.dumps({**e, "verdicts": [["MAYBE"], ["CLEAN", "LEAK"]]}).encode(), [1, 2]) is None
+    assert S.parse_exec(json.dumps({**e, "tampered": True}).encode(), [1, 2]) is None
+    assert S.parse_exec(json.dumps({**e, "extra": 1}).encode(), [1, 2]) is None
 
 
 @pytest.fixture(scope="module")
@@ -541,9 +929,33 @@ def _not_a_dict(items):
     items[0] = ["not", "an", "item"]
 
 
+def _id_str_subclass(items):
+    items[0]["id"] = _SubStr(items[0]["id"])
+
+
+def _family_str_subclass(items):
+    it = _first(items, "LEAK")
+    it["family"] = _SubStr(it["family"])
+
+
+def _one_completion(items):
+    u = _first(items, "UNCLEAR")
+    u["meta"]["completions"] = u["meta"]["completions"][:1]
+
+
+def _completion_not_a_dict(items):
+    _first(items, "UNCLEAR")["meta"]["completions"][0] = 5
+
+
+def _over_long_code(items):
+    _requote(items[0]).update(code="x = 1\n" * (S.MAX_CODE // 6 + 1))
+    _requote(items[0])
+
+
 SCHEMA_TABLE = [_drop_key, _extra_key, _reason_on_leak, _wrong_split, _bad_truth, _question_mismatch, _pair_as_text, _pair_as_bool, _unclear_with_pair,
                 _leaky_line_on_clean, _no_leaky_line_on_leak, _twin_line_on_unclear, _decoy_as_int, _stat_as_text, _unknown_detector, _meta_as_list, _empty_id,
-                _duplicate_id, _unclear_family_on_leak, _not_a_dict]
+                _duplicate_id, _unclear_family_on_leak, _not_a_dict, _id_str_subclass, _family_str_subclass, _one_completion, _completion_not_a_dict,
+                _over_long_code]
 
 
 def test_item_checks_all_pass_on_the_good_items(good_items):
@@ -644,8 +1056,8 @@ def _twin_other_template(items):
     lk["template"] = lk["template"] + "_b"
 
 
-TWIN_TABLE = [_twin_wrong_line, _twin_wrong_line_in_both_records, _twin_wrong_twin_line, _twin_extra_line, _twin_two_lines, _twin_not_reciprocal, _twin_points_nowhere, _twin_other_pair,
-              _twin_clean_line_not_leaky, _twin_other_template]
+TWIN_TABLE = [_twin_wrong_line, _twin_wrong_line_in_both_records, _twin_wrong_twin_line, _twin_extra_line, _twin_two_lines, _twin_not_reciprocal,
+              _twin_points_nowhere, _twin_other_pair, _twin_clean_line_not_leaky, _twin_other_template]
 
 
 @pytest.mark.parametrize("corrupt", TWIN_TABLE, ids=[f.__name__ for f in TWIN_TABLE])
@@ -666,6 +1078,39 @@ def test_disjointness_checks_read_the_reference(good_items):
     assert res["pivot_disjoint"] == (False, 1) and res["snippet_disjoint"][0]
 
 
+# ============================================================================================ writing the file, pin
+
+def test_a_short_write_is_continued_and_the_hash_is_of_the_bytes_on_disk(tmp_path):
+    def trickle(fd, view):
+        return os.write(fd, bytes(view[:7]))
+    text = "".join(f'{{"n": {i}}}\n' for i in range(500))
+    sha = S.write_heldout(tmp_path / "out", text, writer=trickle)
+    disk = (tmp_path / "out" / S.OUT_NAME).read_bytes()
+    assert disk == text.encode() and sha == hashlib.sha256(disk).hexdigest()
+    assert sorted(os.listdir(tmp_path / "out")) == [S.OUT_NAME]
+
+
+def test_a_failed_write_leaves_no_temporary_file_and_no_held_out_file(tmp_path):
+    with pytest.raises(OSError):
+        S.write_heldout(tmp_path / "out", "x" * 100, writer=lambda fd, view: 0)
+    with pytest.raises(RuntimeError):
+        S.write_heldout(tmp_path / "out", "x" * 100, writer=lambda fd, view: (_ for _ in ()).throw(RuntimeError("disk")))
+    assert os.listdir(tmp_path / "out") == []
+
+
+def test_pin_prints_the_hash_and_count_and_writes_nothing(tmp_path, capfd):
+    _c, _r, sha, out = run(tmp_path, capfd)
+    listing = sorted(os.listdir(out))
+    capfd.readouterr()
+    assert S.main(["pin", "--out", str(out)]) == 0
+    o, e = capfd.readouterr()
+    assert_sealed(o, e)
+    assert o == f"sha256 {sha}\nitems {N_ITEMS}\n" and sorted(os.listdir(out)) == listing
+    assert S.main(["pin", "--out", str(tmp_path / "nowhere")]) == 1
+    o, e = capfd.readouterr()
+    assert o == "FAIL pin 0\n" and e == "" and not (tmp_path / "nowhere").exists()
+
+
 # ====================================================================================== the loader and the builder
 
 def test_the_loader_runs_a_module_from_its_path_with_no_pycache_and_no_sys_path_entry(tmp_path, monkeypatch):
@@ -678,6 +1123,8 @@ def test_the_loader_runs_a_module_from_its_path_with_no_pycache_and_no_sys_path_
     assert sorted(os.listdir(folder)) == ["fake_families.py"]
     assert not list(tmp_path.rglob("*.pyc")) and not list(tmp_path.rglob("__pycache__"))
     assert sys.path == path_before and T.TEMPLATE_MODULE_NAME not in sys.modules and "fake_families" not in sys.modules
+    other = T.load_template_module(p, b"LEAK_FAMILIES = {}\nUNCLEAR_FAMILIES = {}\nAXES = {}\n")              # (the bytes given, not the file's)
+    assert other.LEAK_FAMILIES == {}
 
 
 def test_the_builder_is_build_split_byte_for_byte_on_the_splits_of_c2_tasks():
@@ -696,20 +1143,30 @@ def test_the_builder_is_build_split_byte_for_byte_on_the_splits_of_c2_tasks():
         assert mine.dropped == ref.dropped and mine.duplicates_skipped == ref.duplicates_skipped and mine.unfilled == []
 
 
+def test_the_fingerprint_sees_in_place_edits_code_and_defaults():
+    base = S.fingerprint(T)
+    assert base == S.FP_AT_IMPORT
+    T.TEMPLATES["bfill"].append(T.TEMPLATES["bfill"][0])
+    try:
+        assert S.fingerprint(T) != base
+    finally:
+        T.TEMPLATES["bfill"].pop()
+    old = T._quota.__defaults__
+    T._quota.__defaults__ = ((1, 2),)
+    try:
+        assert S.fingerprint(T) != base
+    finally:
+        T._quota.__defaults__ = old
+    code = T._norm.__code__
+    T._norm.__code__ = T._sha.__code__
+    try:
+        assert S.fingerprint(T) != base
+    finally:
+        T._norm.__code__ = code
+    assert S.fingerprint(T) == base
+
+
 # ============================================================================================ the command line, -I
-
-def test_pin_prints_the_hash_and_count_and_writes_nothing(tmp_path, capfd):
-    _c, _r, sha, out = run(tmp_path, capfd)
-    listing = sorted(os.listdir(out))
-    capfd.readouterr()
-    assert S.main(["pin", "--out", str(out)]) == 0
-    o, e = capfd.readouterr()
-    assert_sealed(o, e)
-    assert o == f"sha256 {sha}\nitems {8 * 2 * SMALL_PAIRS + 3 * SMALL_UNCLEAR}\n" and sorted(os.listdir(out)) == listing
-    assert S.main(["pin", "--out", str(tmp_path / "nowhere")]) == 1
-    o, e = capfd.readouterr()
-    assert o == "FAIL pin 0\n" and e == "" and not (tmp_path / "nowhere").exists()
-
 
 @pytest.mark.skipif(not REAL_BLOCKLIST.exists(), reason="the frozen run-5 blocklist is outside git")
 def test_check_and_pin_under_python_I_on_the_real_config_and_blocklist(tmp_path):
@@ -718,17 +1175,18 @@ def test_check_and_pin_under_python_I_on_the_real_config_and_blocklist(tmp_path)
     folder = tmp_path / "sealed"
     mod = _write(folder, "fake_families.py", FAKE_GOOD)
     out = tmp_path / "out"
+
     def cache():
         d = GYM / "__pycache__"
         return {f.name: f.stat().st_mtime_ns for f in d.iterdir()} if d.exists() else None
     gym_cache_before = cache()
-    env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE" and k not in S.GIT_ENV_VARS}
     r = subprocess.run([sys.executable, "-I", str(GYM / "c2_seal.py"), "check", "--module", str(mod), "--blocklist", str(REAL_BLOCKLIST), "--out", str(out)],
-                       capture_output=True, text=True, env=env, cwd=tmp_path, timeout=900)
+                       capture_output=True, text=True, env=env, cwd=tmp_path, timeout=1100)
     assert_sealed(r.stdout, r.stderr)
     lines = r.stdout.splitlines()
     assert r.returncode == 0, lines
-    assert lines[:-1] == [f"PASS {c} {n}" for c, n in zip(S.CHECKS, (2, 63, 11, 11, 8, 22, 11, 900, 900, len(vars(T)), 900, 900, 11, 11, 360, 900, 16))]
+    assert lines[:-1] == [f"PASS {c} {n}" for c, n in zip(S.CHECKS, (2, 63, 6, 3, 3, 11, 11, 8, 22, 11, 900, 900, 180, 900, 900, 11, 11, 360, 900, 9, 500, 1))]
     sha = lines[-1].split()[1]
     f = out / S.OUT_NAME
     assert sha == hashlib.sha256(f.read_bytes()).hexdigest() and stat.S_IMODE(os.stat(f).st_mode) == 0o600 and stat.S_IMODE(os.stat(out).st_mode) == 0o700
