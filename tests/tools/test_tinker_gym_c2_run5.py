@@ -1234,7 +1234,7 @@ MUT5 = {
                       [("test_deleting_the_beside_arm_record_does_not_reopen_the_arm",)]),
     "R5_dev_marker": ("c2_run5", "_write_dev_seen_marker(ctx.run_dir, body)", "None",
                       [("test_deleting_the_beside_arm_record_does_not_reopen_the_arm",)]),
-    "R5_canon_config": ("c2_run5", "agreement = _arm_record_config_agreement(root, cfg, [p[0] for p in pairs])",
+    "R5_canon_config": ("c2_run5", "agreement = _arm_record_config_agreement(root, cfg, [p[0] for p in pairs], [p[1] for p in pairs])",
                         'agreement = "missing"',
                         [("test_arm_runs_that_share_a_canonical_config_are_one_bakeoff",)]),
     "R5_retest_named": ("c2_run5", "named_pb = _named_planb_run_problem(root, pin, args.planb_run)", "named_pb = None",
@@ -1327,6 +1327,22 @@ MUT5 = {
                                       'if not isinstance(done, dict) or done.get("run_id") != recorded:',
                                       "if not isinstance(done, dict):",
                                       [("test_failed_arm_whose_beside_record_names_another_run_is_refused",)]),
+    "R19_pin_record_first": ("c2_run5",
+                             "    _write_pin_step_record(TR, ctx, pk)\n    _link_pick_marker(ctx, pk, pin)",
+                             "    _link_pick_marker(ctx, pk, pin)\n    _write_pin_step_record(TR, ctx, pk)",
+                             [("test_a_pick_race_loser_does_not_retire_the_pin",)]),
+    "R20_planb_pin_record_first": ("c2_run5",
+                                   '    if pin:\n        TR.write_heldout_read(pin_planb_path(ctx.run_dir.parent, pin), {"heldout_sha256": pin, "pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "outcome": "PLAN_B", "bakeoff_key": rec.get("bakeoff_key")})\n    _link_planb_marker(ctx, rec, pin)',
+                                   '    _link_planb_marker(ctx, rec, pin)\n    if pin:\n        TR.write_heldout_read(pin_planb_path(ctx.run_dir.parent, pin), {"heldout_sha256": pin, "pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "outcome": "PLAN_B", "bakeoff_key": rec.get("bakeoff_key")})',
+                                   [("test_a_planb_race_loser_does_not_retire_the_pin",)]),
+    "R21_verdict_only_for_refusals": ("c2_run5",
+                                      "elif text == ARM_USED:",
+                                      "else:",
+                                      [("test_a_cost_cap_during_dev_does_not_mark_the_arm_used",)]),
+    "R22_marker_stands_in": ("c2_run5",
+                             "marker, why = _read_json_evidence(_dev_seen_marker_path(Path(root) / rid))",
+                             "marker, why = None, None",
+                             [("test_a_deleted_beside_arm_record_stands_in_from_the_named_runs_marker",)]),
 }
 
 
@@ -3568,6 +3584,8 @@ def test_a_crash_after_the_decision_marker_stays_retired_without_beside_records(
     real_w = TR.write_heldout_read
 
     def boom_write(path, body):
+        if Path(path).name.startswith("c2_run5_pin_planb_"):
+            return real_w(path, body)
         raise RuntimeError("crash after the plan-B marker")
 
     TR.write_heldout_read = boom_write
@@ -3641,3 +3659,265 @@ def test_failed_arm_whose_beside_record_names_another_run_is_refused(tmp_path):
         "run_id": other, "arm": "A", "heldout_sha256": pin, "config_sha256": "cd" * 32, "data_manifest_sha256": "ef" * 32}), encoding="utf-8")
     rec, why = R5.failed_arm_run(TR, runs, rid, "A", pin)
     assert rec is None and why is not None and "recorded id" in why
+
+
+def _planb_arms(tmp, cfg, pin, sha, msha, prefix):
+    runs = Path(tmp) / "runs"
+    top = rep(hard6_ba=0.83, lofo_ece=0.05)
+    reports = {"A": rep(hard6_ba=0.5, worst3_ba=0.5), "B": top, "C": rep(hard6_ba=0.5, worst3_ba=0.5)}
+    for arm, report in reports.items():
+        _fake_arm(runs, f"{prefix}{arm}", arm, report, cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    return "A={0}A,B={0}B,C={0}C".format(prefix)
+
+
+def test_a_pick_race_loser_does_not_retire_the_pin(tmp_path):
+    """T14 H1: the pin record is linked before the decision marker. A pick-race loser exits nonzero with no marker, pin_retirement stays None, and plan B on the winner starts. A re-test loser likewise has no marker; only the winner's WINNER/STOP outcome retires the pin."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(tmp_path, cfg, "cfg-t14.json")
+    msha = R5.manifest_content_sha(data_dir)
+    runs = tmp_path / "runs"
+    spec = _planb_arms(tmp_path, cfg, pin, sha, msha, "t14")
+    real_w = TR.write_heldout_read
+    state = {"ran": False}
+
+    def wrapped(path, body):
+        rid = body.get("run_id") if isinstance(body, dict) else None
+        if not state["ran"] and Path(path).name.startswith("c2_run5_pin_pick_") and rid == "c2-r5-t14lose":
+            state["ran"] = True
+            code_w, d_w, err_w, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", spec,
+                                            run_id="c2-r5-t14win", runs=runs)
+            state["win"] = (code_w, d_w, err_w)
+        return real_w(path, body)
+
+    TR.write_heldout_read = wrapped
+    try:
+        code_l, d_l, err_l, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", spec,
+                                        run_id="c2-r5-t14lose", runs=runs)
+    finally:
+        TR.write_heldout_read = real_w
+    assert state["ran"] is True
+    code_w, d_w, err_w = state["win"]
+    assert code_w == TR.EXIT_OK, err_w
+    assert _final(d_w)["run5"]["pick"]["outcome"] == "PLAN_B"
+    assert (d_w / "run5_decision.json").is_file()
+    assert code_l != TR.EXIT_OK
+    assert not (d_l / "run5_decision.json").exists()
+    assert R5.pin_retirement(TR, runs, pin) is None
+    code_b, d_b, err_b, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace", skill_of={"LEAK": 1.0, "CLEAN": 0.0, "UNCLEAR": 1.0}),
+                                    "--mode", "run5-planb", "--pick-run", "c2-r5-t14win", run_id="c2-r5-t14pb", runs=runs)
+    assert code_b == TR.EXIT_OK, err_b
+    assert "retired" not in err_b and R5.pin_retirement(TR, runs, pin) is None
+    real_w = TR.write_heldout_read
+    state2 = {"ran": False}
+
+    def wrapped_re(path, body):
+        rid = body.get("run_id") if isinstance(body, dict) else None
+        if not state2["ran"] and Path(path).name.startswith("c2_run5_pin_retest_") and rid == "c2-r5-t14rel":
+            state2["ran"] = True
+            code_rw, d_rw, err_rw, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--planb-run", "c2-r5-t14pb",
+                                               run_id="c2-r5-t14rew", runs=runs)
+            state2["win"] = (code_rw, d_rw, err_rw)
+        return real_w(path, body)
+
+    TR.write_heldout_read = wrapped_re
+    try:
+        code_rl, d_rl, err_rl, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--planb-run", "c2-r5-t14pb",
+                                           run_id="c2-r5-t14rel", runs=runs)
+    finally:
+        TR.write_heldout_read = real_w
+    assert state2["ran"] is True
+    code_rw, d_rw, err_rw = state2["win"]
+    assert code_rw == TR.EXIT_OK, err_rw
+    assert code_rl != TR.EXIT_OK
+    assert not (d_rl / "run5_decision.json").exists()
+    assert (d_rw / "run5_decision.json").is_file()
+    why = R5.pin_retirement(TR, runs, pin)
+    assert why in ("its pick decided", "its retirement record is beside the runs folder")
+    rec = json.loads(R5.pin_retest_path(runs, pin).read_text(encoding="utf-8"))
+    assert rec["run_id"] == "c2-r5-t14rew" and rec["outcome"] in ("WINNER", "STOP")
+
+
+def test_a_planb_race_loser_does_not_retire_the_pin(tmp_path):
+    """T15 H2: the pin plan-B record is linked before the marker. The loser has no marker. pin_retirement stays None while the winner is alive and after it exits 0. The re-test starts."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(tmp_path, cfg, "cfg-t15.json")
+    msha = R5.manifest_content_sha(data_dir)
+    runs = tmp_path / "runs"
+    spec = _planb_arms(tmp_path, cfg, pin, sha, msha, "t15")
+    code, d, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-t15pk", runs=runs)
+    assert code == TR.EXIT_OK and _final(d)["run5"]["pick"]["outcome"] == "PLAN_B", err
+    real_w = TR.write_heldout_read
+    state = {"ran": False}
+
+    def wrapped(path, body):
+        pb = body.get("planb_run") if isinstance(body, dict) else None
+        name = Path(path).name
+        if not state["ran"] and name.startswith("c2_run5_pin_planb_") and pb == "c2-r5-t15lose":
+            state["ran"] = True
+            code_w, d_w, err_w, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-planb", "--pick-run", "c2-r5-t15pk",
+                                            run_id="c2-r5-t15win", runs=runs)
+            state["win"] = (code_w, d_w, err_w)
+            assert code_w == TR.EXIT_OK, err_w
+            assert R5.pin_retirement(TR, runs, pin) is None
+            return real_w(path, body)
+        if name.startswith("c2_run5_pin_planb_") and pb == "c2-r5-t15win" and not state.get("alive"):
+            state["alive"] = True
+            real_w(path, body)
+            assert os.path.realpath(runs / "c2-r5-t15win") in R5._ALIVE_HELD
+            assert R5.pin_retirement(TR, runs, pin) is None
+            return None
+        return real_w(path, body)
+
+    TR.write_heldout_read = wrapped
+    try:
+        code_l, d_l, err_l, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-planb", "--pick-run", "c2-r5-t15pk",
+                                        run_id="c2-r5-t15lose", runs=runs)
+    finally:
+        TR.write_heldout_read = real_w
+    assert state.get("alive") is True and state["ran"] is True
+    assert code_l != TR.EXIT_OK
+    assert not (d_l / "run5_decision.json").exists()
+    assert (runs / "c2-r5-t15win" / "run5_decision.json").is_file()
+    assert R5.pin_retirement(TR, runs, pin) is None
+    code_r, d_r, err_r, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-pick", "--planb-run", "c2-r5-t15win",
+                                    run_id="c2-r5-t15re", runs=runs)
+    assert code_r == TR.EXIT_OK, err_r
+    assert "retired" not in err_r and "plan-B pass crashed" not in err_r
+
+
+def test_a_crash_between_pin_record_and_marker_retires_from_the_beside_record(tmp_path):
+    """T16: a crash in the marker write, after the pin record, retires the pin from that beside record. A PLAN_B pick that ended nonzero is its PLAN_B pick crashed."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(tmp_path, cfg, "cfg-t16.json")
+    msha = R5.manifest_content_sha(data_dir)
+    runs = tmp_path / "runs"
+    spec = _planb_arms(tmp_path, cfg, pin, sha, msha, "t16")
+    real = R5._write_once
+
+    def boom(path, body):
+        if Path(path).name == "run5_decision.json":
+            raise RuntimeError("crash between the pin record and the marker")
+        return real(path, body)
+
+    R5._write_once = boom
+    try:
+        code, d, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-t16die", runs=runs)
+    finally:
+        R5._write_once = real
+    assert code != TR.EXIT_OK and "crash between the pin record and the marker" in err
+    assert not (d / "run5_decision.json").exists()
+    rec = json.loads(R5.pin_pick_path(runs, pin).read_text(encoding="utf-8"))
+    assert rec["outcome"] == "PLAN_B" and rec["run_id"] == "c2-r5-t16die"
+    assert R5.pin_retirement(TR, runs, pin) == "its PLAN_B pick crashed"
+
+
+def _dev_cap():
+    cls = getattr(TR.c1, "CostCapReached", RuntimeError)
+    if isinstance(cls, type) and issubclass(cls, BaseException):
+        for args in ((1.0, 0.0), (0.0,), ("cost cap",), ()):
+            try:
+                exc = cls(*args)
+            except TypeError:
+                continue
+            if isinstance(exc, RuntimeError) and str(exc) not in (R5.ARM_USED, R5.ARM_LOST_RACE, "the history cannot be read"):
+                return exc
+    return RuntimeError("cost cap during dev")
+
+
+def test_a_cost_cap_during_dev_does_not_mark_the_arm_used(tmp_path):
+    """T17 H3: a CostCapReached (or any non-refusal RuntimeError) inside the Dev score call does not write the ARM_USED verdict. No beside record or marker; the same arm re-runs."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    real = R5.score_items
+
+    def boom(*a, **k):
+        call = a[7] if len(a) > 7 else None
+        ctx = a[1] if len(a) > 1 else None
+        if call == "run5_dev" and ctx is not None and Path(ctx.run_dir).name == "c2-r5-t17":
+            raise _dev_cap()
+        return real(*a, **k)
+
+    R5.score_items = boom
+    try:
+        code, d, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-t17")
+    finally:
+        R5.score_items = real
+    assert code != TR.EXIT_OK
+    assert (d / "final.json").is_file()
+    blob = (d / "final.json").read_text(encoding="utf-8")
+    assert R5.ARM_USED not in blob
+    run5 = _final(d).get("run5") if isinstance(_final(d).get("run5"), dict) else {}
+    assert run5.get("verdict") != R5.ARM_USED
+    assert not (d / "run5_dev_seen.json").exists()
+    assert not list(tmp_path.glob("c2_run5_arm_A_*.json"))
+    code2, d2, err2, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-t17b")
+    assert code2 == TR.EXIT_OK, err2
+    assert (d2 / "run5_dev_seen.json").is_file()
+    res = {"run5": {}}
+    R5._set_arm_refusal_verdict(res, _dev_cap())
+    assert "verdict" not in res["run5"], res
+
+
+def test_a_deleted_beside_arm_record_stands_in_from_the_named_runs_marker(tmp_path):
+    """T18 H4: a deleted beside arm record stands in only from the named run's dev-seen marker. A crashed arm is a failed arm; an exit-0 arm is accepted; another run's marker is never the stand-in."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    runs = tmp_path / "runs"
+    real = R5._dev_persist
+
+    def boom(*a, **k):
+        if Path(a[1].run_dir).name == "c2-r5-t18badB":
+            raise RuntimeError("crash after Dev shown")
+        return real(*a, **k)
+
+    code_a, d_a, err_a, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-t18okA")
+    assert code_a == TR.EXIT_OK, err_a
+    R5._dev_persist = boom
+    try:
+        code_b, d_b, err_b, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-arm", "--arm", "B", run_id="c2-r5-t18badB")
+    finally:
+        R5._dev_persist = real
+    assert code_b != TR.EXIT_OK and (d_b / "run5_dev_seen.json").is_file()
+    code_c, d_c, err_c, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-arm", "--arm", "C", run_id="c2-r5-t18okC")
+    assert code_c == TR.EXIT_OK, err_c
+    for arm in ("A", "B"):
+        path = R5.arm_done_path(runs, pin, arm)
+        assert path.is_file()
+        path.unlink()
+    decoy = runs / "c2-r5-t18decoy"
+    decoy.mkdir()
+    for child in (runs / "c2-r5-t18okA").iterdir():
+        if child.name == "run5_dev_seen.json" or child.is_symlink() or not child.is_file():
+            continue
+        (decoy / child.name).write_bytes(child.read_bytes())
+    for path in decoy.iterdir():
+        if path.suffix != ".json" or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if "run_id" in obj:
+            obj["run_id"] = "c2-r5-t18decoy"
+        r5 = obj.get("run5")
+        if isinstance(r5, dict) and "run_id" in r5:
+            r5["run_id"] = "c2-r5-t18decoy"
+        path.write_text(json.dumps(obj), encoding="utf-8")
+    assert not (decoy / "run5_dev_seen.json").exists()
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs",
+                              "A=c2-r5-t18decoy,B=c2-r5-t18badB,C=c2-r5-t18okC", run_id="c2-r5-t18no")
+    assert code == TR.EXIT_REFUSED and "the named arm run has no completed-arm record for this config and data manifest" in err
+    assert not b.opened and not d.exists()
+    code, d, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs",
+                              "A=c2-r5-t18okA,B=c2-r5-t18badB,C=c2-r5-t18okC", run_id="c2-r5-t18pk")
+    assert code == TR.EXIT_OK, err
+    pk = _final(d)["run5"]["pick"]
+    assert pk["failed_arms"] == ["B"] or "B" in pk["failed_arms"]
+    assert "A" not in pk["failed_arms"] and "C" not in pk["failed_arms"]
+    assert pk["arm_runs"]["A"] == "c2-r5-t18okA" and pk["arm_runs"]["B"] == "c2-r5-t18badB"

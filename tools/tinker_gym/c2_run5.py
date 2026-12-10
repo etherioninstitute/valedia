@@ -735,29 +735,62 @@ def _same_basis(pre: dict) -> dict:
             "c1_checkpoint": pre.get("c1_checkpoint"), "heldout": r5.get("heldout")}
 
 
-def _arm_record_config_sha(root: Path, cfg: dict, arm: str) -> str | None:
-    """Canonical config sha stored in this arm's beside record, or None when that record is absent."""
+def _arm_record_for(root, pin, arm, rid):
+    """(record, None) or (None, why). The beside completed-arm record when it is a regular file.
+    Only when that record is absent (not os.path.lexists) does the named run's own dev-seen marker stand in
+    (folder root/rid, read with _read_json_evidence). It must be valid: dev_seen true, arm == arm,
+    heldout_sha256 == pin, run_id == rid. The one-look rule is untouched: a pick only reads Dev numbers already
+    persisted, and this marker of the named run is the only stand-in. No other folder's marker is read.
+    Unreadable evidence is "the history cannot be read". Neither record is the no-completed-arm-record refusal."""
+    missing = "the named arm run has no completed-arm record for this config and data manifest"
+    if not (isinstance(pin, str) and pin and arm in ARMS and isinstance(rid, str)):
+        return None, missing
+    path = arm_done_path(Path(root), pin, arm)
+    try:
+        present = os.path.lexists(path)
+    except OSError:
+        return None, "the history cannot be read"
+    if present:
+        try:
+            if path.is_symlink() or not path.is_file():
+                return None, "the history cannot be read"
+            done = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeError):
+            return None, "the history cannot be read"
+        if not isinstance(done, dict):
+            return None, "the history cannot be read"
+        return done, None
+    if not rid or rid != Path(rid).name or rid in (".", ".."):
+        return None, missing
+    marker, why = _read_json_evidence(_dev_seen_marker_path(Path(root) / rid))
+    if why:
+        return None, "the history cannot be read"
+    if (isinstance(marker, dict) and marker.get("dev_seen") is True and marker.get("arm") == arm
+            and marker.get("heldout_sha256") == pin and marker.get("run_id") == rid):
+        return marker, None
+    return None, missing
+
+
+def _arm_record_config_sha(root: Path, cfg: dict, arm: str, rid=None) -> str | None:
+    """Canonical config sha in this arm's beside record, or the named run's dev-seen marker when that record is absent."""
     pin = _heldout_pin(cfg)
     if not isinstance(pin, str) or arm not in ARMS:
         return None
-    path = arm_done_path(Path(root), pin, arm)
-    try:
-        if not os.path.lexists(path) or path.is_symlink() or not path.is_file():
-            return None
-        done = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError):
-        return None
+    done, _why = _arm_record_for(Path(root), pin, arm, rid if isinstance(rid, str) else "")
     sha = done.get("config_sha256") if isinstance(done, dict) else None
     if isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha):
         return sha
     return None
 
 
-def _arm_record_config_agreement(root: Path, cfg: dict, arms) -> str:
-    """same if every arm record shares one canonical config sha; differ if they disagree; missing if any lacks one."""
+def _arm_record_config_agreement(root: Path, cfg: dict, arms, rids=None) -> str:
+    """same if every arm record shares one canonical config sha; differ if they disagree; missing if any lacks one.
+    A deleted beside record stands in via that named run's dev-seen marker only."""
     shas = []
-    for arm in arms:
-        sha = _arm_record_config_sha(root, cfg, str(arm))
+    arm_list = list(arms)
+    rid_list = list(rids) if rids is not None else [None] * len(arm_list)
+    for arm, rid in zip(arm_list, rid_list):
+        sha = _arm_record_config_sha(root, cfg, str(arm), rid)
         if sha is None:
             return "missing"
         shas.append(sha)
@@ -795,13 +828,11 @@ def failed_arm_run(TR, root, rid, arm, pin, cfg=None):
     recorded = _recorded_run_id(root, rid, final if isinstance(final, dict) else None)
     if not (isinstance(recorded, str) and recorded == rid):
         return None, f"--arm-runs: run {TR._n(rid)}: the typed id differs from the run's recorded id"
-    done_path = arm_done_path(root, pin, arm)
-    try:
-        if done_path.is_symlink() or not done_path.is_file():
-            return None, f"--arm-runs: run {TR._n(rid)}: its prereg.json is no object"
-        done = json.loads(done_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError):
+    done, why = _arm_record_for(root, pin, arm, rid)
+    if why == "the history cannot be read":
         return None, "the history cannot be read"
+    if not isinstance(done, dict):
+        return None, "the named arm run has no completed-arm record for this config and data manifest"
     if not isinstance(done, dict) or done.get("run_id") != recorded:
         return None, f"--arm-runs: run {TR._n(rid)}: the typed id differs from the run's recorded id"
     if isinstance(final, dict):
@@ -894,7 +925,7 @@ def read_arm_runs(TR, root: Path, spec: str, cfg: dict, config_sha: str, canon_s
             got_sha = pre5.get("data_manifest_sha256")
         if isinstance(got_sha, str):
             recs[arm]["data_manifest_sha256"] = got_sha
-    agreement = _arm_record_config_agreement(root, cfg, [p[0] for p in pairs])
+    agreement = _arm_record_config_agreement(root, cfg, [p[0] for p in pairs], [p[1] for p in pairs])
     if agreement == "differ":
         return None, "--arm-runs: the arm runs do not share one config hash: they are not one bake-off"
     for key, what in (("config_sha256", "config hash"), ("code", "code version"), ("data", "data manifest"), ("c1_checkpoint", "C1 checkpoint"), ("heldout", "heldout_run5 pin")):
@@ -903,7 +934,7 @@ def read_arm_runs(TR, root: Path, spec: str, cfg: dict, config_sha: str, canon_s
         if basis[0][key] in (None, (None, None)) or any(b[key] != basis[0][key] for b in basis):
             return None, f"--arm-runs: the arm runs do not share one {what}: they are not one bake-off"
     if agreement == "same" and isinstance(canon_sha, str):
-        if _arm_record_config_sha(root, cfg, pairs[0][0]) != canon_sha:
+        if _arm_record_config_sha(root, cfg, pairs[0][0], pairs[0][1]) != canon_sha:
             return None, "--arm-runs: the arm runs were made with another config than this run's"
         config_sha = basis[0]["config_sha256"]
     if basis[0]["config_sha256"] != config_sha:
@@ -1471,27 +1502,57 @@ def _record_dev_shown(TR, ctx, spec: dict) -> None:
         raise RuntimeError("this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed")
 
 
-def _write_pick_record(TR, ctx, pk: dict) -> None:
-    """The pick's one-shot records, written before its outcome is printed. The pin record is the decision gate; the bake-off record is additional.
-    A crash after the pin record is written leaves that held-out pin retired for good (its retirement record is beside the runs folder)."""
-    key = pk.get("bakeoff_key")
+def _write_pin_step_record(TR, ctx, pk: dict) -> None:
+    """The exclusive beside pin record, the arbiter, written before the decision marker and every other record of this step.
+    A loser hits FileExistsError here and has linked nothing. No pin: no pin record, as today.
+    A crash between this record and the marker leaves the beside pin record as the evidence (pin_retirement's beside checks already cover it); only that crash plus deleting that record loses the evidence (accepted double fault)."""
     pin = _heldout_pin(ctx.cfg)
+    if not pin:
+        return
+    key = pk.get("bakeoff_key")
     parent = ctx.run_dir.parent
     if "arm_runs" in pk:
-        if pin:
-            TR.write_heldout_read(pin_pick_path(parent, pin),
-                                  {"heldout_sha256": pin, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"),
-                                   "arm_runs": pk.get("arm_runs"), "bakeoff_key": key, "data_manifest_sha256": pk.get("data_manifest_sha256")})
+        TR.write_heldout_read(pin_pick_path(parent, pin),
+                              {"heldout_sha256": pin, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"),
+                               "arm_runs": pk.get("arm_runs"), "bakeoff_key": key, "data_manifest_sha256": pk.get("data_manifest_sha256")})
+        return
+    if "planb_run" in pk:
+        TR.write_heldout_read(pin_retest_path(parent, pin),
+                              {"heldout_sha256": pin, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"),
+                               "planb_run": pk.get("planb_run"), "bakeoff_key": key})
+
+
+def _link_pick_marker(ctx, pk, pin) -> None:
+    """Decision marker for a pick or re-test, linked after the pin record is won. No pin: return at once."""
+    if not pin:
+        return
+    _write_once(_decision_marker_path(ctx.run_dir),
+                {"kind": "retest" if "planb_run" in pk else "pick", "heldout_sha256": pin, "outcome": pk["outcome"],
+                 "run_id": ctx.state.get("run_id"), "bakeoff_key": pk.get("bakeoff_key")})
+
+
+def _commit_pick_records(TR, ctx, pk, pin) -> None:
+    """Pin pick/retest record first, then the decision marker, then the bake-off record.
+    A loser hits FileExistsError on the pin record and has linked nothing. No pin: no pin record and no marker.
+    A crash between the pin record and the marker leaves the beside pin record as the evidence (pin_retirement's beside checks already cover it); only that crash plus deleting that record loses the evidence (accepted double fault)."""
+    _write_pin_step_record(TR, ctx, pk)
+    _link_pick_marker(ctx, pk, pin)
+    _write_pick_record(TR, ctx, pk)
+
+
+def _write_pick_record(TR, ctx, pk: dict) -> None:
+    """The bake-off record, written after the pin record and the decision marker, before the outcome is printed.
+    The pin record is the decision gate; the bake-off record is additional.
+    A crash between the pin record and the marker leaves the beside pin record as the evidence (pin_retirement's beside checks already cover it); only that crash plus deleting that record loses the evidence (accepted double fault)."""
+    key = pk.get("bakeoff_key")
+    parent = ctx.run_dir.parent
+    if "arm_runs" in pk:
         if isinstance(key, str) and key:
             TR.write_heldout_read(bakeoff_pick_path(parent, key),
                                   {"bakeoff_key": key, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"), "arm_runs": pk.get("arm_runs"),
                                    "data_manifest_sha256": pk.get("data_manifest_sha256")})
         return
     if "planb_run" in pk:
-        if pin:
-            TR.write_heldout_read(pin_retest_path(parent, pin),
-                                  {"heldout_sha256": pin, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"),
-                                   "planb_run": pk.get("planb_run"), "bakeoff_key": key})
         if isinstance(key, str) and key:
             TR.write_heldout_read(bakeoff_retest_path(parent, key),
                                   {"bakeoff_key": key, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"), "planb_run": pk.get("planb_run")})
@@ -1991,15 +2052,14 @@ def _arm_after_decision_problem(root: Path, pin: str) -> str | None:
 
 
 def _completed_arm_problem(root: Path, pin, config_sha: str, manifest_sha, arm: str, run_id, *, match_canon: bool = True) -> str | None:
-    """Refusal if this arm's (pin, arm) record is missing, names another run, or records another canonical config, else None."""
+    """Refusal if this arm's (pin, arm) record is missing, names another run, or records another canonical config, else None.
+    When the beside record is absent, the named run's dev-seen marker stands in (one-look: Dev numbers already persisted)."""
     if not (isinstance(pin, str) and pin and isinstance(config_sha, str) and config_sha and isinstance(manifest_sha, str) and isinstance(arm, str) and isinstance(run_id, str) and run_id):
         return "the named arm run has no completed-arm record for this config and data manifest"
-    path = arm_done_path(root, pin, arm)
-    try:
-        if path.is_symlink() or not path.is_file():
-            return "the named arm run has no completed-arm record for this config and data manifest"
-        done = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    done, why = _arm_record_for(root, pin, arm, run_id)
+    if why == "the history cannot be read":
+        return "the history cannot be read"
+    if not isinstance(done, dict):
         return "the named arm run has no completed-arm record for this config and data manifest"
     got = done.get("config_sha256") if isinstance(done, dict) else None
     if match_canon:
@@ -2531,7 +2591,9 @@ def _dev_phase(TR, ctx, sampler: str, spec: dict, meter, reserve_dev: float, tag
 
 
 def _set_arm_refusal_verdict(result: dict, exc: BaseException) -> None:
-    """The refusal's fixed words, before the in-memory Dev result is discarded."""
+    """The refusal's fixed words, before the in-memory Dev result is discarded.
+    Only an exact match of ARM_USED, ARM_LOST_RACE, or unreadable history sets the verdict.
+    Any other exception leaves the verdict untouched (c2_train's own stop and cost-cap handling reports it). The caller re-raises."""
     text = str(exc)
     run5 = result.get("run5")
     if not isinstance(run5, dict):
@@ -2540,7 +2602,7 @@ def _set_arm_refusal_verdict(result: dict, exc: BaseException) -> None:
         run5["verdict"] = "another run of this arm showed its Dev results first: this run's Dev results were discarded unseen"
     elif text == "the history cannot be read":
         run5["verdict"] = "the history cannot be read"
-    else:
+    elif text == ARM_USED:
         run5["verdict"] = "this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed"
 
 
@@ -2605,10 +2667,34 @@ def run_arm(TR, ctx, c1_state: str, result: dict) -> dict:
     return result
 
 
+def _link_planb_marker(ctx, rec, pin) -> None:
+    """Link the plan-B decision marker after the pin plan-B record is won. No pin: return at once."""
+    if not pin:
+        return
+    _write_once(_decision_marker_path(ctx.run_dir),
+                {"kind": "planb", "heldout_sha256": pin, "outcome": "PLAN_B", "run_id": ctx.state["run_id"],
+                 "pick_run": rec["pick_run"], "bakeoff_key": rec.get("bakeoff_key")})
+
+
+def _commit_planb_records(TR, ctx, rec, top, pin) -> None:
+    """Pin plan-B record first, then the decision marker, then the other plan-B records.
+    A loser hits FileExistsError on the pin record and has linked nothing. No pin: no pin record and no marker.
+    A crash between the pin record and the marker leaves the beside pin record as the evidence (pin_retirement's beside checks already cover it); only that crash plus deleting that record loses the evidence (accepted double fault)."""
+    if pin:
+        TR.write_heldout_read(pin_planb_path(ctx.run_dir.parent, pin), {"heldout_sha256": pin, "pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "outcome": "PLAN_B", "bakeoff_key": rec.get("bakeoff_key")})
+    _link_planb_marker(ctx, rec, pin)
+    TR.write_heldout_read(planb_record_path(ctx.run_dir.parent, rec["pick_run"]), {"pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "top": top})
+    bkey = rec.get("bakeoff_key")
+    if isinstance(bkey, str) and bkey:
+        TR.write_heldout_read(planb_bakeoff_path(ctx.run_dir.parent, bkey),
+                              {"bakeoff_key": bkey, "pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"],
+                               "data_manifest_sha256": rec.get("data_manifest_sha256"), "arm_runs": rec.get("arm_runs")})
+
+
 def run_planb(TR, ctx, result: dict) -> dict:
     """`--mode run5-planb --pick-run P` (item 15): ONE 60-step Stage-2 twin-consistent pass from the top arm's state: k answers per member of the sampled
     Train twins, a pair kept when each member has an answer matching its truth (and trace), SFT on those answers with the C1 replay as the anchor, then
-    item 13 re-tested once on Dev and C1-dev."""
+    item 13 re-tested once on Dev and C1-dev. The exclusive pin plan-B record is written first; the decision marker is linked right after it is won, before every other plan-B record. A crash between the pin record and the marker leaves the beside pin record as the evidence (pin_retirement's beside checks already cover it); only that crash plus deleting that record loses the evidence (accepted double fault)."""
     cfg, r5, pb = ctx.cfg, ctx.cfg["run5"], ctx.cfg["run5"]["planb"]
     rec = ctx.state["run5"]["rec"]
     top = rec["top_rec"]
@@ -2616,19 +2702,7 @@ def run_planb(TR, ctx, result: dict) -> dict:
     est = ctx.state["run5"]["est"]
     meter = ctx.meters["stage1"]
     pin = _heldout_pin(ctx.cfg)
-    if pin:
-        _write_once(_decision_marker_path(ctx.run_dir),
-                    {"kind": "planb", "heldout_sha256": pin, "outcome": "PLAN_B", "run_id": ctx.state["run_id"],
-                     "pick_run": rec["pick_run"], "bakeoff_key": rec.get("bakeoff_key")})
-        TR.write_heldout_read(pin_planb_path(ctx.run_dir.parent, pin),
-                              {"heldout_sha256": pin, "pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "outcome": "PLAN_B",
-                               "bakeoff_key": rec.get("bakeoff_key")})
-    TR.write_heldout_read(planb_record_path(ctx.run_dir.parent, rec["pick_run"]), {"pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "top": top})
-    bkey = rec.get("bakeoff_key")
-    if isinstance(bkey, str) and bkey:
-        TR.write_heldout_read(planb_bakeoff_path(ctx.run_dir.parent, bkey),
-                              {"bakeoff_key": bkey, "pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"],
-                               "data_manifest_sha256": rec.get("data_manifest_sha256"), "arm_runs": rec.get("arm_runs")})
+    _commit_planb_records(TR, ctx, rec, top, pin)
     t = cfg["train"]
     kw = {"stop": ctx.codec.stop} if hasattr(ctx.codec, "stop") else {}
     pairs = [u for u in units_of(ctx.train) if len(u) == 2]
@@ -2693,15 +2767,11 @@ def run_planb(TR, ctx, result: dict) -> dict:
 def run_pick(TR, ctx, result: dict) -> dict:
     """`--mode run5-pick` (items 13-16): the pick the start check made from the arm runs (or the plan-B run) is recorded with the frozen T_LOFO; a WINNER
     is read ONCE on heldout_run5 (its one-shot record was written before the items were loaded) and judged by the unchanged held-out gates. Every pick that
-    finishes writes its bake-off record here, before the outcome is printed."""
+    finishes writes its bake-off record here, before the outcome is printed. The exclusive pin record is written first; the decision marker is linked right after it is won, before the bake-off record. A crash between the pin record and the marker leaves the beside pin record as the evidence (pin_retirement's beside checks already cover it); only that crash plus deleting that record loses the evidence (accepted double fault)."""
     pk = ctx.state["run5"]["rec"]["pick"]
     result["run5"] = {"pick": pk, "lora_rank": ctx.cfg["run5"]["run4_lora_rank"], "run4_lora_rank": ctx.cfg["run5"]["run4_lora_rank"]}
     pin = _heldout_pin(ctx.cfg)
-    if pin:
-        _write_once(_decision_marker_path(ctx.run_dir),
-                    {"kind": "retest" if "planb_run" in pk else "pick", "heldout_sha256": pin, "outcome": pk["outcome"],
-                     "run_id": ctx.state.get("run_id"), "bakeoff_key": pk.get("bakeoff_key")})
-    _write_pick_record(TR, ctx, pk)
+    _commit_pick_records(TR, ctx, pk, pin)
     if pk.get("outcome") != "PLAN_B":
         pin = _heldout_pin(ctx.cfg)
         if pin:
