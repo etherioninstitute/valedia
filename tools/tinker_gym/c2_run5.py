@@ -225,6 +225,17 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _sha_bytes(raw: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _jsonl_bytes(raw: bytes) -> list:
+    """Items parsed from these bytes, the same bytes that were hashed."""
+    text = raw.decode("utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
 def heldout5_path(data_dir: Path, cfg: dict) -> Path:
     f = cfg["run5"]["heldout"]["file"]
     p = Path(f)
@@ -275,14 +286,24 @@ def load_data5(TR, data_dir: Path, cfg: dict) -> dict:
     manifest = T.loads_json(_manifest_text_once(data_dir))
     files = manifest.get("files") if isinstance(manifest, dict) else None
     names = (*DATA_FILES, cfg["run5"]["c1_dev_file"])
+    raw_of = {}
     for name in names:
         rec = files.get(name) if isinstance(files, dict) else None
         if not (isinstance(rec, dict) and isinstance(rec.get("sha256"), str)):
             raise ValueError(f"manifest.json lists no sha256 for {TR._n(name)}")
-        if _sha(data_dir / name) != rec["sha256"]:
+        try:
+            raw = (data_dir / name).read_bytes()
+        except OSError as exc:
+            raise ValueError(f"{TR._n(name)} cannot be read ({TR._exc_text(exc, 120)})") from None
+        if _sha_bytes(raw) != rec["sha256"]:
             raise ValueError(f"{TR._n(name)} does not match the manifest")
-    out = {"manifest": manifest, "train": T.load_jsonl(data_dir / "train.jsonl"), "dev": T.load_jsonl(data_dir / "dev.jsonl"),
-           "replay": T.load_jsonl(data_dir / "replay.jsonl"), "c1_dev": T.load_jsonl(data_dir / cfg["run5"]["c1_dev_file"]), "heldout": []}
+        raw_of[name] = raw
+    try:
+        parsed = {name: _jsonl_bytes(raw_of[name]) for name in names}
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError(f"a data file cannot be parsed ({TR._exc_text(exc, 120)})") from None
+    out = {"manifest": manifest, "train": parsed["train.jsonl"], "dev": parsed["dev.jsonl"],
+           "replay": parsed["replay.jsonl"], "c1_dev": parsed[cfg["run5"]["c1_dev_file"]], "heldout": []}
     for name in ("train", "dev", "replay", "c1_dev"):
         if not out[name]:
             raise ValueError(f"{TR._n(name)} has no items")
@@ -856,6 +877,17 @@ def _content_sha_text(text) -> str | None:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _config_content_sha(path) -> str | None:
+    """sha256 of the canonical JSON of a config file, or None when it cannot be read. Not the raw bytes."""
+    try:
+        p = Path(path)
+        if p.is_symlink() or not p.is_file():
+            return None
+        return _content_sha_text(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, TypeError, ValueError):
+        return None
+
+
 def manifest_content_sha(data_dir) -> str | None:
     """sha256 of the canonical JSON of manifest.json, or None when it cannot be read. Not the raw bytes."""
     return _content_sha_text(_manifest_text_once(data_dir))
@@ -883,6 +915,13 @@ def _manifest_mismatch(data_dir, recorded) -> str | None:
     return None
 
 
+def _different_manifest_shas(shas) -> str | None:
+    """The refusal when arm runs recorded more than one manifest sha, else None."""
+    if len(shas) > 1:
+        return "the data manifest is not the one the arm runs trained on: the arm runs recorded different manifest shas"
+    return None
+
+
 def bakeoff_key(arm_runs: dict, config_sha: str, manifest_sha: str) -> str:
     """One bake-off: the set of arm runs, their config hash and the data manifest sha."""
     import hashlib
@@ -891,9 +930,9 @@ def bakeoff_key(arm_runs: dict, config_sha: str, manifest_sha: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def arm_done_path(root: Path, pin: str, config_sha: str, manifest_sha: str, arm: str) -> Path:
-    """A completed arm's one-shot record, keyed on (held-out pin, config hash, data content sha, arm)."""
-    return Path(root).parent / f"c2_run5_arm_{arm}_{pin}_{config_sha}_{manifest_sha}.json"
+def arm_done_path(root: Path, pin: str, arm: str) -> Path:
+    """A completed arm's one-shot record, keyed on (held-out pin, arm) only. Config and manifest shas live in the record."""
+    return Path(root).parent / f"c2_run5_arm_{arm}_{pin}.json"
 
 
 def bakeoff_pick_path(root: Path, key: str) -> Path:
@@ -976,6 +1015,18 @@ def _pin_chain_problem(root: Path, pin: str, kind: str) -> str | None:
     return None
 
 
+def _named_first_pick_problem(root: Path, pin, named) -> str | None:
+    """Plan B and the re-test must name the run recorded in this pin's first-pick record."""
+    if not isinstance(pin, str) or not pin:
+        return "plan B and the re-test name a run other than this held-out pin's first pick"
+    rec, why = _load_decision(pin_pick_path(root, pin))
+    if why:
+        return why
+    if not (isinstance(rec, dict) and rec.get("run_id") == named):
+        return "plan B and the re-test name a run other than this held-out pin's first pick"
+    return None
+
+
 def _planb_pick_record(root: Path, key) -> bool:
     """True when this bake-off's first-round pick record exists and its outcome is PLAN_B."""
     if not isinstance(key, str) or not key:
@@ -998,7 +1049,7 @@ def _write_arm_done(TR, ctx, spec: dict) -> None:
     pin = _heldout_pin(ctx.cfg)
     if not (isinstance(pin, str) and pin and isinstance(sha, str) and sha and isinstance(msha, str) and msha):
         return
-    path = arm_done_path(ctx.run_dir.parent, pin, sha, msha, spec["arm"])
+    path = arm_done_path(ctx.run_dir.parent, pin, spec["arm"])
     try:
         if os.path.lexists(path):
             raise FileExistsError
@@ -1211,18 +1262,46 @@ def _run_history_problem(run_dir: Path) -> str | None:
     return None
 
 
-def _history_scan_problem(root: Path) -> str | None:
-    """None when the runs folder and every direct run folder can be listed, read and parsed. Else a refusal."""
-    root = Path(root)
+def _linked_run_folder_problem(entry) -> str | None:
+    """A symlinked run folder is refused, never skipped. None when the entry is not a symlink."""
     try:
-        names = os.listdir(root)
-        root_real = os.path.realpath(root)
+        history_link = bool(Path(entry).is_symlink())
     except OSError:
         return _history_unreadable()
+    if history_link:
+        return _history_unreadable()
+    return None
+
+
+def _history_names(root: Path) -> tuple:
+    """(names, root_real, None) or (None, None, a refusal).
+    A runs folder that does not exist (not os.path.lexists) is an empty history: no earlier runs.
+    A symlink, a non-folder, or a folder that exists but cannot be listed is refused."""
+    root = Path(root)
+    try:
+        if not os.path.lexists(root):
+            return [], None, None
+        if root.is_symlink() or not root.is_dir():
+            return None, None, _history_unreadable()
+        return os.listdir(root), os.path.realpath(root), None
+    except OSError:
+        return None, None, _history_unreadable()
+
+
+def _history_scan_problem(root: Path) -> str | None:
+    """None when the runs folder and every direct run folder can be listed, read and parsed. Else a refusal.
+    A runs folder that does not exist is an empty history."""
+    names, root_real, why = _history_names(root)
+    if why:
+        return why
+    root = Path(root)
     for name in names:
         entry = root / name
+        why_link = _linked_run_folder_problem(entry)
+        if why_link:
+            return why_link
         try:
-            if entry.is_symlink() or not entry.is_dir():
+            if not entry.is_dir():
                 continue
             if os.path.dirname(os.path.realpath(entry)) != root_real:
                 continue
@@ -1242,16 +1321,17 @@ def _earlier_same_bakeoff(root: Path, key: str, kind: str):
     why = _history_scan_problem(root)
     if why:
         return why
+    names, root_real, why = _history_names(root)
+    if why:
+        return why
     root = Path(root)
-    try:
-        names = os.listdir(root)
-        root_real = os.path.realpath(root)
-    except OSError:
-        return _history_unreadable()
     for name in names:
         entry = root / name
+        why_link = _linked_run_folder_problem(entry)
+        if why_link:
+            return why_link
         try:
-            if entry.is_symlink() or not entry.is_dir():
+            if not entry.is_dir():
                 continue
             if os.path.dirname(os.path.realpath(entry)) != root_real:
                 continue
@@ -1267,17 +1347,120 @@ def _earlier_same_bakeoff(root: Path, key: str, kind: str):
     return False
 
 
+def _recorded_pin_decision(run_dir: Path):
+    """(kind, pin) when this folder is a pick, plan B or re-test for a held-out pin, else (None, None)."""
+    final = _load_json_file(Path(run_dir) / "final.json")
+    pre = _load_json_file(Path(run_dir) / "prereg.json")
+    mode, pin, planb_run = None, None, None
+    for obj in (final, pre):
+        if not isinstance(obj, dict):
+            continue
+        if mode is None and isinstance(obj.get("mode"), str):
+            mode = obj["mode"]
+        r5 = obj.get("run5") if isinstance(obj.get("run5"), dict) else None
+        if not isinstance(r5, dict):
+            continue
+        if mode is None and isinstance(r5.get("mode"), str):
+            mode = r5["mode"]
+        h = r5.get("heldout")
+        if pin is None and isinstance(h, dict) and isinstance(h.get("sha256"), str) and len(h["sha256"]) == 64:
+            pin = h["sha256"]
+        if pin is None and isinstance(r5.get("heldout_sha256"), str) and len(r5["heldout_sha256"]) == 64:
+            pin = r5["heldout_sha256"]
+        pk = r5.get("pick") if isinstance(r5.get("pick"), dict) else None
+        if isinstance(pk, dict) and planb_run is None and isinstance(pk.get("planb_run"), str) and pk["planb_run"]:
+            planb_run = pk["planb_run"]
+    if not isinstance(pin, str) or mode not in ("run5-pick", "run5-planb"):
+        return None, None
+    if mode == "run5-planb":
+        return "planb", pin
+    if planb_run:
+        return "retest", pin
+    return "pick", pin
+
+
+def _recorded_outcome(run_dir: Path) -> str | None:
+    for name in ("final.json", "prereg.json"):
+        obj = _load_json_file(Path(run_dir) / name)
+        if not isinstance(obj, dict):
+            continue
+        r5 = obj.get("run5") if isinstance(obj.get("run5"), dict) else None
+        if not isinstance(r5, dict):
+            continue
+        pk = r5.get("pick") if isinstance(r5.get("pick"), dict) else None
+        if isinstance(pk, dict) and isinstance(pk.get("outcome"), str):
+            return pk["outcome"]
+        if isinstance(r5.get("outcome"), str):
+            return r5["outcome"]
+    return None
+
+
+def _history_pin_blocks(kind, got_kind, entry) -> bool:
+    """True when a history decision of got_kind blocks this start kind on the same pin."""
+    if got_kind not in ("pick", "planb", "retest"):
+        return False
+    if kind in ("arm", "pick"):
+        return True
+    if kind == "planb":
+        return got_kind in ("planb", "retest") or _recorded_outcome(entry) == "STOP"
+    if kind == "retest":
+        return got_kind == "retest" or _recorded_outcome(entry) == "STOP"
+    return False
+
+
+def _history_pin_problem(root: Path, pin, kind) -> str | None:
+    """Refusal when a run folder still records a decision for this pin. None when history has no such chain."""
+    if not isinstance(pin, str) or not pin:
+        return None
+    why = _history_scan_problem(root)
+    if why:
+        return why
+    names, root_real, why = _history_names(root)
+    if why:
+        return why
+    root = Path(root)
+    for name in names:
+        entry = root / name
+        why_link = _linked_run_folder_problem(entry)
+        if why_link:
+            return why_link
+        try:
+            if not entry.is_dir():
+                continue
+            if os.path.dirname(os.path.realpath(entry)) != root_real:
+                continue
+        except OSError:
+            return _history_unreadable()
+        got_kind, got_pin = _recorded_pin_decision(entry)
+        if got_pin == pin and _history_pin_blocks(kind, got_kind, entry):
+            return "an earlier decision for this held-out pin already exists: deleting the pin records does not reopen it"
+    return None
+
+
+def _arm_after_decision_problem(root: Path, pin: str) -> str | None:
+    """An arm does not run once this pin has any decision record, or history still shows one."""
+    for path in (pin_pick_path(root, pin), pin_planb_path(root, pin), pin_retest_path(root, pin)):
+        rec, why = _load_decision(path)
+        if why:
+            return why
+        if isinstance(rec, dict):
+            return "an arm does not run after a decision on this held-out pin"
+    return _history_pin_problem(root, pin, "arm")
+
+
 def _completed_arm_problem(root: Path, pin, config_sha: str, manifest_sha, arm: str, run_id) -> str | None:
-    """Refusal if this arm's completed-arm record is missing or names another run, else None."""
+    """Refusal if this arm's (pin, arm) record is missing, names another run, or records another canonical config, else None."""
     if not (isinstance(pin, str) and pin and isinstance(config_sha, str) and config_sha and isinstance(manifest_sha, str) and isinstance(arm, str) and isinstance(run_id, str) and run_id):
         return "the named arm run has no completed-arm record for this config and data manifest"
-    path = arm_done_path(root, pin, config_sha, manifest_sha, arm)
+    path = arm_done_path(root, pin, arm)
     try:
         if path.is_symlink() or not path.is_file():
             return "the named arm run has no completed-arm record for this config and data manifest"
         done = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return "the named arm run has no completed-arm record for this config and data manifest"
+    if not isinstance(done, dict) or done.get("config_sha256") != config_sha:
+        return "the arm runs did not record one canonical config"
     if not isinstance(done, dict) or done.get("run_id") != run_id:
         return "the named arm run is not the one in that arm's completed-arm record"
     return None
@@ -1337,14 +1520,25 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
             spec = arm_spec(cfg, args.arm)
         except (ValueError, KeyError) as exc:
             return TR._exc_text(exc, 160), None
-        sha_arm = TR.rw.config_sha256(args.config)
-        if pin and os.path.lexists(arm_done_path(root, pin, sha_arm, manifest_sha, args.arm)):
+        canon = _config_content_sha(getattr(args, "config", None))
+        if not isinstance(canon, str):
+            return "the config content sha cannot be computed", None
+        if pin and os.path.lexists(arm_done_path(root, pin, args.arm)):
             return "this arm already completed once for this config and data manifest (its record is beside the runs folder)", None
-        return None, {"arm": args.arm, "spec": spec, "config_sha256": sha_arm, "data_manifest_sha256": manifest_sha}
+        hist = _history_scan_problem(root)
+        if hist:
+            return hist, None
+        if pin:
+            armed = _arm_after_decision_problem(root, pin)
+            if armed:
+                return armed, None
+        return None, {"arm": args.arm, "spec": spec, "config_sha256": canon, "data_manifest_sha256": manifest_sha}
     hist = _history_scan_problem(root)
     if hist:
         return hist, None
     sha = TR.rw.config_sha256(args.config)
+    canon = _config_content_sha(getattr(args, "config", None))
+    arm_sha = canon if isinstance(canon, str) else ""
     if mode == "run5-planb":
         rec, why = read_pick_run(TR, root, args.pick_run)
         if why:
@@ -1364,13 +1558,19 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         planb_hist = _earlier_same_bakeoff(root, bkey, "planb") if isinstance(bkey, str) and bkey else False
         if planb_hist:
             return planb_hist, None
-        why = _arms_match_done(root, pin, sha, _pick_arm_runs(rec), rec.get("data_manifest_sha256"))
+        why = _arms_match_done(root, pin, arm_sha, _pick_arm_runs(rec), rec.get("data_manifest_sha256"))
         if why:
             return why, None
         if pin:
             pin_planb = _pin_chain_problem(root, pin, "planb")
             if pin_planb:
                 return pin_planb, None
+            tied = _named_first_pick_problem(root, pin, args.pick_run)
+            if tied:
+                return tied, None
+            pin_hist = _history_pin_problem(root, pin, "planb")
+            if pin_hist:
+                return pin_hist, None
         return None, rec
     if args.planb_run is not None:
         rec, why = read_planb_run(TR, root, args.planb_run)
@@ -1391,7 +1591,7 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         retest_hist = _earlier_same_bakeoff(root, bkey, "retest") if isinstance(bkey, str) and bkey else False
         if retest_hist:
             return retest_hist, None
-        why = _arms_match_done(root, pin, sha, _planb_arm_runs(TR, root, rec), rec.get("data_manifest_sha256"))
+        why = _arms_match_done(root, pin, arm_sha, _planb_arm_runs(TR, root, rec), rec.get("data_manifest_sha256"))
         if why:
             return why, None
         pick = pick_from_planb(rec, cfg)
@@ -1402,9 +1602,10 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         if why:
             return why, None
         shas = {r.get("data_manifest_sha256") for r in recs.values() if isinstance(r.get("data_manifest_sha256"), str)}
-        if len(shas) > 1:
-            return "the data manifest is not the one the arm runs trained on: the arm runs recorded different manifest shas", None
-        if len(shas) != 1 or any(not isinstance(r.get("data_manifest_sha256"), str) or len(r["data_manifest_sha256"]) != 64 for r in recs.values()):
+        why = _different_manifest_shas(shas)
+        if why:
+            return why, None
+        if not shas or any(not isinstance(r.get("data_manifest_sha256"), str) or len(r["data_manifest_sha256"]) != 64 for r in recs.values()):
             return "an arm run recorded no data manifest sha", None
         msha = next(iter(shas), None)
         why = _manifest_mismatch(getattr(args, "data_dir", None), msha)
@@ -1415,7 +1616,7 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         if isinstance(msha, str):
             pick["data_manifest_sha256"] = msha
             pick["bakeoff_key"] = bakeoff_key(pick["arm_runs"], sha, msha)
-        why = _arms_match_done(root, pin, sha, pick.get("arm_runs"), msha, {a: r.get("data_manifest_sha256") for a, r in recs.items()})
+        why = _arms_match_done(root, pin, arm_sha, pick.get("arm_runs"), msha, {a: r.get("data_manifest_sha256") for a, r in recs.items()})
         if why:
             return why, None
     if pick["reads_heldout"] and os.path.lexists(TR.heldout_read_path(root, cfg["run5"]["heldout"]["sha256"])):
@@ -1428,6 +1629,14 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
     pin_gate = _pin_chain_problem(root, pin, "retest" if args.planb_run is not None else "pick") if pin else None
     if pin_gate:
         return pin_gate, None
+    if pin and args.planb_run is not None:
+        tied = _named_first_pick_problem(root, pin, rec.get("from_pick") if isinstance(rec, dict) else None)
+        if tied:
+            return tied, None
+    if pin:
+        pin_hist = _history_pin_problem(root, pin, "retest" if args.planb_run is not None else "pick")
+        if pin_hist:
+            return pin_hist, None
     return None, {"pick": pick}
 
 
