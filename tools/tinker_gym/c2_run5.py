@@ -27,6 +27,7 @@ import json
 import math
 import os
 import random
+import tempfile
 import time
 import types
 from datetime import datetime, timezone
@@ -1196,6 +1197,44 @@ def _named_run_ended_without_exit_0(root: Path, rid) -> bool:
     return _ended_without_exit_0(Path(root) / rid)
 
 
+def _retirement_from_markers(root: Path, pin: str) -> str | None:
+    """Decision markers of this pin after the beside checks. Same folder walk as the history scan.
+    WINNER or STOP retires the pin. A PLAN_B pick or plan-B pass that ended without exit 0 retires it. Exit 0 leaves the chain open."""
+    names, root_real, why = _history_names(root)
+    if why:
+        return "the history cannot be read"
+    root = Path(root)
+    for name in names:
+        entry = root / name
+        why_link = _linked_run_folder_problem(entry)
+        if why_link:
+            return "the history cannot be read"
+        try:
+            if not entry.is_dir():
+                continue
+            if os.path.dirname(os.path.realpath(entry)) != root_real:
+                continue
+        except OSError:
+            return "the history cannot be read"
+        obj, why = _read_json_evidence(_decision_marker_path(entry))
+        if why:
+            return "the history cannot be read"
+        if obj is None:
+            continue
+        if not _decision_marker_ok(obj):
+            return "the history cannot be read"
+        if obj.get("heldout_sha256") != pin:
+            continue
+        outcome, kind = obj.get("outcome"), obj.get("kind")
+        if outcome in ("WINNER", "STOP"):
+            return "its pick decided"
+        if kind == "pick" and outcome == "PLAN_B" and _ended_without_exit_0(entry):
+            return "its PLAN_B pick crashed"
+        if kind == "planb" and _ended_without_exit_0(entry):
+            return "its plan-B pass crashed"
+    return None
+
+
 def pin_retirement(TR, root, pin) -> str | None:
     """Why this held-out pin is retired, else None. Read-only. Fixed words only."""
     if not isinstance(pin, str) or not pin:
@@ -1225,7 +1264,7 @@ def pin_retirement(TR, root, pin) -> str | None:
         return "its PLAN_B pick crashed"
     if isinstance(planb, dict) and _named_run_ended_without_exit_0(root, planb.get("planb_run")):
         return "its plan-B pass crashed"
-    return None
+    return _retirement_from_markers(root, pin)
 
 
 def _pin_retired_refusal(TR, root, pin) -> str | None:
@@ -1349,9 +1388,31 @@ def _dev_seen_marker_path(run_dir: Path) -> Path:
     return Path(run_dir) / "run5_dev_seen.json"
 
 
-def _write_dev_seen_marker(run_dir: Path, body: dict) -> None:
-    """Dev-was-shown, inside this run folder, before any Dev output. One shot: full bytes to a temp file in this folder, linked to the marker name (fails if it exists), then the temp is removed."""
-    path = _dev_seen_marker_path(run_dir)
+def _decision_marker_path(run_dir: Path) -> Path:
+    return Path(run_dir) / "run5_decision.json"
+
+
+def atomic_write_text(path, text) -> None:
+    """Write text onto path atomically. A temp file in the same folder is written, flushed and fsynced, then os.replace'd onto path. The temp is removed if anything fails before the replace."""
+    path = Path(path)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _write_once(path: Path, body: dict) -> None:
+    """One shot: full bytes to a temp file in the same folder, fsynced, linked onto path (fails if it exists), then the temp is removed."""
+    path = Path(path)
     text = json.dumps(body)
     tmp = path.with_name("." + path.name + "." + str(os.getpid()) + "." + str(time.time_ns()) + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -1368,9 +1429,27 @@ def _write_dev_seen_marker(run_dir: Path, body: dict) -> None:
         os.unlink(tmp)
 
 
+def _write_dev_seen_marker(run_dir: Path, body: dict) -> None:
+    """Dev-was-shown, inside this run folder, before any Dev output. One shot: full bytes to a temp file in this folder, linked to the marker name (fails if it exists), then the temp is removed."""
+    _write_once(_dev_seen_marker_path(run_dir), body)
+
+
+def _decision_marker_ok(obj) -> bool:
+    return (isinstance(obj, dict) and obj.get("kind") in ("pick", "planb", "retest")
+            and _hex_pin(obj.get("heldout_sha256")) is not None and isinstance(obj.get("outcome"), str))
+
+
+def _load_decision_marker(run_dir: Path):
+    """The decision marker when it is present and well formed, else None. Unreadable or malformed is _run_history_problem's refusal."""
+    obj, why = _read_json_evidence(_decision_marker_path(run_dir))
+    if why or not _decision_marker_ok(obj):
+        return None
+    return obj
+
+
 def _record_dev_shown(TR, ctx, spec: dict) -> None:
     """The arm's one-shot beside record is the arbiter, before any Dev row, score or event is persisted.
-    Exactly one racer wins the exclusive link. Then this run's dev-seen marker, then a re-scan of other folders.
+    Exactly one racer wins the exclusive link. Then this run's dev-seen marker, then a re-scan of other folders' dev-seen markers only.
     A refusal discards this run's Dev results: the caller does not persist them."""
     rec = ctx.state["run5"]["rec"]
     sha, msha = rec.get("config_sha256"), rec.get("data_manifest_sha256")
@@ -1385,7 +1464,7 @@ def _record_dev_shown(TR, ctx, spec: dict) -> None:
     except FileExistsError:
         raise RuntimeError("another run of this arm showed its Dev results first: this run's Dev results were discarded unseen") from None
     _write_dev_seen_marker(ctx.run_dir, body)
-    raced = _prior_arm_run_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)
+    raced = _marker_scan_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)
     if raced == "the history cannot be read":
         raise RuntimeError("the history cannot be read")
     if raced:
@@ -1551,39 +1630,17 @@ def run5_cfg(cfg: dict) -> dict:
 
 
 def _recorded_bakeoff(run_dir: Path) -> tuple[str | None, str | None]:
-    """(kind, bakeoff_key) from a run's final or prereg. kind is pick, planb or retest; else (None, None)."""
-    final = _load_json_file(run_dir / "final.json")
-    pre = _load_json_file(run_dir / "prereg.json")
-    mode, key, pick = None, None, None
-    for obj in (final, pre):
-        if not isinstance(obj, dict):
-            continue
-        if mode is None and isinstance(obj.get("mode"), str):
-            mode = obj["mode"]
-        r5 = obj.get("run5") if isinstance(obj.get("run5"), dict) else None
-        if not isinstance(r5, dict):
-            continue
-        if mode is None and isinstance(r5.get("mode"), str):
-            mode = r5["mode"]
-        if key is None and isinstance(r5.get("bakeoff_key"), str) and r5["bakeoff_key"]:
-            key = r5["bakeoff_key"]
-        pk = r5.get("pick") if isinstance(r5.get("pick"), dict) else None
-        if isinstance(pk, dict):
-            if pick is None:
-                pick = pk
-            if key is None and isinstance(pk.get("bakeoff_key"), str) and pk["bakeoff_key"]:
-                key = pk["bakeoff_key"]
-    if not isinstance(key, str) or not key or mode not in ("run5-pick", "run5-planb"):
+    """(kind, bakeoff_key) from this folder's decision marker only, else (None, None). No marker, no decision."""
+    marker = _load_decision_marker(run_dir)
+    key = marker.get("bakeoff_key") if isinstance(marker, dict) else None
+    if not isinstance(marker, dict) or not isinstance(key, str) or not key:
         return None, None
-    if mode == "run5-planb":
-        return "planb", key
-    if isinstance(pick, dict) and isinstance(pick.get("planb_run"), str) and pick["planb_run"]:
-        return "retest", key
-    return "pick", key
+    return marker["kind"], key
 
 
 def _run_history_problem(run_dir: Path) -> str | None:
-    """Refusal when a run folder that could hold a pick, plan-B or re-test record cannot be read or parsed."""
+    """Refusal when a run folder that could hold a pick, plan-B or re-test record cannot be read or parsed.
+    A decision marker that is present but unreadable or malformed is the same refusal."""
     for name in ("final.json", "prereg.json"):
         path = Path(run_dir) / name
         try:
@@ -1596,6 +1653,9 @@ def _run_history_problem(run_dir: Path) -> str | None:
             json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeError):
             return _history_unreadable()
+    obj, why = _read_json_evidence(_decision_marker_path(run_dir))
+    if why or (obj is not None and not _decision_marker_ok(obj)):
+        return _history_unreadable()
     return None
 
 
@@ -1685,51 +1745,19 @@ def _earlier_same_bakeoff(root: Path, key: str, kind: str):
 
 
 def _recorded_pin_decision(run_dir: Path):
-    """(kind, pin) when this folder is a pick, plan B or re-test for a held-out pin, else (None, None)."""
-    final = _load_json_file(Path(run_dir) / "final.json")
-    pre = _load_json_file(Path(run_dir) / "prereg.json")
-    mode, pin, planb_run = None, None, None
-    for obj in (final, pre):
-        if not isinstance(obj, dict):
-            continue
-        if mode is None and isinstance(obj.get("mode"), str):
-            mode = obj["mode"]
-        r5 = obj.get("run5") if isinstance(obj.get("run5"), dict) else None
-        if not isinstance(r5, dict):
-            continue
-        if mode is None and isinstance(r5.get("mode"), str):
-            mode = r5["mode"]
-        h = r5.get("heldout")
-        if pin is None and isinstance(h, dict) and isinstance(h.get("sha256"), str) and len(h["sha256"]) == 64:
-            pin = h["sha256"]
-        if pin is None and isinstance(r5.get("heldout_sha256"), str) and len(r5["heldout_sha256"]) == 64:
-            pin = r5["heldout_sha256"]
-        pk = r5.get("pick") if isinstance(r5.get("pick"), dict) else None
-        if isinstance(pk, dict) and planb_run is None and isinstance(pk.get("planb_run"), str) and pk["planb_run"]:
-            planb_run = pk["planb_run"]
-    if not isinstance(pin, str) or mode not in ("run5-pick", "run5-planb"):
+    """(kind, pin) when this folder's decision marker records a pick, plan B or re-test, else (None, None). No marker, no decision."""
+    marker = _load_decision_marker(run_dir)
+    if marker is None:
         return None, None
-    if mode == "run5-planb":
-        return "planb", pin
-    if planb_run:
-        return "retest", pin
-    return "pick", pin
+    return marker["kind"], marker["heldout_sha256"]
 
 
 def _recorded_outcome(run_dir: Path) -> str | None:
-    for name in ("final.json", "prereg.json"):
-        obj = _load_json_file(Path(run_dir) / name)
-        if not isinstance(obj, dict):
-            continue
-        r5 = obj.get("run5") if isinstance(obj.get("run5"), dict) else None
-        if not isinstance(r5, dict):
-            continue
-        pk = r5.get("pick") if isinstance(r5.get("pick"), dict) else None
-        if isinstance(pk, dict) and isinstance(pk.get("outcome"), str):
-            return pk["outcome"]
-        if isinstance(r5.get("outcome"), str):
-            return r5["outcome"]
-    return None
+    marker = _load_decision_marker(run_dir)
+    outcome = marker.get("outcome") if isinstance(marker, dict) else None
+    if not isinstance(outcome, str):
+        return None
+    return outcome
 
 
 def _history_pin_blocks(kind, got_kind, entry) -> bool:
@@ -1910,6 +1938,44 @@ def _prior_arm_run_problem(root: Path, pin: str, arm: str, skip: Path | None = N
         why = _arm_folder_blocks(entry, pin, arm)
         if why:
             return why
+    return None
+
+
+def _marker_scan_problem(root: Path, pin: str, arm: str, skip: Path | None = None) -> str | None:
+    """Every run that showed Dev or finished exit 0 linked its marker atomically before any Dev output, so at the Dev-shown moment the marker is the whole evidence; sibling final/prereg files may be mid-write.
+    Same folder walk as _prior_arm_run_problem. An absent marker does not block. Present but unreadable or malformed refuses. The same pin and arm is ARM_USED. skip is excluded by resolved path."""
+    if not (_hex_pin(pin) and arm in ARMS):
+        return None
+    names, root_real, why = _history_names(root)
+    if why:
+        return why
+    root = Path(root)
+    for name in names:
+        entry = root / name
+        try:
+            if skip is not None and os.path.realpath(entry) == os.path.realpath(skip):
+                continue
+        except OSError:
+            return _history_unreadable()
+        why_link = _linked_run_folder_problem(entry)
+        if why_link:
+            return why_link
+        try:
+            if not entry.is_dir():
+                continue
+            if os.path.dirname(os.path.realpath(entry)) != root_real:
+                continue
+        except OSError:
+            return _history_unreadable()
+        marker, why = _read_json_evidence(_dev_seen_marker_path(entry))
+        if why:
+            return why
+        if marker is None:
+            continue
+        if marker.get("dev_seen") is not True or _record_arm(marker) is None or _record_pin(marker) is None:
+            return _history_unreadable()
+        if _record_pin(marker) == pin and _record_arm(marker) == arm:
+            return ARM_USED
     return None
 
 
@@ -2479,13 +2545,13 @@ def _set_arm_refusal_verdict(result: dict, exc: BaseException) -> None:
 
 
 def _pre_dev_check(TR, ctx, spec: dict) -> None:
-    """Before any Dev call, so no Dev money is spent on a used arm. History-unreadable text stays as it is."""
+    """Before any Dev call, so no Dev money is spent on a used arm. The beside record still blocks. The folder scan reads dev-seen markers only. History-unreadable text stays as it is."""
     pin = _heldout_pin(ctx.cfg)
     if not isinstance(pin, str) or not pin:
         return
     if os.path.lexists(arm_done_path(ctx.run_dir.parent, pin, spec["arm"])):
         raise RuntimeError("this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed")
-    prior = _prior_arm_run_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)
+    prior = _marker_scan_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)
     if prior == "the history cannot be read":
         raise RuntimeError("the history cannot be read")
     if prior:
@@ -2551,6 +2617,9 @@ def run_planb(TR, ctx, result: dict) -> dict:
     meter = ctx.meters["stage1"]
     pin = _heldout_pin(ctx.cfg)
     if pin:
+        _write_once(_decision_marker_path(ctx.run_dir),
+                    {"kind": "planb", "heldout_sha256": pin, "outcome": "PLAN_B", "run_id": ctx.state["run_id"],
+                     "pick_run": rec["pick_run"], "bakeoff_key": rec.get("bakeoff_key")})
         TR.write_heldout_read(pin_planb_path(ctx.run_dir.parent, pin),
                               {"heldout_sha256": pin, "pick_run": rec["pick_run"], "planb_run": ctx.state["run_id"], "outcome": "PLAN_B",
                                "bakeoff_key": rec.get("bakeoff_key")})
@@ -2627,6 +2696,11 @@ def run_pick(TR, ctx, result: dict) -> dict:
     finishes writes its bake-off record here, before the outcome is printed."""
     pk = ctx.state["run5"]["rec"]["pick"]
     result["run5"] = {"pick": pk, "lora_rank": ctx.cfg["run5"]["run4_lora_rank"], "run4_lora_rank": ctx.cfg["run5"]["run4_lora_rank"]}
+    pin = _heldout_pin(ctx.cfg)
+    if pin:
+        _write_once(_decision_marker_path(ctx.run_dir),
+                    {"kind": "retest" if "planb_run" in pk else "pick", "heldout_sha256": pin, "outcome": pk["outcome"],
+                     "run_id": ctx.state.get("run_id"), "bakeoff_key": pk.get("bakeoff_key")})
     _write_pick_record(TR, ctx, pk)
     if pk.get("outcome") != "PLAN_B":
         pin = _heldout_pin(ctx.cfg)

@@ -3856,7 +3856,10 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         run_meter.sink = writer.write
         # (the arm meters have no sink: every charge goes through GuardedMeter to the run meter too, so each cost is ONE line, which C1's close_evidence sums)
         prereg = _prereg(args, cfg, data, est, c1_state, run_id, prov)
-        (run_dir / "prereg.json").write_text(json.dumps(prereg, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
+        if state["mode"] in RUN5_MODES:
+            r5.atomic_write_text(run_dir / "prereg.json", json.dumps(prereg, indent=1, sort_keys=True, default=str) + "\n")
+        else:
+            (run_dir / "prereg.json").write_text(json.dumps(prereg, indent=1, sort_keys=True, default=str) + "\n", encoding="utf-8")
         state["prereg_sha256"] = c1.sha256_file(run_dir / "prereg.json")
         if free:                                                    # the run's own record of its model, which C1's folder gate reads (`_c0_status`): a train.log naming only the free id vouches for the files written after the open
             (run_dir / "train.log").write_text("run " + run_id + " mode=c2-free model=" + model + "\n", encoding="utf-8")
@@ -4051,7 +4054,10 @@ def _final(run_dir: Path, args, state: dict, result: dict, run_meter, meters, co
                                          ("PASS" if ctl else "FAIL" if ctl is not None else "not run"))
     if state.get("free_tier"):                                # the free id moved no money: the folder's money fields at 0.0, the shadow dollars beside them
         final = shadow_record(final)
-    c1.write_json(run_dir / "final.json", final)
+    if state.get("mode") in RUN5_MODES:
+        r5.atomic_write_text(run_dir / "final.json", json.dumps(final, indent=1, sort_keys=True, default=str, allow_nan=False) + "\n")
+    else:
+        c1.write_json(run_dir / "final.json", final)
     return final
 
 
