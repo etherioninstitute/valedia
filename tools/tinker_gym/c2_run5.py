@@ -729,7 +729,38 @@ def _same_basis(pre: dict) -> dict:
             "c1_checkpoint": pre.get("c1_checkpoint"), "heldout": r5.get("heldout")}
 
 
-def read_arm_runs(TR, root: Path, spec: str, cfg: dict, config_sha: str) -> tuple[dict | None, str | None]:
+def _arm_record_config_sha(root: Path, cfg: dict, arm: str) -> str | None:
+    """Canonical config sha stored in this arm's beside record, or None when that record is absent."""
+    pin = _heldout_pin(cfg)
+    if not isinstance(pin, str) or arm not in ARMS:
+        return None
+    path = arm_done_path(Path(root), pin, arm)
+    try:
+        if not os.path.lexists(path) or path.is_symlink() or not path.is_file():
+            return None
+        done = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    sha = done.get("config_sha256") if isinstance(done, dict) else None
+    if isinstance(sha, str) and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha):
+        return sha
+    return None
+
+
+def _arm_record_config_agreement(root: Path, cfg: dict, arms) -> str:
+    """same if every arm record shares one canonical config sha; differ if they disagree; missing if any lacks one."""
+    shas = []
+    for arm in arms:
+        sha = _arm_record_config_sha(root, cfg, str(arm))
+        if sha is None:
+            return "missing"
+        shas.append(sha)
+    if shas and len(set(shas)) == 1:
+        return "same"
+    return "differ"
+
+
+def read_arm_runs(TR, root: Path, spec: str, cfg: dict, config_sha: str, canon_sha: str | None = None) -> tuple[dict | None, str | None]:
     """The arm runs --arm-runs names (A=id,B=id,C=id; READ-ONLY): ({arm: record}, None) or (None, the one refusal). Every arm of run5.bakeoff_arms once,
     distinct runs, each a finished run5-arm run of its arm, all on one config (this run's), one code version, one data manifest, one C1 checkpoint and one
     held-out pin. The bake-off is keyed on each run's recorded id (state/final files, else the directory entry), never the typed text."""
@@ -766,9 +797,18 @@ def read_arm_runs(TR, root: Path, spec: str, cfg: dict, config_sha: str) -> tupl
             got_sha = pre5.get("data_manifest_sha256")
         if isinstance(got_sha, str):
             recs[arm]["data_manifest_sha256"] = got_sha
+    agreement = _arm_record_config_agreement(root, cfg, [p[0] for p in pairs])
+    if agreement == "differ":
+        return None, "--arm-runs: the arm runs do not share one config hash: they are not one bake-off"
     for key, what in (("config_sha256", "config hash"), ("code", "code version"), ("data", "data manifest"), ("c1_checkpoint", "C1 checkpoint"), ("heldout", "heldout_run5 pin")):
+        if key == "config_sha256" and agreement == "same":
+            continue
         if basis[0][key] in (None, (None, None)) or any(b[key] != basis[0][key] for b in basis):
             return None, f"--arm-runs: the arm runs do not share one {what}: they are not one bake-off"
+    if agreement == "same" and isinstance(canon_sha, str):
+        if _arm_record_config_sha(root, cfg, pairs[0][0]) != canon_sha:
+            return None, "--arm-runs: the arm runs were made with another config than this run's"
+        config_sha = basis[0]["config_sha256"]
     if basis[0]["config_sha256"] != config_sha:
         return None, "--arm-runs: the arm runs were made with another config than this run's"
     return recs, None
@@ -1027,6 +1067,18 @@ def _named_first_pick_problem(root: Path, pin, named) -> str | None:
     return None
 
 
+def _named_planb_run_problem(root: Path, pin, planb_run) -> str | None:
+    """The re-test must be the planb_run named in this pin's plan-B record, not only its from_pick."""
+    if not isinstance(pin, str) or not pin:
+        return "the re-test names a plan-B run other than this held-out pin's plan B"
+    rec, why = _load_decision(pin_planb_path(root, pin))
+    if why:
+        return why
+    if not (isinstance(rec, dict) and isinstance(rec.get("planb_run"), str) and rec.get("planb_run") == planb_run):
+        return "the re-test names a plan-B run other than this held-out pin's plan B"
+    return None
+
+
 def _planb_pick_record(root: Path, key) -> bool:
     """True when this bake-off's first-round pick record exists and its outcome is PLAN_B."""
     if not isinstance(key, str) or not key:
@@ -1041,20 +1093,40 @@ def _planb_pick_record(root: Path, key) -> bool:
     return isinstance(rec, dict) and rec.get("outcome") == "PLAN_B"
 
 
+def _dev_seen_marker_path(run_dir: Path) -> Path:
+    return Path(run_dir) / "run5_dev_seen.json"
+
+
+def _write_dev_seen_marker(run_dir: Path, body: dict) -> None:
+    """Dev-was-shown, inside this run folder, before any Dev output. Same moment as the beside record."""
+    path = _dev_seen_marker_path(run_dir)
+    text = json.dumps(body)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    path.write_text(text, encoding="utf-8")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _write_arm_done(TR, ctx, spec: dict) -> None:
     """The arm's one-shot record, written before any Dev row, score or event. A crash before this leaves the arm re-runnable.
-    If the record is already present, this run was not recorded."""
+    The in-folder dev-seen marker is written at the same moment as the beside record. If that beside record is already present, this run was not recorded."""
     rec = ctx.state["run5"]["rec"]
     sha, msha = rec.get("config_sha256"), rec.get("data_manifest_sha256")
     pin = _heldout_pin(ctx.cfg)
     if not (isinstance(pin, str) and pin and isinstance(sha, str) and sha and isinstance(msha, str) and msha):
         return
+    body = {"arm": spec["arm"], "run_id": ctx.state.get("run_id"), "config_sha256": sha,
+            "data_manifest_sha256": msha, "heldout_sha256": pin, "dev_seen": True}
+    _write_dev_seen_marker(ctx.run_dir, body)
     path = arm_done_path(ctx.run_dir.parent, pin, spec["arm"])
     try:
         if os.path.lexists(path):
             raise FileExistsError
-        TR.write_heldout_read(path, {"arm": spec["arm"], "run_id": ctx.state.get("run_id"), "config_sha256": sha,
-                                     "data_manifest_sha256": msha, "heldout_sha256": pin, "dev_seen": True})
+        TR.write_heldout_read(path, body)
     except FileExistsError:
         raise RuntimeError("this arm run was not recorded: the completed-arm record was already present") from None
 
@@ -1437,6 +1509,140 @@ def _history_pin_problem(root: Path, pin, kind) -> str | None:
     return None
 
 
+def _hex_pin(value) -> str | None:
+    if isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value):
+        return value
+    return None
+
+
+def _record_pin(obj) -> str | None:
+    if not isinstance(obj, dict):
+        return None
+    pin = _hex_pin(obj.get("heldout_sha256"))
+    if pin:
+        return pin
+    r5 = obj.get("run5") if isinstance(obj.get("run5"), dict) else None
+    if isinstance(r5, dict):
+        pin = _hex_pin(r5.get("heldout_sha256"))
+        if pin:
+            return pin
+        held = r5.get("heldout")
+        if isinstance(held, dict):
+            pin = _hex_pin(held.get("sha256"))
+            if pin:
+                return pin
+    held = obj.get("heldout")
+    if isinstance(held, dict):
+        return _hex_pin(held.get("sha256"))
+    return None
+
+
+def _record_arm(obj) -> str | None:
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("arm") in ARMS:
+        return obj["arm"]
+    r5 = obj.get("run5") if isinstance(obj.get("run5"), dict) else None
+    if isinstance(r5, dict) and r5.get("arm") in ARMS:
+        return r5["arm"]
+    return None
+
+
+def _record_mode(obj) -> str | None:
+    if not isinstance(obj, dict):
+        return None
+    if isinstance(obj.get("mode"), str):
+        return obj["mode"]
+    r5 = obj.get("run5") if isinstance(obj.get("run5"), dict) else None
+    if isinstance(r5, dict) and isinstance(r5.get("mode"), str):
+        return r5["mode"]
+    return None
+
+
+def _read_json_evidence(path: Path):
+    """(obj, None) when absent or a JSON object; (None, refusal) when unreadable or not an object."""
+    path = Path(path)
+    try:
+        if not os.path.lexists(path):
+            return None, None
+        if path.is_symlink() or not path.is_file():
+            return None, _history_unreadable()
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None, _history_unreadable()
+    if obj is None:
+        return None, None
+    if not isinstance(obj, dict):
+        return None, _history_unreadable()
+    return obj, None
+
+
+def _arm_folder_blocks(entry: Path, pin: str, arm: str) -> str | None:
+    """Refusal when this folder records a run5-arm of pin and arm that finished (exit 0) or reached Dev. Else None.
+    Match the recorded pin and arm, never the folder name. A nonzero-exit final.json without the dev-seen marker does not block."""
+    marker, why = _read_json_evidence(_dev_seen_marker_path(entry))
+    if why:
+        return why
+    final_path = Path(entry) / "final.json"
+    try:
+        final_exists = os.path.lexists(final_path)
+    except OSError:
+        return _history_unreadable()
+    final, why = _read_json_evidence(final_path) if final_exists else (None, None)
+    if why:
+        return why
+    if final_exists and not isinstance(final, dict):
+        return _history_unreadable()
+    pre, why = _read_json_evidence(Path(entry) / "prereg.json")
+    if why:
+        return why
+    if marker is not None and (marker.get("dev_seen") is not True or _record_arm(marker) is None or _record_pin(marker) is None):
+        return _history_unreadable()
+    pins = [p for p in (_record_pin(marker), _record_pin(final), _record_pin(pre)) if p]
+    arms = [a for a in (_record_arm(marker), _record_arm(final), _record_arm(pre)) if a]
+    modes = [m for m in (_record_mode(final), _record_mode(pre)) if m]
+    if pins and any(p != pins[0] for p in pins):
+        return _history_unreadable()
+    if arms and any(a != arms[0] for a in arms):
+        return _history_unreadable()
+    recorded_pin = pins[0] if pins else None
+    recorded_arm = arms[0] if arms else None
+    mode = next((m for m in modes if m in RUN5_MODES), None)
+    marker_hit = bool(marker is not None and marker.get("dev_seen") is True and _record_pin(marker) == pin and _record_arm(marker) == arm)
+    completed = (isinstance(final, dict) and final.get("exit_code") == 0 and mode == "run5-arm"
+                 and recorded_pin == pin and recorded_arm == arm)
+    if marker_hit or completed:
+        return "an earlier arm run for this held-out pin already reached Dev or completed: deleting the arm record does not reopen it"
+    return None
+
+
+def _prior_arm_run_problem(root: Path, pin: str, arm: str) -> str | None:
+    """Arm start: a same-pin same-arm folder blocks on the dev-seen marker or a final.json exit 0.
+    A nonzero-exit final.json without that marker does not block. Unreadable or malformed evidence refuses."""
+    if not (_hex_pin(pin) and arm in ARMS):
+        return None
+    names, root_real, why = _history_names(root)
+    if why:
+        return why
+    root = Path(root)
+    for name in names:
+        entry = root / name
+        why_link = _linked_run_folder_problem(entry)
+        if why_link:
+            return why_link
+        try:
+            if not entry.is_dir():
+                continue
+            if os.path.dirname(os.path.realpath(entry)) != root_real:
+                continue
+        except OSError:
+            return _history_unreadable()
+        why = _arm_folder_blocks(entry, pin, arm)
+        if why:
+            return why
+    return None
+
+
 def _arm_after_decision_problem(root: Path, pin: str) -> str | None:
     """An arm does not run once this pin has any decision record, or history still shows one."""
     for path in (pin_pick_path(root, pin), pin_planb_path(root, pin), pin_retest_path(root, pin)):
@@ -1448,7 +1654,7 @@ def _arm_after_decision_problem(root: Path, pin: str) -> str | None:
     return _history_pin_problem(root, pin, "arm")
 
 
-def _completed_arm_problem(root: Path, pin, config_sha: str, manifest_sha, arm: str, run_id) -> str | None:
+def _completed_arm_problem(root: Path, pin, config_sha: str, manifest_sha, arm: str, run_id, *, match_canon: bool = True) -> str | None:
     """Refusal if this arm's (pin, arm) record is missing, names another run, or records another canonical config, else None."""
     if not (isinstance(pin, str) and pin and isinstance(config_sha, str) and config_sha and isinstance(manifest_sha, str) and isinstance(arm, str) and isinstance(run_id, str) and run_id):
         return "the named arm run has no completed-arm record for this config and data manifest"
@@ -1459,19 +1665,23 @@ def _completed_arm_problem(root: Path, pin, config_sha: str, manifest_sha, arm: 
         done = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return "the named arm run has no completed-arm record for this config and data manifest"
-    if not isinstance(done, dict) or done.get("config_sha256") != config_sha:
+    got = done.get("config_sha256") if isinstance(done, dict) else None
+    if match_canon:
+        if not isinstance(done, dict) or got != config_sha:
+            return "the arm runs did not record one canonical config"
+    elif not (isinstance(got, str) and len(got) == 64 and all(c in "0123456789abcdef" for c in got)):
         return "the arm runs did not record one canonical config"
     if not isinstance(done, dict) or done.get("run_id") != run_id:
         return "the named arm run is not the one in that arm's completed-arm record"
     return None
 
 
-def _arms_match_done(root: Path, pin, config_sha: str, arm_runs, manifest_sha, per_arm: dict | None = None) -> str | None:
+def _arms_match_done(root: Path, pin, config_sha: str, arm_runs, manifest_sha, per_arm: dict | None = None, *, match_canon: bool = True) -> str | None:
     if not isinstance(arm_runs, dict) or not arm_runs:
         return "the named arm run has no completed-arm record for this config and data manifest"
     for arm, rid in arm_runs.items():
         msha = per_arm.get(arm) if isinstance(per_arm, dict) and isinstance(per_arm.get(arm), str) else manifest_sha
-        why = _completed_arm_problem(root, pin, config_sha, msha, str(arm), rid)
+        why = _completed_arm_problem(root, pin, config_sha, msha, str(arm), rid, match_canon=match_canon)
         if why:
             return why
     return None
@@ -1532,6 +1742,10 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
             armed = _arm_after_decision_problem(root, pin)
             if armed:
                 return armed, None
+            if not os.path.lexists(arm_done_path(root, pin, args.arm)):
+                prior = _prior_arm_run_problem(root, pin, args.arm)
+                if prior:
+                    return prior, None
         return None, {"arm": args.arm, "spec": spec, "config_sha256": canon, "data_manifest_sha256": manifest_sha}
     hist = _history_scan_problem(root)
     if hist:
@@ -1598,7 +1812,7 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         pick["bakeoff_key"] = bkey
         pick["data_manifest_sha256"] = rec.get("data_manifest_sha256")
     else:
-        recs, why = read_arm_runs(TR, root, args.arm_runs, cfg, sha)
+        recs, why = read_arm_runs(TR, root, args.arm_runs, cfg, sha, canon if isinstance(canon, str) else None)
         if why:
             return why, None
         shas = {r.get("data_manifest_sha256") for r in recs.values() if isinstance(r.get("data_manifest_sha256"), str)}
@@ -1616,7 +1830,7 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         if isinstance(msha, str):
             pick["data_manifest_sha256"] = msha
             pick["bakeoff_key"] = bakeoff_key(pick["arm_runs"], sha, msha)
-        why = _arms_match_done(root, pin, arm_sha, pick.get("arm_runs"), msha, {a: r.get("data_manifest_sha256") for a, r in recs.items()})
+        why = _arms_match_done(root, pin, arm_sha, pick.get("arm_runs"), msha, {a: r.get("data_manifest_sha256") for a, r in recs.items()}, match_canon=False)
         if why:
             return why, None
     if pick["reads_heldout"] and os.path.lexists(TR.heldout_read_path(root, cfg["run5"]["heldout"]["sha256"])):
@@ -1633,6 +1847,9 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         tied = _named_first_pick_problem(root, pin, rec.get("from_pick") if isinstance(rec, dict) else None)
         if tied:
             return tied, None
+        named_pb = _named_planb_run_problem(root, pin, args.planb_run)
+        if named_pb:
+            return named_pb, None
     if pin:
         pin_hist = _history_pin_problem(root, pin, "retest" if args.planb_run is not None else "pick")
         if pin_hist:
