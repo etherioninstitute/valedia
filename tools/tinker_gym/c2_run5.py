@@ -1135,7 +1135,7 @@ def _write_arm_done(TR, ctx, spec: dict) -> None:
         if raced == "the history cannot be read":
             raise RuntimeError("the history cannot be read")
         if raced:
-            raise RuntimeError("an earlier arm run for this held-out pin already reached Dev or completed: deleting the arm record does not reopen it")
+            raise RuntimeError("an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand")
         TR.write_heldout_read(path, body)
     except FileExistsError:
         raise RuntimeError("this arm run was not recorded: the completed-arm record was already present") from None
@@ -1622,7 +1622,7 @@ def _arm_folder_blocks(entry: Path, pin: str, arm: str) -> str | None:
     completed = (isinstance(final, dict) and final.get("exit_code") == 0 and mode == "run5-arm"
                  and recorded_pin == pin and recorded_arm == arm)
     if marker_hit or completed:
-        return "an earlier arm run for this held-out pin already reached Dev or completed: deleting the arm record does not reopen it"
+        return "an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand"
     return None
 
 

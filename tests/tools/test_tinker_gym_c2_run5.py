@@ -1279,6 +1279,10 @@ MUT5 = {
                       "    rec, why = _load_decision(pin_planb_path(root, pin))",
                       "    rec, why = None, None",
                       [("test_named_planb_run_problem_refuses_an_unreadable_pin_record",)]),
+    "R7_write_then_check": ("c2_run5",
+                            '    _write_dev_seen_marker(ctx.run_dir, body)\n    path = arm_done_path(ctx.run_dir.parent, pin, spec["arm"])\n    try:\n        if os.path.lexists(path):\n            raise FileExistsError\n        raced = _prior_arm_run_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)',
+                            '    path = arm_done_path(ctx.run_dir.parent, pin, spec["arm"])\n    try:\n        if os.path.lexists(path):\n            raise FileExistsError\n        raced = _prior_arm_run_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)\n        _write_dev_seen_marker(ctx.run_dir, body)',
+                            [("test_write_then_check_refuses_the_racer_paused_at_its_marker",)]),
 }
 
 
@@ -2190,7 +2194,7 @@ def test_deleted_beside_record_reopens_only_a_crash_before_dev(tmp_path):
         path.unlink()
     b2 = R5Backend()
     code, d2, err, _ = run_main(tmp_path, cfg, b2, "--mode", "run5-arm", "--arm", "B", run_id="c2-r5-post2")
-    assert code == TR.EXIT_REFUSED and "arm record does not reopen" in err and not b2.opened and not d2.exists()
+    assert code == TR.EXIT_REFUSED and "an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand" in err and not b2.opened and not d2.exists()
     code, d3, err, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-arm", "--arm", "C", run_id="c2-r5-okc")
     assert code == TR.EXIT_OK, err
     assert (d3 / "run5_dev_seen.json").is_file()
@@ -2198,7 +2202,7 @@ def test_deleted_beside_record_reopens_only_a_crash_before_dev(tmp_path):
         path.unlink()
     b3 = R5Backend(fmt="trace")
     code, d4, err, _ = run_main(tmp_path, cfg, b3, "--mode", "run5-arm", "--arm", "C", run_id="c2-r5-okc2")
-    assert code == TR.EXIT_REFUSED and "arm record does not reopen" in err and not b3.opened and not d4.exists()
+    assert code == TR.EXIT_REFUSED and "an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand" in err and not b3.opened and not d4.exists()
 
 
 def test_recorded_run_id_refuses_when_ids_disagree_with_the_folder(tmp_path):
@@ -2499,7 +2503,7 @@ def test_deleting_the_beside_arm_record_does_not_reopen_the_arm(tmp_path):
         path.unlink()
     b = R5Backend()
     code, d2, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-keep2")
-    assert code == TR.EXIT_REFUSED and "arm record does not reopen" in err and not b.opened and not d2.exists()
+    assert code == TR.EXIT_REFUSED and "an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand" in err and not b.opened and not d2.exists()
     b3 = R5Backend(fmt="trace")
     code, _, err, _ = run_main(tmp_path, cfg, b3, "--mode", "run5-arm", "--arm", "B", run_id="c2-r5-keepb")
     assert code == TR.EXIT_OK, err
@@ -2521,7 +2525,7 @@ def test_arm_folder_evidence_blocks_a_rerun_and_a_crash_does_not(tmp_path):
         "mode": "run5-arm", "run5": {"mode": "run5-arm", "arm": "A", "heldout": {"sha256": pin}}}), encoding="utf-8")
     (done / "final.json").write_text(json.dumps({"exit_code": 0, "mode": "run5-arm", "run5": {"arm": "A"}}), encoding="utf-8")
     why = R5._prior_arm_run_problem(runs, pin, "A")
-    assert why and "arm record" in why
+    assert why == "an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand"
     nz = runs / "nzB"
     nz.mkdir()
     (nz / "prereg.json").write_text(json.dumps({
@@ -2540,7 +2544,7 @@ def test_arm_folder_evidence_blocks_a_rerun_and_a_crash_does_not(tmp_path):
     (seen / "prereg.json").write_text(json.dumps({
         "mode": "run5-arm", "run5": {"mode": "run5-arm", "arm": "B", "heldout": {"sha256": pin}}}), encoding="utf-8")
     (seen / "run5_dev_seen.json").write_text(json.dumps({"dev_seen": True, "arm": "B", "heldout_sha256": pin}), encoding="utf-8")
-    assert R5._prior_arm_run_problem(runs, pin, "B") and "arm record" in R5._prior_arm_run_problem(runs, pin, "B")
+    assert R5._prior_arm_run_problem(runs, pin, "B") == "an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand"
     (seen / "run5_dev_seen.json").write_text("{", encoding="utf-8")
     assert R5._prior_arm_run_problem(runs, pin, "C") == "the history cannot be read"
 
@@ -2711,6 +2715,49 @@ def test_a_second_racer_makes_no_dev_calls_when_the_first_already_showed_dev(tmp
     code, dp, err, _ = run_main(tmp_path, cfg, bpick, "--mode", "run5-pick", "--arm-runs",
                                 "A=c2-r5-race2,B=c2-r5-raceB,C=c2-r5-raceC", run_id="c2-r5-racepick")
     assert code == TR.EXIT_REFUSED and not bpick.opened and not dp.exists()
+    assert not list(tmp_path.glob("c2_heldout_read_*.json"))
+
+
+def test_write_then_check_refuses_the_racer_paused_at_its_marker(tmp_path):
+    """The marker link is before the re-scan. run1 is inside that link while run0 links, re-scans, writes the beside record and shows Dev; the beside record is then deleted. run1 makes no Dev calls and exits nonzero, and a pick naming run1 is refused. A check-then-write reorder lets both exit 0 with Dev."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    real = R5._write_dev_seen_marker
+    state = {"ran": False, "code0": None, "err0": "", "d0": None}
+    msg = "an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand"
+
+    def wrapped(run_dir, body):
+        if not state["ran"] and Path(run_dir).name == "c2-r5-wt1":
+            state["ran"] = True
+            code0, d0, err0, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-wt0")
+            state["code0"], state["err0"], state["d0"] = code0, err0, d0
+            for path in tmp_path.glob("c2_run5_arm_A_*.json"):
+                path.unlink()
+        return real(run_dir, body)
+
+    R5._write_dev_seen_marker = wrapped
+    b = R5Backend()
+    try:
+        code, d1, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-wt1")
+    finally:
+        R5._write_dev_seen_marker = real
+    assert state["ran"] is True
+    assert state["code0"] == TR.EXIT_OK, state["err0"]
+    assert (state["d0"] / "run5_dev_seen.json").is_file() and (state["d0"] / "run5_dev_rows_armA.json").is_file()
+    assert code != TR.EXIT_OK
+    assert b.steps and b.sample_calls == [] and b.logprob_calls == []
+    assert not any(c[0] == "scorer" for c in b.call_log)
+    assert (d1 / "run5_dev_seen.json").is_file() and not (d1 / "run5_dev_rows_armA.json").exists()
+    assert not list(tmp_path.glob("c2_run5_arm_A_*.json"))
+    assert R5._prior_arm_run_problem(tmp_path / "runs", pin, "A") == msg
+    code_b, _, err_b, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-arm", "--arm", "B", run_id="c2-r5-wtB")
+    assert code_b == TR.EXIT_OK, err_b
+    code_c, _, err_c, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-arm", "--arm", "C", run_id="c2-r5-wtC")
+    assert code_c == TR.EXIT_OK, err_c
+    bpick = R5Backend()
+    code_p, dp, err_p, _ = run_main(tmp_path, cfg, bpick, "--mode", "run5-pick", "--arm-runs",
+                                    "A=c2-r5-wt1,B=c2-r5-wtB,C=c2-r5-wtC", run_id="c2-r5-wtpick")
+    assert code_p == TR.EXIT_REFUSED and not bpick.opened and not dp.exists()
     assert not list(tmp_path.glob("c2_heldout_read_*.json"))
 
 
