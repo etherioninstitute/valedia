@@ -3955,6 +3955,7 @@ def _run(args, cfg, data, backend, run_id, run_dir: Path, c1_state: str, arms, l
         except Exception as exc:  # noqa: BLE001
             code = EXIT_ERROR
             _say("writing the final report failed: " + _exc_text(exc, 200))
+        r5.release_alive_lock(run_dir)
         if backoff_held is not None:
             detach_backoff_log(backoff_held)
         try:

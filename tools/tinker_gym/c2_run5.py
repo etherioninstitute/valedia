@@ -22,6 +22,7 @@ The data contract the run-5 data ticket fills (none of it exists in the Run-4 da
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -43,6 +44,10 @@ OFF_OF = {"LEAK": ">0", "CLEAN": "<=0", "UNCLEAR": "?"}
 FORMATS = ("bare", "trace")
 KEYS = {"bare": ("verdict", "probability"), "trace": ("miss", "scope", "off", "verdict", "probability")}
 RUN5_MODES = ("run5-arm", "run5-pick", "run5-planb")
+ARM_USED = "this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed"
+ARM_LOST_RACE = "another run of this arm showed its Dev results first: this run's Dev results were discarded unseen"
+ALIVE_LOCK = "run5_alive.lock"
+_ALIVE_HELD: dict = {}
 VERDICT_PREFIX = '{"verdict": "'                           # how a bare answer begins: Arm A's verdict logits are read right after it
 DATA_FILES = ("train.jsonl", "dev.jsonl", "replay.jsonl")
 DEV_SLICE_NAME = "a_call1_indist"                          # the slice name C1's evaluate_slices scores with its Call-1 metrics (c1.SLICE_A)
@@ -760,6 +765,76 @@ def _arm_record_config_agreement(root: Path, cfg: dict, arms) -> str:
     return "differ"
 
 
+def failed_arm_run(TR, root, rid, arm, pin, cfg=None):
+    """A used arm that ended without exit 0: (record, None) when it qualifies, else (None, a refusal). Read-only.
+    cfg is optional and used only when prereg.json has no arm spec (read_arm_runs passes it)."""
+    if not isinstance(pin, str) or arm not in ARMS:
+        return None, f"--arm-runs: run {TR._n(rid)}: its prereg.json records no run5-arm of this arm and pin"
+    if _direct_folder_problem(root, rid):
+        return None, f"--arm-runs: run {TR._n(rid)}: the resolved folder is not directly inside the runs folder"
+    folder = Path(root) / rid
+    try:
+        if folder.is_symlink() or not folder.is_dir():
+            return None, f"--arm-runs: run {TR._n(rid)} cannot be read"
+        final_exists = os.path.lexists(folder / "final.json")
+    except OSError:
+        return None, "the history cannot be read"
+    pre, why = _read_json_evidence(folder / "prereg.json")
+    if why:
+        return None, "the history cannot be read"
+    if not isinstance(pre, dict):
+        return None, f"--arm-runs: run {TR._n(rid)}: its prereg.json is no object"
+    if _record_mode(pre) != "run5-arm" or _record_arm(pre) != arm or _record_pin(pre) != pin:
+        return None, f"--arm-runs: run {TR._n(rid)}: its prereg.json records no run5-arm of this arm and pin"
+    final = None
+    if final_exists:
+        final, why = _read_json_evidence(folder / "final.json")
+        if why or not isinstance(final, dict):
+            return None, "the history cannot be read"
+    recorded = _recorded_run_id(root, rid, final if isinstance(final, dict) else None)
+    if not (isinstance(recorded, str) and recorded == rid):
+        return None, f"--arm-runs: run {TR._n(rid)}: the typed id differs from the run's recorded id"
+    done_path = arm_done_path(root, pin, arm)
+    try:
+        if done_path.is_symlink() or not done_path.is_file():
+            return None, f"--arm-runs: run {TR._n(rid)}: its prereg.json is no object"
+        done = json.loads(done_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None, "the history cannot be read"
+    if not isinstance(done, dict) or done.get("run_id") != recorded:
+        return None, f"--arm-runs: run {TR._n(rid)}: the typed id differs from the run's recorded id"
+    if isinstance(final, dict):
+        code = final.get("exit_code")
+        if type(code) is not int or code == 0:
+            return None, f"--arm-runs: run {TR._n(rid)}: it is not a --free-tier run5-arm run that ended with exit 0"
+    elif not alive_lock_free(folder):
+        return None, f"--arm-runs: run {TR._n(rid)} has not finished (it is still running, or its liveness cannot be told)"
+    r5 = pre.get("run5") if isinstance(pre.get("run5"), dict) else {}
+    spec = r5.get("spec") if isinstance(r5.get("spec"), dict) else pre.get("spec") if isinstance(pre.get("spec"), dict) else None
+    if not isinstance(spec, dict):
+        try:
+            spec = arm_spec(cfg, arm) if isinstance(cfg, dict) else {"arm": arm}
+        except (ValueError, KeyError, TypeError):
+            spec = {"arm": arm}
+    msha = done.get("data_manifest_sha256") if isinstance(done.get("data_manifest_sha256"), str) else None
+    if not isinstance(msha, str):
+        msha = r5.get("data_manifest_sha256") if isinstance(r5.get("data_manifest_sha256"), str) else pre.get("data_manifest_sha256")
+    rec = {"run_id": recorded, "arm": arm, "spec": spec, "state": None, "sampler": None, "report": {}, "t_lofo": None, "failed": True}
+    if isinstance(msha, str):
+        rec["data_manifest_sha256"] = msha
+    return rec, None
+
+
+def _take_failed_arm(TR, root, rid, arm, pin, cfg):
+    """(record, None) when the run is a failed arm, (None, not-finished line) when it is still running, else (None, None)."""
+    frec, fwhy = failed_arm_run(TR, root, rid, arm, pin, cfg)
+    if isinstance(fwhy, str) and "has not finished" in fwhy and "liveness cannot be told" in fwhy:
+        return None, f"--arm-runs: run {TR._n(rid)} has not finished (it is still running, or its liveness cannot be told)"
+    if frec is None:
+        return None, None
+    return frec, None
+
+
 def read_arm_runs(TR, root: Path, spec: str, cfg: dict, config_sha: str, canon_sha: str | None = None) -> tuple[dict | None, str | None]:
     """The arm runs --arm-runs names (A=id,B=id,C=id; READ-ONLY): ({arm: record}, None) or (None, the one refusal). Every arm of run5.bakeoff_arms once,
     distinct runs, each a finished run5-arm run of its arm, all on one config (this run's), one code version, one data manifest, one C1 checkpoint and one
@@ -774,13 +849,27 @@ def read_arm_runs(TR, root: Path, spec: str, cfg: dict, config_sha: str, canon_s
     if len({p[1].casefold() for p in pairs}) != len(pairs):
         return None, "--arm-runs names a run twice"
     recs, basis = {}, []
+    pin = _heldout_pin(cfg)
     for arm, rid in pairs:
         if _direct_folder_problem(root, rid):
             return None, f"--arm-runs: run {TR._n(rid)}: the resolved folder is not directly inside the runs folder"
         try:
             f, pre = _read_run(TR, root, rid)
         except (ValueError, RuntimeError, OSError) as exc:
-            return None, f"--arm-runs: run {TR._n(rid)} cannot be read ({TR._exc_text(exc, 120)})"
+            frec, refuse = _take_failed_arm(TR, root, rid, arm, pin, cfg)
+            if refuse:
+                return None, refuse
+            if frec is None:
+                return None, f"--arm-runs: run {TR._n(rid)} cannot be read ({TR._exc_text(exc, 120)})"
+            try:
+                pre = json.loads((Path(root) / rid / "prereg.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                return None, f"--arm-runs: run {TR._n(rid)} cannot be read ({TR._exc_text(exc, 120)})"
+            if not isinstance(pre, dict):
+                return None, f"--arm-runs: run {TR._n(rid)} cannot be read ({TR._exc_text(exc, 120)})"
+            basis.append(_same_basis(pre))
+            recs[arm] = frec
+            continue
         recorded = _recorded_run_id(root, rid, f)
         if not isinstance(recorded, str) or recorded != rid:
             return None, f"--arm-runs: run {TR._n(rid)}: the typed id differs from the run's recorded id"
@@ -788,7 +877,14 @@ def read_arm_runs(TR, root: Path, spec: str, cfg: dict, config_sha: str, canon_s
         if why is None and not isinstance(pre, dict):
             why = "its prereg.json is no object"
         if why:
-            return None, f"--arm-runs: run {TR._n(rid)}: {why}"
+            frec, refuse = _take_failed_arm(TR, root, rid, arm, pin, cfg)
+            if refuse:
+                return None, refuse
+            if frec is None:
+                return None, f"--arm-runs: run {TR._n(rid)}: {why}"
+            basis.append(_same_basis(pre))
+            recs[arm] = frec
+            continue
         basis.append(_same_basis(pre))
         recs[arm] = {"run_id": recorded, **{k: f["run5"][k] for k in ("arm", "spec", "state", "sampler", "report", "t_lofo")}}
         got_sha = f["run5"].get("data_manifest_sha256")
@@ -975,6 +1071,86 @@ def arm_done_path(root: Path, pin: str, arm: str) -> Path:
     return Path(root).parent / f"c2_run5_arm_{arm}_{pin}.json"
 
 
+def hold_alive_lock(run_dir) -> None:
+    """Exclusive non-blocking liveness lock for this run folder. A hard kill never writes final.json; the lock tells that apart from a live run."""
+    path = Path(run_dir) / ALIVE_LOCK
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise
+    _ALIVE_HELD[os.path.realpath(run_dir)] = fd
+
+
+def release_alive_lock(run_dir) -> None:
+    """Drop the liveness lock. A no-op when run_dir is None or this process holds nothing for it."""
+    if run_dir is None:
+        return
+    try:
+        key = os.path.realpath(run_dir)
+    except OSError:
+        return
+    fd = _ALIVE_HELD.pop(key, None)
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def alive_lock_free(run_dir) -> bool:
+    """True only when the lock file is a regular file and a fresh fd can take LOCK_EX|LOCK_NB. Held, missing, symlink or any OSError is False."""
+    try:
+        key = os.path.realpath(run_dir)
+    except OSError:
+        return False
+    if key in _ALIVE_HELD:
+        return False
+    path = Path(run_dir) / ALIVE_LOCK
+    fd = None
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _ended_without_exit_0(folder: Path) -> bool:
+    """True when the run ended without exit 0: final exit_code is an int other than 0, or final.json is absent and the liveness lock is free."""
+    folder = Path(folder)
+    final_path = folder / "final.json"
+    try:
+        if not os.path.lexists(folder) or Path(folder).is_symlink():
+            return False
+        exists = os.path.lexists(final_path)
+    except OSError:
+        return False
+    if not exists:
+        return alive_lock_free(folder)
+    try:
+        if final_path.is_symlink() or not final_path.is_file():
+            return False
+        final = json.loads(final_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return False
+    if not isinstance(final, dict):
+        return False
+    code = final.get("exit_code")
+    return type(code) is int and code != 0
+
+
 def bakeoff_pick_path(root: Path, key: str) -> Path:
     """The first-round pick's one-shot record: one per bake-off, beside the runs folder."""
     return Path(root).parent / f"c2_run5_bakeoff_{key}.json"
@@ -1007,6 +1183,82 @@ def pin_planb_path(root: Path, pin: str) -> Path:
 def pin_retest_path(root: Path, pin: str) -> Path:
     """Re-test record: one per held-out pin."""
     return Path(root).parent / f"c2_run5_pin_retest_{pin}.json"
+
+
+def pin_retired_path(root: Path, pin: str) -> Path:
+    """Retirement record: one per held-out pin, beside the runs folder. Deleting other records does not reopen the pin."""
+    return Path(root).parent / f"c2_run5_pin_{pin}_retired.json"
+
+
+def _named_run_ended_without_exit_0(root: Path, rid) -> bool:
+    if not isinstance(rid, str) or not rid or rid != Path(rid).name or rid in (".", ".."):
+        return False
+    return _ended_without_exit_0(Path(root) / rid)
+
+
+def pin_retirement(TR, root, pin) -> str | None:
+    """Why this held-out pin is retired, else None. Read-only. Fixed words only."""
+    if not isinstance(pin, str) or not pin:
+        return None
+    root = Path(root)
+    try:
+        if os.path.lexists(pin_retired_path(root, pin)):
+            return "its retirement record is beside the runs folder"
+        if os.path.lexists(TR.heldout_read_path(root, pin)):
+            return "heldout_run5 was read once"
+    except OSError:
+        return "the history cannot be read"
+    pick, why = _load_decision(pin_pick_path(root, pin))
+    if why:
+        return "the history cannot be read"
+    planb, why = _load_decision(pin_planb_path(root, pin))
+    if why:
+        return "the history cannot be read"
+    retest, why = _load_decision(pin_retest_path(root, pin))
+    if why:
+        return "the history cannot be read"
+    if isinstance(pick, dict) and pick.get("outcome") != "PLAN_B":
+        return "its pick decided"
+    if isinstance(retest, dict) and retest.get("outcome") != "PLAN_B":
+        return "its pick decided"
+    if isinstance(pick, dict) and pick.get("outcome") == "PLAN_B" and _named_run_ended_without_exit_0(root, pick.get("run_id")):
+        return "its PLAN_B pick crashed"
+    if isinstance(planb, dict) and _named_run_ended_without_exit_0(root, planb.get("planb_run")):
+        return "its plan-B pass crashed"
+    return None
+
+
+def _pin_retired_refusal(TR, root, pin) -> str | None:
+    """The start-check refusal for a retired pin, or None. One fixed literal per reason."""
+    if not isinstance(pin, str) or not pin:
+        return None
+    why = pin_retirement(TR, root, pin)
+    if why == "its retirement record is beside the runs folder":
+        return "this held-out pin is retired (its retirement record is beside the runs folder): no run-5 run uses it again; the next run needs a fresh held-out pin"
+    if why == "heldout_run5 was read once":
+        return "this held-out pin is retired (heldout_run5 was read once): no run-5 run uses it again; the next run needs a fresh held-out pin"
+    if why == "its pick decided":
+        return "this held-out pin is retired (its pick decided): no run-5 run uses it again; the next run needs a fresh held-out pin"
+    if why == "its PLAN_B pick crashed":
+        return "this held-out pin is retired (its PLAN_B pick crashed): no run-5 run uses it again; the next run needs a fresh held-out pin"
+    if why == "its plan-B pass crashed":
+        return "this held-out pin is retired (its plan-B pass crashed): no run-5 run uses it again; the next run needs a fresh held-out pin"
+    if why == "the history cannot be read":
+        return "the history cannot be read"
+    return None
+
+
+def _beside_names_failed_run(root, pin, arm) -> bool:
+    """True when the beside record names a run that ended without exit 0."""
+    path = arm_done_path(root, pin, arm)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        done = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return False
+    rid = done.get("run_id") if isinstance(done, dict) else None
+    return _named_run_ended_without_exit_0(root, rid)
 
 
 def _load_decision(path: Path):
@@ -1116,9 +1368,10 @@ def _write_dev_seen_marker(run_dir: Path, body: dict) -> None:
         os.unlink(tmp)
 
 
-def _write_arm_done(TR, ctx, spec: dict) -> None:
-    """The arm's one-shot record, written before any Dev row, score or event. A crash before the marker leaves the arm re-runnable.
-    The in-folder marker is written first, then every other same-pin same-arm folder is scanned (this folder excluded by resolved path). Only a clean scan writes the beside record. If that record is already present, this run was not recorded."""
+def _record_dev_shown(TR, ctx, spec: dict) -> None:
+    """The arm's one-shot beside record is the arbiter, before any Dev row, score or event is persisted.
+    Exactly one racer wins the exclusive link. Then this run's dev-seen marker, then a re-scan of other folders.
+    A refusal discards this run's Dev results: the caller does not persist them."""
     rec = ctx.state["run5"]["rec"]
     sha, msha = rec.get("config_sha256"), rec.get("data_manifest_sha256")
     pin = _heldout_pin(ctx.cfg)
@@ -1126,24 +1379,22 @@ def _write_arm_done(TR, ctx, spec: dict) -> None:
         return
     body = {"arm": spec["arm"], "run_id": ctx.state.get("run_id"), "config_sha256": sha,
             "data_manifest_sha256": msha, "heldout_sha256": pin, "dev_seen": True}
-    _write_dev_seen_marker(ctx.run_dir, body)
     path = arm_done_path(ctx.run_dir.parent, pin, spec["arm"])
     try:
-        if os.path.lexists(path):
-            raise FileExistsError
-        raced = _prior_arm_run_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)
-        if raced == "the history cannot be read":
-            raise RuntimeError("the history cannot be read")
-        if raced:
-            raise RuntimeError("an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand")
         TR.write_heldout_read(path, body)
     except FileExistsError:
-        raise RuntimeError("this arm run was not recorded: the completed-arm record was already present") from None
+        raise RuntimeError("another run of this arm showed its Dev results first: this run's Dev results were discarded unseen") from None
+    _write_dev_seen_marker(ctx.run_dir, body)
+    raced = _prior_arm_run_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)
+    if raced == "the history cannot be read":
+        raise RuntimeError("the history cannot be read")
+    if raced:
+        raise RuntimeError("this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed")
 
 
 def _write_pick_record(TR, ctx, pk: dict) -> None:
     """The pick's one-shot records, written before its outcome is printed. The pin record is the decision gate; the bake-off record is additional.
-    A crash after the pin record is written leaves that held-out pin closed for good; recovery is a manual owner step."""
+    A crash after the pin record is written leaves that held-out pin retired for good (its retirement record is beside the runs folder)."""
     key = pk.get("bakeoff_key")
     pin = _heldout_pin(ctx.cfg)
     parent = ctx.run_dir.parent
@@ -1179,8 +1430,12 @@ def winner_rec(rec: dict, source: str) -> dict:
 
 def pick_from_arms(recs: dict, cfg: dict) -> dict:
     """The pick of `run5-pick --arm-runs` (items 13-15 recomputed from the recorded Dev numbers with this config's thresholds, never the runs' own flags)."""
+    failed = sorted(a for a, r in recs.items() if r.get("failed") is True)
     d = decide({a: r["report"] for a, r in recs.items()}, cfg)
-    out = {"outcome": d["outcome"], "gates": d["gates"], "S": d["S"], "arm_runs": {a: r["run_id"] for a, r in recs.items()}}
+    if d.get("winner") in failed or (d.get("outcome") == "PLAN_B" and d.get("top") in failed):
+        d = {"outcome": "STOP", "winner": None, "top": None, "gates": d["gates"], "S": d["S"]}
+    out = {"outcome": d["outcome"], "gates": d["gates"], "S": d["S"], "arm_runs": {a: r["run_id"] for a, r in recs.items()},
+           "failed_arms": failed}
     if d["outcome"] == "WINNER":
         out.update(winner=d["winner"], winner_rec=winner_rec(recs[d["winner"]], "arm"), t_lofo=recs[d["winner"]]["t_lofo"])
     elif d["outcome"] == "PLAN_B":
@@ -1622,7 +1877,7 @@ def _arm_folder_blocks(entry: Path, pin: str, arm: str) -> str | None:
     completed = (isinstance(final, dict) and final.get("exit_code") == 0 and mode == "run5-arm"
                  and recorded_pin == pin and recorded_arm == arm)
     if marker_hit or completed:
-        return "an earlier arm run for this held-out pin already wrote its dev-seen marker or finished: this arm cannot run again on this pin without the owner clearing it by hand"
+        return "this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed"
     return None
 
 
@@ -1749,6 +2004,8 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         if not isinstance(canon, str):
             return "the config content sha cannot be computed", None
         if pin and os.path.lexists(arm_done_path(root, pin, args.arm)):
+            if _beside_names_failed_run(root, pin, args.arm):
+                return "this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed", None
             return "this arm already completed once for this config and data manifest (its record is beside the runs folder)", None
         hist = _history_scan_problem(root)
         if hist:
@@ -1761,6 +2018,9 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
                 prior = _prior_arm_run_problem(root, pin, args.arm)
                 if prior:
                     return prior, None
+        retired = _pin_retired_refusal(TR, root, pin)
+        if retired:
+            return retired, None
         return None, {"arm": args.arm, "spec": spec, "config_sha256": canon, "data_manifest_sha256": manifest_sha}
     hist = _history_scan_problem(root)
     if hist:
@@ -1800,6 +2060,9 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
             pin_hist = _history_pin_problem(root, pin, "planb")
             if pin_hist:
                 return pin_hist, None
+        retired = _pin_retired_refusal(TR, root, pin)
+        if retired:
+            return retired, None
         return None, rec
     if args.planb_run is not None:
         rec, why = read_planb_run(TR, root, args.planb_run)
@@ -1869,6 +2132,9 @@ def start_check(TR, root: Path, args, cfg: dict) -> tuple[str | None, dict | Non
         pin_hist = _history_pin_problem(root, pin, "retest" if args.planb_run is not None else "pick")
         if pin_hist:
             return pin_hist, None
+    retired = _pin_retired_refusal(TR, root, pin)
+    if retired:
+        return retired, None
     return None, {"pick": pick}
 
 
@@ -2174,16 +2440,56 @@ def c1dev_call1(TR, ctx, sampler_path: str, meter, reserve: float) -> float:
     return float(res["slices"][DEV_SLICE_NAME]["balanced_accuracy"])
 
 
-def _dev_phase(TR, ctx, sampler: str, spec: dict, meter, reserve_dev: float, tag: str) -> dict:
-    """Dev + C1-dev at the cooled endpoint (item 8): the raw scores, the C1-dev Call-1, the LOFO report, item 13's gate and item 14's S."""
+def _dev_compute(TR, ctx, sampler: str, spec: dict, meter, reserve_dev: float, tag: str) -> dict:
+    """Dev + C1-dev scores in memory only. Writes nothing: no file, no writer event, no Dev number into result."""
     raw, valid = score_items(TR, ctx, sampler, ctx.dev, spec, meter, reserve_dev, "run5_dev")
     call1 = c1dev_call1(TR, ctx, sampler, meter, 0.0)
     items = {it["id"]: it for it in ctx.dev}
     rep = dev_report(TR, raw, items, ctx.cfg, ctx.rcfg, valid, call1)
     gate, s = dev_gate(rep, ctx.cfg), score_s(rep, ctx.cfg)
+    return {"report": rep, "dev_gate": gate, "S": s, "t_lofo": rep["t_lofo"], "raw": raw, "tag": tag}
+
+
+def _dev_persist(TR, ctx, dev: dict) -> dict:
+    """The Dev rows file and the run5_dev writer event. Returns the phase dict without the raw rows."""
+    tag, raw = dev["tag"], dev["raw"]
+    rep, gate, s = dev["report"], dev["dev_gate"], dev["S"]
     (ctx.run_dir / f"run5_dev_rows_{tag}.json").write_text(json.dumps(raw), encoding="utf-8")
     ctx.writer.write({"kind": "run5_dev", "tag": tag, "report": {k: v for k, v in rep.items() if k not in ("family_ba", "t_folds")}, "dev_gate_pass": gate["all_pass"], "S": s})
     return {"report": rep, "dev_gate": gate, "S": s, "t_lofo": rep["t_lofo"]}
+
+
+def _dev_phase(TR, ctx, sampler: str, spec: dict, meter, reserve_dev: float, tag: str) -> dict:
+    """Dev + C1-dev at the cooled endpoint (item 8): compute, then persist. run_planb uses this unchanged."""
+    return _dev_persist(TR, ctx, _dev_compute(TR, ctx, sampler, spec, meter, reserve_dev, tag))
+
+
+def _set_arm_refusal_verdict(result: dict, exc: BaseException) -> None:
+    """The refusal's fixed words, before the in-memory Dev result is discarded."""
+    text = str(exc)
+    run5 = result.get("run5")
+    if not isinstance(run5, dict):
+        return
+    if text == ARM_LOST_RACE:
+        run5["verdict"] = "another run of this arm showed its Dev results first: this run's Dev results were discarded unseen"
+    elif text == "the history cannot be read":
+        run5["verdict"] = "the history cannot be read"
+    else:
+        run5["verdict"] = "this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed"
+
+
+def _pre_dev_check(TR, ctx, spec: dict) -> None:
+    """Before any Dev call, so no Dev money is spent on a used arm. History-unreadable text stays as it is."""
+    pin = _heldout_pin(ctx.cfg)
+    if not isinstance(pin, str) or not pin:
+        return
+    if os.path.lexists(arm_done_path(ctx.run_dir.parent, pin, spec["arm"])):
+        raise RuntimeError("this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed")
+    prior = _prior_arm_run_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)
+    if prior == "the history cannot be read":
+        raise RuntimeError("the history cannot be read")
+    if prior:
+        raise RuntimeError("this arm was already used on this held-out pin (an earlier run of it showed its Dev results or finished): it does not run again; run5-pick counts a used arm that crashed as failed")
 
 
 def verdict_text(result: dict) -> str:
@@ -2194,6 +2500,7 @@ def verdict_text(result: dict) -> str:
 
 
 def run(TR, ctx, c1_state: str, result: dict) -> dict:
+    hold_alive_lock(ctx.run_dir)
     mode = ctx.state["mode"]
     if mode == "run5-arm":
         return run_arm(TR, ctx, c1_state, result)
@@ -2219,11 +2526,13 @@ def run_arm(TR, ctx, c1_state: str, result: dict) -> dict:
                       "data_manifest_sha256": ctx.state["run5"]["rec"].get("data_manifest_sha256")}
     result["stopped_at"] = "run5_dev"
     try:
-        _write_arm_done(TR, ctx, spec)
-    except RuntimeError:
-        result["run5"]["verdict"] = "this arm run was not recorded: the completed-arm record was already present"
+        _pre_dev_check(TR, ctx, spec)
+        dev = _dev_compute(TR, ctx, saved["sampler"], spec, meter, est["c1dev"], "arm" + spec["arm"])
+        _record_dev_shown(TR, ctx, spec)
+    except RuntimeError as exc:
+        _set_arm_refusal_verdict(result, exc)
         raise
-    dev = _dev_phase(TR, ctx, saved["sampler"], spec, meter, est["c1dev"], "arm" + spec["arm"])
+    dev = _dev_persist(TR, ctx, dev)
     result["stopped_at"] = None
     ok = dev["dev_gate"]["all_pass"]
     result["run5"].update(dev, verdict=f"RUN5 ARM {TR._n(spec['arm'])} done: Dev Stop Gate {'PASS' if ok else 'FAIL'} (scored on Dev and C1-dev only; heldout_run5 hashed, never read); run5-pick decides")
@@ -2319,6 +2628,15 @@ def run_pick(TR, ctx, result: dict) -> dict:
     pk = ctx.state["run5"]["rec"]["pick"]
     result["run5"] = {"pick": pk, "lora_rank": ctx.cfg["run5"]["run4_lora_rank"], "run4_lora_rank": ctx.cfg["run5"]["run4_lora_rank"]}
     _write_pick_record(TR, ctx, pk)
+    if pk.get("outcome") != "PLAN_B":
+        pin = _heldout_pin(ctx.cfg)
+        if pin:
+            try:
+                TR.write_heldout_read(pin_retired_path(ctx.run_dir.parent, pin),
+                                      {"heldout_sha256": pin, "outcome": pk.get("outcome"), "run_id": ctx.state.get("run_id"),
+                                       "stage": "retest" if "planb_run" in pk else "pick"})
+            except FileExistsError:
+                pass
     if not pk["reads_heldout"]:
         why = "PLAN B (item 15): run5-planb --pick-run this run, once" if pk["outcome"] == "PLAN_B" else "STOP (no arm cleared the Dev Stop Gate)"
         result["run5"]["verdict"] = f"RUN5 PICK: {why}; heldout_run5 NOT read (unspent)"
