@@ -10953,10 +10953,10 @@ def test_the_manifest_records_the_exclusion_of_run_1s_held_out_code(tmp_path):
 
 
 SEED_MUTANTS = [
-    ("exclusion_ignored_for_pairs", "c2_tasks.py", [("_norm(draw.leaky) == _norm(draw.clean) or _sha(_norm(draw.leaky)) in barred or _sha(_norm(draw.clean)) in barred:", "_norm(draw.leaky) == _norm(draw.clean):")], "seed.post.disjoint"),
-    ("exclusion_ignored_for_unclear", "c2_tasks.py", [("if k in seen or _sha(_norm(ud.code)) in barred:", "if k in seen:")], "seed.post.disjoint"),
-    ("exclusion_switched_off", "c2_tasks.py", [('barred = run1_heldout_content() if d.get("exclude_run1_heldout") else frozenset()', "barred = frozenset()")], "seed.post.disjoint"),
-    ("only_the_leaky_twin_is_barred", "c2_tasks.py", [("_norm(draw.leaky) == _norm(draw.clean) or _sha(_norm(draw.leaky)) in barred or _sha(_norm(draw.clean)) in barred:", "_norm(draw.leaky) == _norm(draw.clean) or _sha(_norm(draw.leaky)) in barred:")], "seed.post.disjoint"),
+    ("exclusion_ignored_for_pairs", "c2_tasks.py", [("kc = norm(draw.leaky), norm(draw.clean)\n            if kl in seen or kc in seen or _norm(draw.leaky) == _norm(draw.clean) or _sha(_norm(draw.leaky)) in barred or _sha(_norm(draw.clean)) in barred:", "kc = norm(draw.leaky), norm(draw.clean)\n            if kl in seen or kc in seen or _norm(draw.leaky) == _norm(draw.clean):")], "seed.post.disjoint"),
+    ("exclusion_ignored_for_unclear", "c2_tasks.py", [("k = norm(ud.code)\n            if k in seen or _sha(_norm(ud.code)) in barred:", "k = norm(ud.code)\n            if k in seen:")], "seed.post.disjoint"),
+    ("exclusion_switched_off", "c2_tasks.py", [('barred = run1_heldout_content() if d.get("exclude_run1_heldout") else frozenset()\n    fams, unclears', "barred = frozenset()\n    fams, unclears")], "seed.post.disjoint"),
+    ("only_the_leaky_twin_is_barred", "c2_tasks.py", [("kc = norm(draw.leaky), norm(draw.clean)\n            if kl in seen or kc in seen or _norm(draw.leaky) == _norm(draw.clean) or _sha(_norm(draw.leaky)) in barred or _sha(_norm(draw.clean)) in barred:", "kc = norm(draw.leaky), norm(draw.clean)\n            if kl in seen or kc in seen or _norm(draw.leaky) == _norm(draw.clean) or _sha(_norm(draw.leaky)) in barred:")], "seed.post.disjoint"),
 ]
 
 

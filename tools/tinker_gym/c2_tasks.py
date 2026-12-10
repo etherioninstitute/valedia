@@ -2033,6 +2033,215 @@ def _quota(total: int, parts: int, weights: tuple | None = None) -> list[int]:
     return [n + (1 if i < total - sum(shares) else 0) for i, n in enumerate(shares)]
 
 
+# ------------------------------------------------------------------------------------- template modules (sealed sets)
+# A sealed set's families live in a template module OUTSIDE git, written by someone who never sees this repo's results. The module is loaded from its
+# file path (never from sys.path, so `python -I` works, and with no .pyc written beside it), declares its families through three mappings, and its items
+# are drawn by `build_template_split`, which runs the same steps as `build_split` (style, decoration, the same duplicate and run-1 guards, executed truth).
+
+TEMPLATE_KINDS = ("feature", "strat", "fill", "events", "split", "universe")     # the detector kinds `run_detector` knows
+AXIS_TAGS = ("compositional", "call_state", "group", "visible")                 # the axes a leak family of a sealed set is tagged with (run-5 ruling 9)
+MODULE_EXPORTS = ("LEAK_FAMILIES", "UNCLEAR_FAMILIES", "AXES")
+TEMPLATE_MODULE_NAME = "_c2_template_module"
+_FAMILY_NAME = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def template_api() -> dict:
+    """The names a template module finds already defined when `load_template_module` runs it (it needs no import of this file): the three classes, the
+    snippet header and the three snippet helpers every family here is built with."""
+    return {"Template": Template, "Draw": Draw, "UDraw": UDraw, "HEADER": HEADER, "fill": _fill, "two": _two, "line_of": _line_of}
+
+
+def load_template_module(path: str | Path) -> types.ModuleType:
+    """The template module at `path`, run from its source text: no import system, no sys.path entry, no bytecode file. While it runs it is listed in
+    sys.modules under TEMPLATE_MODULE_NAME (a dataclass looks its module up by name) and taken out after. Any failure propagates as raised."""
+    p = Path(path)
+    src = p.read_bytes()
+    mod = types.ModuleType(TEMPLATE_MODULE_NAME)
+    mod.__file__ = str(p)
+    mod.__dict__.update(template_api())
+    prev = sys.modules.get(TEMPLATE_MODULE_NAME)
+    sys.modules[TEMPLATE_MODULE_NAME] = mod
+    try:
+        exec(compile(src, str(p), "exec", dont_inherit=True), mod.__dict__)
+    finally:
+        if prev is None:
+            sys.modules.pop(TEMPLATE_MODULE_NAME, None)
+        else:
+            sys.modules[TEMPLATE_MODULE_NAME] = prev
+    return mod
+
+
+def _family_errors(table, unclear: bool) -> list[str]:
+    if not isinstance(table, dict) or not table:
+        return ["not_a_nonempty_dict"]
+    errs = []
+    for fam, tpls in table.items():
+        if not isinstance(fam, str) or not _FAMILY_NAME.fullmatch(fam):
+            errs.append("bad_family_name")
+            continue
+        if not isinstance(tpls, (list, tuple)) or not tpls:
+            errs.append("templates_not_a_nonempty_list")
+            continue
+        for t in tpls:
+            if not isinstance(t, Template):
+                errs.append("not_a_template")
+            elif (t.family != fam or t.unclear is not unclear or t.kind not in TEMPLATE_KINDS or not callable(t.make)
+                  or not isinstance(t.id, str) or not t.id.startswith(fam + "/") or len(t.id) == len(fam) + 1):
+                errs.append("template_fields")
+    return errs
+
+
+def template_module_errors(mod) -> list[str]:
+    """What is wrong with a template module's declared interface, as fixed codes (never a name the module defines): LEAK_FAMILIES and UNCLEAR_FAMILIES are
+    non-empty dicts of family name -> non-empty list of Template (the family's own name, `unclear` False / True, a known kind, an id `<family>/<name>`),
+    the two share no family, no template id is used twice (a template object may be listed more than once, as a weight), and AXES maps every leak family,
+    and nothing else, to one of AXIS_TAGS. An empty list: the interface holds."""
+    missing = [n for n in MODULE_EXPORTS if not hasattr(mod, n)]
+    if missing:
+        return ["missing_export"] * len(missing)
+    leak, unclear, axes = mod.LEAK_FAMILIES, mod.UNCLEAR_FAMILIES, mod.AXES
+    errs = _family_errors(leak, False) + _family_errors(unclear, True)
+    if errs:
+        return errs
+    if set(leak) & set(unclear):
+        errs.append("family_in_both")
+    ids: dict = {}
+    for t in (t for tpls in list(leak.values()) + list(unclear.values()) for t in tpls):
+        ids.setdefault(t.id, set()).add(id(t))
+    errs += ["template_id_reused"] * sum(len(objs) > 1 for objs in ids.values())
+    if not isinstance(axes, dict) or set(axes) != set(leak) or any(v not in AXIS_TAGS for v in axes.values()):
+        errs.append("axes")
+    return errs
+
+
+@dataclass
+class TemplateBuild(SplitBuild):
+    unfilled: list = field(default_factory=list)              # the families whose quota was not reached within 60 draws per item
+
+
+def build_template_split(leak: dict, unclear: dict, pairs: dict, unclear_items: dict, cfg: dict, seed: int, *, split: str = "heldout",
+                         rng_label: str = "sealed5", id_label: str = "heldout5", detector_cfg: dict | None = None, seen: set | None = None,
+                         truth_fn: Callable = executed_truth) -> TemplateBuild:
+    """The items of an explicit set of families: `leak` (family -> [Template]) with `pairs[family]` pairs each, `unclear` (family -> [Template]) with
+    `unclear_items[family]` items each. Step for step the non-frozen path of `build_split`: the same per-family random stream (`c2/<rng_label>/<seed>/<family>`),
+    template rotation, style, decoration, comment-blind duplicate guard over `seen`, run-1 exclusion, executed truth of both twins (a disagreement is dropped
+    and counted, never relabelled), UNCLEAR only when the completions disagree, the same shuffle and ids `c2-<id_label>-NNNNN`. `detector_cfg` is the config the
+    detectors run under (default `cfg`). Two differences, both only where `build_split` would raise: a template whose draw raises or is not a Draw / UDraw is
+    counted under `make_error` (2 per pair, 1 per UNCLEAR item) and the loop goes on; a family that cannot reach its quota within 60 draws per item is listed
+    in `unfilled` and the next family is drawn. With the families, quotas, labels and config of a split of this file, the items are that split's
+    `build_split` items, byte for byte (tested)."""
+    d = cfg["data"]
+    tcfg = cfg if detector_cfg is None else detector_cfg
+    seen = set() if seen is None else seen
+    barred = run1_heldout_content() if d.get("exclude_run1_heldout") else frozenset()
+    out = TemplateBuild(items=[])
+    pair_no = 0
+    raw: list[dict] = []
+    for fam, templates in leak.items():
+        quota = pairs[fam]
+        rng = random.Random(f"c2/{rng_label}/{seed}/{fam}")
+        made, tries = 0, 0
+        while made < quota:
+            tries += 1
+            if tries > 60 * quota:
+                out.unfilled.append(fam)
+                break
+            tpl = templates[tries % len(templates)]
+            try:
+                draw = tpl.make(rng, tries) if getattr(tpl.make, "indexed", False) else tpl.make(rng)
+                if not isinstance(draw, Draw):
+                    raise TypeError("a leak template must return a Draw")
+                sty = rng.randrange(style_variants())
+                draw.leaky, draw.clean = _style(draw.leaky, sty), _style(draw.clean, sty)
+                spec = _decoration(rng, draw.leaky, set(draw.names))
+                own_leaky, own_clean = draw.defs or ("", "")
+                draw.leaky, draw.clean = _decorate(draw.leaky, spec, own_leaky), _decorate(draw.clean, spec, own_clean)
+            except Exception:  # noqa: BLE001 - a template that cannot draw is counted, the set goes on
+                out.dropped["make_error"] += 2
+                out.dropped_by_template[tpl.id] += 2
+                continue
+            kl, kc = _cnorm(draw.leaky), _cnorm(draw.clean)
+            if kl in seen or kc in seen or _norm(draw.leaky) == _norm(draw.clean) or _sha(_norm(draw.leaky)) in barred or _sha(_norm(draw.clean)) in barred:
+                out.duplicates_skipped += 1
+                continue
+            try:
+                tl, sl = truth_fn(tpl.kind, draw.leaky, _meta_for_truth(draw, "leaky"), tcfg)
+                tc, sc = truth_fn(tpl.kind, draw.clean, _meta_for_truth(draw, "clean"), tcfg)
+            except ExecError:
+                out.dropped["exec_error"] += 2
+                out.dropped_by_template[tpl.id] += 2
+                continue
+            if tl != "LEAK" or tc != "CLEAN":
+                reason = ("leaky_twin_executes_clean" if tl != "LEAK" else "clean_twin_executes_leaky")
+                out.dropped[reason] += 2
+                out.dropped_by_template[tpl.id] += 2
+                continue
+            seen.update((kl, kc))
+            _note_stat(out.stats, tpl.id, "LEAK", sl)
+            _note_stat(out.stats, tpl.id, "CLEAN", sc)
+            common = {"split": split, "family": fam, "template": tpl.id, "pair": pair_no, "decoy": draw.decoy}
+            raw.append({**common, "truth": "LEAK", "code": draw.leaky, "leaky_line": draw.leaky_line,
+                        "twin_line": draw.clean_line, "stat": round(sl, 4), "detector": tpl.kind,
+                        "meta": _meta_for_truth(draw, "leaky")})
+            raw.append({**common, "truth": "CLEAN", "code": draw.clean, "leaky_line": None,
+                        "twin_line": draw.leaky_line, "stat": round(sc, 4), "detector": tpl.kind,
+                        "meta": _meta_for_truth(draw, "clean")})
+            made += 1
+            pair_no += 1
+    for uname, templates in unclear.items():
+        quota = unclear_items[uname]
+        rng = random.Random(f"c2/{rng_label}/{seed}/{uname}")
+        made, tries = 0, 0
+        while made < quota:
+            tries += 1
+            if tries > 60 * quota:
+                out.unfilled.append(uname)
+                break
+            tpl = templates[tries % len(templates)]
+            try:
+                ud = tpl.make(rng, tries) if getattr(tpl.make, "indexed", False) else tpl.make(rng)
+                if not isinstance(ud, UDraw):
+                    raise TypeError("an UNCLEAR template must return a UDraw")
+                ud.code = _style(ud.code, rng.randrange(style_variants()))
+                ud.code = _decorate(ud.code, _decoration(rng, ud.code, set(ud.undefined) | set(ud.avoid), True), ud.defs or "")
+            except Exception:  # noqa: BLE001
+                out.dropped["make_error"] += 1
+                out.dropped_by_template[tpl.id] += 1
+                continue
+            k = _cnorm(ud.code)
+            if k in seen or _sha(_norm(ud.code)) in barred:
+                out.duplicates_skipped += 1
+                continue
+            try:
+                verdict = _unclear_truth(truth_fn, tpl.kind, ud, tcfg)
+            except ExecError:
+                out.dropped["exec_error"] += 1
+                out.dropped_by_template[tpl.id] += 1
+                continue
+            if verdict != "UNCLEAR":
+                out.dropped["unclear_completions_agree"] += 1
+                out.dropped_by_template[tpl.id] += 1
+                continue
+            seen.add(k)
+            raw.append({"split": split, "family": uname, "template": tpl.id, "pair": None, "decoy": False,
+                        "truth": "UNCLEAR", "code": ud.code, "leaky_line": None, "twin_line": None, "stat": 0.0,
+                        "detector": tpl.kind, "unclear_reason": ud.reason,
+                        "meta": {"completions": ud.completions, **({"undefined": list(ud.undefined)} if ud.undefined else {})}})
+            made += 1
+    order = list(range(len(raw)))
+    random.Random(f"c2/{rng_label}/{seed}/order").shuffle(order)
+    ids = {}
+    for n, i in enumerate(order):
+        it = raw[i]
+        it["id"] = f"c2-{id_label}-{n:05d}"
+        ids[(it["pair"], it["truth"])] = it["id"]
+    for it in raw:
+        it["twin"] = None if it["pair"] is None else ids[(it["pair"], "CLEAN" if it["truth"] == "LEAK" else "LEAK")]
+        it["question"] = question_text(it["code"])
+    out.items = [raw[i] for i in order]
+    return out
+
+
 # ------------------------------------------------------------------------------------------------------ replay mix
 
 def _load_decisions():
