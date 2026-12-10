@@ -195,6 +195,118 @@ def test_sharpe_ratio_validation():
         l2.sharpe_ratio([0.01, np.inf, 0.02])
 
 
+# --------------------------------------------------------------------------- 2.2 sharpe_p_value
+def test_new_helpers_are_registered_under_their_formula_ids():
+    assert "sharpe_p_value" in l2.FORMULAS["2.2"]
+    assert {"tests_until_fwer", "expected_false_positives"} <= set(l2.FORMULAS["2.5"])
+    for name in ("sharpe_p_value", "tests_until_fwer", "expected_false_positives"):
+        assert name in l2.__all__
+    assert sum(len(v) for v in l2.FORMULAS.values()) == len({n for v in l2.FORMULAS.values() for n in v})
+
+
+# input table: golden (independent values), one row per alternative
+@pytest.mark.parametrize(
+    ("alternative", "expected"),
+    [("two-sided", 0.04550026), ("greater", 0.02275013), ("less", 0.97724987)],
+)
+def test_sharpe_p_value_golden_values(alternative, expected):
+    assert l2.sharpe_p_value(1.0, 4.0, alternative=alternative) == pytest.approx(expected, abs=5e-9)
+
+
+def test_sharpe_p_value_default_alternative_is_two_sided_and_returns_float():
+    out = l2.sharpe_p_value(1.0, 4.0)
+    assert isinstance(out, float)
+    assert out == l2.sharpe_p_value(1.0, 4.0, alternative="two-sided")
+
+
+def test_sharpe_p_value_matches_erfc_oracle_on_a_grid():
+    import math
+
+    for sr in (-3.0, -1.0, -0.2, 0.0, 0.3, 1.0, 2.5):
+        for years in (0.0, 0.5, 1.0, 4.0, 25.0):
+            t = sr * math.sqrt(years)
+            assert l2.sharpe_p_value(sr, years) == pytest.approx(
+                math.erfc(abs(t) / math.sqrt(2.0)), rel=1e-12, abs=0
+            )
+            assert l2.sharpe_p_value(sr, years, alternative="greater") == pytest.approx(
+                0.5 * math.erfc(t / math.sqrt(2.0)), rel=1e-12, abs=0
+            )
+            assert l2.sharpe_p_value(sr, years, alternative="less") == pytest.approx(
+                0.5 * math.erfc(-t / math.sqrt(2.0)), rel=1e-12, abs=0
+            )
+
+
+def test_sharpe_p_value_sign_symmetry_and_bounds():
+    srs = np.linspace(-4.0, 4.0, 17)
+    two = np.asarray(l2.sharpe_p_value(srs, 3.0))
+    greater = np.asarray(l2.sharpe_p_value(srs, 3.0, alternative="greater"))
+    less = np.asarray(l2.sharpe_p_value(srs, 3.0, alternative="less"))
+    for p in (two, greater, less):
+        assert np.all((p >= 0.0) & (p <= 1.0))
+    np.testing.assert_allclose(two, two[::-1], rtol=1e-14)  # SR -> -SR leaves two-sided p unchanged
+    np.testing.assert_allclose(greater, less[::-1], rtol=1e-14)  # and swaps the one-sided tails
+    np.testing.assert_allclose(greater + less, 1.0, rtol=1e-14)
+    np.testing.assert_allclose(two, 2.0 * np.minimum(greater, less), rtol=1e-14)
+
+
+def test_sharpe_p_value_zero_years_or_zero_sharpe_is_uninformative():
+    for sr, years in ((1.0, 0.0), (0.0, 4.0), (0.0, 0.0), (-2.0, 0.0)):
+        assert l2.sharpe_p_value(sr, years) == 1.0
+        assert l2.sharpe_p_value(sr, years, alternative="greater") == 0.5
+        assert l2.sharpe_p_value(sr, years, alternative="less") == 0.5
+
+
+def test_sharpe_p_value_is_monotone_in_the_evidence():
+    years = np.array([0.0, 1.0, 4.0, 9.0, 25.0, 100.0])
+    two = np.asarray(l2.sharpe_p_value(0.8, years))
+    greater = np.asarray(l2.sharpe_p_value(0.8, years, alternative="greater"))
+    assert np.all(np.diff(two) < 0.0) and np.all(np.diff(greater) < 0.0)
+    srs = np.array([0.0, 0.5, 1.0, 2.0])
+    assert np.all(np.diff(np.asarray(l2.sharpe_p_value(srs, 4.0))) < 0.0)
+
+
+def test_sharpe_p_value_vectorises_and_broadcasts():
+    sr = np.array([[0.5], [1.0], [-1.0]])
+    years = np.array([1.0, 4.0, 9.0, 16.0])
+    out = l2.sharpe_p_value(sr, years)
+    assert isinstance(out, np.ndarray) and out.shape == (3, 4)
+    for i in range(3):
+        for j in range(4):
+            assert out[i, j] == pytest.approx(l2.sharpe_p_value(sr[i, 0], years[j]), rel=1e-14)
+    assert np.asarray(l2.sharpe_p_value([1.0, 2.0], 4.0, alternative="greater")).shape == (2,)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        l2.sharpe_p_value(np.ones(3), np.ones(4))
+
+
+def test_sharpe_p_value_extreme_tails_are_exact_not_clipped():
+    import math
+
+    assert l2.sharpe_p_value(10.0, 1.0) == pytest.approx(
+        math.erfc(10.0 / math.sqrt(2.0)), rel=1e-12
+    )  # ~1.5e-23
+    assert 0.0 < l2.sharpe_p_value(10.0, 1.0) < 1e-22
+    assert l2.sharpe_p_value(1e6, 100.0) == 0.0
+    assert l2.sharpe_p_value(1e6, 100.0, alternative="greater") == 0.0
+    assert l2.sharpe_p_value(1e6, 100.0, alternative="less") == 1.0
+    assert l2.sharpe_p_value(-1e6, 100.0, alternative="greater") == 1.0
+    assert l2.sharpe_p_value(1e-12, 1e-12) == 1.0  # vanishing evidence stays capped at 1
+
+
+@pytest.mark.parametrize("alternative", ["bad", "Two-Sided", "two_sided", "", "both", None, 1, ["greater"]])
+def test_sharpe_p_value_rejects_unknown_alternative(alternative):
+    with pytest.raises(ValueError, match="alternative"):
+        l2.sharpe_p_value(1.0, 4.0, alternative=alternative)
+
+
+@pytest.mark.parametrize(
+    ("sr", "years"),
+    [(1.0, -1.0), (np.nan, 4.0), (1.0, np.nan), (np.inf, 4.0), (1.0, np.inf), ([], 4.0), ("x", 4.0)],
+)
+def test_sharpe_p_value_rejects_bad_inputs(sr, years):
+    with pytest.raises(ValueError):
+        l2.sharpe_p_value(sr, years)
+
+
 # --------------------------------------------------------------------------- 2.3
 def test_ols_recovers_known_coefficients():
     rng = np.random.default_rng(10)
@@ -595,6 +707,185 @@ def test_family_wise_error_rate_simulation():
     fwer_bonf = np.mean([l2.bonferroni(p).reject.any() for p in pvals[:4_000]])
     fwer_holm = np.mean([l2.holm_bonferroni(p).reject.any() for p in pvals[:4_000]])
     assert fwer_bonf <= 0.065 and fwer_holm <= 0.065
+
+
+# --------------------------------------------------------------------------- 2.5 tests_until_fwer / expected_false_positives
+@pytest.mark.parametrize(
+    ("target", "alpha", "expected"),
+    [
+        (0.5, 0.05, 13.513407),
+        (0.5, 0.5, 1.0),
+        (0.75, 0.5, 2.0),
+        (0.9, 0.1, np.log(0.1) / np.log(0.9)),
+        (0.0, 0.05, 0.0),
+    ],
+)
+def test_tests_until_fwer_table(target, alpha, expected):
+    assert l2.tests_until_fwer(target, alpha) == pytest.approx(
+        expected, abs=5e-7 if expected else 0.0, rel=1e-12 if expected else 0
+    )
+
+
+def test_tests_until_fwer_is_real_valued_and_zero_is_unsigned():
+    k = l2.tests_until_fwer(0.5, 0.05)
+    assert isinstance(k, float) and k != round(k)  # not rounded to a whole number of tests
+    assert 13 < k < 14
+    zero = l2.tests_until_fwer(0.0, 0.05)
+    assert zero == 0.0 and np.copysign(1.0, zero) == 1.0
+
+
+_ALPHAS = (1e-12, 1e-9, 1e-6, 1e-3, 0.01, 0.05, 0.1, 0.5, 0.9)
+_COUNTS = (0, 1, 2, 5, 20, 100, 1000, 10**6)
+
+
+def test_tests_until_fwer_inverts_family_wise_error_rate_on_integers():
+    seen = 0
+    for alpha in _ALPHAS:
+        for n in _COUNTS:
+            fwer = l2.family_wise_error_rate(alpha, n)
+            if fwer > 1.0 - 1e-6:  # 1 - fwer no longer resolvable in float64
+                continue
+            seen += 1
+            assert l2.tests_until_fwer(fwer, alpha) == pytest.approx(float(n), rel=1e-9, abs=1e-12), (
+                alpha,
+                n,
+            )
+    assert seen >= 40
+
+
+def test_tests_until_fwer_tiny_alpha_keeps_precision():
+    # naive log(1 - alpha) at alpha = 1e-12 loses ~4 digits; log1p does not
+    assert l2.tests_until_fwer(0.5, 1e-12) == pytest.approx(np.log(2.0) / 1e-12, rel=1e-11)
+    assert l2.tests_until_fwer(1e-12, 1e-12) == pytest.approx(1.0, rel=1e-11)  # tiny target too
+    assert l2.tests_until_fwer(l2.family_wise_error_rate(1e-12, 1), 1e-12) == pytest.approx(1.0, rel=1e-11)
+
+
+def test_family_wise_error_rate_inverts_tests_until_fwer_on_reals():
+    targets = (0.0, 1e-12, 1e-6, 0.01, 0.2, 0.5, 0.95, 0.999, 1.0 - 1e-9)
+    for alpha in _ALPHAS:
+        for target in targets:
+            k = l2.tests_until_fwer(target, alpha)
+            back = -np.expm1(k * np.log1p(-alpha))  # FWER formula at real-valued k
+            assert back == pytest.approx(target, rel=1e-9, abs=1e-15), (alpha, target)
+            if alpha >= 1e-3 and target < 0.5:  # plain 1 - (1-a)^k cross-check where it does not cancel
+                assert 1.0 - (1.0 - alpha) ** k == pytest.approx(target, abs=1e-11)
+
+
+def test_tests_until_fwer_monotone():
+    targets = np.array([0.0, 0.1, 0.5, 0.9, 0.99])
+    assert np.all(np.diff(np.asarray(l2.tests_until_fwer(targets, 0.05))) > 0.0)
+    alphas = np.array([0.001, 0.01, 0.05, 0.2])
+    assert np.all(np.diff(np.asarray(l2.tests_until_fwer(0.5, alphas))) < 0.0)
+
+
+def test_tests_until_fwer_vectorises_and_broadcasts():
+    target = np.array([[0.1], [0.5], [0.9]])
+    alpha = np.array([0.01, 0.05, 0.1, 0.5])
+    out = l2.tests_until_fwer(target, alpha)
+    assert isinstance(out, np.ndarray) and out.shape == (3, 4)
+    for i in range(3):
+        for j in range(4):
+            assert out[i, j] == pytest.approx(l2.tests_until_fwer(target[i, 0], alpha[j]), rel=1e-14)
+    assert isinstance(l2.tests_until_fwer(0.5, 0.05), float)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        l2.tests_until_fwer(np.full(3, 0.5), np.full(4, 0.05))
+
+
+def test_tests_until_fwer_extremes():
+    assert l2.tests_until_fwer(1.0 - 2.0**-53, 0.05) == pytest.approx(
+        53 * np.log(2.0) / -np.log1p(-0.05), rel=1e-12
+    )
+    assert np.isfinite(l2.tests_until_fwer(0.999999999999, 1e-12))
+    a = 1.0 - 1e-15  # 1.0 - a is exact in binary (Sterbenz), unlike the decimal 1e-15
+    assert l2.tests_until_fwer(0.5, a) == pytest.approx(np.log(0.5) / np.log(1.0 - a), rel=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("target", "alpha"),
+    [
+        (1.0, 0.05),  # unreachable: FWER < 1 for alpha < 1
+        (1.5, 0.05),
+        (-0.1, 0.05),
+        (0.5, 0.0),  # alpha = 0 never produces a false positive
+        (0.5, 1.0),
+        (0.5, -0.05),
+        (0.5, 1.5),
+        (np.nan, 0.05),
+        (0.5, np.nan),
+        (np.inf, 0.05),
+        (0.5, np.inf),
+        ([], 0.05),
+        ("x", 0.05),
+        ([0.5, 1.0], 0.05),  # one bad element in an array
+        (0.5, [0.05, 0.0]),
+    ],
+)
+def test_tests_until_fwer_rejects_invalid_domain(target, alpha):
+    with pytest.raises(ValueError):
+        l2.tests_until_fwer(target, alpha)
+
+
+@pytest.mark.parametrize(
+    ("n", "alpha", "expected"),
+    [
+        (20, 0.05, 1.0),
+        (0, 0.05, 0.0),
+        (1, 0.05, 0.05),
+        (100, 0.0, 0.0),
+        (100, 1.0, 100.0),
+        (20.0, 0.05, 1.0),
+        (10**6, 1e-12, 1e-6),
+    ],
+)
+def test_expected_false_positives_table(n, alpha, expected):
+    assert l2.expected_false_positives(n, alpha) == pytest.approx(expected, rel=1e-12, abs=0)
+
+
+def test_expected_false_positives_types_and_vectorisation():
+    assert isinstance(l2.expected_false_positives(20, 0.05), float)
+    assert l2.expected_false_positives(np.int64(20), np.float64(0.05)) == pytest.approx(1.0)
+    n = np.array([[1], [10], [100]])
+    alpha = np.array([0.0, 0.01, 0.05, 1.0])
+    out = l2.expected_false_positives(n, alpha)
+    assert isinstance(out, np.ndarray) and out.shape == (3, 4)
+    np.testing.assert_allclose(out, n * alpha, rtol=1e-14)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        l2.expected_false_positives(np.ones(3), np.full(4, 0.05))
+
+
+def test_expected_false_positives_extremes_and_union_bound():
+    assert l2.expected_false_positives(10**15, 0.05) == pytest.approx(5e13, rel=1e-12)
+    for alpha in _ALPHAS:
+        for n in _COUNTS:
+            # E[#false positives] = n * alpha always bounds P(>= 1 false positive) from above
+            assert l2.expected_false_positives(n, alpha) >= l2.family_wise_error_rate(alpha, n) - 1e-15
+    # and the two agree to first order for rare events
+    assert l2.expected_false_positives(1000, 1e-9) == pytest.approx(
+        l2.family_wise_error_rate(1e-9, 1000), rel=1e-5
+    )
+
+
+@pytest.mark.parametrize(
+    ("n", "alpha"),
+    [
+        (-1, 0.05),
+        (2.5, 0.05),
+        (0.5, 0.05),
+        (20, -0.01),
+        (20, 1.01),
+        (np.nan, 0.05),
+        (20, np.nan),
+        (np.inf, 0.05),
+        (20, np.inf),
+        ([], 0.05),
+        ("x", 0.05),
+        ([1, 2.5], 0.05),
+        (20, [0.05, 1.5]),
+    ],
+)
+def test_expected_false_positives_rejects_invalid_input(n, alpha):
+    with pytest.raises(ValueError):
+        l2.expected_false_positives(n, alpha)
 
 
 _METHODS = [

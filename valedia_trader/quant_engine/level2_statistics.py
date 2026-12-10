@@ -40,6 +40,7 @@ __all__ = [
     "benjamini_yekutieli",
     "bonferroni",
     "correlation",
+    "expected_false_positives",
     "family_wise_error_rate",
     "holm_bonferroni",
     "lead_lag_cross_correlation",
@@ -49,6 +50,7 @@ __all__ = [
     "r_squared",
     "robust_regression",
     "rolling_hedge_ratio",
+    "sharpe_p_value",
     "sharpe_promotion_gate",
     "sharpe_ratio",
     "sharpe_t_stat",
@@ -56,6 +58,7 @@ __all__ = [
     "sharpe_t_stat_per_period",
     "standard_error",
     "standard_error_of_mean",
+    "tests_until_fwer",
 ]
 
 FloatArray = NDArray[np.float64]
@@ -69,12 +72,15 @@ FORMULAS: dict[str, tuple[str, ...]] = {
         "sharpe_t_stat",
         "sharpe_t_stat_per_period",
         "sharpe_t_stat_from_returns",
+        "sharpe_p_value",
         "sharpe_promotion_gate",
     ),
     "2.3": ("ols", "ols_slope", "robust_regression", "rolling_hedge_ratio"),
     "2.4": ("correlation", "r_squared", "lead_lag_cross_correlation"),
     "2.5": (
         "family_wise_error_rate",
+        "tests_until_fwer",
+        "expected_false_positives",
         "bonferroni",
         "holm_bonferroni",
         "benjamini_hochberg",
@@ -83,6 +89,7 @@ FORMULAS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+_ALTERNATIVES = ("two-sided", "greater", "less")
 _EPS = float(np.finfo(np.float64).eps)
 _ROLLING_BLOCK_ELEMENTS = 1 << 21  # ~16 MB of float64 scratch per block of rolling windows
 
@@ -291,6 +298,29 @@ def sharpe_t_stat_from_returns(returns: ArrayLike, *, risk_free: float = 0.0) ->
     """2.2 t-stat from a return series: t = SR_period * sqrt(n) = mean / (s / sqrt(n))."""
     r = _to_series(returns, "returns", min_n=2)
     return float(sharpe_ratio(r, risk_free=risk_free) * np.sqrt(r.size))
+
+
+def sharpe_p_value(
+    sharpe_annual: ArrayLike,
+    years: ArrayLike,
+    *,
+    alternative: Literal["two-sided", "greater", "less"] = "two-sided",
+) -> float | FloatArray:
+    """2.2 p-value of an annualised Sharpe ratio, normal approximation on t = SR * sqrt(T_years).
+
+    ``two-sided``: p = min(1, 2 * sf(|t|)); ``greater`` (edge > 0): p = sf(t); ``less``: p = cdf(t).
+    ``years = 0`` gives t = 0, so p = 1 (two-sided) or 0.5 (one-sided).
+    """
+    if not isinstance(alternative, str) or alternative not in _ALTERNATIVES:
+        raise ValueError(f"alternative must be one of {_ALTERNATIVES}, got {alternative!r}")
+    t = np.asarray(sharpe_t_stat(sharpe_annual, years), dtype=np.float64)
+    if alternative == "two-sided":
+        p = np.minimum(1.0, 2.0 * stats.norm.sf(np.abs(t)))
+    elif alternative == "greater":
+        p = stats.norm.sf(t)
+    else:
+        p = stats.norm.cdf(t)
+    return _unwrap(p)
 
 
 @dataclass(frozen=True)
@@ -787,6 +817,34 @@ def family_wise_error_rate(alpha: ArrayLike, n_tests: ArrayLike) -> float | Floa
         fwer = -np.expm1(k * np.log1p(-a))
     fwer = np.where(a >= 1.0, np.where(k > 0.0, 1.0, 0.0), fwer)
     return _unwrap(fwer)
+
+
+def tests_until_fwer(target_fwer: ArrayLike, alpha: ArrayLike) -> float | FloatArray:
+    """2.5 Independent tests k (real-valued) at which 1 - (1 - alpha)^k reaches ``target_fwer``.
+
+    k = log1p(-target) / log1p(-alpha), the inverse of ``family_wise_error_rate`` in k;
+    ``target_fwer`` in [0, 1) (0 gives 0), ``alpha`` in (0, 1).
+    """
+    target = _to_array(target_fwer, "target_fwer")
+    a = _to_array(alpha, "alpha")
+    if np.any((target < 0.0) | (target >= 1.0)):
+        raise ValueError("target_fwer must lie in [0, 1)")
+    if np.any((a <= 0.0) | (a >= 1.0)):
+        raise ValueError("alpha must lie in (0, 1)")
+    target, a = _broadcast(("target_fwer", "alpha"), target, a)
+    return _unwrap(np.log1p(-target) / np.log1p(-a))
+
+
+def expected_false_positives(n_tests: ArrayLike, alpha: ArrayLike) -> float | FloatArray:
+    """2.5 Expected number of false positives under the global null: E = n_tests * alpha."""
+    k = _to_array(n_tests, "n_tests")
+    a = _to_array(alpha, "alpha")
+    if np.any((a < 0.0) | (a > 1.0)):
+        raise ValueError("alpha must lie in [0, 1]")
+    if np.any(k < 0.0) or np.any(k != np.floor(k)):
+        raise ValueError("n_tests must be a non-negative integer")
+    k, a = _broadcast(("n_tests", "alpha"), k, a)
+    return _unwrap(k * a)
 
 
 @dataclass(frozen=True)
