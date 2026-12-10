@@ -746,7 +746,7 @@ def _fake_arm(runs, rid, arm, report, cfg, pin, code=("a" * 40, "s"), cfg_sha=No
     run5 = {"arm": arm, "spec": spec, "state": f"tinker://fake/{rid}/state", "sampler": f"tinker://fake/{rid}/sampler", "report": report, "t_lofo": 0.5}
     if manifest_sha:
         run5["data_manifest_sha256"] = manifest_sha
-    (d / "final.json").write_text(json.dumps({"exit_code": 0, "mode": mode, "free_tier": True, "run5": run5}))
+    (d / "final.json").write_text(json.dumps({"exit_code": 0, "mode": mode, "free_tier": True, "run_id": rid, "run5": run5}))
     pre5 = {"heldout": cfg["run5"]["heldout"]}
     if manifest_sha:
         pre5["data_manifest_sha256"] = manifest_sha
@@ -754,6 +754,11 @@ def _fake_arm(runs, rid, arm, report, cfg, pin, code=("a" * 40, "s"), cfg_sha=No
                                                "data_manifest_files": {"x": 1} if data_files is None else data_files,
                                                "c1_checkpoint": C1_FAKE, "run5": pre5}))
     (d / "train.log").write_text("run " + rid + " mode=c2-free model=" + TR.FREE_TIER_MODEL + "\n")
+    (d / "state.json").write_text(json.dumps({"run_id": rid}), encoding="utf-8")
+    if cfg_sha and manifest_sha and mode == "run5-arm":
+        recp = R5.arm_done_path(runs, cfg_sha, manifest_sha, arm)
+        if not recp.exists():
+            recp.write_text(json.dumps({"arm": arm, "run_id": rid, "config_sha256": cfg_sha, "data_manifest_sha256": manifest_sha}), encoding="utf-8")
     return rid
 
 
@@ -836,8 +841,7 @@ def test_plan_b_keeps_a_twin_pair_only_when_both_members_match_their_truths(tmp_
 
 
 def test_plan_b_refuses_a_pick_that_did_not_end_in_plan_b(tmp_path):
-    data_dir, pin = make_data(tmp_path)
-    cfg = cfg5(pin)
+    make_data(tmp_path)
     runs = tmp_path / "runs"
     d = runs / "stoppick"
     d.mkdir(parents=True)
@@ -1135,6 +1139,28 @@ MUT5 = {
                                  '("config_sha256", "config hash"), ("code", "code version"), ("data", "data manifest"), ("c1_checkpoint", "C1 checkpoint"), ("heldout", "heldout_run5 pin")',
                                  '("config_sha256", "config hash"), ("code", "code version"), ("c1_checkpoint", "C1 checkpoint"), ("heldout", "heldout_run5 pin")',
                                  [("test_arm_runs_must_share_one_data_manifest",)]),
+    "R2_typed_id": ("c2_run5", "        if not isinstance(recorded, str) or recorded != rid:", "        if False:",
+                    [("test_typed_arm_run_id_case_and_symlinked_alias_are_refused",)]),
+    "R2_symlink_alias": ("c2_run5", "        if candidate.is_symlink() or os.path.dirname(os.path.realpath(candidate)) != os.path.realpath(root):", "        if False:",
+                         [("test_typed_arm_run_id_case_and_symlinked_alias_are_refused",)]),
+    "R2_arm_done_id": ("c2_run5", '    if not isinstance(done, dict) or done.get("run_id") != run_id:', "    if False:",
+                       [("test_pick_refuses_an_arm_run_absent_from_the_completed_arm_record",)]),
+    "R2_arm_not_recorded": ("c2_run5",
+                            '        raise RuntimeError("this arm run was not recorded: the completed-arm record was already present") from None',
+                            "        return",
+                            [("test_pick_refuses_an_arm_run_absent_from_the_completed_arm_record",)]),
+    "R2_manifest_sha": ("c2_run5", "    if manifest_sha is None:", "    if False:",
+                        [("test_missing_or_symlinked_manifest_refuses_arm_pick_and_planb",)]),
+    "R2_pick_scan": ("c2_run5",
+                     '    if args.planb_run is None and isinstance(pick.get("bakeoff_key"), str) and _earlier_same_bakeoff(root, pick["bakeoff_key"], "pick"):',
+                     "    if False:",
+                     [("test_deleting_one_shot_records_does_not_reopen_pick_or_plan_b",)]),
+    "R2_planb_scan": ("c2_run5",
+                      '        if isinstance(bkey, str) and bkey and _earlier_same_bakeoff(root, bkey, "planb"):',
+                      "        if False:",
+                      [("test_deleting_one_shot_records_does_not_reopen_pick_or_plan_b",)]),
+    "R2_manifest_shas": ("c2_run5", "        if len(shas) > 1:", "        if False:",
+                         [("test_arm_runs_with_different_manifest_shas_are_refused",)]),
 }
 
 
@@ -1606,3 +1632,146 @@ def test_a_completed_arm_is_not_rerun_and_a_crashed_arm_can_be(tmp_path):
     b3 = Boom()
     code, _, err, _ = run_main(tmp_path, cfg, b3, "--mode", "run5-arm", "--arm", "B", run_id="c2-r5-b")
     assert code != TR.EXIT_OK and "already completed" not in err
+
+
+def _arm_trio(runs, cfg, pin, sha, msha, ids, report=None):
+    report = rep() if report is None else report
+    for arm, rid in ids.items():
+        _fake_arm(runs, rid, arm, report, cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    return ",".join(f"{arm}={rid}" for arm, rid in ids.items())
+
+
+def test_typed_arm_run_id_case_and_symlinked_alias_are_refused(tmp_path):
+    """F-1: a typed id whose letter case is not the run's recorded id is refused; a symlinked alias is refused. Nothing opens."""
+    case = tmp_path / "case"
+    case.mkdir()
+    data_dir, pin = make_data(case)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(case, cfg, "cfg-f1case.json")
+    msha = _sha(data_dir / "manifest.json")
+    runs = case / "runs"
+    _arm_trio(runs, cfg, pin, sha, msha, {"A": "F1A", "B": "f1B", "C": "f1C"})
+    for name in ("final.json", "state.json"):
+        path = runs / "F1A" / name
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        obj["run_id"] = "f1A"
+        path.write_text(json.dumps(obj), encoding="utf-8")
+    R5.arm_done_path(runs, sha, msha, "A").write_text(json.dumps(
+        {"arm": "A", "run_id": "f1A", "config_sha256": sha, "data_manifest_sha256": msha}), encoding="utf-8")
+    b = R5Backend()
+    code, d, err, _ = run_main(case, cfg, b, "--mode", "run5-pick", "--arm-runs", "A=F1A,B=f1B,C=f1C", run_id="c2-r5-f1case")
+    assert code == TR.EXIT_REFUSED and "recorded id" in err and not b.opened and not d.exists()
+    link = tmp_path / "link"
+    link.mkdir()
+    data_dir, pin = make_data(link)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(link, cfg, "cfg-f1link.json")
+    msha = _sha(data_dir / "manifest.json")
+    runs = link / "runs"
+    _arm_trio(runs, cfg, pin, sha, msha, {"A": "f1A", "B": "f1B", "C": "f1C"})
+    outside = link / "outside"
+    outside.mkdir()
+    (runs / "f1A").rename(outside / "f1A")
+    (runs / "f1A").symlink_to(outside / "f1A", target_is_directory=True)
+    b = R5Backend()
+    code, d, err, _ = run_main(link, cfg, b, "--mode", "run5-pick", "--arm-runs", "A=f1A,B=f1B,C=f1C", run_id="c2-r5-f1link")
+    assert code == TR.EXIT_REFUSED and "not directly inside" in err and not b.opened and not d.exists()
+
+
+def test_pick_refuses_an_arm_run_absent_from_the_completed_arm_record(tmp_path):
+    """F-2: two finished runs of one arm; the pick that names the run the completed-arm record does not name is refused. A second finish does not swallow the existing record."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(tmp_path, cfg, "cfg-f2.json")
+    msha = _sha(data_dir / "manifest.json")
+    runs = tmp_path / "runs"
+    _fake_arm(runs, "unA", "A", rep(), cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    _fake_arm(runs, "recA", "A", rep(hard6_ba=0.99), cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    _fake_arm(runs, "f2B", "B", rep(), cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    _fake_arm(runs, "f2C", "C", rep(), cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    R5.arm_done_path(runs, sha, msha, "A").write_text(json.dumps(
+        {"arm": "A", "run_id": "recA", "config_sha256": sha, "data_manifest_sha256": msha}), encoding="utf-8")
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", "A=unA,B=f2B,C=f2C", run_id="c2-r5-f2")
+    assert code == TR.EXIT_REFUSED and "completed-arm record" in err and not b.opened and not d.exists()
+    data = R5.load_data5(TR, data_dir, cfg)
+    ctx = _ctx(tmp_path, cfg, data, R5Backend(), "run5-arm",
+               {"spec": R5.arm_spec(cfg, "A"), "config_sha256": sha, "data_manifest_sha256": msha})
+    with pytest.raises(RuntimeError, match="not recorded"):
+        R5._write_arm_done(TR, ctx, ctx.state["run5"]["rec"]["spec"])
+
+
+def test_missing_or_symlinked_manifest_refuses_arm_pick_and_planb(tmp_path):
+    """F-3: a missing or symlinked manifest.json is refused for run5-arm, run5-pick and run5-planb before anything opens."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(tmp_path, cfg, "cfg-f3.json")
+    msha = _sha(data_dir / "manifest.json")
+    runs = tmp_path / "runs"
+    top = rep(hard6_ba=0.83, lofo_ece=0.05)
+    for arm, report in (("A", rep(hard6_ba=0.5, worst3_ba=0.5)), ("B", top), ("C", rep(hard6_ba=0.5, worst3_ba=0.5))):
+        _fake_arm(runs, f"f3{arm}", arm, report, cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    spec = "A=f3A,B=f3B,C=f3C"
+    code, _, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-f3pick")
+    assert code == TR.EXIT_OK, err
+    man = data_dir / "manifest.json"
+    raw = man.read_bytes()
+    for kind in ("missing", "symlink"):
+        if man.is_symlink() or man.exists():
+            man.unlink()
+        if kind == "symlink":
+            target = data_dir / "manifest_target.json"
+            target.write_bytes(raw)
+            man.symlink_to(target.name)
+        for mode, extra, rid in (("run5-arm", ["--arm", "A"], f"c2-r5-f3a-{kind}"),
+                                 ("run5-pick", ["--arm-runs", spec], f"c2-r5-f3p-{kind}"),
+                                 ("run5-planb", ["--pick-run", "c2-r5-f3pick"], f"c2-r5-f3b-{kind}")):
+            b = R5Backend()
+            code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", mode, *extra, run_id=rid)
+            assert code == TR.EXIT_REFUSED and "cannot be computed" in err and not b.opened and not d.exists(), (kind, mode, err[-300:])
+        if man.is_symlink() or man.exists():
+            man.unlink()
+        man.write_bytes(raw)
+
+
+def test_deleting_one_shot_records_does_not_reopen_pick_or_plan_b(tmp_path):
+    """F-4: deleting the bake-off record after a pick does not allow a second pick; deleting the plan-B records does not allow a second plan B."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(tmp_path, cfg, "cfg-f4.json")
+    msha = _sha(data_dir / "manifest.json")
+    runs = tmp_path / "runs"
+    top = rep(hard6_ba=0.83, lofo_ece=0.05)
+    for arm, report in (("A", rep(hard6_ba=0.5, worst3_ba=0.5)), ("B", top), ("C", rep(hard6_ba=0.5, worst3_ba=0.5))):
+        _fake_arm(runs, f"f4{arm}", arm, report, cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    spec = "A=f4A,B=f4B,C=f4C"
+    code, d, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-f4pick")
+    assert code == TR.EXIT_OK and _final(d)["run5"]["pick"]["outcome"] == "PLAN_B", err
+    for path in tmp_path.glob("c2_run5_bakeoff_*.json"):
+        path.unlink()
+    assert not list(tmp_path.glob("c2_run5_bakeoff_*.json"))
+    b = R5Backend()
+    code, d2, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", spec, run_id="c2-r5-f4pick2")
+    assert code == TR.EXIT_REFUSED and "earlier pick" in err and not b.opened and not d2.exists()
+    code, _, err, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-planb", "--pick-run", "c2-r5-f4pick", run_id="c2-r5-f4planb")
+    assert code == TR.EXIT_OK, err
+    for path in tmp_path.glob("c2_run5_planb_*.json"):
+        path.unlink()
+    assert not list(tmp_path.glob("c2_run5_planb_*.json"))
+    b = R5Backend(fmt="trace")
+    code, d3, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-planb", "--pick-run", "c2-r5-f4pick", run_id="c2-r5-f4planb2")
+    assert code == TR.EXIT_REFUSED and "earlier plan-B" in err and not b.opened and not d3.exists()
+
+
+def test_arm_runs_with_different_manifest_shas_are_refused(tmp_path):
+    """F-5: arm runs that recorded different manifest shas are not one bake-off."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    sha = _cfg_sha(tmp_path, cfg, "cfg-f5.json")
+    runs = tmp_path / "runs"
+    _fake_arm(runs, "sA", "A", rep(), cfg, pin, cfg_sha=sha, manifest_sha="a" * 64)
+    _fake_arm(runs, "sB", "B", rep(), cfg, pin, cfg_sha=sha, manifest_sha="a" * 64)
+    _fake_arm(runs, "sC", "C", rep(), cfg, pin, cfg_sha=sha, manifest_sha="b" * 64)
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", "A=sA,B=sB,C=sC", run_id="c2-r5-f5")
+    assert code == TR.EXIT_REFUSED and "not the one the arm runs trained on" in err and not b.opened and not d.exists()
