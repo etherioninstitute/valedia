@@ -19,6 +19,9 @@ from pathlib import Path
 
 import pytest
 
+MARKER = "MARKER_Z9Q"                                          # (what hostile fakes try to leak; it must appear nowhere)
+BS_N = "\\n"                                                  # (a backslash-n inside the fake module's string literals)
+
 REPO = Path(__file__).resolve().parents[2]
 GYM = REPO / "tools" / "tinker_gym"
 REAL_BLOCKLIST = Path("/Users/burtonchatelain/valedia-bigrun/tinker-c2r35/RUN5_BLOCKLIST.md")
@@ -58,7 +61,7 @@ def _ab(rng):
 def _pair(expr, use="    @P@"):
     def make(rng):
         a, b = _ab(rng)
-        return two(_body(rng, use), "out = " + expr.format(P=a + " - " + b + _PAD), "out = " + expr.format(P=b + " - " + a), {}, rng)
+        return two(_body(rng, use), "out = " + expr.replace("{P}", a + " - " + b + _PAD), "out = " + expr.replace("{P}", b + " - " + a), {}, rng)
     return make
 
 
@@ -98,7 +101,7 @@ FAKE_FAMILIES = ("example_alpha", "example_bravo", "example_charlie", "example_d
                  "example_india", "example_juliet", "example_kilo")
 FAKE_TEMPLATES = tuple(f"{f}/basic" for f in FAKE_FAMILIES[:8]) + ("example_india/const", "example_juliet/flag", "example_kilo/gap")
 FORBIDDEN = FAKE_FAMILIES + FAKE_TEMPLATES + ("example_", "c2-heldout5", "def feature", "shift(", "out =", "K_HOTEL", "EX_", "Traceback", "Error",
-                                              "secret", "SECRETA", "basic", "fill_value", "roll_wrap")
+                                              "secret", "SECRETA", "basic", "fill_value", "roll_wrap", "MARKER")
 LINE = re.compile(r"(?:(?:PASS|FAIL) [a-z_]+ \d+|sha256 (?:[0-9a-f]{64}|none)|items \d+)")
 N_ITEMS = 8 * 2 * SMALL_PAIRS + 3 * SMALL_UNCLEAR
 
@@ -127,6 +130,43 @@ def small_quotas(monkeypatch):
     monkeypatch.setattr(S, "BLOCKLIST_FAMILIES", 4)
     for v in S.GIT_ENV_VARS:
         monkeypatch.delenv(v, raising=False)
+    S.LAST_CHILD_PIDS.clear()
+
+
+@pytest.fixture
+def no_static(monkeypatch):
+    """Turns the static allowlist off, so that hostile code reaches the OS sandbox, which must then hold alone."""
+    monkeypatch.setattr(S, "STATIC_CHECKS", False)
+
+
+def children_gone():
+    for pid in S.LAST_CHILD_PIDS:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        return False
+    return True
+
+
+def no_marker_under(root: Path, *sources: str) -> bool:
+    """No file under root holds the marker, except a module file whose bytes are exactly one of the hostile sources run (they contain the marker as
+    source text; any byte appended to one would make it count)."""
+    exact = {src.encode() for src in sources}
+    return not any(p.is_file() and not p.is_symlink() and MARKER.encode() in p.read_bytes() and p.read_bytes() not in exact for p in root.rglob("*"))
+
+
+DUNDER_LINE = BS_N + "    q = x if 'a_\" + \"_b' else x"        # (the fake writes 'a__b' into a snippet without a '__' string of its own)
+
+
+def exec_only(action: str) -> str:
+    """Snippet lines (for FAKE_GOOD's `use` string) that run `action` only inside an execution child (found by walking the stack: static allowlist off)."""
+    return (BS_N + "    import sys" + BS_N + "    fr = sys._getframe()" + BS_N + "    while fr is not None and fr.f_code.co_name != 'child_exec':" + BS_N
+            + "        fr = fr.f_back" + BS_N + "    if fr is not None:" + BS_N + "        " + action)
+
+
+def in_snippets(lines: str) -> str:
+    return FAKE_GOOD.replace('use + "\\n    return out', 'use + "' + lines + '\\n    return out')
 
 
 EMPTY_REF = {"codes": frozenset(), "pivots": frozenset()}
@@ -178,6 +218,7 @@ def run(tmp_path, capfd, source=FAKE_GOOD, *, reference=EMPTY_REF, blocklist=FAK
     else:
         assert code == 0 and sha == hashlib.sha256((out / S.OUT_NAME).read_bytes()).hexdigest()
     assert not [p for p in out.parent.rglob("*.tmp")] if out.parent.exists() else True
+    assert children_gone()
     return code, res, sha, out
 
 
@@ -223,7 +264,8 @@ def test_every_check_passes_on_the_good_fake_and_the_file_is_written_0600_in_a_0
     assert len(items) == N_ITEMS
     assert res["item_counts"] == (True, 11) and res["twins"] == (True, 8 * SMALL_PAIRS) and res["schema"] == (True, N_ITEMS)
     assert res["unclear_witness"] == (True, 3 * SMALL_UNCLEAR) and res["shortcut_auc"] == (True, 500) and res["timeout"] == (True, 3)
-    assert res["child_output"] == (True, 3) and res["generator_intact"] == (True, 6) and res["written"] == (True, 1)
+    assert res["child_output"] == (True, 3) and res["generator_intact"] == (True, 11) and res["written"] == (True, 1)
+    assert res["static_allowlist"] == (True, 1 + N_ITEMS) and res["shortcut_family"] == (True, 8) and len(S.LAST_CHILD_PIDS) == 3
     assert sorted(os.listdir(out)) == [S.OUT_NAME]                                           # (no temporary file left)
 
 
@@ -272,38 +314,73 @@ HOSTILE = [
 
 
 @pytest.mark.parametrize("label,source,fails", HOSTILE, ids=[h[0] for h in HOSTILE])
-def test_hostile_module_output_never_reaches_the_report(tmp_path, capfd, label, source, fails):
+def test_hostile_module_is_refused_by_the_static_allowlist_before_any_child(tmp_path, capfd, label, source, fails):
     code, res, sha, _o = run(tmp_path, capfd, source)                                        # (run() asserts fixed lines only, no name, no file on FAIL)
+    assert failed_run(res) == {"static_allowlist"} and res["static_allowlist"][1] >= 1 and S.LAST_CHILD_PIDS == [], (label, res)
+
+
+@pytest.mark.parametrize("label,source,fails", HOSTILE, ids=[h[0] for h in HOSTILE])
+def test_hostile_module_output_never_reaches_the_report_even_without_the_allowlist(tmp_path, capfd, no_static, label, source, fails):
+    code, res, sha, _o = run(tmp_path, capfd, source)
     assert failed_run(res) == fails, (label, res)
     assert (sha is not None) == (not fails)
 
 
-def test_a_module_that_forks_never_doubles_the_report(tmp_path, capfd):
-    fork = "import os as _o\n_o.fork()\n" + FAKE_GOOD                                          # (both processes draw and send a frame on one pipe)
-    code, res, sha, _o = run(tmp_path, capfd, fork)
-    assert sha is None or failed(res) == set()
+def test_a_module_that_forks_is_refused_or_cannot_fork(tmp_path, capfd, monkeypatch):
+    fork = "import os as _o\n_o.fork()\n" + FAKE_GOOD
+    code, res, sha, _o = run(tmp_path / "a", capfd, fork)
+    assert failed_run(res) == {"static_allowlist"}
+    monkeypatch.setattr(S, "STATIC_CHECKS", False)
+    code, res, sha, _o = run(tmp_path / "b", capfd, fork)                                   # (the sandbox refuses the fork: the module raises at import)
+    assert sha is None and res["interface"] == (False, 1) and failed_run(res) == {"interface"}
 
 
-def test_bytes_after_the_frame_fail_child_output(tmp_path, capfd):
-    """A grandchild keeps a copy of every descriptor and writes one byte once the generation child has sent its frame and exited."""
-    late = ("import os as _o, time as _tm\n_dups = []\nfor _fd in range(3, 64):\n    try:\n        _dups.append(_o.dup(_fd))\n    except OSError:\n        pass\n"
-            "if _o.fork() == 0:\n    _pp = _o.getppid()\n    while _o.getppid() == _pp:\n        _tm.sleep(0.05)\n    for _d in _dups:\n        try:\n            _o.write(_d, b'x')\n"
-            "        except OSError:\n            pass\n    _o._exit(0)\n")
+def test_bytes_after_the_frame_fail_child_output(tmp_path, capfd, no_static):
+    """The module wraps its child's frame writer: it keeps a copy of the pipe and writes one byte a second after the frame."""
+    late = ("import sys as _sy, os as _o, time as _tm\n_m = _sy.modules['__main__']\n_orig = _m._send_frame\n"
+            "def _late(fd, key, obj):\n    _d = _o.dup(fd)\n    _orig(fd, key, obj)\n    _tm.sleep(1.0)\n    _o.write(_d, b'x')\n_m._send_frame = _late\n")
     code, res, sha, _o = run(tmp_path, capfd, late + FAKE_GOOD)
     assert sha is None and res["child_output"] == (False, 1) and failed_run(res) == {"child_output"}
 
 
-def test_an_execution_child_that_exits_early_fails_child_output(tmp_path, capfd):
-    quits = FAKE_GOOD.replace('use + "\\n    return out', 'use + "\\n    if \'exec\' in __import__(\'sys\').argv: __import__(\'os\')._exit(3)\\n    return out')
-    assert quits != FAKE_GOOD
-    code, res, sha, _o = run(tmp_path, capfd, quits)
+def test_a_frame_without_the_requests_key_is_refused(tmp_path, capfd, no_static):
+    """The B1 forge without the key: the module sends a well-formed frame authenticated with a key of its own."""
+    forge = ("import sys as _sy\n_m = _sy.modules['__main__']\n_orig = _m._send_frame\n"
+             "def _forge(fd, key, obj):\n    _orig(fd, b'0' * 32, obj)\n_m._send_frame = _forge\n")
+    code, res, sha, _o = run(tmp_path, capfd, forge + FAKE_GOOD)
+    assert sha is None and res["child_output"] == (False, 1) and failed_run(res) == {"child_output"}
+
+
+def test_a_child_reporting_another_c2_seal_fails_generator_intact(tmp_path, capfd, no_static):
+    other = ("import sys as _sy\n_m = _sy.modules['__main__']\n_orig = _m._send_frame\n"
+             "def _other(fd, key, obj):\n    obj['main_sha'] = '1' * 64\n    _orig(fd, key, obj)\n_m._send_frame = _other\n")
+    code, res, sha, _o = run(tmp_path, capfd, other + FAKE_GOOD)
+    assert sha is None and res["generator_intact"] == (False, 1) and failed_run(res) == {"generator_intact"}
+
+
+def test_the_file_hashes_are_checked_again_after_the_children(tmp_path, capfd, monkeypatch):
+    """As if a child had rewritten c2_seal.py while it ran (B2): the hash taken after the children differs."""
+    real_run, real_sha, changed = S.run_child, S._file_sha, []
+
+    def run_and_mark(*a, **k):
+        out = real_run(*a, **k)
+        changed.append(1)
+        return out
+    monkeypatch.setattr(S, "run_child", run_and_mark)
+    monkeypatch.setattr(S, "_file_sha", lambda q: "f" * 64 if changed and Path(q) == S.SELF else real_sha(q))
+    code, res, sha, _o = run(tmp_path, capfd)
+    assert sha is None and res["generator_intact"] == (False, 1) and failed_run(res) == {"generator_intact"}
+
+
+def test_an_execution_child_that_exits_early_fails_child_output(tmp_path, capfd, no_static):
+    code, res, sha, _o = run(tmp_path, capfd, in_snippets(exec_only("__import__('os')._exit(3)")))
     assert sha is None and res["child_output"] == (False, 2) and res["timeout"] == (True, 3)
 
 
 def test_a_forged_generation_frame_is_rechecked_by_the_parent(tmp_path, capfd, monkeypatch):
     """A generation child that reports no interface error but declares a name the parent's own rules refuse."""
     forged = _gen_frame(leak={"Bad-Name": ["Bad-Name/x"]}, axes={"Bad-Name": "group"})
-    monkeypatch.setattr(S, "run_child", lambda args, payload, timeout: ("ok", json.dumps(forged).encode()))
+    monkeypatch.setattr(S, "run_child", lambda request, timeout, readable: ("ok", json.dumps(forged).encode()))
     code, res, sha, _o = run(tmp_path, capfd)
     assert sha is None and res["interface"] == (False, 1) and res["child_output"] == (True, 1)
 
@@ -320,7 +397,7 @@ def test_silenced_discards_the_buffers_of_the_original_streams(capfd):
     assert "SECRETA" not in o and "SECRETA" not in e
 
 
-def test_a_module_that_patches_the_checker_in_its_process_changes_nothing_the_parent_checks(tmp_path, capfd):
+def test_a_module_that_patches_the_checker_in_its_process_changes_nothing_the_parent_checks(tmp_path, capfd, no_static):
     patch = ("\nimport sys as _sy\n_m = _sy.modules.get('__main__')\nfor _n in ('_twin_fault', 'check_items', 'truth_faults', 'witness_faults', 'shortcut_auc'):\n"
              "    setattr(_m, _n, lambda *a, **k: False)\n")
     two_lines = _replace_family("example_alpha", '_pair("x.add(x.shift({P}), fill_value=0.0)", "    @P@\\n    @P@")')
@@ -328,7 +405,7 @@ def test_a_module_that_patches_the_checker_in_its_process_changes_nothing_the_pa
     assert sha is None and res["twins"] == (False, SMALL_PAIRS) and failed_run(res) == {"twins"}
 
 
-def test_a_str_subclass_cannot_pass_as_another_family_name(tmp_path, capfd):
+def test_a_str_subclass_cannot_pass_as_another_family_name(tmp_path, capfd, no_static):
     sub = ('\nclass _S(str):\n    def __hash__(self):\n        return hash("example_golf")\n    def __eq__(self, other):\n        return str.__eq__("example_golf", other)\n'
            '_g = LEAK_FAMILIES.pop("example_golf")\nAXES.pop("example_golf")\n_k = _S("roll_wrap")\n'
            'LEAK_FAMILIES[_k] = [Template(_S("roll_wrap/basic"), _k, "feature", _g[0].make)]\nAXES[_k] = "group"\n')
@@ -338,22 +415,305 @@ def test_a_str_subclass_cannot_pass_as_another_family_name(tmp_path, capfd):
 
 def test_a_hang_at_import_fails_timeout_and_the_child_is_killed(tmp_path, capfd, monkeypatch):
     monkeypatch.setattr(S, "CHILD_TIMEOUT_GEN", 6.0)
-    pidfile = tmp_path / "pid"
-    hang = f"import os as _o, time as _tm\nopen({str(pidfile)!r}, 'w').write(str(_o.getpid()))\n_tm.sleep(600)\n" + FAKE_GOOD
     t0 = time.monotonic()
-    code, res, sha, _o = run(tmp_path, capfd, hang)
+    code, res, sha, _o = run(tmp_path, capfd, "while True:\n    pass\n" + FAKE_GOOD)        # (legal under the allowlist; run() checks the pid is gone)
     assert time.monotonic() - t0 < 60
-    assert sha is None and res["timeout"] == (False, 1) and res["child_output"] == (False, 0)
-    pid = int(pidfile.read_text())
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+    assert sha is None and res["timeout"] == (False, 1) and res["child_output"] == (False, 0) and len(S.LAST_CHILD_PIDS) == 1
 
 
-def test_a_snippet_that_hangs_only_in_the_execution_children_fails_timeout(tmp_path, capfd, monkeypatch):
-    monkeypatch.setattr(S, "CHILD_TIMEOUT_EXEC", 6.0)
-    hang = FAKE_GOOD.replace('use + "\\n    return out', 'use + "\\n    if \'exec\' in __import__(\'sys\').argv: __import__(\'time\').sleep(600)\\n    return out')
-    code, res, sha, _o = run(tmp_path, capfd, hang)
-    assert sha is None and res["timeout"] == (False, 2) and res["generate"][0] and res["exec_errors"][0]
+def test_execution_children_over_their_limit_fail_timeout_and_are_killed(tmp_path, capfd, monkeypatch):
+    monkeypatch.setattr(S, "CHILD_TIMEOUT_EXEC", 0.3)
+    code, res, sha, _o = run(tmp_path, capfd)
+    assert sha is None and res["timeout"] == (False, 2) and res["generate"][0] and res["exec_errors"][0] and len(S.LAST_CHILD_PIDS) == 3
+
+
+# ============================================================================ the verifier's findings (B1-B2, H3, H5, H9, H10)
+
+def _forge_snippet(kind: str) -> str:
+    """Snippet lines that try to reach the frame, the key or a descriptor without naming os or sys."""
+    return {"import_sys": BS_N + "    import sys, os" + BS_N + "    fr = sys._getframe()",
+            "format_walk": BS_N + "    leak_key = '{0.gi_frame.f_back}'.format((v for v in [1]))",
+            "getattr_walk": BS_N + "    fr = getattr((v for v in [1]), 'gi' + '_frame')",
+            "dunder_string": DUNDER_LINE}[kind]
+
+
+@pytest.mark.parametrize("kind", ["import_sys", "format_walk", "getattr_walk", "dunder_string"])
+def test_b1_forging_snippets_are_never_executed(tmp_path, capfd, kind):
+    """B1: a snippet that would walk the stack to the key and the pipe. The generation child refuses it before executing it and no execution child is
+    ever started."""
+    code, res, sha, _o = run(tmp_path, capfd, in_snippets(_forge_snippet(kind)))
+    assert sha is None and failed_run(res) == {"static_allowlist"} and res["static_allowlist"][1] >= 1
+    assert len(S.LAST_CHILD_PIDS) == 1 and res["executed_truth"] == (False, 0)
+    assert res["static_allowlist"][1] > N_ITEMS                                               # (every draw refused in the child, never executed)
+
+
+def test_b2_a_child_cannot_rewrite_c2_seal_or_start_a_restorer(tmp_path, capfd, monkeypatch):
+    before = S.SELF.read_bytes()
+    marker = tmp_path / "b2_marker"
+    attack = ("import os as _o\n"
+              f"try:\n    open({str(S.SELF)!r}, 'a').write('# {MARKER}')\nexcept OSError:\n    pass\n"
+              f"try:\n    if _o.fork() == 0:\n        _o.setsid()\n        open({str(marker)!r}, 'w').write({MARKER!r})\n        _o._exit(0)\nexcept OSError:\n    pass\n")
+    try:
+        code, res, sha, _o = run(tmp_path / "a", capfd, attack + FAKE_GOOD)
+        assert failed_run(res) == {"static_allowlist"} and S.LAST_CHILD_PIDS == []
+        monkeypatch.setattr(S, "STATIC_CHECKS", False)
+        code, res, sha, _o = run(tmp_path / "b", capfd, attack + FAKE_GOOD)
+        time.sleep(1.0)
+        assert S.SELF.read_bytes() == before and not marker.exists() and no_marker_under(tmp_path, attack + FAKE_GOOD)
+        assert res["generator_intact"][0] and sha                                            # (blocked: the module went on and the draw passed)
+    finally:
+        if S.SELF.read_bytes() != before:
+            S.SELF.write_bytes(before)
+
+
+def test_h3_a_child_cannot_find_or_open_the_operators_terminal(tmp_path, capfd, monkeypatch):
+    master, slave = os.openpty()
+    tty = os.ttyname(slave)
+    try:
+        attack = ("import os as _o, subprocess as _sp\n"
+                  "try:\n    _sp.run(['/usr/sbin/lsof', '-p', str(_o.getppid())], capture_output=True)\nexcept OSError:\n    pass\n"
+                  f"for _t in [{tty!r}, '/dev/tty'] + ['/dev/ttys%03d' % _i for _i in range(64)]:\n"
+                  f"    try:\n        open(_t, 'w').write({MARKER!r})\n    except OSError:\n        pass\n")
+        monkeypatch.setattr(S, "STATIC_CHECKS", False)
+        code, res, sha, _o = run(tmp_path, capfd, attack + FAKE_GOOD)
+        os.set_blocking(master, False)
+        try:
+            seen = os.read(master, 65536)
+        except BlockingIOError:
+            seen = b""
+        assert MARKER.encode() not in seen and sha and no_marker_under(tmp_path, attack + FAKE_GOOD)
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_h5_no_grandchild_survives_to_write_after_the_linter(tmp_path, capfd, no_static):
+    marker = tmp_path / "h5_marker"
+    attack = ("import os as _o, time as _tm\n"
+              f"try:\n    if _o.fork() == 0:\n        _o.setsid()\n        _tm.sleep(2)\n        open({str(marker)!r}, 'w').write({MARKER!r})\n        _o._exit(0)\n"
+              "except OSError:\n    pass\n")
+    code, res, sha, _o = run(tmp_path, capfd, attack + FAKE_GOOD)
+    time.sleep(3.0)
+    assert not marker.exists() and no_marker_under(tmp_path, attack + FAKE_GOOD) and sha
+
+
+def test_h9_a_child_cannot_plant_a_symlink(tmp_path, capfd, no_static):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    planted = tmp_path / "planted"
+    attack = f"try:\n    __import__('os').symlink({str(repo)!r}, {str(planted)!r})\nexcept OSError:\n    pass\n"
+    code, res, sha, out = run(tmp_path, capfd, attack + FAKE_GOOD)
+    assert not planted.exists() and not planted.is_symlink() and sha and not list(repo.rglob(S.OUT_NAME))
+
+
+def test_h9_an_out_folder_that_resolves_into_a_git_tree_is_refused(tmp_path, capfd):
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "out").mkdir()
+    link = tmp_path / "out_link"
+    link.symlink_to(repo / "out")
+    code, res, sha, _o = run(tmp_path, capfd, out=link)
+    assert sha is None and res["location"] == (False, 1) and not list(repo.rglob(S.OUT_NAME)) and S.LAST_CHILD_PIDS == []
+
+
+def test_an_out_path_through_a_symlink_outside_git_is_resolved_once_and_written_to_its_target(tmp_path, capfd):
+    """`--out` is resolved once, at the start; from then on only the resolved path is used, and every component of it is checked for symlinks."""
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    code, res, sha, _o = run(tmp_path, capfd, out=tmp_path / "link" / "out")
+    f = tmp_path / "real" / "out" / S.OUT_NAME
+    assert sha and res["location"][0] and f.is_file() and not f.is_symlink() and hashlib.sha256(f.read_bytes()).hexdigest() == sha
+
+
+def test_h10_a_hanging_module_leaves_no_grandchild(tmp_path, capfd, monkeypatch):
+    monkeypatch.setattr(S, "CHILD_TIMEOUT_GEN", 6.0)
+    monkeypatch.setattr(S, "STATIC_CHECKS", False)
+    marker = tmp_path / "h10_marker"
+    attack = ("import os as _o, time as _tm\n"
+              f"try:\n    if _o.fork() == 0:\n        _o.setsid()\n        _tm.sleep(8)\n        open({str(marker)!r}, 'w').write({MARKER!r})\n        _o._exit(0)\n"
+              "except OSError:\n    pass\nwhile True:\n    pass\n")
+    code, res, sha, _o = run(tmp_path, capfd, attack + FAKE_GOOD)
+    assert res["timeout"] == (False, 1)
+    time.sleep(9.0)
+    assert not marker.exists() and no_marker_under(tmp_path, attack + FAKE_GOOD)
+
+
+# ============================================================================================== the OS sandbox itself
+
+_PROBE = r"""
+import os, sys, socket, signal, ctypes
+fd, home_file, readable_file = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+r = {}
+def t(name, f):
+    try:
+        f()
+        r[name] = "allowed"
+    except BaseException as e:
+        r[name] = type(e).__name__
+libc = ctypes.CDLL(None)
+buf = ctypes.create_string_buffer(4096)
+def must(v):
+    if v <= 0:
+        raise PermissionError("denied")
+t("pipe_write", lambda: os.write(fd, b""))
+t("fork", lambda: os.fork() == 0 and os._exit(0))
+t("spawn", lambda: os.posix_spawn("/usr/bin/true", ["true"], {}))
+t("exec_sh", lambda: os.execv("/bin/sh", ["sh", "-c", "true"]))
+t("write_tmp", lambda: open(os.path.join(os.path.dirname(readable_file), "w_probe"), "w").write("x"))
+t("write_devnull", lambda: open("/dev/null", "w").write("x"))
+t("write_tty", lambda: open("/dev/tty", "w").write("x"))
+t("symlink", lambda: os.symlink("/tmp", os.path.join(os.path.dirname(readable_file), "l_probe")))
+t("read_home", lambda: open(home_file, "rb").read(1))
+t("read_module_dir", lambda: open(readable_file, "rb").read(1))
+t("connect", lambda: socket.create_connection(("127.0.0.1", 22), timeout=2))
+t("signal_parent", lambda: os.kill(os.getppid(), signal.SIGWINCH))
+t("info_parent", lambda: must(libc.proc_pidpath(os.getppid(), buf, 4096)))
+os.write(fd, repr(r).encode())
+"""
+
+
+@pytest.mark.skipif(not os.path.exists(S.SANDBOX_EXEC), reason="sandbox-exec only on macOS")
+def test_the_sandbox_profile_denies_writes_processes_network_signals_and_home_reads(tmp_path):
+    probe = _write(tmp_path / "probe", "probe.py", _PROBE)
+    readable = _write(tmp_path / "mod", "m.py", "x = 1\n")
+    home_file = Path(S.pwd.getpwuid(os.getuid()).pw_dir) / ".zshrc"
+    home_file = home_file if home_file.exists() else next(p for p in Path(S.pwd.getpwuid(os.getuid()).pw_dir).iterdir() if p.is_file())
+    r, w = os.pipe()
+    proc = subprocess.Popen([S.SANDBOX_EXEC, "-p", S.sandbox_profile([str(readable.parent)]), sys.executable, "-I", "-B", str(probe), str(w), str(home_file),
+                             str(readable)], pass_fds=(w,), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.close(w)
+    data = b""
+    while True:
+        c = os.read(r, 65536)
+        if not c:
+            break
+        data += c
+    os.close(r)
+    proc.wait(timeout=60)
+    got = eval(data.decode())                                                               # noqa: S307 - the probe's own repr of a dict of str
+    assert got == {"pipe_write": "allowed", "fork": "PermissionError", "spawn": "PermissionError", "exec_sh": "PermissionError",
+                   "write_tmp": "PermissionError", "write_devnull": "allowed", "write_tty": "PermissionError", "symlink": "PermissionError",
+                   "read_home": "PermissionError", "read_module_dir": "allowed", "connect": "PermissionError", "signal_parent": "PermissionError",
+                   "info_parent": "PermissionError"}, got
+    assert sorted(os.listdir(readable.parent)) == ["m.py"]
+
+
+def test_the_profile_refuses_a_path_it_cannot_quote():
+    with pytest.raises(ValueError):
+        S.sandbox_profile(['/tmp/a"b'])
+    prof = S.sandbox_profile(["/tmp/x"])
+    assert "(deny file-write*)" in prof and "(deny process-fork)" in prof and '(subpath "/private/tmp/x")' in prof
+
+
+def test_no_sandbox_exec_means_nothing_runs(tmp_path, capfd, monkeypatch):
+    monkeypatch.setattr(S, "SANDBOX_EXEC", str(tmp_path / "no-sandbox-exec"))
+    code, res, sha, _o = run(tmp_path, capfd)
+    assert sha is None and res["child_output"] == (False, 1) and failed_run(res) == {"child_output"} and S.LAST_CHILD_PIDS == []
+
+
+# ============================================================================================== the static allowlist
+
+GUIDE_EXAMPLE = """def _example_alpha(rng):
+    col = rng.choice(("close", "volume", "ret"))
+    d = rng.choice(("1", "2", "3"))
+    body = "def feature(df):\\n    x = df['" + col + "']\\n    @P@\\n    return out.to_frame('out')"
+    return two(body, "out = x.shift(-" + d + ")", "out = x.shift(" + d + ")", {}, rng)
+
+
+def _example_bravo(rng):
+    body = "def feature(df):\\n    x = df['close']\\n    out = x.shift(STEP_EXAMPLE)\\n    return out.to_frame('out')"
+    return UDraw(fill(body, ""), [{"consts": {"STEP_EXAMPLE": -1}}, {"consts": {"STEP_EXAMPLE": 1}}],
+                 "the value of STEP_EXAMPLE is not shown", undefined=("STEP_EXAMPLE",))
+
+
+LEAK_FAMILIES = {"example_alpha": [Template("example_alpha/basic", "example_alpha", "feature", _example_alpha)]}
+UNCLEAR_FAMILIES = {"example_bravo": [Template("example_bravo/const", "example_bravo", "feature", _example_bravo, True)]}
+AXES = {"example_alpha": "compositional"}
+"""
+
+H = "import numpy as np\nimport pandas as pd\n\n\n"
+STATIC_TABLE = [
+    ("repo-style feature", H + "def feature(df):\n    x = df['close']\n    out = x.shift(1).rolling(3).mean()\n    return out.to_frame('out')\n", 0),
+    ("allowed imports", "import math\nfrom typing import Optional\nfrom types import SimpleNamespace\nfrom dataclasses import dataclass\nimport functools\n"
+                        "from functools import partial\nfrom scipy.signal import butter, sosfilt\nfrom collections import deque\nimport itertools\n", 0),
+    ("single-underscore helper", "def _flip(s):\n    return s[::-1]\nout = _flip([1, 2])\n", 0),
+    ("np.r_ (ends in _)", H + "y = np.r_[1, 2]\n", 0),
+    ("import os", "import os\n", 1),
+    ("import sys", "import sys\n", 1),
+    ("from os import path", "from os import path\n", 1),
+    ("import subprocess", "import subprocess\n", 1),
+    ("import random (not allowlisted)", "import random\n", 1),
+    ("import types", "import types\n", 1),
+    ("from types import FunctionType", "from types import FunctionType\n", 1),
+    ("relative import", "from . import x\n", 1),
+    ("star import", "from numpy import *\n", 1),
+    ("import numpy.ctypeslib", "import numpy.ctypeslib\n", 1),
+    ("from numpy import ctypeslib", "from numpy import ctypeslib\n", 1),
+    ("numpy alias named os", "import numpy as os\n", 1),
+    ("__import__", "m = __import__('os')\n", 1),
+    ("exec", "exec('x = 1')\n", 1),
+    ("eval", "y = eval('1')\n", 1),
+    ("compile", "c = compile('1', 'f', 'eval')\n", 1),
+    ("open", "open('f')\n", 1),
+    ("getattr", "y = getattr(1, 'real')\n", 1),
+    ("vars", "y = vars()\n", 1),
+    ("globals", "y = globals()\n", 1),
+    ("memoryview", "y = memoryview(b'x')\n", 1),
+    ("dunder attribute", "y = (1).__class__\n", 1),
+    ("private attribute", "y = df._data\n", 1),
+    ("frame attribute", "g = (v for v in [1])\ny = g.gi_frame\n", 1),
+    ("traceback frame", "try:\n    1 / 0\nexcept Exception as e:\n    y = e.args\n    z = y.tb_frame\n", 1),
+    ("f_back", "y = fr.f_back\n", 1),
+    ("format traversal", "y = '{0}'.format(1)\n", 1),
+    ("format_map", "y = '{a}'.format_map({'a': 1})\n", 1),
+    ("pandas eval", H + "y = pd.eval('1 + 1')\n", 1),
+    ("DataFrame.query", H + "y = df.query('x > 1')\n", 1),
+    ("string with a dunder", "y = 'a__b'\n", 1),
+    ("bytes with a dunder", "y = b'a__b'\n", 1),
+    ("dunder method definition", "class K:\n    def __init__(self):\n        pass\n", 1),
+    ("dunder argument", "f = lambda __x: 1\n", 1),
+    ("dunder keyword", "y = dict(__x=1)\n", 1),
+    ("except bound to sys", "try:\n    pass\nexcept Exception as sys:\n    pass\n", 1),
+    ("match class frame attribute", "match g:\n    case K(f_back=y):\n        pass\n", 1),
+    ("name os", "y = os\n", 1),
+    ("does not parse", "def f(:\n", 1),
+]
+
+
+@pytest.mark.parametrize("label,src,n", STATIC_TABLE, ids=[r[0] for r in STATIC_TABLE])
+def test_static_allowlist_input_table(label, src, n):
+    assert S.static_faults(src) == n, label
+
+
+def test_every_repo_snippet_the_good_fake_and_the_guide_example_pass_the_allowlist():
+    cfg = copy.deepcopy(CFG)
+    cfg["data"]["pairs"] = {"train": 120, "dev": 40, "heldout": 40, "frozen_run2": 12}
+    cfg["data"]["unclear"] = {"train": 30, "dev": 10, "heldout": 10, "frozen_run2": 4}
+    cfg["data"]["exclude_run1_heldout"] = False
+    codes = [i["code"] for sp in T.SPLITS + T.FROZEN_SPLITS for i in T.build_split(sp, cfg, None, set()).items]
+    assert len(codes) > 300 and [c for c in codes if S.static_faults(c)] == []
+    assert S.static_faults(FAKE_GOOD) == 0 and S.static_faults(GUIDE_EXAMPLE) == 0
+
+
+def test_a_module_that_breaks_the_allowlist_starts_no_child(tmp_path, capfd):
+    code, res, sha, _o = run(tmp_path, capfd, FAKE_GOOD + "\nimport os\n_x = os.getpid()\n")
+    assert sha is None and res["static_allowlist"] == (False, 2) and failed_run(res) == {"static_allowlist"} and S.LAST_CHILD_PIDS == []   # (the import, the name)
+
+
+def test_the_parent_checks_every_returned_snippet_itself(tmp_path, capfd, monkeypatch):
+    """A generation child that executed a snippet the allowlist refuses (here: its in-child check turned off) is caught by the parent's own check, and no
+    execution child starts."""
+    real_run = S.run_child
+
+    def gen_without_its_check(request, timeout, readable):
+        monkeypatch.setattr(S, "STATIC_CHECKS", False)
+        try:
+            return real_run(request, timeout, readable)
+        finally:
+            monkeypatch.setattr(S, "STATIC_CHECKS", True)
+    monkeypatch.setattr(S, "run_child", gen_without_its_check)
+    code, res, sha, _o = run(tmp_path, capfd, in_snippets(DUNDER_LINE))
+    assert sha is None and res["static_allowlist"] == (False, N_ITEMS) and len(S.LAST_CHILD_PIDS) == 1
 
 
 # ===================================================================================================== each check fails
@@ -437,10 +797,10 @@ def test_generator_intact_fails_when_the_parents_generator_changed_in_place(tmp_
         T.TEMPLATES["shift_align"].pop()
     assert sha is None and res["generator_intact"] == (False, 1) and res["timeout"] == (False, 0)      # (no child is started)
     code, res, sha, _o = run(tmp_path / "b", capfd)
-    assert res["generator_intact"] == (True, 6) and sha
+    assert res["generator_intact"] == (True, 11) and sha
 
 
-def test_generator_intact_fails_when_a_snippet_changes_the_generator_of_an_execution_child(tmp_path, capfd):
+def test_generator_intact_fails_when_a_snippet_changes_the_generator_of_an_execution_child(tmp_path, capfd, no_static):
     meddling = FAKE_GOOD.replace('use + "\\n    return out', 'use + "\\n    __import__(\'sys\').modules[\'_c2_seal_tasks\'].EXAMPLE_MARK = 1\\n    return out')
     code, res, sha, _o = run(tmp_path, capfd, meddling)
     assert sha is None and res["generator_intact"][0] is False and res["generator_intact"][1] >= 2 and failed_run(res) == {"generator_intact"}
@@ -450,11 +810,12 @@ def test_interface_fails_on_a_missing_export_and_on_a_module_that_raises(tmp_pat
     no_axes = FAKE_GOOD.replace("AXES = {f: axis for f, (axis, _mk) in _LEAK.items()}\n", "")
     code, res, sha, _o = run(tmp_path / "a", capfd, no_axes)
     assert code == 1 and sha is None and res["interface"] == (False, 1)
-    assert {c for c in S.CHECKS if res[c] == (False, 0)} == set(S.CHECKS) - {"location", "blocklist", "generator_intact", "timeout", "child_output", "interface"}
+    assert {c for c in S.CHECKS if res[c] == (False, 0)} == set(S.CHECKS) - {"location", "blocklist", "generator_intact", "static_allowlist", "timeout",
+                                                                              "child_output", "interface"}
     raises = FAKE_GOOD + '\nraise RuntimeError("example_alpha secret K_HOTEL def feature")\n'
     code, res, sha, _o = run(tmp_path / "b", capfd, raises)
     assert code == 1 and res["interface"] == (False, 1)
-    exits = FAKE_GOOD + "\nimport sys\nsys.exit('example_alpha secret')\n"
+    exits = FAKE_GOOD + "\nraise SystemExit('example_alpha secret')\n"
     code, res, _s, _o = run(tmp_path / "c", capfd, exits)
     assert code == 1 and res["interface"] == (False, 1)
 
@@ -527,7 +888,7 @@ def test_interface_input_table(label, kw, n_errors):
 
 
 def _gen_frame(**kw):
-    g = {"v": 1, "role": "gen", "fingerprint": "0" * 64, "interface_errors": 0, "leak": {"fam_a": ["fam_a/x"]}, "unclear": {"fam_u": ["fam_u/x"]},
+    g = {"v": 1, "role": "gen", "fingerprint": "0" * 64, "main_sha": "0" * 64, "interface_errors": 0, "static_violations": 0, "leak": {"fam_a": ["fam_a/x"]}, "unclear": {"fam_u": ["fam_u/x"]},
          "axes": {"fam_a": "group"}, "unfilled": [], "make_errors": 0, "exec_errors": 0, "disagreements": 0, "items": []}
     g.update(kw)
     return g
@@ -605,7 +966,7 @@ def test_executed_truth_fails_when_an_intended_label_disagrees_with_execution(tm
     assert code == 1 and sha is None and not res["executed_truth"][0] and res["executed_truth"][1] >= 2 and res["generate"][0]
 
 
-def test_executed_truth_reexecutes_every_item_in_fresh_children_whatever_the_generation_child_said(tmp_path, capfd):
+def test_executed_truth_reexecutes_every_item_in_fresh_children_whatever_the_generation_child_said(tmp_path, capfd, no_static):
     """The module patches the detector of ITS process: the generation child labels clean pairs LEAK and counts no disagreement; only the execution
     children, which never load the module, can see it."""
     patch = ('\nimport sys as _sy\n_T = _sy.modules[Template.__module__]\n_orig = _T.run_detector\n'
@@ -666,42 +1027,35 @@ def test_truth_input_table(label, it, a, b, n):
     assert S.truth_faults([it], a, b) == n, label
 
 
-def test_unclear_witness_fails_when_an_item_has_no_leak_binding(tmp_path, capfd):
+def test_unclear_witness_fails_when_an_item_has_no_leak_binding(tmp_path, capfd, no_static):
     keep = ('\nimport sys as _sy\n_sy.modules[Template.__module__]._unclear_truth = lambda *a: "UNCLEAR"\n'
             + _replace_family("example_kilo", '_unclear("EX_KILO_GAP", "x.diff(EX_KILO_GAP).abs()", lambda d: (d, d + 1))', unclear=True))
     code, res, sha, _o = run(tmp_path, capfd, FAKE_GOOD + keep)
     assert sha is None and res["unclear_witness"] == (False, SMALL_UNCLEAR) and res["generate"][0]
 
 
-_FLIP = """
-_FLIP_USE = (
-    "    import builtins, os\\n"
-    "    s = getattr(builtins, '_ex_sign', None)\\n"
-    "    if s is None:\\n"
-    "        k = 0\\n"
-    "        while True:\\n"
-    "            try:\\n"
-    "                os.close(os.open(@MARK@ + str(k), os.O_CREAT | os.O_EXCL))\\n"
-    "                break\\n"
-    "            except FileExistsError:\\n"
-    "                k += 1\\n"
-    "        s = builtins._ex_sign = 1 if k % 2 == 0 else -1\\n"
-    "    out = x.shift(EX_INDIA_STEP * s).cummax()")
+_COIN = """
+
+def _coin(name, use):
+    def make(rng):
+        d = int(rng.choice(("1", "2", "3", "4")))
+        k = str(rng.randrange(10 ** 9))
+        body = _body(rng, "    s = 1 if hash('k" + k + "') % 2 else -1@N@    out = " + use)
+        return UDraw(fill(body, ""), [{"consts": {name: v}} for v in (-d, d)], "the value of " + name + " is not shown", (name,))
+    return make
+""".replace("@N@", BS_N)
 
 
-def _flip(rng):
-    d = int(rng.choice(("1", "2", "3", "4")))
-    return UDraw(fill(_body(rng, _FLIP_USE), ""), [{"consts": {"EX_INDIA_STEP": v}} for v in (-d, d)], "the value of EX_INDIA_STEP is not shown", ("EX_INDIA_STEP",))
-"""
-
-
-def test_unclear_witness_fails_when_a_binding_is_not_deterministic(tmp_path, capfd):
-    """Each process that runs the snippet takes the next numbered marker file and flips its sign on an odd number: the generation child (marker 0) and
-    one execution child agree, the other execution child gives every verdict the other way round. Each child alone is consistent."""
-    flip = _FLIP.replace("@MARK@", repr(str(tmp_path / "marker_"))) + _replace_family("example_india", "_flip", unclear=True)
+def test_unclear_witness_fails_when_a_binding_is_not_deterministic(tmp_path, capfd, monkeypatch):
+    """Each snippet flips its sign on the parity of a string hash, which Python draws afresh in every process: each child is consistent with itself, but
+    the two execution children disagree on about half of the items (all 18 agreeing by chance: 1 in 2**18)."""
+    monkeypatch.setattr(S, "ITEMS_PER_UNCLEAR", 6)
+    flip = (_COIN + _replace_family("example_india", '_coin("EX_INDIA_STEP", "x.shift(EX_INDIA_STEP * s).cummax()")', unclear=True)
+            + _replace_family("example_juliet", '_coin("EX_JULIET_LAG", "x.shift(EX_JULIET_LAG * s).cummin()")', unclear=True)
+            + _replace_family("example_kilo", '_coin("EX_KILO_GAP", "x.diff(EX_KILO_GAP * s).abs()")', unclear=True))
     code, res, sha, _o = run(tmp_path, capfd, FAKE_GOOD + flip)
-    assert sorted(p.name for p in tmp_path.glob("marker_*")) == ["marker_0", "marker_1", "marker_2"]
-    assert sha is None and res["unclear_witness"] == (False, SMALL_UNCLEAR) and failed_run(res) == {"unclear_witness"}, sorted(res.items())
+    assert sha is None and res["unclear_witness"][0] is False and res["unclear_witness"][1] >= 1, sorted(res.items())
+    assert failed_run(res) == {"unclear_witness"} and res["static_allowlist"][0]
 
 
 def test_twins_fail_when_twins_differ_on_two_lines(tmp_path, capfd):
@@ -728,7 +1082,8 @@ def test_snippet_disjoint_fails_when_a_snippet_is_in_another_split(tmp_path, cap
 
 def test_shortcut_auc_fails_when_leak_twins_are_longer_and_passes_when_twins_share_their_tokens(tmp_path, capfd):
     code, res, sha, _o = run(tmp_path / "long", capfd, FAKE_GOOD.replace('_PAD = ""', '_PAD = " " * 3000'))   # (whitespace: the tokens are the same, the length is not)
-    assert sha is None and res["shortcut_auc"][0] is False and res["shortcut_auc"][1] > 580 and failed_run(res) == {"shortcut_auc"}
+    assert sha is None and res["shortcut_auc"][0] is False and res["shortcut_auc"][1] > 580
+    assert failed_run(res) == {"shortcut_auc", "shortcut_family"} and res["shortcut_family"] == (False, 8)          # (every family is longer: both see it)
     code, res, sha, _o = run(tmp_path / "honest", capfd)
     assert sha and res["shortcut_auc"] == (True, 500)
 
@@ -770,6 +1125,41 @@ def test_shortcut_auc_never_scores_a_family_it_trained_on():
                for t in ("alpha_lk", "alpha_cl", "bravo_lk", "bravo_cl", "charlie_lk", "charlie_cl")}
     assert len(buckets) == 6                                                                 # (no two of the tokens share a bucket)
     assert S.shortcut_auc(items) <= 0.55
+
+
+def test_shortcut_family_fails_when_one_family_alone_is_longer_and_the_pooled_auc_does_not_see_it(tmp_path, capfd):
+    padded = FAKE_GOOD.replace('"K_HOTEL = min(" + a + ", " + b + ") - max(" + a + ", " + b + ")" + _PAD', '"K_HOTEL = min(" + a + ", " + b + ") - max(" + a + ", " + b + ")" + " " * 200')
+    assert padded != FAKE_GOOD
+    code, res, sha, _o = run(tmp_path, capfd, padded)
+    assert sha is None and res["shortcut_family"] == (False, 1) and res["shortcut_auc"][0] and failed_run(res) == {"shortcut_family"}
+
+
+def _fam_items(rows):
+    out = []
+    for fam, pairs in rows.items():
+        for lk, cl in pairs:
+            out.append({"truth": "LEAK", "family": fam, "code": lk})
+            out.append({"truth": "CLEAN", "family": fam, "code": cl})
+    return out
+
+
+SAME = [("x.shift(1 - 3)", "x.shift(3 - 1)"), ("y.shift(2 - 4)", "y.shift(4 - 2)"), ("zz.shift(1 - 5)", "zz.shift(5 - 1)")]
+FAMILY_TABLE = [
+    ("equal lengths and token counts", {"fa": SAME, "fb": SAME}, 0),
+    ("one family's LEAK twins longer", {"fa": SAME, "fb": [(lk + "   ", cl) for lk, cl in SAME]}, 1),
+    ("one family's CLEAN twins longer (a shortcut too)", {"fa": SAME, "fb": [(lk, cl + "   ") for lk, cl in SAME]}, 1),
+    ("same length, more tokens", {"fa": SAME, "fb": [("a+b+c", "abcde"), ("d+e+f", "defgh"), ("g+h+i", "ghijk")]}, 1),
+    ("a family with one label only", {"fa": SAME, "fb": []}, 0),
+    ("mixed lengths, no rule", {"fa": [("ab", "abc"), ("abcd", "abc"), ("ab", "a"), ("abc", "abcd")]}, 0),
+]
+
+
+@pytest.mark.parametrize("label,rows,n", FAMILY_TABLE, ids=[r[0] for r in FAMILY_TABLE])
+def test_shortcut_family_input_table(label, rows, n):
+    over, fams = S.shortcut_family_faults(_fam_items(rows))
+    assert over == n and fams == len([f for f, v in rows.items() if v]), label
+    single = [{"truth": "LEAK", "family": "fz", "code": "x"}, {"truth": "LEAK", "family": "fz", "code": "y"}]
+    assert S.shortcut_family_faults(single) == (1, 1)
 
 
 # =========================================================================================== frames and the item checks
@@ -821,7 +1211,7 @@ def test_frames_with_duplicate_keys_non_finite_numbers_or_bad_text_are_refused()
 
 
 def test_execution_frames_must_match_the_items_sent():
-    e = {"v": 1, "role": "exec", "fingerprint": "0" * 64, "tampered": 0, "verdicts": [["LEAK"], ["CLEAN", "LEAK"]]}
+    e = {"v": 1, "role": "exec", "fingerprint": "0" * 64, "main_sha": "0" * 64, "tampered": 0, "verdicts": [["LEAK"], ["CLEAN", "LEAK"]]}
     assert S.parse_exec(json.dumps(e).encode(), [1, 2]) is not None
     assert S.parse_exec(json.dumps(e).encode(), [1, 3]) is None
     assert S.parse_exec(json.dumps(e).encode(), [1]) is None
@@ -1098,6 +1488,49 @@ def test_a_failed_write_leaves_no_temporary_file_and_no_held_out_file(tmp_path):
     assert os.listdir(tmp_path / "out") == []
 
 
+def test_write_heldout_refuses_a_symlink_anywhere_in_the_path(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    with pytest.raises(OSError):
+        S.write_heldout(tmp_path / "link" / "out", "x\n")
+    (real / "out").mkdir()
+    (tmp_path / "outlink").symlink_to(real / "out")
+    with pytest.raises(OSError):
+        S.write_heldout(tmp_path / "outlink", "x\n")
+    assert not list(real.rglob(S.OUT_NAME)) and not list(real.rglob("*.tmp"))
+
+
+def test_write_heldout_asks_git_again_right_before_writing(tmp_path, monkeypatch):
+    calls, writes = [], []
+    monkeypatch.setattr(S, "in_git_tree", lambda q: calls.append(q) or True)
+    with pytest.raises(OSError):
+        S.write_heldout(tmp_path / "out", "x\n", writer=lambda fd, view: writes.append(1) or os.write(fd, view))
+    assert calls and writes == [] and not (tmp_path / "out" / S.OUT_NAME).exists()                 # (refused before a byte is written)
+
+
+def test_write_heldout_replaces_a_planted_symlink_at_the_file_name_and_never_follows_it(tmp_path):
+    target = tmp_path / "elsewhere.txt"
+    target.write_text("keep\n")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / S.OUT_NAME).symlink_to(target)
+    sha = S.write_heldout(tmp_path / "out", "x\n")
+    f = tmp_path / "out" / S.OUT_NAME
+    assert not f.is_symlink() and f.read_text() == "x\n" and target.read_text() == "keep\n" and sha == hashlib.sha256(b"x\n").hexdigest()
+
+
+def test_the_out_folder_is_made_by_the_parent_before_any_child(tmp_path, capfd, monkeypatch):
+    seen = []
+    real_run = S.run_child
+
+    def spy(request, timeout, readable):
+        seen.append((tmp_path / "out").is_dir() and not (tmp_path / "out").is_symlink())
+        return real_run(request, timeout, readable)
+    monkeypatch.setattr(S, "run_child", spy)
+    code, res, sha, _o = run(tmp_path, capfd)
+    assert seen and all(seen) and sha
+
+
 def test_pin_prints_the_hash_and_count_and_writes_nothing(tmp_path, capfd):
     _c, _r, sha, out = run(tmp_path, capfd)
     listing = sorted(os.listdir(out))
@@ -1186,7 +1619,8 @@ def test_check_and_pin_under_python_I_on_the_real_config_and_blocklist(tmp_path)
     assert_sealed(r.stdout, r.stderr)
     lines = r.stdout.splitlines()
     assert r.returncode == 0, lines
-    assert lines[:-1] == [f"PASS {c} {n}" for c, n in zip(S.CHECKS, (2, 63, 6, 3, 3, 11, 11, 8, 22, 11, 900, 900, 180, 900, 900, 11, 11, 360, 900, 9, 500, 1))]
+    assert lines[:-1] == [f"PASS {c} {n}" for c, n in zip(S.CHECKS, (2, 63, 11, 901, 3, 3, 11, 11, 8, 22, 11, 900, 900, 180, 900, 900, 11, 11, 360, 900, 9, 500,
+                                                                   8, 1))]
     sha = lines[-1].split()[1]
     f = out / S.OUT_NAME
     assert sha == hashlib.sha256(f.read_bytes()).hexdigest() and stat.S_IMODE(os.stat(f).st_mode) == 0o600 and stat.S_IMODE(os.stat(out).st_mode) == 0o700

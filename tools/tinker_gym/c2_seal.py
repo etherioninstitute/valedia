@@ -9,18 +9,34 @@ not run because an earlier one failed), then `sha256 <hex>` of <dir>/heldout_run
 written, and a file already there is left as it was). `shortcut_auc` is the exception: its n is the AUC x 1000, rounded, on PASS and on FAIL. Exit 0 only
 when every check passes. `pin` prints `sha256 <hex>` and `items <n>` of that file and writes nothing.
 
-Processes. This process (the parent) never imports the module and never executes a snippet. It reads the module's bytes only to hash them, checks the
-locations and the blocklist, fingerprints its own clean import of the generator (`generator_intact`) and builds the reference sets of every other split,
-all before any child starts. Then:
-  * a generation child (`python -I -B`, a fresh process group, cwd an empty temporary folder, stdin/stdout/stderr on /dev/null, no other inherited file
-    descriptor but one pipe) loads the module, checks its interface, draws the split through `c2_tasks.build_template_split` (executing every snippet) and
-    sends back one frame: 16 lowercase hex digits giving the length, then one JSON object of fixed keys (counts, the declared names and the items);
-  * two execution children, started the same way and never given the module, receive the items through a second pipe and execute every item (every
-    completion of an UNCLEAR item) once each; their verdicts must agree with each other and with the item's truth.
-Each child has a wall-clock limit; on expiry its whole process group is killed and `timeout` fails. The parent reads only the first complete frame; a
-frame that is malformed, over-long, or followed by more bytes (a fork, a stray write) fails `child_output`. A child's exit code is ignored. Every value
-in a frame is validated (exact keys, exact types, sizes) before use, and everything a child sends is treated as untrusted: the parent recomputes every
-check from the items.
+Processes. This process (the parent) never imports the module and never executes a snippet. It reads the module's bytes only to hash them and to parse
+them (Python's `ast`, nothing run), checks the locations and the blocklist, fingerprints its own clean import of the generator (`generator_intact`),
+checks the module against the static allowlist (`static_allowlist`, below) and builds the reference sets of every other split, all before any child
+starts. Then:
+  * a generation child loads the module, checks its interface, draws the split through `c2_tasks.build_template_split` (checking every snippet against
+    the static allowlist before it executes it; a snippet that fails is never executed) and sends back one frame of fixed keys (counts, the declared
+    names and the items);
+  * the parent checks every returned snippet against the static allowlist again; then two execution children, never given the module, receive the items
+    and execute every item (every completion of an UNCLEAR item) once each; their verdicts must agree with each other and with the item's truth.
+Every child runs as `/usr/bin/sandbox-exec -p <profile> python -I -B c2_seal.py _child` (no sandbox-exec: `child_output` fails and nothing runs): its own
+process group, cwd an empty temporary folder, stdin/stdout/stderr on /dev/null, no inherited descriptor but one pipe in and one pipe out (their numbers
+are not on the command line; the child finds them itself), and the profile (`sandbox_profile`) denies every file write but /dev/null, every network
+and socket use, mach lookups, POSIX IPC, fork, exec of anything but the venv python, signals and process information about any other process, and
+reads of file contents under the user's home and /Volumes except the repo, the python install and (generation child only) the module's folder. Each
+request carries a fresh random key; a frame counts only with its HMAC-SHA256 under that key. Each child has a wall-clock limit; on expiry its whole
+process group is killed and `timeout` fails. The parent reads only the first complete frame; a frame that is malformed, over-long, unauthenticated or
+followed by more bytes fails `child_output`. A child's exit code is ignored. Every value in a frame is validated (exact keys, exact types, sizes).
+What the parent recomputes itself: the declared names (`interface_faults`), the static allowlist of every snippet, every item check (schema to
+pivot_disjoint), the truth and witness checks from the execution children's verdicts, both shortcut checks, and the generator fingerprint and file
+hashes after the children. What it takes from the generation child's report alone: the counts of draws dropped or unfilled (`generate`, `exec_errors`,
+the drop part of `executed_truth`); the written items never depend on them.
+
+Static allowlist (the module and every snippet, by `ast` only): imports only of numpy, pandas, math, statistics, itertools, functools, collections,
+typing, dataclasses (and `from types import SimpleNamespace`, `from scipy.signal import ...`); no name, argument, definition or keyword starting with
+`__`; no attribute starting with `_` or with a frame / code / generator prefix (`f_ tb_ gi_ cr_ ag_ co_`); no string constant containing `__`; no use of
+exec, eval, compile, open, __import__, getattr, setattr, delattr, globals, locals, vars, breakpoint, input, memoryview, help, exit, quit; no name,
+import or attribute naming sys, os, inspect, ctypes, gc, signal, threading, subprocess, socket, importlib, builtins, io, pathlib, shutil, pickle, marshal
+(nor the attributes in FORBIDDEN_ATTRS, among them format, format_map, eval, query and ctypeslib). Every snippet of the repo's own splits passes it.
 
 Seed rule: S = int(sha256(module file bytes)[0:8], 16). S seeds every random stream of the draw (`c2/sealed5/<S>/<family>`, the shuffle) and the detectors'
 synthetic frames (the `data.seed` of c2_config.json is replaced by S; every other `data` constant is c2_config.json's).
@@ -28,7 +44,8 @@ synthetic frames (the `data.seed` of c2_config.json is replaced by S; every othe
 Shortcut AUC: leave-one-leak-family-out logistic regression (scikit-learn LogisticRegression, lbfgs, C = 1, random_state 0, features standardised on the
 training folds) predicting LEAK vs CLEAN from surface features of the snippet alone: its character length, its line count and 256 hashed token-unigram
 counts (tokens: `[A-Za-z_][A-Za-z0-9_]*`, `\\d+(?:\\.\\d+)?`, or any other single non-space character; bucket = first 8 bytes of BLAKE2b(token) mod 256).
-The pooled out-of-fold AUC must be <= 0.58.
+The pooled out-of-fold AUC must be <= 0.58. Per family (`shortcut_family`): within each leak family, the AUC of LEAK vs CLEAN scored by character
+length alone, and by token count alone, must each be within [0.25, 0.75] (a shortcut either way); n = the families outside it.
 """
 from __future__ import annotations
 
@@ -37,15 +54,21 @@ import ast
 import contextlib
 import dataclasses
 import functools
+import fcntl
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
 import os
+import pwd
 import re
+import resource
+import secrets
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -87,8 +110,29 @@ MAX_TEMPLATES = 64
 MAX_NAME = 200
 MAX_CODE = 200_000
 VERDICTS = ("LEAK", "CLEAN", "ERROR")
-GEN_KEYS = frozenset({"v", "role", "fingerprint", "interface_errors", "leak", "unclear", "axes", "unfilled", "make_errors", "exec_errors", "disagreements", "items"})
-EXEC_KEYS = frozenset({"v", "role", "fingerprint", "tampered", "verdicts"})
+GEN_KEYS = frozenset({"v", "role", "fingerprint", "main_sha", "interface_errors", "static_violations", "leak", "unclear", "axes", "unfilled", "make_errors",
+                      "exec_errors", "disagreements", "items"})
+EXEC_KEYS = frozenset({"v", "role", "fingerprint", "main_sha", "tampered", "verdicts"})
+MAC_LEN = 64                                           # hex HMAC-SHA256 at the end of every frame
+
+# The OS sandbox of every child (see `sandbox_profile`).
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+DENIED_READ_ROOTS = ("/Volumes",)                      # (with the user's home)
+LAST_CHILD_PIDS: list = []                             # the pids of the children started (tests check they are gone)
+
+# The static allowlist (module and snippets). STATIC_CHECKS exists for tests only: turned off, hostile code reaches the OS sandbox, which must hold alone.
+STATIC_CHECKS = True
+STATIC_IMPORTS = frozenset({"numpy", "pandas", "math", "statistics", "itertools", "functools", "collections", "typing", "dataclasses"})
+STATIC_FROM_ONLY = {"types": frozenset({"SimpleNamespace"}), "scipy.signal": None}       # (None: any public name)
+FORBIDDEN_NAMES = frozenset({"exec", "eval", "compile", "open", "__import__", "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint",
+                             "input", "memoryview", "help", "exit", "quit"})
+FORBIDDEN_MODULES = frozenset({"sys", "os", "inspect", "ctypes", "gc", "signal", "threading", "subprocess", "socket", "importlib", "builtins", "io",
+                               "pathlib", "shutil", "pickle", "marshal"})
+FORBIDDEN_ATTRS = FORBIDDEN_MODULES | frozenset({"ctypeslib", "f2py", "distutils", "testing", "format", "format_map", "eval", "query", "get_type_hints",
+                                                 "ForwardRef", "attrgetter", "methodcaller", "operator", "multiprocessing", "posix", "resource", "mmap",
+                                                 "fcntl", "select", "tempfile", "weakref", "runpy", "types", "asyncio", "concurrent", "pty", "termios",
+                                                 "platform", "sysconfig", "site", "syslog"})
+FRAME_PREFIXES = ("f_", "tb_", "gi_", "cr_", "ag_", "co_")
 
 # Locations: the git binary is looked up and run with a clean environment.
 GIT_PATH = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
@@ -98,11 +142,12 @@ GIT_ENV_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
 SHORTCUT_MAX_AUC = 0.58
 SHORTCUT_BUCKETS = 256
 SHORTCUT_C = 1.0
+SHORTCUT_FAMILY_MAX = 0.75
 _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|\d+(?:\.\d+)?|[^\sA-Za-z0-9_]")
 
-CHECKS = ("location", "blocklist", "generator_intact", "timeout", "child_output", "interface", "family_quota", "axes", "names_disjoint", "generate",
-          "exec_errors", "executed_truth", "unclear_witness", "schema", "parses", "item_counts", "balance", "twins", "snippet_disjoint", "pivot_disjoint",
-          "shortcut_auc", "written")
+CHECKS = ("location", "blocklist", "generator_intact", "static_allowlist", "timeout", "child_output", "interface", "family_quota", "axes", "names_disjoint",
+          "generate", "exec_errors", "executed_truth", "unclear_witness", "schema", "parses", "item_counts", "balance", "twins", "snippet_disjoint",
+          "pivot_disjoint", "shortcut_auc", "shortcut_family", "written")
 ITEM_CHECKS = ("schema", "parses", "item_counts", "balance", "twins", "snippet_disjoint", "pivot_disjoint")
 
 
@@ -298,6 +343,106 @@ def detector_cfg(cfg: dict, seed: int) -> dict:
     return {**cfg, "data": {**cfg["data"], "seed": seed}}
 
 
+# ----------------------------------------------------------------------------------- static allowlist, OS sandbox
+
+def _name_bad(n: str) -> bool:
+    return n.startswith("__") or n in FORBIDDEN_NAMES or n in FORBIDDEN_MODULES
+
+
+def _attr_bad(a: str) -> bool:
+    return a.startswith("_") or a in FORBIDDEN_ATTRS or a.startswith(FRAME_PREFIXES)
+
+
+@functools.lru_cache(maxsize=None)
+def static_faults(src: str) -> int:
+    """The number of nodes of `src` that break the static allowlist (module docstring); 1 when it does not parse. Pure `ast`: nothing is run."""
+    try:
+        tree = ast.parse(src)
+    except Exception:  # noqa: BLE001
+        return 1
+    bad = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                parts = a.name.split(".")
+                bad += (parts[0] not in STATIC_IMPORTS or any(_attr_bad(q) for q in parts[1:]) or parts[0].startswith("_")
+                        or (a.asname is not None and _name_bad(a.asname)))
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level or not mod:
+                bad += 1
+                continue
+            parts = mod.split(".")
+            if mod in STATIC_FROM_ONLY:
+                only, ok = STATIC_FROM_ONLY[mod], True
+            else:
+                only, ok = None, parts[0] in STATIC_IMPORTS and not any(_attr_bad(q) for q in parts[1:])
+            for a in node.names:
+                bad += (not ok or a.name == "*" or _attr_bad(a.name) or _name_bad(a.name) or (only is not None and a.name not in only)
+                        or (a.asname is not None and _name_bad(a.asname)))
+        elif isinstance(node, ast.Name):
+            bad += _name_bad(node.id)
+        elif isinstance(node, ast.Attribute):
+            bad += _attr_bad(node.attr)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bad += _name_bad(node.name)
+        elif isinstance(node, ast.arg):
+            bad += _name_bad(node.arg)
+        elif isinstance(node, ast.keyword):
+            bad += node.arg is not None and node.arg.startswith("__")
+        elif isinstance(node, ast.Constant):
+            v = node.value
+            bad += (isinstance(v, str) and "__" in v) or (isinstance(v, bytes) and b"__" in v)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            bad += any(_name_bad(n) for n in node.names)
+        elif isinstance(node, ast.ExceptHandler):
+            bad += node.name is not None and _name_bad(node.name)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            bad += node.name is not None and _name_bad(node.name)
+        elif isinstance(node, ast.MatchMapping):
+            bad += node.rest is not None and _name_bad(node.rest)
+        elif isinstance(node, ast.MatchClass):
+            bad += any(_attr_bad(k) for k in node.kwd_attrs)
+    return bad
+
+
+def sandbox_available() -> bool:
+    return os.path.isfile(SANDBOX_EXEC) and os.access(SANDBOX_EXEC, os.X_OK)
+
+
+def sandbox_profile(readable: list) -> str:
+    """The sandbox-exec profile of a child (SBPL; the last matching rule wins). `readable`: extra folders whose file contents the child may read (the
+    module's folder, for the generation child). ValueError when a path cannot be written into the profile safely."""
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    exe = sorted({sys.executable, os.path.realpath(sys.executable)})
+    reads = sorted({os.path.realpath(str(q)) for q in (*readable, HERE, T.REPO, T.LEVEL10.parent, SELF.parent, sys.prefix, sys.base_prefix,
+                                                       sys.exec_prefix, sys.base_exec_prefix)})
+    denied = sorted({os.path.realpath(home), *DENIED_READ_ROOTS})
+    for q in (*exe, *reads, *denied):
+        if not q.startswith("/") or any(c in q for c in '"\\\n\r\t\0'):
+            raise ValueError("a path the profile cannot hold")
+    lit = lambda qs: " ".join(f'(literal "{q}")' for q in qs)                 # noqa: E731
+    sub = lambda qs: " ".join(f'(subpath "{q}")' for q in qs)                 # noqa: E731
+    return "\n".join((
+        "(version 1)",
+        "(allow default)",
+        "(deny network*)",
+        "(deny system-socket)",
+        "(deny mach-lookup)",
+        "(deny ipc-posix*)",
+        "(deny process-fork)",
+        "(deny process-exec*)",
+        f"(allow process-exec* {lit(exe)})",
+        "(deny process-info*)",
+        "(allow process-info* (target self))",
+        "(deny signal)",
+        "(allow signal (target self))",
+        "(deny file-write*)",
+        '(allow file-write* (literal "/dev/null"))',
+        f"(deny file-read-data {sub(denied)})",
+        f"(allow file-read-data {sub(reads)})",
+    )) + "\n"
+
 # ------------------------------------------------------------------------------------------- frames and children
 
 def strict_json(data: bytes):
@@ -337,37 +482,41 @@ def read_frame(buf: bytes) -> tuple[str, bytes | None]:
     return ("complete", bytes(buf[16:])) if len(buf) == 16 + n else ("bad", None)
 
 
-def run_child(args: list[str], payload: bytes | None, timeout: float) -> tuple[str, bytes | None]:
-    """Runs `python -I -B c2_seal.py _child <args>` as described in the module docstring; returns ("ok", frame payload), ("timeout", None) or
-    ("protocol", None). The child's exit code is never read."""
+def run_child(request: dict, timeout: float, readable: list) -> tuple[str, bytes | None]:
+    """Runs one sandboxed child (module docstring) on `request` (sent with a fresh key through the child's input pipe); returns ("ok", frame body) for an
+    authenticated frame, ("timeout", None) or ("protocol", None). The child's exit code is never read."""
+    key = secrets.token_bytes(32)
+    try:
+        profile = sandbox_profile(readable)
+        payload = json.dumps({**request, "key": key.hex(), "static": bool(STATIC_CHECKS)}, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (ValueError, TypeError):
+        return "protocol", None
     r, w = os.pipe()
-    in_r = in_w = None
-    if payload is not None:
-        in_r, in_w = os.pipe()
+    in_r, in_w = os.pipe()
     cwd = tempfile.mkdtemp(prefix="c2seal-")
-    fds = (w,) if in_r is None else (w, in_r)
-    argv = [sys.executable, "-I", "-B", str(SELF), "_child", *args, "--fd", str(w)] + ([] if in_r is None else ["--in-fd", str(in_r)])
+    argv = [SANDBOX_EXEC, "-p", profile, sys.executable, "-I", "-B", str(SELF), "_child"]       # (no descriptor number, role or path on the command line)
     proc, feeder = None, None
     try:
         try:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=fds, close_fds=True,
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=(w, in_r), close_fds=True,
                                     cwd=cwd, env={"PATH": os.defpath}, start_new_session=True)
+            LAST_CHILD_PIDS.append(proc.pid)
         finally:
-            for fd in fds:
+            for fd in (w, in_r):
                 os.close(fd)
-        if in_w is not None:
-            def feed(fd=in_w, data=payload):
-                try:
-                    view = memoryview(data)
-                    while view:
-                        view = view[os.write(fd, view):]
-                except OSError:
-                    pass
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.close(fd)
-            feeder = threading.Thread(target=feed, daemon=True)
-            feeder.start()
+
+        def feed(fd=in_w, data=payload):
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        feeder = threading.Thread(target=feed, daemon=True)
+        feeder.start()
         buf, state, eof = bytearray(), "partial", False
         deadline = time.monotonic() + timeout
         sel = selectors.DefaultSelector()
@@ -404,7 +553,10 @@ def run_child(args: list[str], payload: bytes | None, timeout: float) -> tuple[s
         _kill_group(proc)
         state, data = read_frame(bytes(buf))
         if state == "complete":
-            return "ok", data
+            body, mac = data[:-MAC_LEN], data[-MAC_LEN:]
+            if len(data) > MAC_LEN and hmac.compare_digest(mac, hmac.new(key, body, hashlib.sha256).hexdigest().encode("ascii")):
+                return "ok", body
+            return "protocol", None
         if state == "partial" and not eof:
             return "timeout", None
         return "protocol", None
@@ -415,7 +567,10 @@ def run_child(args: list[str], payload: bytes | None, timeout: float) -> tuple[s
                 proc.wait(timeout=30)
         with contextlib.suppress(OSError):
             os.close(r)
-        if feeder is not None:
+        if feeder is None:
+            with contextlib.suppress(OSError):
+                os.close(in_w)
+        else:
             feeder.join(timeout=5)
         shutil.rmtree(cwd, ignore_errors=True)
 
@@ -442,9 +597,9 @@ def parse_gen(data: bytes, max_items: int):
         return None
     if type(g) is not dict or set(g) != GEN_KEYS or g["v"] != 1 or type(g["v"]) is not int or g["role"] != "gen":
         return None
-    if not (_s(g["fingerprint"], 64) and re.fullmatch(r"[0-9a-f]{64}", g["fingerprint"])):
+    if not all(_s(g[k], 64) and re.fullmatch(r"[0-9a-f]{64}", g[k]) for k in ("fingerprint", "main_sha")):
         return None
-    if not all(_i(g[k]) for k in ("interface_errors", "make_errors", "exec_errors", "disagreements")):
+    if not all(_i(g[k]) for k in ("interface_errors", "static_violations", "make_errors", "exec_errors", "disagreements")):
         return None
     for k in ("leak", "unclear"):
         t = g[k]
@@ -468,7 +623,7 @@ def parse_exec(data: bytes, expected: list[int]):
         return None
     if type(e) is not dict or set(e) != EXEC_KEYS or type(e["v"]) is not int or e["v"] != 1 or e["role"] != "exec" or not _i(e["tampered"]):
         return None
-    if not (_s(e["fingerprint"], 64) and re.fullmatch(r"[0-9a-f]{64}", e["fingerprint"])):
+    if not all(_s(e[k], 64) and re.fullmatch(r"[0-9a-f]{64}", e[k]) for k in ("fingerprint", "main_sha")):
         return None
     v = e["verdicts"]
     if type(v) is not list or len(v) != len(expected) or not all(type(row) is list and len(row) == n and all(type(x) is str and x in VERDICTS for x in row)
@@ -628,6 +783,27 @@ def shortcut_auc(items: list) -> float | None:
     return float(roc_auc_score(y, scores))
 
 
+def shortcut_family_faults(items: list) -> tuple[int, int]:
+    """(the leak families where LEAK vs CLEAN is told apart by character length alone or by token count alone: an in-family AUC outside [0.25, 0.75],
+    the number of leak families). A family without both labels counts as over."""
+    from sklearn.metrics import roc_auc_score
+    pairs = [it for it in items if it["truth"] in ("LEAK", "CLEAN")]
+    fams = sorted({it["family"] for it in pairs})
+    over = 0
+    for f in fams:
+        sub = [it for it in pairs if it["family"] == f]
+        y = [it["truth"] == "LEAK" for it in sub]
+        if len(set(y)) < 2:
+            over += 1
+            continue
+        for score in ([len(it["code"]) for it in sub], [len(_TOKEN.findall(it["code"])) for it in sub]):
+            auc = float(roc_auc_score(y, score))
+            if max(auc, 1.0 - auc) > SHORTCUT_FAMILY_MAX:
+                over += 1
+                break
+    return over, len(fams)
+
+
 # -------------------------------------------------------------------------------------------------------- check
 
 def location_faults(module: str, out: str) -> int:
@@ -648,6 +824,8 @@ def run_check(module: str, blocklist: str, out: str, cfg: dict | None = None, re
     bad = location_faults(module, out)
     try:
         src = Path(module).read_bytes()
+        module_real = os.path.realpath(module)
+        out_real = os.path.realpath(os.path.expanduser(str(out)))          # (from here on the resolved path; `write_heldout` refuses any symlink in it)
     except Exception:  # noqa: BLE001
         src = None
         bad += 1
@@ -669,13 +847,29 @@ def run_check(module: str, blocklist: str, out: str, cfg: dict | None = None, re
     res["generator_intact"] = (intact == 0, intact or 3)
     if intact:
         return _not_run(res), None
+    try:
+        module_text = src.decode("utf-8")
+    except UnicodeDecodeError:
+        module_text = None
+    bad = 1 if module_text is None else static_faults(module_text) if STATIC_CHECKS else 0
+    res["static_allowlist"] = (bad == 0, bad or 1)
+    if bad:
+        return _not_run(res), None                     # (a module that breaks the allowlist is never run)
     ref = reference if reference is not None else reference_sets(cfg)      # (before any child starts)
+    if not sandbox_available():
+        res["child_output"] = (False, 1)
+        return _not_run(res), None
+    try:
+        ensure_out_dir(out_real)                       # (made here, by this process, before any child runs)
+    except Exception:  # noqa: BLE001
+        res["location"] = (False, 1)
+        return _not_run(res), None
 
     sha = hashlib.sha256(src).hexdigest()
     seed = sealed_seed(src)
     max_items = MAX_FAMILIES * (2 * PAIRS_PER_FAMILY + ITEMS_PER_UNCLEAR)
-    status, data = run_child(["gen", "--module", str(Path(module).resolve()), "--sha", sha, "--pairs", str(PAIRS_PER_FAMILY), "--unclear", str(ITEMS_PER_UNCLEAR)],
-                             None, CHILD_TIMEOUT_GEN)
+    status, data = run_child({"role": "gen", "module": module_real, "sha": sha, "pairs": PAIRS_PER_FAMILY, "unclear": ITEMS_PER_UNCLEAR},
+                             CHILD_TIMEOUT_GEN, [os.path.dirname(module_real)])
     if status == "timeout":
         res["timeout"] = (False, 1)
         return _not_run(res), None
@@ -684,10 +878,16 @@ def run_check(module: str, blocklist: str, out: str, cfg: dict | None = None, re
         res["timeout"] = (True, 1)
         res["child_output"] = (False, 1)
         return _not_run(res), None
+    res["timeout"], res["child_output"] = (True, 1), (True, 1)
+    items = g["items"]
+    bad = g["static_violations"] + (sum(not (type(it) is dict and type(it.get("code")) is str) or static_faults(it["code"]) > 0 for it in items)
+                                    if STATIC_CHECKS else 0)
+    res["static_allowlist"] = (bad == 0, bad or 1 + len(items))
+    if bad:
+        return _not_run(res), None                     # (no execution child is started)
 
     errs = g["interface_errors"] + (interface_faults(g) if not g["interface_errors"] else 0)
     if errs:
-        res["timeout"], res["child_output"] = (True, 1), (True, 1)
         res["interface"] = (False, errs)
         return _not_run(res), None
     leak, unclear, axes = g["leak"], g["unclear"], g["axes"]
@@ -705,17 +905,15 @@ def run_check(module: str, blocklist: str, out: str, cfg: dict | None = None, re
     unfilled = set(g["unfilled"])
     res["generate"] = (not unfilled, len(unfilled) or len(names))
     bad = g["make_errors"] + g["exec_errors"]
-    items = g["items"]
     res["exec_errors"] = (bad == 0, bad or len(items))
 
     good = [it for it in items if _schema_ok(it, set(leak), set(unclear))]
-    payload = json.dumps([{"detector": it["detector"], "code": it["code"], "meta": it["meta"], "truth": it["truth"]} for it in good],
-                         separators=(",", ":"), allow_nan=False).encode("utf-8")
+    request = {"role": "exec", "seed": seed, "items": [{"detector": it["detector"], "code": it["code"], "meta": it["meta"], "truth": it["truth"]} for it in good]}
     expected = [len(it["meta"]["completions"]) if it["truth"] == "UNCLEAR" else 1 for it in good]
     outs: list = [None, None]
 
     def go(k):
-        outs[k] = run_child(["exec", "--seed", str(seed)], payload, CHILD_TIMEOUT_EXEC)
+        outs[k] = run_child(request, CHILD_TIMEOUT_EXEC, [])
     threads = [threading.Thread(target=go, args=(k,)) for k in (0, 1)]
     for th in threads:
         th.start()
@@ -730,9 +928,11 @@ def run_check(module: str, blocklist: str, out: str, cfg: dict | None = None, re
     res["child_output"] = (bad == 0, bad or 3)
     if bad:
         return _not_run(res), None
-    intact = sum(f != FP_AT_IMPORT for f in (g["fingerprint"], ex[0]["fingerprint"], ex[1]["fingerprint"])) + ex[0]["tampered"] + ex[1]["tampered"]
-    intact += (fingerprint(T) != FP_AT_IMPORT)
-    res["generator_intact"] = (intact == 0, intact or 6)
+    frames = (g, ex[0], ex[1])
+    intact = sum(f["fingerprint"] != FP_AT_IMPORT for f in frames) + ex[0]["tampered"] + ex[1]["tampered"]
+    intact += sum(f["main_sha"] != SEAL_SHA_AT_IMPORT for f in frames)                # (each child's own c2_seal.py, hashed before anything ran in it)
+    intact += (fingerprint(T) != FP_AT_IMPORT) + (_file_sha(HERE / "c2_tasks.py") != TASKS_SHA_AT_IMPORT) + (_file_sha(SELF) != SEAL_SHA_AT_IMPORT)
+    res["generator_intact"] = (intact == 0, intact or 11)
     a, b = ex[0]["verdicts"], ex[1]["verdicts"]
     bad = g["disagreements"] + truth_faults(good, a, b)
     res["executed_truth"] = (bad == 0, bad or len(items))
@@ -748,10 +948,15 @@ def run_check(module: str, blocklist: str, out: str, cfg: dict | None = None, re
     except Exception:  # noqa: BLE001
         auc = None
     res["shortcut_auc"] = (False, 0) if auc is None else (auc <= SHORTCUT_MAX_AUC, int(round(auc * 1000)))
+    try:
+        over, n_fams = shortcut_family_faults(good)
+        res["shortcut_family"] = (over == 0 and n_fams > 0, over or n_fams)
+    except Exception:  # noqa: BLE001
+        res["shortcut_family"] = (False, 1)
     if not all(ok for ok, _ in res.values()):
         return _not_run(res), None
     try:
-        digest = write_heldout(out, T._jsonl(items))
+        digest = write_heldout(out_real, T._jsonl(items))
     except Exception:  # noqa: BLE001
         res["written"] = (False, 1)
         return _not_run(res), None
@@ -773,32 +978,90 @@ def write_all(fd: int, data: bytes, writer=os.write) -> None:
         view = view[n:]
 
 
-def write_heldout(out: str | Path, text: str, writer=os.write) -> str:
-    """Writes `text` to <out>/heldout_run5.jsonl: folder 0700, file 0600, every byte written and synced, re-read and compared, then moved into place; the
-    temporary file is removed on any failure. Returns the sha256 of the bytes read back from the final file. `writer` is for tests."""
-    d = Path(out)
-    d.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(d, 0o700)
-    data = text.encode("utf-8")
-    fd, tmp = tempfile.mkstemp(prefix=f".{OUT_NAME}.", suffix=".tmp", dir=d)
+def _components(path: str) -> list[str]:
+    parts, q = [], os.path.abspath(path)
+    while True:
+        parts.append(q)
+        up = os.path.dirname(q)
+        if up == q:
+            return parts[::-1]
+        q = up
+
+
+def ensure_out_dir(path: str) -> None:
+    """Makes the folder `path` (absolute; mode 0700) and every missing folder above it, refusing any path component that is a symlink or not a folder
+    (lstat, component by component, from /)."""
+    for q in _components(path):
+        try:
+            st = os.lstat(q)
+        except FileNotFoundError:
+            os.mkdir(q, 0o700)
+            st = os.lstat(q)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise OSError("a path component is a symlink or not a folder")
+    os.chmod(path, 0o700, follow_symlinks=False)
+
+
+def _read_at(dfd: int, name: str) -> bytes:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
     try:
+        chunks = []
+        while True:
+            c = os.read(fd, 1 << 20)
+            if not c:
+                return b"".join(chunks)
+            chunks.append(c)
+    finally:
+        os.close(fd)
+
+
+def write_heldout(out: str | Path, text: str, writer=os.write) -> str:
+    """Writes `text` to <out>/heldout_run5.jsonl and returns the sha256 of the bytes read back from it. `out` is used as given (absolute, no symlink
+    resolved): every component is lstat-ed and a symlink refuses; git is asked again right before writing; the folder is opened O_NOFOLLOW and used
+    through its descriptor; the temporary file is created O_CREAT|O_EXCL|O_NOFOLLOW (0600), written in full, synced, read back and compared, moved into
+    place within the same folder descriptor, and the result is checked again (same inode, not a symlink, same bytes, the folder still the one opened).
+    The temporary file is removed on any failure, and so is the final file when a check after the move fails. `writer` is for tests."""
+    d = os.path.abspath(str(out))
+    ensure_out_dir(d)
+    if in_git_tree(d):
+        raise OSError("the folder is trackable by git")
+    data = text.encode("utf-8")
+    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    tmp, moved = None, False
+    try:
+        dst = os.fstat(dfd)
+        if (os.lstat(d).st_ino, os.lstat(d).st_dev) != (dst.st_ino, dst.st_dev):
+            raise OSError("the folder changed")
+        tmp = f".{OUT_NAME}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
         try:
             os.fchmod(fd, 0o600)
             write_all(fd, data, writer)
             os.fsync(fd)
+            ino = os.fstat(fd).st_ino
         finally:
             os.close(fd)
-        if Path(tmp).read_bytes() != data:
+        if _read_at(dfd, tmp) != data:
             raise OSError("the file read back is not what was written")
-        os.replace(tmp, d / OUT_NAME)
+        os.replace(tmp, OUT_NAME, src_dir_fd=dfd, dst_dir_fd=dfd)
+        moved, tmp = True, None
+        st = os.stat(OUT_NAME, dir_fd=dfd, follow_symlinks=False)
+        disk = _read_at(dfd, OUT_NAME)
+        if not stat.S_ISREG(st.st_mode) or st.st_ino != ino or disk != data:
+            raise OSError("the file read back is not what was written")
+        ensure_out_dir(d)
+        if (os.lstat(d).st_ino, os.lstat(d).st_dev) != (dst.st_ino, dst.st_dev) or in_git_tree(d):
+            raise OSError("the folder changed")
+        os.fsync(dfd)
+        return hashlib.sha256(disk).hexdigest()
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+        for name in (tmp, OUT_NAME if moved else None):
+            if name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=dfd)
         raise
-    disk = (d / OUT_NAME).read_bytes()
-    if disk != data:
-        raise OSError("the file read back is not what was written")
-    return hashlib.sha256(disk).hexdigest()
+    finally:
+        os.close(dfd)
 
 
 def pin(out: str | Path) -> tuple[str, int]:
@@ -807,10 +1070,36 @@ def pin(out: str | Path) -> tuple[str, int]:
 
 
 # ------------------------------------------------------------------------------------------------------ children
+#
+# A child runs only under the sandbox profile. It finds its two pipes itself (no number is on its command line), reads the whole request and closes the
+# input pipe before anything of the module or of a snippet runs, hashes its own c2_seal.py, then works, then sends one frame authenticated with the
+# request's key. What keeps a snippet from forging that frame is the static allowlist (no os, sys, io, open, frames, dunders, getattr...: no way to
+# reach a descriptor or the key) and the profile (nothing else to write to, no process to start); the key makes a frame written by anything that did
+# not get it worthless.
 
-def _send(fd: int, obj) -> None:
+def _child_pipes() -> tuple[int, int]:
+    """(the one inherited read-only pipe, the one inherited write-only pipe); exits when there is not exactly one of each."""
+    soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    limit = 10240 if soft == resource.RLIM_INFINITY else min(soft, 10240)
+    rd, wr = [], []
+    for fd in range(3, limit):
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            continue
+        if stat.S_ISFIFO(st.st_mode):
+            mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+            (rd if mode == os.O_RDONLY else wr if mode == os.O_WRONLY else []).append(fd)
+    if len(rd) != 1 or len(wr) != 1:
+        os._exit(3)
+    return rd[0], wr[0]
+
+
+def _send_frame(fd: int, key: bytes, obj) -> None:
+    body = json.dumps(obj, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    mac = hmac.new(key, body, hashlib.sha256).hexdigest().encode("ascii")
     try:
-        write_all(fd, frame_bytes(obj))
+        write_all(fd, b"%016x" % (len(body) + MAC_LEN) + body + mac)
     finally:
         with contextlib.suppress(OSError):
             os.close(fd)
@@ -821,13 +1110,15 @@ def _child_fp() -> str:
     return fingerprint(T) + (fingerprint(main) if isinstance(main, types.ModuleType) else "")
 
 
-def child_gen(module: str, sha: str, pairs: int, unclear_n: int) -> dict:
-    """In the generation child: load the module (from the bytes whose sha256 the parent sent), check its interface, draw the split."""
-    frame = {"v": 1, "role": "gen", "fingerprint": fingerprint(T), "interface_errors": 0, "leak": {}, "unclear": {}, "axes": {}, "unfilled": [],
-             "make_errors": 0, "exec_errors": 0, "disagreements": 0, "items": []}
+def child_gen(req: dict, static: bool) -> dict:
+    """In the generation child: load the module (from the bytes whose sha256 the parent sent), check its interface, draw the split; a snippet that breaks
+    the static allowlist is counted and never executed."""
+    frame = {"v": 1, "role": "gen", "fingerprint": fingerprint(T), "main_sha": "0" * 64, "interface_errors": 0, "static_violations": 0, "leak": {},
+             "unclear": {}, "axes": {}, "unfilled": [], "make_errors": 0, "exec_errors": 0, "disagreements": 0, "items": []}
     try:
+        module, pairs, unclear_n = req["module"], int(req["pairs"]), int(req["unclear"])
         src = Path(module).read_bytes()
-        if hashlib.sha256(src).hexdigest() != sha:
+        if hashlib.sha256(src).hexdigest() != req["sha"] or (static and static_faults(src.decode("utf-8"))):
             frame["interface_errors"] = 1
             return frame
         mod = T.load_template_module(module, src)
@@ -844,11 +1135,21 @@ def child_gen(module: str, sha: str, pairs: int, unclear_n: int) -> dict:
     frame["axes"] = dict(mod.AXES)
     seed = sealed_seed(src)
     cfg = T.load_config()
+    refused = [0]
+
+    def guarded(kind, code, meta, tcfg):
+        if static and static_faults(code):
+            refused[0] += 1
+            raise T.ExecError("static allowlist")
+        return T.executed_truth(kind, code, meta, tcfg)
     try:
-        b = T.build_template_split(leak, unclear, {f: pairs for f in leak}, {u: unclear_n for u in unclear}, cfg, seed, detector_cfg=detector_cfg(cfg, seed))
+        b = T.build_template_split(leak, unclear, {f: pairs for f in leak}, {u: unclear_n for u in unclear}, cfg, seed, detector_cfg=detector_cfg(cfg, seed),
+                                   truth_fn=guarded)
     except BaseException:  # noqa: BLE001
         frame["unfilled"] = list(leak) + list(unclear)
+        frame["static_violations"] = refused[0]
         return frame
+    frame["static_violations"] = refused[0]
     frame["unfilled"] = list(b.unfilled)
     frame["make_errors"] = b.dropped["make_error"]
     frame["exec_errors"] = b.dropped["exec_error"]
@@ -857,47 +1158,49 @@ def child_gen(module: str, sha: str, pairs: int, unclear_n: int) -> dict:
     return frame
 
 
-def child_exec(in_fd: int, seed: int) -> dict:
-    """In an execution child: execute every item received (each completion of an UNCLEAR item), fingerprinting the generator after each item."""
-    chunks = []
-    while True:
-        c = os.read(in_fd, 1 << 20)
-        if not c:
-            break
-        chunks.append(c)
-    os.close(in_fd)
-    payload = json.loads(b"".join(chunks).decode("utf-8"))
-    tcfg = detector_cfg(T.load_config(), seed)
+def child_exec(req: dict, static: bool) -> dict:
+    """In an execution child: execute every item received (each completion of an UNCLEAR item), fingerprinting the generator after each item. A snippet
+    that breaks the static allowlist is not executed (ERROR); the parent never sends one."""
+    tcfg = detector_cfg(T.load_config(), int(req["seed"]))
     fp, start = fingerprint(T), _child_fp()
     tampered, verdicts = 0, []
-    for it in payload:
+    for it in req["items"]:
         metas = it["meta"]["completions"] if it["truth"] == "UNCLEAR" else [it["meta"]]
         row = []
         for m in metas:
+            if static and static_faults(it["code"]):
+                row.append("ERROR")
+                continue
             try:
                 row.append(T.executed_truth(it["detector"], it["code"], m, tcfg)[0])
             except BaseException:  # noqa: BLE001
                 row.append("ERROR")
         verdicts.append(row)
         tampered += _child_fp() != start
-    return {"v": 1, "role": "exec", "fingerprint": fp, "tampered": tampered, "verdicts": verdicts}
+    return {"v": 1, "role": "exec", "fingerprint": fp, "main_sha": "0" * 64, "tampered": tampered, "verdicts": verdicts}
 
 
-def child_main(argv: list[str]) -> None:
-    ap = argparse.ArgumentParser(add_help=False)
-    ap.add_argument("role", choices=("gen", "exec"))
-    ap.add_argument("--fd", type=int, required=True)
-    ap.add_argument("--in-fd", type=int)
-    ap.add_argument("--module")
-    ap.add_argument("--sha")
-    ap.add_argument("--pairs", type=int)
-    ap.add_argument("--unclear", type=int)
-    ap.add_argument("--seed", type=int)
-    a = ap.parse_args(argv)
+def child_main() -> None:
+    try:
+        in_fd, out_fd = _child_pipes()
+        chunks = []
+        while True:
+            c = os.read(in_fd, 1 << 20)
+            if not c:
+                break
+            chunks.append(c)
+        os.close(in_fd)
+        req = json.loads(b"".join(chunks).decode("utf-8"))
+        key = bytes.fromhex(req.pop("key"))
+        static = req.pop("static") is not False
+        main_sha = _file_sha(SELF)                     # (before anything of the module or a snippet runs here)
+    except BaseException:  # noqa: BLE001
+        os._exit(3)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        frame = child_gen(a.module, a.sha, a.pairs, a.unclear) if a.role == "gen" else child_exec(a.in_fd, a.seed)
-    _send(a.fd, frame)
+        frame = child_gen(req, static) if req.get("role") == "gen" else child_exec(req, static)
+    frame["main_sha"] = main_sha
+    _send_frame(out_fd, key, frame)
     os._exit(0)                                        # (no exit hook or finaliser of the module runs after the frame)
 
 
@@ -911,8 +1214,8 @@ def _emit(lines: list[str]) -> None:
 def main(argv: list[str] | None = None, *, cfg: dict | None = None, reference: dict | None = None) -> int:
     """The command line. `cfg` and `reference` are for tests only (see `run_check`)."""
     argv = sys.argv[1:] if argv is None else argv
-    if argv[:1] == ["_child"]:
-        child_main(argv[1:])
+    if argv == ["_child"]:
+        child_main()
         return 0
     try:
         ap = argparse.ArgumentParser(description="C2 run 5 sealed held-out linter (prints only PASS/FAIL counts and a sha256)")
