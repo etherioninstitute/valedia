@@ -2745,6 +2745,7 @@ def test_write_then_check_refuses_the_racer_paused_at_its_marker(tmp_path):
     assert state["code0"] == TR.EXIT_OK, state["err0"]
     assert (state["d0"] / "run5_dev_seen.json").is_file() and (state["d0"] / "run5_dev_rows_armA.json").is_file()
     assert code != TR.EXIT_OK
+    assert msg in err, err
     assert b.steps and b.sample_calls == [] and b.logprob_calls == []
     assert not any(c[0] == "scorer" for c in b.call_log)
     assert (d1 / "run5_dev_seen.json").is_file() and not (d1 / "run5_dev_rows_armA.json").exists()
