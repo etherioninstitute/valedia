@@ -1239,6 +1239,46 @@ MUT5 = {
                         [("test_arm_runs_that_share_a_canonical_config_are_one_bakeoff",)]),
     "R5_retest_named": ("c2_run5", "named_pb = _named_planb_run_problem(root, pin, args.planb_run)", "named_pb = None",
                         [("test_retest_must_name_the_planb_run_in_the_pin_record",)]),
+    "R6_dev_rescan": ("c2_run5",
+                      'raced = _prior_arm_run_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)',
+                      "raced = None",
+                      [("test_a_second_racer_makes_no_dev_calls_when_the_first_already_showed_dev",)]),
+    "R6_retest_arms": ("c2_run5",
+                       'why = _arms_match_done(root, pin, arm_sha, _planb_arm_runs(TR, root, rec), rec.get("data_manifest_sha256"))',
+                       "why = None",
+                       [("test_retest_refuses_when_named_arms_have_no_completed_record",)]),
+    "R6_retest_tie": ("c2_run5",
+                      'tied = _named_first_pick_problem(root, pin, rec.get("from_pick") if isinstance(rec, dict) else None)',
+                      "tied = None",
+                      [("test_retest_first_pick_tie_refuses_before_anything_opens",)]),
+    "R6_marker_shape": ("c2_run5",
+                        'if marker is not None and (marker.get("dev_seen") is not True or _record_arm(marker) is None or _record_pin(marker) is None):',
+                        "if False:",
+                        [("test_a_malformed_dev_marker_refuses_the_arm",)]),
+    "R6_arm_mode": ("c2_run5",
+                    'completed = (isinstance(final, dict) and final.get("exit_code") == 0 and mode == "run5-arm"',
+                    'completed = (isinstance(final, dict) and final.get("exit_code") == 0 and True',
+                    [("test_exit_zero_of_another_mode_does_not_block_the_arm",)]),
+    "R6_evidence_symlink": ("c2_run5",
+                            "        if os.path.islink(path) or not path.is_file():",
+                            "        if not path.is_file():",
+                            [("test_a_symlinked_dev_marker_refuses_the_arm",)]),
+    "R6_planb_bakeoff": ("c2_run5",
+                         "        if isinstance(bkey, str) and bkey and os.path.lexists(planb_bakeoff_path(root, bkey)):",
+                         "        if False:",
+                         [("test_plan_b_bakeoff_record_refuses_a_second_pass_without_a_history_folder",)]),
+    "R6_retest_hist": ("c2_run5",
+                       'retest_hist = _earlier_same_bakeoff(root, bkey, "retest") if isinstance(bkey, str) and bkey else False',
+                       "retest_hist = False",
+                       [("test_retest_history_refuses_after_the_retest_record_is_deleted",)]),
+    "R6_canon_hex": ("c2_run5",
+                     'elif not (isinstance(got, str) and len(got) == 64 and all(c in "0123456789abcdef" for c in got)):',
+                     "elif False:",
+                     [("test_pick_refuses_an_arm_record_whose_config_sha_is_not_hex",)]),
+    "R6_planb_load": ("c2_run5",
+                      "    rec, why = _load_decision(pin_planb_path(root, pin))",
+                      "    rec, why = None, None",
+                      [("test_named_planb_run_problem_refuses_an_unreadable_pin_record",)]),
 }
 
 
@@ -2433,12 +2473,28 @@ def test_plan_b_history_pin_blocks_a_stop_the_bakeoff_scan_misses(tmp_path):
 
 
 def test_deleting_the_beside_arm_record_does_not_reopen_the_arm(tmp_path):
-    """Deleting the beside arm record does not let that arm run again. Dev was shown; the client does not open."""
+    """Deleting the beside arm record does not let that arm run again. A crash after the marker leaves no exit-0 finish, so only the marker blocks the rerun. The client does not open."""
     data_dir, pin = make_data(tmp_path)
     cfg = cfg5(pin)
-    code, d, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-keep")
-    assert code == TR.EXIT_OK, err
+    real = R5._dev_phase
+
+    def killed(*a, **k):
+        raise RuntimeError("crash after the marker")
+
+    R5._dev_phase = killed
+    try:
+        code, d, err, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-keep")
+    finally:
+        R5._dev_phase = real
+    assert code != TR.EXIT_OK
     assert (d / "run5_dev_seen.json").is_file()
+    fin = d / "final.json"
+    if fin.is_file() and not fin.is_symlink():
+        obj = json.loads(fin.read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and obj.get("exit_code") == 0:
+            obj["exit_code"] = 1
+            fin.write_text(json.dumps(obj), encoding="utf-8")
+    assert not fin.is_file() or json.loads(fin.read_text(encoding="utf-8")).get("exit_code") != 0
     for path in tmp_path.glob("c2_run5_arm_A_*.json"):
         path.unlink()
     b = R5Backend()
@@ -2552,3 +2608,343 @@ def test_retest_must_name_the_planb_run_in_the_pin_record(tmp_path):
     code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--planb-run", "other-pb", run_id=run_id)
     assert code == TR.EXIT_REFUSED and "other than this held-out pin's plan B" in err and not b.opened and not d.exists()
     assert not list(tmp_path.glob("c2_heldout_read_*.json"))
+
+
+def test_the_dev_marker_is_one_atomic_write(tmp_path):
+    """The dev-seen marker appears with its full bytes via os.link, or not at all. A failed link leaves no marker and no temp."""
+    run = tmp_path / "run"
+    run.mkdir()
+    body = {"arm": "A", "run_id": "r", "dev_seen": True, "heldout_sha256": "ab" * 32}
+    raw = json.dumps(body).encode("utf-8")
+    seen = {}
+    real_link = os.link
+
+    def spy(src, dst, *a, **k):
+        seen["bytes"] = Path(src).read_bytes()
+        seen["dst_before"] = os.path.lexists(dst)
+        return real_link(src, dst, *a, **k)
+
+    os.link = spy
+    try:
+        R5._write_dev_seen_marker(run, body)
+    finally:
+        os.link = real_link
+    path = run / "run5_dev_seen.json"
+    assert seen["bytes"] == raw and seen["dst_before"] is False
+    assert path.is_file() and not path.is_symlink() and path.read_bytes() == raw
+    assert not list(run.glob(".run5_dev_seen.json.*"))
+    with pytest.raises(OSError):
+        R5._write_dev_seen_marker(run, {"arm": "B", "dev_seen": True})
+    assert path.read_bytes() == raw
+    other = tmp_path / "other"
+    other.mkdir()
+
+    def boom(src, dst, *a, **k):
+        seen["boom_bytes"] = Path(src).read_bytes()
+        raise FileExistsError("exists")
+
+    os.link = boom
+    try:
+        with pytest.raises(FileExistsError):
+            R5._write_dev_seen_marker(other, body)
+    finally:
+        os.link = real_link
+    assert seen["boom_bytes"] == raw
+    assert not (other / "run5_dev_seen.json").exists()
+    assert not list(other.glob(".run5_dev_seen.json.*"))
+
+
+def test_the_rescan_excludes_the_racers_own_folder_by_resolved_path(tmp_path):
+    """The dev-seen re-scan skips this racer by resolved path, including a differently named symlink to that folder."""
+    pin = "ab" * 32
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    own = runs / "racer"
+    own.mkdir()
+    (own / "run5_dev_seen.json").write_text(json.dumps({"dev_seen": True, "arm": "A", "heldout_sha256": pin}), encoding="utf-8")
+    alias = runs / "alias"
+    alias.symlink_to(own, target_is_directory=True)
+    assert R5._prior_arm_run_problem(runs, pin, "A", Path(os.path.realpath(own))) is None
+    assert R5._prior_arm_run_problem(runs, pin, "A") == "the history cannot be read"
+
+
+def test_a_second_racer_makes_no_dev_calls_when_the_first_already_showed_dev(tmp_path):
+    """Both runs pass the start check. The first shows Dev, its beside record is deleted, and the second reaches dev-seen: zero Dev calls, nonzero exit, and a pick on it is refused."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    state = {"ran": False}
+    dev_dirs = []
+    real_dev = R5._dev_phase
+
+    def spy_dev(*a, **k):
+        dev_dirs.append(Path(a[1].run_dir).name)
+        return real_dev(*a, **k)
+
+    class Racer(R5Backend):
+        def trainer_from_state(self, *a, **k):
+            if not state["ran"]:
+                state["ran"] = True
+                code1, d1, err1, _ = run_main(tmp_path, cfg, R5Backend(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-race1")
+                assert code1 == TR.EXIT_OK, err1
+                assert (d1 / "run5_dev_seen.json").is_file() and (d1 / "run5_dev_rows_armA.json").is_file()
+                for path in tmp_path.glob("c2_run5_arm_A_*.json"):
+                    path.unlink()
+            return super().trainer_from_state(*a, **k)
+
+    R5._dev_phase = spy_dev
+    b = Racer()
+    try:
+        code, d2, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-race2")
+    finally:
+        R5._dev_phase = real_dev
+    assert code != TR.EXIT_OK
+    assert b.steps and b.sample_calls == [] and b.logprob_calls == []
+    assert not any(c[0] == "scorer" for c in b.call_log)
+    assert "c2-r5-race1" in dev_dirs and "c2-r5-race2" not in dev_dirs
+    assert not (d2 / "run5_dev_rows_armA.json").exists()
+    assert not list(tmp_path.glob("c2_run5_arm_A_*.json"))
+    code_b, _, err_b, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-arm", "--arm", "B", run_id="c2-r5-raceB")
+    assert code_b == TR.EXIT_OK, err_b
+    code_c, _, err_c, _ = run_main(tmp_path, cfg, R5Backend(fmt="trace"), "--mode", "run5-arm", "--arm", "C", run_id="c2-r5-raceC")
+    assert code_c == TR.EXIT_OK, err_c
+    bpick = R5Backend()
+    code, dp, err, _ = run_main(tmp_path, cfg, bpick, "--mode", "run5-pick", "--arm-runs",
+                                "A=c2-r5-race2,B=c2-r5-raceB,C=c2-r5-raceC", run_id="c2-r5-racepick")
+    assert code == TR.EXIT_REFUSED and not bpick.opened and not dp.exists()
+    assert not list(tmp_path.glob("c2_heldout_read_*.json"))
+
+
+def test_retest_refuses_when_named_arms_have_no_completed_record(tmp_path):
+    """The re-test's _arms_match_done is the first refusal when the named arms have no completed-arm record. Nothing opens."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    run_id = "c2-r5-rearms"
+    cfg_path = tmp_path / f"cfg-{run_id}.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    sha = TR.rw.config_sha256(cfg_path)
+    msha = R5.manifest_content_sha(data_dir)
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    arm_runs = {"A": "raA", "B": "raB", "C": "raC"}
+    bkey = "ab" * 32
+    R5.pin_pick_path(runs, pin).write_text(json.dumps({
+        "outcome": "PLAN_B", "run_id": "real-pick", "heldout_sha256": pin, "arm_runs": arm_runs}), encoding="utf-8")
+    R5.pin_planb_path(runs, pin).write_text(json.dumps({
+        "outcome": "PLAN_B", "pick_run": "real-pick", "planb_run": "the-pb", "heldout_sha256": pin}), encoding="utf-8")
+    R5.bakeoff_pick_path(runs, bkey).write_text(json.dumps({"outcome": "PLAN_B", "bakeoff_key": bkey}), encoding="utf-8")
+    _hand_run(runs, "the-pb",
+              {"exit_code": 0, "mode": "run5-planb", "free_tier": True, "run_id": "the-pb",
+               "run5": {"report": rep(hard6_ba=0.5), "spec": {"format": "bare", "method": "votes"}, "arm": "A", "t_lofo": 0.5,
+                        "state": "tinker://fake/s", "sampler": "tinker://fake/sa",
+                        "from_pick": "real-pick", "bakeoff_key": bkey, "data_manifest_sha256": msha, "arm_runs": arm_runs}},
+              {"config_sha256": sha, "run5": {"bakeoff_key": bkey, "data_manifest_sha256": msha, "arm_runs": arm_runs,
+                                               "from_pick": "real-pick", "heldout": cfg["run5"]["heldout"]}})
+    args = types.SimpleNamespace(mode="run5-pick", planb_run="the-pb", pick_run=None, arm_runs=None, arm=None,
+                                 config=cfg_path, data_dir=str(data_dir), paid=False, free_tier=True)
+    why, rec = R5.start_check(TR, runs, args, cfg)
+    assert why and "completed-arm record" in why and rec is None
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--planb-run", "the-pb", run_id=run_id)
+    assert code == TR.EXIT_REFUSED and "completed-arm record" in err and not b.opened and not d.exists()
+
+
+def test_retest_first_pick_tie_refuses_before_anything_opens(tmp_path):
+    """The re-test's first-pick tie is the first refusal when from_pick is not this pin's first pick. Nothing opens."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    run_id = "c2-r5-retie"
+    cfg_path = tmp_path / f"cfg-{run_id}.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    sha = TR.rw.config_sha256(cfg_path)
+    msha = R5.manifest_content_sha(data_dir)
+    runs = tmp_path / "runs"
+    for arm in "ABC":
+        _fake_arm(runs, f"rt{arm}", arm, rep(), cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    arm_runs = {"A": "rtA", "B": "rtB", "C": "rtC"}
+    bkey = "cd" * 32
+    R5.pin_pick_path(runs, pin).write_text(json.dumps({
+        "outcome": "PLAN_B", "run_id": "real-pick", "heldout_sha256": pin, "arm_runs": arm_runs}), encoding="utf-8")
+    R5.pin_planb_path(runs, pin).write_text(json.dumps({
+        "outcome": "PLAN_B", "pick_run": "real-pick", "planb_run": "tie-pb", "heldout_sha256": pin}), encoding="utf-8")
+    R5.bakeoff_pick_path(runs, bkey).write_text(json.dumps({"outcome": "PLAN_B", "bakeoff_key": bkey}), encoding="utf-8")
+    _hand_run(runs, "tie-pb",
+              {"exit_code": 0, "mode": "run5-planb", "free_tier": True, "run_id": "tie-pb",
+               "run5": {"report": rep(hard6_ba=0.5), "spec": {"format": "bare", "method": "votes"}, "arm": "A", "t_lofo": 0.5,
+                        "state": "tinker://fake/s", "sampler": "tinker://fake/sa",
+                        "from_pick": "other-pick", "bakeoff_key": bkey, "data_manifest_sha256": msha, "arm_runs": arm_runs}},
+              {"config_sha256": sha, "run5": {"bakeoff_key": bkey, "data_manifest_sha256": msha, "arm_runs": arm_runs,
+                                               "from_pick": "other-pick", "heldout": cfg["run5"]["heldout"]}})
+    args = types.SimpleNamespace(mode="run5-pick", planb_run="tie-pb", pick_run=None, arm_runs=None, arm=None,
+                                 config=cfg_path, data_dir=str(data_dir), paid=False, free_tier=True)
+    why, rec = R5.start_check(TR, runs, args, cfg)
+    assert why and "first pick" in why and rec is None
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--planb-run", "tie-pb", run_id=run_id)
+    assert code == TR.EXIT_REFUSED and "first pick" in err and not b.opened and not d.exists()
+
+
+def test_a_malformed_dev_marker_refuses_the_arm(tmp_path):
+    """A dev-seen marker that is not a finished shape is the first refusal. Nothing opens."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    bad = runs / "partialA"
+    bad.mkdir()
+    (bad / "prereg.json").write_text(json.dumps({
+        "mode": "run5-arm", "run5": {"mode": "run5-arm", "arm": "A", "heldout": {"sha256": pin}}}), encoding="utf-8")
+    (bad / "run5_dev_seen.json").write_text(json.dumps({"dev_seen": True}), encoding="utf-8")
+    assert R5._arm_folder_blocks(bad, pin, "A") == "the history cannot be read"
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-badmark")
+    assert code == TR.EXIT_REFUSED and "the history cannot be read" in err and not b.opened and not d.exists()
+
+
+def test_exit_zero_of_another_mode_does_not_block_the_arm(tmp_path):
+    """An exit-0 folder that is not run5-arm does not block, even with this pin and arm. Only the mode term keeps it open."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    other = runs / "not-an-arm"
+    other.mkdir()
+    (other / "final.json").write_text(json.dumps({
+        "exit_code": 0, "mode": "run4", "run5": {"arm": "A", "heldout_sha256": pin}}), encoding="utf-8")
+    (other / "prereg.json").write_text(json.dumps({
+        "mode": "run4", "run5": {"arm": "A", "heldout": {"sha256": pin}}}), encoding="utf-8")
+    assert R5._arm_folder_blocks(other, pin, "A") is None
+    assert R5._prior_arm_run_problem(runs, pin, "A") is None
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-notarm")
+    assert code == TR.EXIT_OK, err
+
+
+def test_a_symlinked_dev_marker_refuses_the_arm(tmp_path):
+    """A symlinked dev-seen marker is unreadable evidence. The arm does not open."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    folder = runs / "linkmark"
+    folder.mkdir()
+    (folder / "prereg.json").write_text("{}", encoding="utf-8")
+    target = tmp_path / "marker-target.json"
+    target.write_text(json.dumps({"dev_seen": True, "arm": "B", "heldout_sha256": "cd" * 32}), encoding="utf-8")
+    (folder / "run5_dev_seen.json").symlink_to(target)
+    obj, why = R5._read_json_evidence(folder / "run5_dev_seen.json")
+    assert obj is None and why == "the history cannot be read"
+    assert R5._prior_arm_run_problem(runs, pin, "A") == "the history cannot be read"
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-linkmark")
+    assert code == TR.EXIT_REFUSED and "the history cannot be read" in err and not b.opened and not d.exists()
+
+
+def test_plan_b_bakeoff_record_refuses_a_second_pass_without_a_history_folder(tmp_path):
+    """The plan-B bake-off record is the first refusal when no plan-B run folder remains. Nothing opens."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    run_id = "c2-r5-pbbake"
+    cfg_path = tmp_path / f"cfg-{run_id}.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    sha = TR.rw.config_sha256(cfg_path)
+    msha = R5.manifest_content_sha(data_dir)
+    runs = tmp_path / "runs"
+    for arm in "ABC":
+        _fake_arm(runs, f"bk{arm}", arm, rep(), cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    arm_runs = {"A": "bkA", "B": "bkB", "C": "bkC"}
+    bkey = R5.bakeoff_key(arm_runs, sha, msha)
+    top = {"state": "tinker://fake/bkA/state", "sampler": "tinker://fake/bkA/sampler",
+           "spec": {"format": "bare", "method": "votes"}, "arm": "A", "run_id": "bkA"}
+    R5.pin_pick_path(runs, pin).write_text(json.dumps({
+        "outcome": "PLAN_B", "run_id": "bake-pick", "heldout_sha256": pin,
+        "arm_runs": arm_runs, "data_manifest_sha256": msha, "bakeoff_key": bkey}), encoding="utf-8")
+    R5.planb_bakeoff_path(runs, bkey).write_text(json.dumps({"bakeoff_key": bkey, "outcome": "PLAN_B"}), encoding="utf-8")
+    _hand_run(runs, "bake-pick",
+              {"exit_code": 0, "mode": "run5-pick", "free_tier": True, "run_id": "bake-pick",
+               "run5": {"pick": {"outcome": "PLAN_B", "top_rec": top, "arm_runs": arm_runs,
+                                 "data_manifest_sha256": msha, "bakeoff_key": bkey}}},
+              {"config_sha256": sha, "run5": {"heldout": cfg["run5"]["heldout"], "data_manifest_sha256": msha,
+                                               "bakeoff_key": bkey, "pick": {"outcome": "PLAN_B", "arm_runs": arm_runs}}})
+    assert not R5.planb_record_path(runs, "bake-pick").exists()
+    args = types.SimpleNamespace(mode="run5-planb", pick_run="bake-pick", planb_run=None, arm_runs=None, arm=None,
+                                 config=cfg_path, data_dir=str(data_dir), paid=False, free_tier=True)
+    why, rec = R5.start_check(TR, runs, args, cfg)
+    assert why and "bake-off" in why and "second pass" in why and rec is None
+    b = R5Backend(fmt="trace")
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-planb", "--pick-run", "bake-pick", run_id=run_id)
+    assert code == TR.EXIT_REFUSED and "bake-off" in why and "second pass" in err and not b.opened and not d.exists()
+
+
+def test_retest_history_refuses_after_the_retest_record_is_deleted(tmp_path):
+    """retest_hist is the first refusal when an earlier re-test folder remains and the beside re-test record is gone. Nothing opens."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    run_id = "c2-r5-rehist"
+    cfg_path = tmp_path / f"cfg-{run_id}.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    sha = TR.rw.config_sha256(cfg_path)
+    msha = R5.manifest_content_sha(data_dir)
+    runs = tmp_path / "runs"
+    for arm in "ABC":
+        _fake_arm(runs, f"rh{arm}", arm, rep(), cfg, pin, cfg_sha=sha, manifest_sha=msha)
+    arm_runs = {"A": "rhA", "B": "rhB", "C": "rhC"}
+    bkey = "ef" * 32
+    R5.pin_pick_path(runs, pin).write_text(json.dumps({
+        "outcome": "PLAN_B", "run_id": "real-pick", "heldout_sha256": pin, "arm_runs": arm_runs}), encoding="utf-8")
+    R5.pin_planb_path(runs, pin).write_text(json.dumps({
+        "outcome": "PLAN_B", "pick_run": "real-pick", "planb_run": "fresh-pb", "heldout_sha256": pin}), encoding="utf-8")
+    R5.bakeoff_pick_path(runs, bkey).write_text(json.dumps({"outcome": "PLAN_B", "bakeoff_key": bkey}), encoding="utf-8")
+    _hand_run(runs, "old-retest",
+              {"exit_code": 0, "mode": "run5-pick", "free_tier": True, "run_id": "old-retest",
+               "run5": {"mode": "run5-pick", "bakeoff_key": bkey,
+                        "pick": {"outcome": "STOP", "planb_run": "old-pb", "bakeoff_key": bkey}}},
+              {"config_sha256": sha, "run5": {"mode": "run5-pick", "bakeoff_key": bkey,
+                                               "pick": {"planb_run": "old-pb", "bakeoff_key": bkey}}})
+    _hand_run(runs, "fresh-pb",
+              {"exit_code": 0, "mode": "run5-planb", "free_tier": True, "run_id": "fresh-pb",
+               "run5": {"report": rep(hard6_ba=0.5), "spec": {"format": "bare", "method": "votes"}, "arm": "A", "t_lofo": 0.5,
+                        "state": "tinker://fake/s", "sampler": "tinker://fake/sa",
+                        "from_pick": "real-pick", "bakeoff_key": bkey, "data_manifest_sha256": msha, "arm_runs": arm_runs}},
+              {"config_sha256": sha, "run5": {"bakeoff_key": bkey, "data_manifest_sha256": msha, "arm_runs": arm_runs,
+                                               "from_pick": "real-pick", "heldout": cfg["run5"]["heldout"]}})
+    assert not R5.bakeoff_retest_path(runs, bkey).exists()
+    args = types.SimpleNamespace(mode="run5-pick", planb_run="fresh-pb", pick_run=None, arm_runs=None, arm=None,
+                                 config=cfg_path, data_dir=str(data_dir), paid=False, free_tier=True)
+    why, rec = R5.start_check(TR, runs, args, cfg)
+    assert why and "earlier re-test" in why and rec is None
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--planb-run", "fresh-pb", run_id=run_id)
+    assert code == TR.EXIT_REFUSED and "earlier re-test" in err and not b.opened and not d.exists()
+
+
+def test_pick_refuses_an_arm_record_whose_config_sha_is_not_hex(tmp_path):
+    """When the canonical config is not the match key, a non-hex arm-record sha is the first refusal. Nothing opens."""
+    data_dir, pin = make_data(tmp_path)
+    cfg = cfg5(pin)
+    run_id = "c2-r5-hex"
+    sha = _cfg_sha(tmp_path, cfg, f"cfg-{run_id}.json")
+    msha = R5.manifest_content_sha(data_dir)
+    runs = tmp_path / "runs"
+    for arm in "ABC":
+        _fake_arm(runs, f"hx{arm}", arm, rep(hard6_ba=0.5, worst3_ba=0.5, dev_abstain=0.5), cfg, pin, cfg_sha=sha, manifest_sha=msha)
+        recp = R5.arm_done_path(runs, pin, arm)
+        done = json.loads(recp.read_text(encoding="utf-8"))
+        done["config_sha256"] = "not-hex"
+        recp.write_text(json.dumps(done), encoding="utf-8")
+    assert R5._completed_arm_problem(runs, pin, "a" * 64, msha, "A", "hxA", match_canon=False) == "the arm runs did not record one canonical config"
+    b = R5Backend()
+    code, d, err, _ = run_main(tmp_path, cfg, b, "--mode", "run5-pick", "--arm-runs", "A=hxA,B=hxB,C=hxC", run_id=run_id)
+    assert code == TR.EXIT_REFUSED and "canonical config" in err and not b.opened and not d.exists()
+
+
+def test_named_planb_run_problem_refuses_an_unreadable_pin_record(tmp_path):
+    """The load-error branch of _named_planb_run_problem returns the history refusal, not the name mismatch. Start check hits the pin chain first."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    pin = "ab" * 32
+    path = R5.pin_planb_path(runs, pin)
+    path.write_text("{", encoding="utf-8")
+    assert R5._named_planb_run_problem(runs, pin, "the-pb") == "the history cannot be read"
+    path.unlink()
+    path.symlink_to(tmp_path / "missing-planb.json")
+    assert R5._named_planb_run_problem(runs, pin, "the-pb") == "the history cannot be read"

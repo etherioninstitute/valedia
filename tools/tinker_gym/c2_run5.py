@@ -1098,22 +1098,27 @@ def _dev_seen_marker_path(run_dir: Path) -> Path:
 
 
 def _write_dev_seen_marker(run_dir: Path, body: dict) -> None:
-    """Dev-was-shown, inside this run folder, before any Dev output. Same moment as the beside record."""
+    """Dev-was-shown, inside this run folder, before any Dev output. One shot: full bytes to a temp file in this folder, linked to the marker name (fails if it exists), then the temp is removed."""
     path = _dev_seen_marker_path(run_dir)
     text = json.dumps(body)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    tmp = path.with_name("." + path.name + "." + str(os.getpid()) + "." + str(time.time_ns()) + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
-    path.write_text(text, encoding="utf-8")
-    fd = os.open(path, os.O_RDONLY)
+    tmp.write_text(text, encoding="utf-8")
+    fd = os.open(tmp, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+    try:
+        os.link(tmp, path)
+    finally:
+        os.unlink(tmp)
 
 
 def _write_arm_done(TR, ctx, spec: dict) -> None:
-    """The arm's one-shot record, written before any Dev row, score or event. A crash before this leaves the arm re-runnable.
-    The in-folder dev-seen marker is written at the same moment as the beside record. If that beside record is already present, this run was not recorded."""
+    """The arm's one-shot record, written before any Dev row, score or event. A crash before the marker leaves the arm re-runnable.
+    The in-folder marker is written first, then every other same-pin same-arm folder is scanned (this folder excluded by resolved path). Only a clean scan writes the beside record. If that record is already present, this run was not recorded."""
     rec = ctx.state["run5"]["rec"]
     sha, msha = rec.get("config_sha256"), rec.get("data_manifest_sha256")
     pin = _heldout_pin(ctx.cfg)
@@ -1126,6 +1131,11 @@ def _write_arm_done(TR, ctx, spec: dict) -> None:
     try:
         if os.path.lexists(path):
             raise FileExistsError
+        raced = _prior_arm_run_problem(ctx.run_dir.parent, pin, spec["arm"], ctx.run_dir)
+        if raced == "the history cannot be read":
+            raise RuntimeError("the history cannot be read")
+        if raced:
+            raise RuntimeError("an earlier arm run for this held-out pin already reached Dev or completed: deleting the arm record does not reopen it")
         TR.write_heldout_read(path, body)
     except FileExistsError:
         raise RuntimeError("this arm run was not recorded: the completed-arm record was already present") from None
@@ -1565,7 +1575,7 @@ def _read_json_evidence(path: Path):
     try:
         if not os.path.lexists(path):
             return None, None
-        if path.is_symlink() or not path.is_file():
+        if os.path.islink(path) or not path.is_file():
             return None, _history_unreadable()
         obj = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeError):
@@ -1616,9 +1626,9 @@ def _arm_folder_blocks(entry: Path, pin: str, arm: str) -> str | None:
     return None
 
 
-def _prior_arm_run_problem(root: Path, pin: str, arm: str) -> str | None:
-    """Arm start: a same-pin same-arm folder blocks on the dev-seen marker or a final.json exit 0.
-    A nonzero-exit final.json without that marker does not block. Unreadable or malformed evidence refuses."""
+def _prior_arm_run_problem(root: Path, pin: str, arm: str, skip: Path | None = None) -> str | None:
+    """Arm start and the dev-seen re-scan: a same-pin same-arm folder blocks on the dev-seen marker or a final.json exit 0.
+    A nonzero-exit final.json without that marker does not block. Unreadable or malformed evidence refuses. skip is excluded by resolved path, not by name."""
     if not (_hex_pin(pin) and arm in ARMS):
         return None
     names, root_real, why = _history_names(root)
@@ -1627,6 +1637,11 @@ def _prior_arm_run_problem(root: Path, pin: str, arm: str) -> str | None:
     root = Path(root)
     for name in names:
         entry = root / name
+        try:
+            if skip is not None and os.path.realpath(entry) == os.path.realpath(skip):
+                continue
+        except OSError:
+            return _history_unreadable()
         why_link = _linked_run_folder_problem(entry)
         if why_link:
             return why_link
