@@ -763,6 +763,12 @@ def test_a_non_utf8_coding_cookie_on_line_1_or_2_or_after_a_bom_is_a_fault():
     assert S.static_faults("# coding: UTF-8\nx = 1\n") == 0
     assert S.static_faults("\ufeff# -*- coding: utf-7 -*-\nx = 1\n") >= 1
     assert S.static_faults("\ufeff# coding: utf-8\nx = 1\n") >= 1          # a BOM never parses as text: refused whatever the cookie (fail closed)
+    # CPython splits the first two lines on \n, \r\n, \r only: a char str.splitlines() also splits on cannot hide a cookie
+    for brk in ("\x0c", "\x0b", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+        assert S.static_faults(f"#a{brk}b\n# coding: latin-1\nx = 1\n") >= 1
+        assert S.static_faults(f"# hello{brk}world\nx = 1\n") >= 1          # defence in depth: refused even with no cookie
+    assert S.static_faults("#a\x0cb\n# coding: utf-7\nx = 1\n") >= 1
+    assert S.static_faults("# hello\n# coding: utf-8\nx = 1\n") == 0
 
 
 # ===================================================================================================== each check fails

@@ -370,9 +370,11 @@ def _attr_bad(a: str) -> bool:
 
 
 def _encoding_cookie_fault(src: str) -> int:
-    """1 when line 1 or 2 (one leading UTF-8 BOM stripped) is a PEP-263 cookie naming an encoding other than utf-8."""
+    """1 when line 1 or 2 (one leading UTF-8 BOM stripped; lines split on \\n, \\r\\n, \\r only, as CPython does) is a PEP-263 cookie naming an encoding other than utf-8, or holds a char that str.splitlines() splits on but CPython does not."""
     text = src[1:] if src.startswith("\ufeff") else src
-    for line in text.splitlines()[:2]:
+    for line in re.split(r"\r\n|\r|\n", text)[:2]:
+        if any(c in line for c in "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"):
+            return 1
         m = _CODING_COOKIE.match(line)
         if m and m.group(1).lower().replace("-", "").replace("_", "") != "utf8":
             return 1
