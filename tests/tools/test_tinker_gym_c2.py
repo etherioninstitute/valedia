@@ -9956,6 +9956,13 @@ _C2_SAFE_CALLS = {
     "_leaf_problem": "returns fixed words (a number, a string, a list ...)",
     "ledger_missing_reason": "C1's function: returns text built from escaped parts",
     "answer_budget_problem": "returns text built from constants, whole numbers and `_n` of the item id",
+    # c2_run5's (run 5): each passes the same shared guard over c2_run5.py (test_tinker_gym_c2_run5::test_every_message_of_c2_run5_is_escaped_or_allowlisted_with_a_reason)
+    "config_problem": "c2_run5's: returns fixed words and the committed file's own key names",
+    "arg_problems": "c2_run5's: returns fixed words and flag names from its own literal tuple (no value of an argument in them)",
+    "start_refusal": "c2_run5's: start_check's refusal: fixed words, `_n` of each run id and `_exc_text` of a read failure, or None",
+    "read_heldout5": "c2_run5's: a `_safe_line` refusal built from fixed words and `_exc_text`, or None",
+    "preflight_problem": "c2_run5's: returns fixed words, whole numbers and `_exc_text` of a codec failure",
+    "verdict_text": "c2_run5's: the verdict a run-5 run body recorded (fixed words, PASS/FAIL, a `:.4g` number, `_n` of an arm or run source), each checked as a message by the run-5 guard test",
     "gate_stop_text": "returns fixed words and `_n` of the gate's three numbers",
     "owner_cap_text": "returns a sentence built from constants and formatted numbers of the owner-cap report (`:g`, `:.2f`, `:.4f`)",
 }

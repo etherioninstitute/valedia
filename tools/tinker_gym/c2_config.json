@@ -431,5 +431,116 @@
       "collapse": "the RL arm stops and rolls back to the best fully feasible checkpoint (else Stage 1): on one flagged evaluation for KL, valid rate or Call-1 under 0.865; on two in a row for the other flags",
       "seed": "the data seed comes from the last commit that changed c2_tasks.py (6afd964), its pre-listed fallback after a guard refusal; no held-out item was seen before the pin"
     }
+  },
+  "run5": {
+    "amendment": {
+      "ruling": "Carbon tinker-run5-design-2, the FINAL design (it replaces the exchange-1 ruling); items 8-16 are this trainer's",
+      "plan": "Neon neon-run5-plan-1: the run-5 plan this amendment implements together with the ruling",
+      "arms": "three Stage-1 arms from the C1 state on one frozen Train set, WSD, all at the Run-4 rank; A bare JSON, B trace JSON on C2 prompts, C trace JSON for 310 steps",
+      "scoring": "cooled endpoints on Dev and C1-dev only; one T_LOFO by leave-one-dev-family-out NLL; Arm A verdict logits, Arms B and C k=5 votes at T=1.0",
+      "pick": "item 13 Dev Stop Gate, item 14 score S and its tie-breaks, item 15 plan B or STOP; the winner is read once on heldout_run5 against the unchanged gates (item 16)",
+      "data": "family lists, Dev-Hard6, the C1 replay and C1-dev slice, meta.scope and twin links come from the run-5 data ticket; heldout_run5's file and pin from the seal ticket",
+      "arm_c": "RUN5_DESIGN.md Lead amendment (2026-12-09): Arm C is trace JSON, 310 WSD steps, peak 3.0e-05 at the Run-4 rank; a C1-state LoRA cannot be widened (no fresh 2x LoRA)",
+      "choices": "trainer choices beyond the ruling, pre-registered: sft_probability, 1 replay item per 24, vote_alpha 0.5, the T grid, plan B at 0.1x peak lr with C1 replay as its anchor",
+      "ece": "Dev LOFO ECE and Brier are c2_train's own (p_leak = p[LEAK] over LEAK/CLEAN items), as the held-out gates measure them; a top-label ECE is reported beside them"
+    },
+    "arms": {
+      "A": {
+        "format": "bare",
+        "rank_mult": 1,
+        "all_linear": false,
+        "steps": 230,
+        "peak_lr": 3.5e-05
+      },
+      "B": {
+        "format": "trace",
+        "rank_mult": 1,
+        "all_linear": false,
+        "steps": 230,
+        "peak_lr": 3.5e-05
+      },
+      "C": {
+        "format": "trace",
+        "rank_mult": 1,
+        "all_linear": false,
+        "steps": 310,
+        "peak_lr": 3e-05
+      }
+    },
+    "bakeoff_arms": [
+      "A",
+      "B",
+      "C"
+    ],
+    "run4_lora_rank": 16,
+    "wsd": {
+      "warmup_frac": 0.1,
+      "cooldown_frac": 0.15,
+      "floor_mult": 0.1
+    },
+    "sft_batch": 24,
+    "replay_per_step": 1,
+    "seed": 5,
+    "sft_probability": {
+      "LEAK": 0.9,
+      "CLEAN": 0.9,
+      "UNCLEAR": 0.8
+    },
+    "calibration": {
+      "arm_a_method": "logprobs",
+      "k": 5,
+      "temperature": 1.0,
+      "vote_alpha": 0.5,
+      "vote_eps": 1e-06,
+      "t_min": 0.05,
+      "t_max": 20.0,
+      "t_points": 481
+    },
+    "dev_hard6": [
+      "label_rolling",
+      "visible_callable",
+      "qcut_bucket"
+    ],
+    "dev_hard6_size": 6,
+    "gates": {
+      "valid_json_min": 0.99,
+      "call1_margin": 0.01,
+      "dev_ba_min": 0.91,
+      "hard6_ba_min": 0.86,
+      "worst3_ba_min": 0.82,
+      "min_family_ba_min": 0.72,
+      "recall_gap_max": 0.07,
+      "recall_each_min": 0.87,
+      "dev_abstain_min": 0.82,
+      "lofo_ece_max": 0.045,
+      "lofo_brier_below": 0.17
+    },
+    "score": {
+      "w_hard6": 0.45,
+      "w_worst3": 0.35,
+      "w_abstain": 0.2,
+      "w_ece": 0.5,
+      "tie_within": 0.003,
+      "worst_k": 3
+    },
+    "planb": {
+      "margin": 0.04,
+      "steps": 60,
+      "k": 8,
+      "temperature": 1.0,
+      "anchor_share": 0.1,
+      "pairs_sampled": 480,
+      "lr_mult": 0.1
+    },
+    "heldout": {
+      "file": "",
+      "sha256": ""
+    },
+    "c1_dev_file": "c1_dev.jsonl",
+    "caps_usd": {
+      "total": 12.0,
+      "arm": 11.4,
+      "unmetered_reserve": 0.5
+    }
   }
 }
