@@ -1,0 +1,12 @@
+{
+  "adapter": {
+    "rank": 16,
+    "train_mlp": false,
+    "train_attn": true,
+    "train_unembed": false
+  },
+  "form": "decisions",
+  "loss": "cross_entropy over the choice labels' prompt log-probabilities (one answer token, no RL)",
+  "calls_per_family": 2,
+  "families": ["pit_audit", "kalshi_traps"]
+}
