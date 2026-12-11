@@ -2564,6 +2564,18 @@ def open_trainer(backend, state_path: str, ttl: int, spec: dict):
     return backend.trainer_from_state(state_path, ttl)
 
 
+def step_loss(out) -> float | None:
+    """The train loss a training step returned (run-4 diagnostics found none logged): the metric `loss`, else the first metric whose name starts with `loss`
+    (Tinker names its sums and means `loss:sum`, `loss:mean`), as a finite float; None when the call returned no such number (a missing loss is never made up)."""
+    if not isinstance(out, dict):
+        return None
+    for key in ("loss", *sorted(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):
+        v = out.get(key)
+        if type(v) in (int, float) and math.isfinite(v):
+            return float(v)
+    return None
+
+
 def train_sft(TR, ctx, trainer, batches: list[list[tuple]], lrs: list[float], fmt: str, meter, reserve: float, name: str, replay_per_step: int) -> dict:
     """SFT steps over `batches` of (item, answer text), each step's C1 replay beside them, at the rate `lrs[i]` of step i; each step charged before it is
     sent; then the state and the sampler saved. A throttle stop saves the state (c2_train's handling); a cap propagates."""
@@ -2584,11 +2596,13 @@ def train_sft(TR, ctx, trainer, batches: list[list[tuple]], lrs: list[float], fm
                 toks += n
             meter.charge(name + "_step", train=toks, reserve_usd=reserve)
             began = time.monotonic()
-            TR.c1.check_step_metrics(trainer.step(datums, "cross_entropy", lrs[i], **TR._adam(t)))
+            out = trainer.step(datums, "cross_entropy", lrs[i], **TR._adam(t))
+            TR.c1.check_step_metrics(out)
+            loss = step_loss(out)
             steps += 1
             if getattr(ctx, "throttle", None) is not None:
                 ctx.throttle.note_step(time.monotonic() - began)
-            ctx.writer.write({"kind": "run5_step", "phase": name, "step": steps, "lr": lrs[i], "n": len(batch), "replay": len(rep), "tokens": toks, "spent_usd": meter.spent})
+            ctx.writer.write({"kind": "run5_step", "phase": name, "step": steps, "lr": lrs[i], "n": len(batch), "replay": len(rep), "tokens": toks, "spent_usd": meter.spent, "loss": loss})
         ck = ctx.run_meter.checkpoint_usd
         meter.charge_checkpoint("save_state", reserve_usd=max(0.0, reserve - 2 * ck))
         state = trainer.save_state(name)

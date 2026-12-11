@@ -267,10 +267,11 @@ def test_the_committed_run5_numbers_are_the_rulings():
     assert r["score"] == {"w_hard6": 0.45, "w_worst3": 0.35, "w_abstain": 0.2, "w_ece": 0.5, "tie_within": 0.003, "worst_k": 3}
     assert {k: r["planb"][k] for k in ("margin", "steps", "k", "anchor_share")} == {"margin": 0.04, "steps": 60, "k": 8, "anchor_share": 0.1}
     assert (r["calibration"]["k"], r["calibration"]["temperature"]) == (5, 1.0) and r["bakeoff_arms"] == ["A", "B", "C"]
-    assert r["dev_hard6"][:3] == ["label_rolling", "visible_callable", "qcut_bucket"] and r["dev_hard6_size"] == 6
+    assert r["dev_hard6"] == ["label_rolling", "visible_callable", "qcut_bucket", "lagged_helper_net", "self_join_key_offset", "resample_closed_label"] and r["dev_hard6_size"] == 6
     assert R5.call1_floor(CFG) == 0.88 and CFG["gates"]["call1_heldout_ba_min"] == 0.87
     assert "tinker-run5-design-2" in r["amendment"]["ruling"] and "neon-run5-plan-1" in r["amendment"]["plan"]
-    assert r["heldout"] == {"file": "", "sha256": ""}                          # (the seal ticket sets it: until then every run-5 mode refuses)
+    assert r["heldout"] == {"file": "/Users/burtonchatelain/valedia-data/tinker_gym/sealed_c2_run5/out/heldout_run5.jsonl",      # (the seal ticket's pin: the file is only hashed, by the trainer)
+                            "sha256": "32aa960cd3696e38a3198ce713ece1dcbc6e02e6a4297b22598ed438d3a0d43a"}
 
 
 def test_a_run5_mode_takes_its_caps_from_run5_caps_usd():
@@ -665,6 +666,7 @@ def test_an_arm_run_trains_scores_dev_and_c1_dev_only_and_never_parses_the_held_
     steps = [json.loads(x) for x in (d / "metrics.jsonl").read_text().splitlines() if '"run5_step"' in x]
     assert len(steps) == spec["steps"] and all(x["replay"] == cfg["run5"]["replay_per_step"] == 1 and 1 <= x["n"] <= cfg["run5"]["sft_batch"] for x in steps)
     assert all(s["n"] == x["n"] + x["replay"] for s, x in zip(b.steps, steps))
+    assert all(x["loss"] == 0.1 for x in steps)                          # (the fake client's step returns {"loss": 0.1}: the log has it)
     r = f["run5"]
     assert r["arm"] == "A" and r["report"]["n"] == n_dev
     assert r["report"]["valid_json"] == 1.0 and r["report"]["call1_c1dev"] is not None and r["t_lofo"] > 0 and r["dev_gate"]["all_pass"] is True
@@ -1339,6 +1341,13 @@ MUT5 = {
                                       "elif text == ARM_USED:",
                                       "else:",
                                       [("test_a_cost_cap_during_dev_does_not_mark_the_arm_used",)]),
+    "L1_loss_logged": ("c2_run5", '"spent_usd": meter.spent, "loss": loss})', '"spent_usd": meter.spent, "loss": None})',
+                       [("test_each_run5_step_logs_the_loss_its_call_returned",), ("test_an_arm_run_trains_scores_dev_and_c1_dev_only_and_never_parses_the_held_out_file",)]),
+    "L2_loss_finite_only": ("c2_run5", "        if type(v) in (int, float) and math.isfinite(v):\n            return float(v)", "        if type(v) in (int, float):\n            return float(v)",
+                            [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
+    "L3_loss_name_order": ("c2_run5", 'for key in ("loss", *sorted(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):',
+                           'for key in ("loss", *(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):',
+                           [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
     "R22_marker_stands_in": ("c2_run5",
                              "marker, why = _read_json_evidence(_dev_seen_marker_path(Path(root) / rid))",
                              "marker, why = None, None",
@@ -1637,6 +1646,41 @@ def test_vote_scoring_charges_the_meter_before_the_client_call(tmp_path):
     R5.score_items(TR, ctx, "fake://sampler/y", data["dev"][:2], {"format": "trace", "method": "votes"}, meter, 0.0, "t")
     calls = [i for i, x in enumerate(order) if x == "call"]
     assert calls and all(order[i - 1] == "charge" for i in calls)
+
+
+def test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none():
+    """A step's returned loss is logged as it came (`loss`, else the first `loss...` metric: Tinker's `loss:sum` / `loss:mean`); a missing, non-numeric or
+    non-finite one is None, never made up."""
+    assert R5.step_loss({"loss": 0.25}) == 0.25 and R5.step_loss({"loss:sum": 3.0}) == 3.0 and R5.step_loss({"loss": 1, "loss:mean": 9.0}) == 1.0
+    assert R5.step_loss({"loss:sum": 5.0, "loss:mean": 2.0}) == 2.0                      # (the metrics are tried in name order: loss:mean before loss:sum)
+    assert R5.step_loss({"loss": float("nan"), "loss:mean": 2.0}) == 2.0 and R5.step_loss({"loss": float("inf")}) is None
+    assert R5.step_loss({"lr": 1.0}) is None and R5.step_loss({}) is None and R5.step_loss(None) is None and R5.step_loss([0.5]) is None
+    assert R5.step_loss({"loss": True}) is None and R5.step_loss({"loss": "0.5"}) is None
+
+
+def test_each_run5_step_logs_the_loss_its_call_returned(tmp_path):
+    data_dir, pin = make_data(tmp_path)
+    cfg = TR.apply_mode(cfg5(pin), "run5-arm")
+    data = R5.load_data5(TR, data_dir, cfg)
+    ctx = _ctx(tmp_path, cfg, data, R5Backend(), "run5-arm", {"spec": R5.arm_spec(cfg, "A")})
+    written = []
+    orig = ctx.writer.write
+    ctx.writer.write = lambda rec: (written.append(rec), orig(rec))[1]
+    returns = iter([{"loss": 1.5}, {"loss:mean": 0.75}, {"lr": 1e-5}])
+
+    class T:
+        def step(self, *a, **k):
+            return next(returns)
+
+        def save_state(self, name):
+            return "st"
+
+        def save_sampler(self, name):
+            return "sa"
+    batch = [(it, R5.sft_target5(it, "bare", cfg)) for it in data["train"][:2]]
+    R5.train_sft(TR, ctx, T(), [batch, batch, batch], [1e-5] * 3, "bare", ctx.meters["stage1"], 0.0, "probe", 0)
+    steps = [r for r in written if r.get("kind") == "run5_step"]
+    assert [r["step"] for r in steps] == [1, 2, 3] and [r["loss"] for r in steps] == [1.5, 0.75, None]
 
 
 def test_a_training_step_is_charged_before_the_client_call(tmp_path):

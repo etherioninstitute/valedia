@@ -447,3 +447,31 @@ mutation to a copy of the gym folder and runs the tests on the copy. A mutant co
 fails: tests named `test_source_*` read the driver's own source text and are deselected, so a mutant cannot be killed by
 the text of the file changing. Equivalent mutants are listed and not counted. `--before-each CMD` runs a command (for
 example a collector-health check) before every mutant.
+
+## C2 run-5 data (`c2_run5_data.py`)
+
+Builds the run-5 Train, Dev, C1 replay and C1-dev slice that `c2_run5.py` loads (`--data-dir`). It extends `c2_tasks.py` and changes none of its drawing
+plumbing: the new families are new template functions drawn by the same `build_template_split` the sealed held-out set is drawn by. The seed is the
+module constant `RUN5_SEED`; nothing is read from git, and the same code gives byte-identical files.
+
+```
+python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]     # about 90 s; writes
+#   train.jsonl dev.jsonl replay.jsonl c1_dev.jsonl manifest.json   (the manifest holds every file's SHA-256 and the composition it checked)
+```
+
+- **Train:** 30 leak families (the 20 original, the 7 moved from run 4's held-out set, `asof_merge_direction`, `expanding_vs_full_pipe`, `index_expr_slice`), 2200
+  pairs, 50/50; the `visible_*` families are under 12% of the pairs; about 65% of the pairs are *rescued* (the twins differ in one place of the syntax tree and the CLEAN
+  twin holds a primitive that looks like a leak when read alone: a negative shift, `center=True`, a reversal, `[-1]`, `np.roll`, `filtfilt` ...), weighted to the lag /
+  window / anchor shapes. 11 UNCLEAR kinds, 1100 items (20.0% of the C2 items).
+- **Dev:** 11 leak families (the 8 original and `lagged_helper_net`, `self_join_key_offset`, `resample_closed_label`), 500 pairs; 4 UNCLEAR kinds, 250 items (20.0%).
+  Dev-Hard6 = label_rolling, visible_callable, qcut_bucket, lagged_helper_net, self_join_key_offset, resample_closed_label (`run5.dev_hard6`).
+- Every item has `meta.scope` (row / win / grp / glob; twins share it) and every LEAK / CLEAN item `meta.rescued` (measured: `is_rescued`); LEAK and CLEAN items never
+  have `meta.miss`. Twins link by `twin`. No train family is an AST cousin (`diff_signature`) of a Dev-Hard6 family; no code, template or pivot is in both splits.
+- The UNCLEAR kinds that read a value from a project module (`omitted_env_setting`, `omitted_classattr_base`, `omitted_helper_source`) are run against stand-in
+  `labkit` / `alphalab` / `quantkit` packages the module registers in `sys.modules`; a share of the decidable items shows the same imports on a line no output depends on,
+  so the import alone does not give an UNCLEAR item away.
+- `replay.jsonl` is `c2_tasks.replay_items(600)` (as run 4); `c1_dev.jsonl` is C1's in-distribution Call-1 eval slice (a), built as the trainer builds C1's slices.
+  `run5.heldout` (`file`, `sha256`) is the seal ticket's pin; the held-out file is never read here.
+- **Per-step loss:** every `run5_step` line of `metrics.jsonl` now carries `loss` (the step's returned `loss`, else its first `loss...` metric; `null` when none).
+- **Tests:** `tests/tools/test_tinker_gym_c2_run5_data.py` (composition, rescued measure, scope, twins, dual witnesses, disjointness, cousins, determinism, the files and
+  manifest, the trainer's own `load_data5`, a mutant table). Run through `test-slot`; the module builds the real data once (about 90 s).

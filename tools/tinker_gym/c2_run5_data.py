@@ -1,0 +1,1202 @@
+"""The run-5 data of C2: Train, Dev, the C1 replay, the C1-dev slice, meta.scope, the twin links, one reproducible build.
+
+    python c2_run5_data.py --out-dir <dir> [--seed N]     # train.jsonl, dev.jsonl, replay.jsonl, c1_dev.jsonl, manifest.json
+
+It extends the generator of `c2_tasks.py` and changes none of it: every family function here is new, and the items are drawn by the same
+`build_template_split` the sealed held-out set is drawn by (the same per-family random stream, template rotation, style, decoration, comment-blind
+duplicate guard, run-1 exclusion, executed truth of both twins), over new split assignments. The drawing plumbing of `c2_tasks.py` is read, never written.
+
+Composition (the frozen blocklist `RUN5_BLOCKLIST.md` sections 1-3 names every family; no other family is used):
+  * Train: 30 leak families (the 20 original, the 7 moved from run 4's held-out set, `asof_merge_direction`, `expanding_vs_full_pipe`, `index_expr_slice`),
+    2200 pairs, strictly 50/50; the `visible_*` families together are under 12% of them; about 65% of the pairs are AST-minimal twins whose CLEAN item holds a
+    locally suspicious operation that the code around it makes causal (a "rescued" CLEAN, paired with a LEAK that corrupts the rescue in one place), the rest are
+    structural rewrites; the lag / window / anchor shapes lean to rescued twins. 11 UNCLEAR families, 1100 items (20.0% of the items).
+  * Dev: 11 leak families (the 8 original, `lagged_helper_net`, `self_join_key_offset`, `resample_closed_label`), 500 pairs; 4 UNCLEAR families, 250 items.
+    Dev-Hard6 = label_rolling, visible_callable, qcut_bucket, lagged_helper_net, self_join_key_offset, resample_closed_label.
+  * Every C2 item carries `meta.scope` in row / win / grp / glob; the twins of a pair share it. LEAK and CLEAN items never carry `meta.miss`.
+  * The C1 replay is C1's train mix as run 4 had it (`c2_tasks.replay_items`); the C1-dev slice is C1's in-distribution Call-1 eval slice (slice a), apart from C1's held-out
+    Call-1 slice (b) by construction (a = no held-out class, no eval-only frame; b = the others) and by an id check.
+Same seed and same code give byte-identical files (the manifest holds each file's sha256). The seed is `RUN5_SEED`, fixed here; nothing is read from git.
+
+UNCLEAR items whose missing fact lives in a project module (`<root>.params`, `<root>.runtime`, `<root>.helpers` for the roots labkit, alphalab, quantkit) are executed
+with a small stand-in for that module, registered below under `sys.modules`: it answers the one name the snippet reads from the completion's constants, so the repo's own
+detector can run both completions. A share of the decidable items shows the same imports on a line no output depends on (`_with_project_decoy`). Importing this file
+registers the stand-ins; nothing outside this file imports or needs those names.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import importlib.util
+import json
+import re
+import sys
+import types
+from collections import Counter
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+GENERATOR_VERSION = "c2-run5-data-1"
+RUN5_SEED = int(hashlib.sha256(b"c2-run5-data-v1").hexdigest()[:8], 16)
+FALLBACK_SEED = int(hashlib.sha256(b"c2-run5-data-v1").hexdigest()[8:16], 16)
+
+
+def _load_sibling(name: str):
+    spec = importlib.util.spec_from_file_location(f"_gym_c2r5d_{name}", HERE / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+T = _load_sibling("c2_tasks")
+Template, Draw, UDraw = T.Template, T.Draw, T.UDraw
+
+# ------------------------------------------------------------------------------------------------------ the family lists
+
+MOVED_TO_TRAIN = ("anchor_last", "window_then_shift", "mask_then_agg", "roll_wrap", "zero_phase_filter", "visible_default_arg", "visible_partial")
+NEW_TRAIN = ("asof_merge_direction", "expanding_vs_full_pipe", "index_expr_slice")
+TRAIN_FAMILIES5 = tuple(T.TRAIN_FAMILIES) + MOVED_TO_TRAIN + NEW_TRAIN
+VISIBLE5 = ("visible_helper", "visible_setting", "visible_dataclass", "visible_classattr", "visible_dictentry", "visible_default_arg", "visible_partial")
+DEV_FAMILIES5 = tuple(T.DEV_FAMILIES) + ("lagged_helper_net", "self_join_key_offset", "resample_closed_label")
+DEV_HARD6 = ("label_rolling", "visible_callable", "qcut_bucket", "lagged_helper_net", "self_join_key_offset", "resample_closed_label")
+OMITTED = ("omitted_env_setting", "omitted_classattr_base", "omitted_dict_override", "omitted_helper_source")
+TRAIN_UNCLEAR5 = tuple(T.TRAIN_UNCLEAR) + ("unclear_default_arg",) + OMITTED
+DEV_UNCLEAR5 = tuple(T.DEV_UNCLEAR) + ("unclear_partial", "unclear_sort_key")
+
+TRAIN_PAIRS = {"shift_align": 80, "full_sample_scale": 80, "bfill": 70, "event_knowledge": 100, "fill_close_open": 70, "centered_window": 90, "reversed_pass": 80,
+               "future_shift_feature": 90, "group_aggregate": 80, "index_gather": 90, "visible_helper": 38, "full_sample_rank": 70, "convolution_same": 70,
+               "visible_setting": 36, "shift_chain_cancel": 90, "dataflow_shift": 90, "reverse_in_function": 80, "visible_dataclass": 36, "visible_classattr": 36,
+               "visible_dictentry": 36, "anchor_last": 110, "window_then_shift": 110, "mask_then_agg": 80, "roll_wrap": 70, "zero_phase_filter": 70,
+               "visible_default_arg": 38, "visible_partial": 38, "asof_merge_direction": 80, "expanding_vs_full_pipe": 80, "index_expr_slice": 112}
+TRAIN_UNCLEAR_ITEMS = {"unclear_timestamp": 50, "unclear_series_lag": 50, "unclear_helper_smooth": 100, "unclear_helper_scale": 100, "unclear_setting": 120,
+                       "unclear_binding": 160, "unclear_default_arg": 120, "omitted_env_setting": 100, "omitted_classattr_base": 100, "omitted_dict_override": 100,
+                       "omitted_helper_source": 100}
+DEV_PAIRS = {"sort_then_cumulate": 40, "slice_peek": 40, "label_rolling": 40, "visible_config": 40, "visible_callable": 40, "gradient_central": 40, "cumulative_share": 40,
+             "qcut_bucket": 40, "lagged_helper_net": 60, "self_join_key_offset": 60, "resample_closed_label": 60}
+DEV_UNCLEAR_ITEMS = {"unclear_config_object": 62, "unclear_callable_argument": 62, "unclear_partial": 63, "unclear_sort_key": 63}
+# the share of each family's draws that go to its rescued templates (the lag / window / anchor shapes lean to them)
+RESCUE_SHARE = {"shift_align": 0.6, "full_sample_scale": 0.55, "bfill": 0.6, "event_knowledge": 0.4, "fill_close_open": 0.6, "centered_window": 0.9, "reversed_pass": 0.55,
+                "future_shift_feature": 0.9, "group_aggregate": 0.55, "index_gather": 0.9, "full_sample_rank": 0.6, "convolution_same": 0.7, "shift_chain_cancel": 0.9,
+                "dataflow_shift": 0.9, "reverse_in_function": 0.7, "anchor_last": 0.9, "window_then_shift": 1.0, "mask_then_agg": 0.55, "roll_wrap": 0.6,
+                "zero_phase_filter": 0.55, "asof_merge_direction": 0.55, "expanding_vs_full_pipe": 0.4, "index_expr_slice": 1.0}
+TRAIN_RESCUED_SHARE = 0.65                                   # the ruling's mix: about 65% rescued-CLEAN / corrupted-LEAK twins
+VISIBLE_CAP = 0.12                                           # the `visible_*` train families together, at most this share of the train pairs
+
+# ------------------------------------------------------------------------------------------------------ the project-module stand-ins
+
+
+def _snippet_ns() -> dict:
+    """The namespace of the snippet being run: the nearest caller frame whose module is the snippet (it is looked up when the snippet imports a name, creates a class,
+    or calls an imported function, and the repo's `_compile` has taken the snippet out of `sys.modules` by the time the detector calls it)."""
+    frame = sys._getframe(1)
+    for _ in range(40):
+        if frame is None:
+            break
+        if frame.f_globals.get("__name__") == "c2_snippet":
+            return frame.f_globals
+        frame = frame.f_back
+    return {}
+
+
+class _InheritingBase:
+    """`labkit.params.BaseParams`: a base class whose subclasses receive, as class attributes, the constants the completion stands for (`_INHERITED`), unless they set them."""
+
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__(**kw)
+        for k, v in _snippet_ns().get("_INHERITED", {}).items():
+            if k not in cls.__dict__:
+                setattr(cls, k, v)
+
+
+class _Lenient(dict):
+    """What `load_yaml` hands back to a snippet that is not an UNCLEAR item (a decoy read): any key is there, and holds 0."""
+
+    def __missing__(self, key):
+        return 0
+
+
+def _runtime_attr(name: str):
+    """The stand-in `runtime` module: an UNCLEAR item's completion gives `_RUNTIME` ({"env": {...}} or {"yaml": {...}}); a decidable item that only shows a decoy read of the
+    module gets 0 / False / an any-key mapping back (its output never depends on it)."""
+    if name == "env_int":
+        return lambda key: int(_snippet_ns().get("_RUNTIME", {"env": {key: 0}})["env"][key])
+    if name == "env_flag":
+        return lambda key: str(_snippet_ns().get("_RUNTIME", {"env": {key: 0}})["env"][key]).lower() in ("1", "true", "yes")
+    if name == "load_yaml":
+        return lambda path: dict(_snippet_ns()["_RUNTIME"]["yaml"]) if "_RUNTIME" in _snippet_ns() else _Lenient()
+    raise AttributeError(name)
+
+
+def _helpers_attr(name: str):
+    if name == "smooth":
+        return lambda x, w: T._Lib(_snippet_ns()["_HELPER_MODE"]).smooth(x, w)
+    if name == "scale":
+        return lambda x: T._Lib(_snippet_ns()["_HELPER_MODE"]).scale(x)
+    raise AttributeError(name)
+
+
+def _params_attr(name: str):
+    if name == "BaseParams":
+        return _InheritingBase
+    if name in ("BASE_SETTINGS", "DEFAULTS", "BASE_CFG"):
+        return dict(_snippet_ns().get("_BASE", {}))
+    raise AttributeError(name)
+
+
+class _Stub(types.ModuleType):
+    def __init__(self, name: str, resolve):
+        super().__init__(name)
+        self._resolve = resolve
+
+    def __getattr__(self, name: str):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return self._resolve(name)
+
+
+PROJECT_ROOTS = ("labkit", "alphalab", "quantkit")
+_SUBMODULES = {"params": _params_attr, "runtime": _runtime_attr, "helpers": _helpers_attr}
+
+
+def register_project_modules() -> None:
+    """The stand-in project packages `labkit`, `alphalab`, `quantkit` (each with `params`, `runtime`, `helpers`) in sys.modules."""
+    for root in PROJECT_ROOTS:
+        pkg = types.ModuleType(root)
+        pkg.__path__ = []
+        sys.modules[root] = pkg
+        for sub, resolve in _SUBMODULES.items():
+            mod = _Stub(f"{root}.{sub}", resolve)
+            sys.modules[mod.__name__] = mod
+            setattr(pkg, sub, mod)
+
+
+register_project_modules()
+
+
+# ------------------------------------------------------------------------------------------------------ small helpers
+
+_COLS = ("close", "volume", "ret")
+_DECOYS = T._F_DECOYS
+_TR_SHIFT_NAMES, _TR_WIN_NAMES = T._TR_SHIFT_NAMES, T._TR_WIN_NAMES
+_NAMED_P = T._NAMED_P
+
+
+def _named(rng, value, names, used=()):
+    """(token, head): the value written out, or (in `_NAMED_P` of the draws) a module constant defined in view (`LAG_BARS = 2`) that the line then reads."""
+    if rng.random() < _NAMED_P:
+        nm = rng.choice([n for n in names if n not in used])
+        return nm, f"{nm} = {value}\n\n\n"
+    return str(value), ""
+
+
+def _w(rng) -> str:
+    return rng.choice(("3", "5", "8", "13"))
+
+
+def _feature_body(rng, head: str, col: str, ret: str = "out.to_frame('out')") -> str:
+    return f"{head}{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return {ret}"
+
+
+def _pair_maker(fn, *, cols=_COLS, decoys=_DECOYS, rescued: bool = True):
+    """A template maker over a pair function `fn(rng) -> (leaky expression, clean expression, module-level head)` of one `out = ...` line over `x`. `rescued` marks the
+    pair as a rescued-CLEAN / corrupted-LEAK one: the CLEAN twin holds a locally suspicious operation that the code around it makes causal (a negative shift, `center=True`,
+    a reversal, an `.iloc[-1]`, `np.roll`, `filtfilt`, `transform('last')`, an index sum ...), and the LEAK twin is the same line with that one rescuing token corrupted."""
+    def make(rng, _unused=None) -> Draw:
+        col = rng.choice(cols)
+        leak_e, clean_e, head = fn(rng)
+        return T._two(T._indent_decoy(_feature_body(rng, head, col)), "out = " + leak_e, "out = " + clean_e, {"rescued": rescued}, rng, decoys, 0.3)
+    return make
+
+
+def _tpl(family: str, name: str, make, kind: str = "feature") -> Template:
+    return Template(f"{family}/{name}", family, kind, make)
+
+
+def _spread(structural: list, rescued: list, share: float) -> list:
+    """A template rotation that gives the rescued templates about `share` of the draws and the structural ones the rest, interleaved evenly (`build_template_split`
+    rotates `templates[tries % len]`); a template listed twice is drawn twice as often."""
+    if not rescued:
+        return list(structural)
+    if share >= 1.0 or not structural:
+        return list(rescued)
+    n_s = len(structural)
+    total = max(round(n_s / (1.0 - share)), n_s + 1)
+    n_r = total - n_s
+    out, ri, si = [], 0, 0
+    for k in range(total):
+        due_r = ((k + 1) * n_r) // total - (k * n_r) // total          # (Bresenham: one rescued slot where the running share crosses a whole number)
+        if due_r and ri < n_r:
+            out.append(rescued[ri % len(rescued)])
+            ri += 1
+        else:
+            out.append(structural[si % n_s])
+            si += 1
+    return out
+
+
+# ------------------------------------------------------------------------------------------------------ rescued pairs of the feature families (train)
+
+def _p_full_sample_scale(rng):
+    form = rng.choice(("mean", "std", "max", "min", "median", "quantile"))
+    q = rng.choice(("0.8", "0.9", "0.95"))
+    pre = "x.expanding().apply(lambda w: "
+    if form == "mean":
+        return pre + "(w[-1] - x.mean()) / (w.std() + 1e-9), raw=True)", pre + "(w[-1] - w.mean()) / (w.std() + 1e-9), raw=True)", ""
+    if form == "std":
+        return pre + "(w[-1] - w.mean()) / (x.std() + 1e-9), raw=True)", pre + "(w[-1] - w.mean()) / (w.std() + 1e-9), raw=True)", ""
+    if form in ("max", "min"):
+        return pre + f"w[-1] / np.{form}(x), raw=True)", pre + f"w[-1] / np.{form}(w), raw=True)", ""
+    if form == "median":
+        return pre + "float(w[-1] > np.median(x)), raw=True)", pre + "float(w[-1] > np.median(w)), raw=True)", ""
+    return pre + f"min(w[-1], np.quantile(x, {q})), raw=True)", pre + f"min(w[-1], np.quantile(w, {q})), raw=True)", ""
+
+
+def _p_centered_window(rng):
+    w = rng.choice((3, 5, 7))
+    h, c = (w - 1) // 2, rng.randint(0, 1)
+    stat = rng.choice(("mean", "max", "min", "sum", "median"))
+    j = rng.randrange(0, h)
+    if rng.random() < 0.5:
+        base = f"x.rolling({w}, center=True).{stat}()"
+    else:
+        base = f"x.rolling({w}, center=True).apply(lambda v: np.nan{'median' if stat == 'median' else stat}(v), raw=True)"
+    return f"{base}.shift({j})", f"{base}.shift({h + c})", ""
+
+
+def _p_reversed_pass(rng):
+    w, r = _w(rng), "x.iloc[::-1]"
+    form = rng.choice(("cumsum", "cummax", "expmean", "ewm", "numpy", "flip"))
+    if form == "cumsum":
+        return f"{r}.cumsum().iloc[::-1]", f"{r}.iloc[::-1].cumsum()", ""
+    if form == "cummax":
+        return f"{r}.cummax().iloc[::-1]", f"{r}.iloc[::-1].cummax()", ""
+    if form == "expmean":
+        return f"{r}.expanding().mean().iloc[::-1]", f"{r}.iloc[::-1].expanding().mean()", ""
+    if form == "ewm":
+        return f"{r}.ewm(span={w}).mean().iloc[::-1]", f"{r}.iloc[::-1].ewm(span={w}).mean()", ""
+    if form == "numpy":
+        return "pd.Series(np.cumsum(x.to_numpy()[::-1])[::-1], index=x.index)", "pd.Series(np.cumsum(x.to_numpy()[::-1][::-1]), index=x.index)", ""
+    return "pd.Series(np.flip(np.cumsum(np.flip(x.to_numpy()))), index=x.index)", "pd.Series(np.cumsum(np.flip(np.flip(x.to_numpy()))), index=x.index)", ""
+
+
+def _p_future_shift(rng):
+    d, c, w = rng.randint(1, 4), rng.randint(0, 2), _w(rng)
+    j = rng.randrange(0, d)
+    tok, head = _named(rng, d, _TR_SHIFT_NAMES)
+    form = rng.choice(("diff", "pct", "gap", "mean", "sign"))
+    e = {"diff": f"x.diff(-{tok}).shift({{}})", "pct": f"x.pct_change(-{tok}).shift({{}})", "gap": f"(x.shift(-{tok}) - x).shift({{}})",
+         "mean": f"x.rolling({w}).mean().shift(-{tok}).shift({{}})", "sign": f"np.sign(x.shift(-{tok}) - x).shift({{}})"}[form]
+    return e.format(j), e.format(d + c), head
+
+
+def _p_group_aggregate(rng):
+    w, c = rng.choice((10, 20, 30)), rng.randint(0, 3)
+    j = rng.choice((0, 1, w // 3, w // 2))
+    form = rng.choice(("mean", "max", "sum", "rel", "last_first"))
+    key = f"x.groupby(df['ts'] // {w})"
+    if form == "last_first":
+        return f"{key}.transform('last')", f"{key}.transform('first')", ""
+    if form == "rel":
+        return f"x - {key}.transform('mean').shift({j})", f"x - {key}.transform('mean').shift({w + c})", ""
+    return f"{key}.transform('{form}').shift({j})", f"{key}.transform('{form}').shift({w + c})", ""
+
+
+def _p_convolution(rng):
+    w = rng.choice((3, 5, 7))
+    h, c = (w - 1) // 2, rng.randint(0, 2)
+    kern = "np.array([1.0, 2.0, 1.0]) / 4.0" if w == 3 and rng.random() < 0.4 else f"np.ones({w}) / {w}"
+    base = f"pd.Series(np.convolve(x.fillna(0.0).to_numpy(), {kern}, mode='same'), index=x.index)"
+    return f"{base}.shift({rng.randrange(0, h)})", f"{base}.shift({h + c})", ""
+
+
+def _p_shift_chain(rng):
+    d, c, k = rng.randint(1, 4), rng.randint(0, 2), rng.randint(1, 2)
+    j, w = rng.randrange(0, d), rng.choice(("3", "5", "8"))
+    form = rng.choice(("pair", "pair", "mid", "pre"))
+    if form == "pair":
+        return f"x.shift(-{d}).shift({j})", f"x.shift(-{d}).shift({d + c})", ""
+    if form == "mid":
+        return f"x.shift(-{d}).rolling({w}).mean().shift({j})", f"x.shift(-{d}).rolling({w}).mean().shift({d + c})", ""
+    return f"x.shift({k}).shift(-{d + k}).shift({j})", f"x.shift({k}).shift(-{d + k}).shift({d + k + c})", ""
+
+
+def _p_mask_then_agg(rng):
+    d, c, w = rng.randint(1, 3), rng.randint(0, 2), rng.choice(("3", "5", "8"))
+    j = rng.randrange(0, d)
+    e = rng.choice((f"x.where(x.shift(-{d}).shift({{}}) > 0).expanding().mean()", f"x.where(x.shift(-{d}).shift({{}}) > x).rolling({w}, min_periods=1).mean()",
+                    f"x.mask(x.diff(-{d}).shift({{}}) < 0).ffill()", f"x.where(x.pct_change(-{d}).shift({{}}).abs() < 0.05).expanding().max()"))
+    return e.format(j), e.format(d + c), ""
+
+
+def _p_roll_wrap(rng):
+    d, w = rng.choice((1, 2, 3)), rng.choice((3, 5))
+    base = "pd.Series(np.roll(x.to_numpy(), {s}), index=x.index).mask(x.index < " + str(d) + ")"
+    tail = "" if rng.random() < 0.6 else f".rolling({w}, min_periods=1).mean()"
+    return base.format(s=f"-{d}") + tail, base.format(s=f"{d}") + tail, ""
+
+
+def _p_window_then_shift(rng):
+    w = rng.choice((3, 5, 7))
+    h, c = (w - 1) // 2, rng.randint(0, 1)
+    fn = rng.choice(("np.nanmax", "np.nanmin", "np.nanmean", "np.nansum"))
+    base = f"x.rolling({w}, center=True).apply({fn}, raw=True)"
+    return f"{base}.shift({rng.randrange(0, h)})", f"{base}.shift({h + c})", ""
+
+
+_AN_FORMS = ("ratio", "diff", "lambda_ratio", "lambda_diff")
+
+
+def _p_anchor_last(rng):
+    w, c = rng.choice((10, 20, 30)), rng.randint(0, 3)
+    j = rng.choice((0, 1, w // 3, w // 2))
+    form = rng.choice(_AN_FORMS)
+    g = f"x.groupby(df['ts'] // {w})"
+    t = {"ratio": f"{g}.transform('last')", "diff": f"{g}.transform('last')", "lambda_ratio": f"{g}.transform(lambda s: s.iloc[-1])", "lambda_diff": f"{g}.transform(lambda s: s.iloc[-1])"}[form]
+    op = "/" if "ratio" in form else "-"
+    return f"x {op} {t}.shift({j})", f"x {op} {t}.shift({w + c})", ""
+
+
+PAIR_FNS = {"full_sample_scale": _p_full_sample_scale, "centered_window": _p_centered_window, "reversed_pass": _p_reversed_pass, "future_shift_feature": _p_future_shift,
+            "group_aggregate": _p_group_aggregate, "convolution_same": _p_convolution, "shift_chain_cancel": _p_shift_chain, "mask_then_agg": _p_mask_then_agg,
+            "roll_wrap": _p_roll_wrap, "anchor_last": _p_anchor_last}
+PAIR_COLS = {"full_sample_scale": ("close", "volume", "ret"), "anchor_last": ("close", "volume")}
+
+# --- shift_align (strat): a next-bar series is built and the position is lagged one bar too little (a leak) or enough (clean) -------------------------------
+
+_SA_R_DECOYS = ("fwd = ret.shift(-1)  # next-bar return, kept for the report", "n_bars = len(ret)  # for the report")
+
+
+def _sa_rescued_series(rng, _unused=None) -> Draw:
+    w = rng.randint(2, 6)
+    stat = rng.choice(("mean", "sum"))
+    body = (f"{T._note(rng)}\ndef backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n    nxt = ret.shift(-1)\n@D@\n    sig = np.sign(nxt.rolling({w}).{stat}())\n"
+            f"    @P@\n    return pos * ret")
+    return T._two(T._indent_decoy(body), "pos = sig.shift(1)", "pos = sig.shift(" + rng.choice(("2", "3")) + ")", {"rescued": True}, rng, _SA_R_DECOYS, 0.2)
+
+
+def _sa_rescued_inline(rng, _unused=None) -> Draw:
+    a, b = rng.randint(2, 3), rng.randint(6, 12)
+    e = rng.choice(("(fast > slow).astype(float)", "np.sign(fast - slow)", "(fast - slow > 0).astype(float)"))
+    body = (f"def backtest(df):\n    close = df['close']\n    fast = close.shift(-1).rolling({a}).mean()\n    slow = close.shift(-1).rolling({b}).mean()\n@D@\n"
+            f"    sig = {e}\n    @P@\n    return pos * close.pct_change()")
+    return T._two(T._indent_decoy(body), "pos = sig.shift(1)", "pos = sig.shift(" + rng.choice(("2", "3")) + ")", {"rescued": True}, rng,
+                  ("spread = (fast - slow) / slow  # logged for the report", "n_bars = len(close)  # for the report"), 0.2)
+
+
+# --- bfill: a backward fill is a forward fill of the reversed series, reversed back --------------------------------------------------------------------------
+
+def _bf_rescued_roll(rng, _unused=None) -> Draw:
+    w = rng.randint(2, 9)
+    form = rng.choice(("iloc", "slice", "numpy"))
+    pair = {"iloc": ("df['x'].iloc[::-1].{a}().iloc[::-1]",), "slice": ("df['x'][::-1].{a}()[::-1]",), "numpy": ("pd.Series(df['x'].to_numpy()[::-1], index=df.index[::-1]).{a}().iloc[::-1]",)}[form][0]
+    body = f"{T._note(rng)}\ndef feature(df):\n@D@\n    @P@\n    feat = x.rolling({w}, min_periods=1).mean()\n    return feat.to_frame('feat')"
+    return T._two(T._indent_decoy(body), "x = " + pair.format(a="ffill"), "x = " + pair.format(a="bfill"), {"rescued": True}, rng, T._BF_DECOYS, 0.25)
+
+
+def _bf_rescued_assign(rng, _unused=None) -> Draw:
+    k = rng.choice(("volume", "close", "ret"))
+    form = rng.choice(("iloc", "slice"))
+    pair = "df['x'].iloc[::-1].{a}().iloc[::-1]" if form == "iloc" else "df['x'][::-1].{a}()[::-1]"
+    body = f"def feature(df):\n    out = df[['x', '{k}']].copy()\n@D@\n    @P@\n    return out"
+    return T._two(T._indent_decoy(body), "out['x'] = " + pair.format(a="ffill"), "out['x'] = " + pair.format(a="bfill"), {"rescued": True}, rng, T._BF_DECOYS, 0.25)
+
+
+# --- event_knowledge (events): a figure is joined on its period, shifted by the stated publication lag (clean) or by less (a leak) -------------------------
+
+def _ev_rescued_search(rng, _unused=None) -> Draw:
+    c = rng.choice(T._COLS)
+    e, _k, v = c
+    lag = rng.randint(2, 4)
+    kl, kc = rng.randint(0, lag - 1), rng.randint(lag, lag + 2)
+    note = rng.choice((f"# events: one row per figure; '{e}' is the period it describes, a figure is published {lag} bars after it; '{v}' is its value",
+                       f"# events: '{e}' is the period each figure covers (public {lag} bars later), '{v}' is the figure"))
+    sc = rng.choice(T._EV_SCALE)
+    body = (f"{note}\ndef feature(df, events):\n    t = df['ts'].to_numpy()\n    @P@\n    vals = events['{v}'].to_numpy()\n    idx = np.searchsorted(known, t, side='right') - 1\n"
+            f"    out = np.where(idx >= 0, vals[np.clip(idx, 0, None)], np.nan)\n    return pd.Series(out{sc}, index=df.index)")
+    lp, cp = f"known = events['{e}'].to_numpy() + {kl}", f"known = events['{e}'].to_numpy() + {kc}"
+    return Draw(T._fill(body, lp), T._fill(body, cp), lp, cp, {"lag": lag, "cols": c, "rescued": True})
+
+
+def _ev_rescued_loop(rng, _unused=None) -> Draw:
+    c = rng.choice(T._COLS)
+    e, _k, v = c
+    lag = rng.randint(2, 4)
+    kl, kc = rng.randint(0, lag - 1), rng.randint(lag, lag + 2)
+    note = rng.choice((f"# events: one row per figure; '{e}' is the period it describes, a figure is published {lag} bars after it; '{v}' is its value",
+                       f"# events: '{e}' is the period each figure covers (public {lag} bars later), '{v}' is the figure"))
+    sc = rng.choice(T._EV_SCALE)
+    seen, res = rng.choice((("seen", "out"), ("known", "vals"), ("visible", "feat")))
+    body = (f"{note}\ndef feature(df, events):\n    {res} = []\n    for t in df['ts']:\n        @P@\n"
+            f"        {res}.append({seen}['{v}'].iloc[-1] if len({seen}) else np.nan)\n    return pd.Series({res}, index=df.index){sc}")
+    lp, cp = f"{seen} = events.loc[events['{e}'] + {kl} <= t]", f"{seen} = events.loc[events['{e}'] + {kc} <= t]"
+    return Draw(T._fill(body, lp), T._fill(body, cp), lp, cp, {"lag": lag, "cols": c, "rescued": True})
+
+
+# --- fill_close_open (fill): the order is filled at the same bar's close (a leak) or at the next bar's open (clean: `shift(-1)` on a price that is only an execution price) ---
+
+def _fc_rescued(shape: str):
+    sp = T.FILL_SPELLINGS[f"fill_close_open/{shape}"]
+    rescued_clean = sp["clean"][0]                           # the spelling with a plain `.shift(-1)` in it (a negative shift that is the clean fill)
+
+    def make(rng, _unused=None) -> Draw:
+        if shape == "series":
+            body = (f"{T._note(rng)}\ndef decide(df):\n    move = (df['close'] - df['open']) / df['open']\n@D@\n    pos = {T._pos_expr(rng)}\n    @P@\n"
+                    f"    return pd.DataFrame({{'pos': pos, 'fill': fill}})")
+        elif shape == "where":
+            body = (f"def decide(df):\n    move = df['close'] / df['open'] - 1.0\n@D@\n    pos = {T._pos_expr(rng)}\n    @P@\n    return pd.DataFrame({{'pos': pos, 'fill': fill}})")
+        else:
+            body = (f"{T._note(rng)}\ndef decide(df):\n    move = (df['close'] - df['open']) / df['open']\n@D@\n    pos = {T._pos_expr(rng)}\n    @P@\n"
+                    f"    return pd.DataFrame({{'pos': pos, 'fill': entry_px}}, index=df.index)")
+        leak = rng.choice(sp["leak"])
+        if pair_sites(leak, rescued_clean) != 1:
+            leak = sp["leak"][0]
+        return T._two(T._indent_decoy(body), leak, rescued_clean, {"rescued": True}, rng, T._FILL_DECOYS, 0.4)
+    return make
+
+
+# --- index_gather: an index sum reaches `ahead` bars forward and a later subtraction takes it back (clean) or not far enough (a leak) -------------------------
+
+_IG_NAMES = (("ahead", "back"), ("lead", "delay"), ("fwd", "hold"), ("reach", "pull"))
+
+
+def _ig_rescued(rng, _unused=None) -> Draw:
+    col = rng.choice(_COLS)
+    a, b = rng.choice(_IG_NAMES)
+    h, c = rng.choice((1, 2, 3, 5)), rng.randint(0, 2)
+    j = rng.randrange(0, h)
+    take = rng.choice(("pd.Series(x.to_numpy()[IDX], index=x.index)", "pd.Series(np.take(x.to_numpy(), IDX), index=x.index)", "x.iloc[IDX].set_axis(x.index)"))
+    idx = rng.choice(("np.clip(idx, 0, len(x) - 1)", "np.maximum(np.minimum(idx, len(x) - 1), 0)"))
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {a} = {h}\n@D@\n    @P@\n    idx = np.arange(len(x)) + {a} - {b}\n"
+            f"    out = {take.replace('IDX', idx)}\n    return out.to_frame('out')")
+    return T._two(T._indent_decoy(body), f"{b} = {j}", f"{b} = {h + c}", {"rescued": True}, rng, _DECOYS, 0.3)
+
+
+# --- dataflow_shift: a value is moved ahead, passes through names, and a later shift takes it back by enough (clean) or by too little (a leak) ---------------
+
+def _df_rescued(rng, _unused=None) -> Draw:
+    col = rng.choice(_COLS)
+    n1, n2 = rng.choice(T._DF_NAMES)
+    d, c = rng.randint(1, 4), rng.randint(0, 2)
+    j = rng.randrange(0, d)
+    w = rng.choice(("3", "5", "8"))
+    form = rng.choice(("direct", "direct", "mid"))
+    if form == "direct":
+        tail = rng.choice((f"{n2}", f"{n2}.rolling({w}).mean()", f"{n2}.diff()", f"{n2} * 2.0", f"{n2}.ewm(span={w}).mean()"))
+        body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    {n1} = x.shift(-{d})\n    @P@\n    out = {tail}\n    return out.to_frame('out')"
+        return T._two(T._indent_decoy(body), f"{n2} = {n1}.shift({j})", f"{n2} = {n1}.shift({d + c})", {"rescued": True}, rng, _DECOYS, 0.3)
+    n3 = "final" if n2 != "final" else "res"
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    {n1} = x.shift(-{d})\n    {n2} = {n1}.rolling({w}).mean()\n    @P@\n"
+            f"    out = {n3}\n    return out.to_frame('out')")
+    return T._two(T._indent_decoy(body), f"{n3} = {n2}.shift({j})", f"{n3} = {n2}.shift({d + c})", {"rescued": True}, rng, _DECOYS, 0.3)
+
+
+# --- reverse_in_function: a shift between two applications of a reversing helper: the sign that the reversal flips is the one that reaches back ----------------
+
+def _rif_rescued(rng, _unused=None) -> Draw:
+    col = rng.choice(_COLS)
+    f = rng.choice(T._RF_NAMES)
+    d = rng.choice(("1", "2", "3"))
+    form = rng.choice(("shift", "diff", "pct", "fill"))
+    e = {"shift": "{F}({F}(x).shift({D}))", "diff": "{F}({F}(x).diff({D}))", "pct": "{F}({F}(x).pct_change({D}))", "fill": "{F}({F}(x).shift({D}).fillna(0.0))"}[form]
+    lk, cl = (e.replace("{F}", f).replace("{D}", d), e.replace("{F}", f).replace("{D}", "-" + d))
+    body = f"{T._note(rng)}\ndef {f}(s):\n    {rng.choice(T._RF_BODIES)}\n\n\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+    return T._two(T._indent_decoy(body), "out = " + lk, "out = " + cl, {"rescued": True}, rng, _DECOYS, 0.3)
+
+
+# --- zero_phase_filter: a zero-phase filter run on the prefix up to the bar (clean) or on a longer prefix (a leak) ------------------------------------------
+
+def _zpf_rescued(rng, _unused=None) -> Draw:
+    col = rng.choice(_COLS)
+    cut = rng.choice(("0.1", "0.2", "0.3"))
+    kind = rng.choice(("ba", "kernel"))
+    if kind == "ba":
+        setup, call = f"b, a = butter({rng.choice(('2', '3'))}, {cut})", "filtfilt(b, a, x[:{end}], padlen=0)[i]"
+    else:
+        w = rng.choice(("3", "5", "8"))
+        setup, call = f"k = np.ones({w}) / {w}", "filtfilt(k, [1.0], x[:{end}], padlen=0)[i]"
+    ahead = rng.choice((3, 4, 6))
+    body = (f"from scipy.signal import butter, filtfilt\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].fillna(0.0).to_numpy()\n    {setup}\n    out = np.full(len(x), np.nan)\n"
+            f"    for i in range(len(x)):\n@D@\n        @P@\n    return pd.Series(out, index=df.index).to_frame('y')")
+    return T._two(body.replace("@D@", "        @D@"), "out[i] = " + call.format(end=f"i + {ahead}"), "out[i] = " + call.format(end="i + 1"), {"rescued": True}, rng, T._F_DECOYS, 0.3)
+
+
+# ------------------------------------------------------------------------------------------------------ new train families
+
+# --- asof_merge_direction: the decision times are matched to a right frame by `merge_asof` ---------------------------------------------------------------------
+
+_AS_NAMES = (("left", "right", "merged"), ("dec", "tape", "joined"), ("grid", "feed", "aligned"))
+
+
+def _as_draw(rng, mode: str) -> Draw:
+    col = rng.choice(_COLS)
+    ln, rn, mn = rng.choice(_AS_NAMES)
+    bar = rng.choice(("bar", "t0", "stamp"))
+    if mode == "backward":                       # structural: the same keys, the direction alone
+        off, lag = rng.choice(("0.5", "0.25", "0.75")), "0"
+        lk_line, cl_line = (f"{mn} = pd.merge_asof({ln}, {rn}, on='t', direction='forward')", f"{mn} = pd.merge_asof({ln}, {rn}, on='t', direction='backward')")
+        head_l, head_r = f"{ln} = pd.DataFrame({{'t': {bar} + {off}}})", f"{rn} = pd.DataFrame({{'t': {bar} + {lag}, 'v': x}})"
+        body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n@D@\n    {head_l}\n    {head_r}\n    @P@\n    return {mn}[['v']]")
+        return T._two(T._indent_decoy(body), lk_line, cl_line, {"rescued": False}, rng, _DECOYS, 0.3)
+    if mode == "nearest":                        # rescued: `nearest` stays, the decision times sit nearer the earlier right key
+        far, near = rng.choice(("0.6", "0.7", "0.8")), rng.choice(("0.2", "0.3", "0.4"))
+        body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n@D@\n    @P@\n    {rn} = pd.DataFrame({{'t': {bar}, 'v': x}})\n"
+                f"    {mn} = pd.merge_asof({ln}, {rn}, on='t', direction='nearest')\n    return {mn}[['v']]")
+        return T._two(T._indent_decoy(body), f"{ln} = pd.DataFrame({{'t': {bar} + {far}}})", f"{ln} = pd.DataFrame({{'t': {bar} + {near}}})", {"rescued": True}, rng, _DECOYS, 0.3)
+    off = rng.choice(("0.5", "0.25", "0.75"))      # rescued: `forward` stays, the right keys are published one bar after the bar they describe
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n@D@\n    {ln} = pd.DataFrame({{'t': {bar} + {off}}})\n    @P@\n"
+            f"    {mn} = pd.merge_asof({ln}, {rn}, on='t', direction='forward')\n    return {mn}[['v']]")
+    return T._two(T._indent_decoy(body), f"{rn} = pd.DataFrame({{'t': {bar} + 0, 'v': x}})", f"{rn} = pd.DataFrame({{'t': {bar} + {rng.choice(('1', '2'))}, 'v': x}})", {"rescued": True}, rng, _DECOYS, 0.3)
+
+
+def _as_structural(rng, _unused=None) -> Draw:
+    return _as_draw(rng, "backward")
+
+
+def _as_nearest(rng, _unused=None) -> Draw:
+    return _as_draw(rng, "nearest")
+
+
+def _as_forward(rng, _unused=None) -> Draw:
+    return _as_draw(rng, "forward")
+
+
+# --- expanding_vs_full_pipe: a full-sample statistic several steps deep inside a method chain ------------------------------------------------------------------
+
+_PIPE_PRE = ("x.pct_change()", "x.diff()", "x.rolling({W}).mean()", "x.ewm(span={W}).mean()", "x.diff().abs()", "x.pct_change().fillna(0.0)")
+_PIPE_POST = ("", ".clip(-3.0, 3.0)", ".rolling({W}).mean()", ".ewm(span={W}).mean()", ".cumsum()", ".fillna(0.0)")
+_PIPE_STEP = (("s - s.mean()", "s - s.expanding().mean()"), ("s / (s.abs().max() + 1e-9)", "s / (s.abs().expanding().max() + 1e-9)"),
+              ("s / (s.std() + 1e-9)", "s / (s.expanding().std() + 1e-9)"), ("s.clip(upper=s.quantile(0.9))", "s.clip(upper=s.expanding().quantile(0.9))"),
+              ("(s > s.median()).astype(float)", "(s > s.expanding().median()).astype(float)"), ("s - s.min()", "s - s.expanding().min()"))
+
+
+def _pipe_structural(rng, _unused=None) -> Draw:
+    col = rng.choice(_COLS)
+    w = _w(rng)
+    pre, post = rng.choice(_PIPE_PRE).replace("{W}", w), rng.choice(_PIPE_POST).replace("{W}", w)
+    lk, cl = rng.choice(_PIPE_STEP)
+    body = _feature_body(rng, "", col)
+    return T._two(T._indent_decoy(body), f"out = {pre}.pipe(lambda s: {lk}){post}", f"out = {pre}.pipe(lambda s: {cl}){post}", {"rescued": False}, rng, _DECOYS, 0.3)
+
+
+def _pipe_rescued(rng, _unused=None) -> Draw:
+    col = rng.choice(_COLS)
+    pre = rng.choice(("x.pct_change().fillna(0.0)", "x.diff().fillna(0.0)", "x.fillna(0.0)"))
+    form = rng.choice(("mean", "std", "max"))
+    inner = {"mean": "(s.iloc[-1] - {S}.mean()) / (s.std() + 1e-9)", "std": "(s.iloc[-1] - s.mean()) / ({S}.std() + 1e-9)", "max": "s.iloc[-1] / ({S}.abs().max() + 1e-9)"}[form]
+    fmt = f"{pre}.expanding().apply(lambda w: pd.Series(w).pipe(lambda s: {inner}), raw=True)"
+    body = _feature_body(rng, "", col)
+    return T._two(T._indent_decoy(body), "out = " + fmt.replace("{S}", pre), "out = " + fmt.replace("{S}", "s"), {"rescued": True}, rng, _DECOYS, 0.3)
+
+
+# --- index_expr_slice: slice bounds from index arithmetic over named offsets ---------------------------------------------------------------------------------
+
+_IX_NAMES = (("size", "ahead", "lag"), ("width", "fwd", "delay"), ("back", "lead", "skip"))
+
+
+def _ix_rescued_loop(rng, _unused=None) -> Draw:
+    col = rng.choice(("close", "volume"))
+    sp, ah, lg = rng.choice(_IX_NAMES)
+    a, c = rng.randint(1, 4), rng.randint(0, 2)
+    j = rng.randrange(0, a)
+    w = rng.choice((3, 5, 8))
+    stat = rng.choice(("mean", "max", "sum", "min"))
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n    {sp}, {ah} = {w}, {a}\n@D@\n    @P@\n    out = np.full(len(x), np.nan)\n"
+            f"    for i in range(len(x)):\n        hi = max(1, min(len(x), i + {ah} - {lg} + 1))\n        out[i] = x[max(0, hi - {sp}):hi].{stat}()\n"
+            f"    return pd.Series(out, index=df.index).to_frame('out')")
+    return T._two(body.replace("@D@", "    @D@"), f"{lg} = {j}", f"{lg} = {a + c}", {"rescued": True}, rng, _DECOYS, 0.3)
+
+
+def _ix_rescued_comp(rng, _unused=None) -> Draw:
+    col = rng.choice(("close", "volume"))
+    sp, ah, lg = rng.choice(_IX_NAMES)
+    a, c = rng.randint(1, 4), rng.randint(0, 2)
+    j = rng.randrange(0, a)
+    w = rng.choice((3, 5, 8))
+    stat = rng.choice(("mean", "max", "sum", "min"))
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n    {sp}, {ah} = {w}, {a}\n@D@\n    @P@\n"
+            f"    end = lambda i: max(1, min(len(x), i + {ah} - {lg} + 1))\n    out = np.array([x[max(0, end(i) - {sp}):end(i)].{stat}() for i in range(len(x))])\n"
+            f"    return pd.Series(out, index=df.index).to_frame('out')")
+    return T._two(T._indent_decoy(body), f"{lg} = {j}", f"{lg} = {a + c}", {"rescued": True}, rng, _DECOYS, 0.3)
+
+
+# ------------------------------------------------------------------------------------------------------ new dev families
+
+# --- self_join_key_offset: a frame is joined to itself on a derived key `ts - k` (row t gets row t + k) or `ts + k` (row t gets row t - k) ------------------------
+
+_SJ_NAMES = (("base", "other", "joined"), ("cur", "side", "both"), ("main", "copy", "merged"))
+
+
+def _sj_make(shape: str):
+    def make(rng, _unused=None) -> Draw:
+        col = rng.choice(_COLS)
+        b, o, j = rng.choice(_SJ_NAMES)
+        k = rng.randint(1, 4)
+        if shape == "merge":
+            tail = f"    {j} = {b}.merge({o}, on='ts', how='left')\n    return {j}[['x_k']]"
+        else:
+            tail = f"    {j} = {b}.set_index('ts').join({o}.set_index('ts'), how='left', rsuffix='_r')\n    return {j}[['x_k']].reset_index(drop=True)"
+        body = (f"{T._note(rng)}\ndef feature(df):\n    {b} = pd.DataFrame({{'ts': df['ts'], 'x': df['{col}']}})\n@D@\n    @P@\n{tail}")
+        pivot = f"{o} = {b}.assign(ts={b}['ts'] OP {k}).rename(columns={{'x': 'x_k'}})"
+        return T._two(T._indent_decoy(body), pivot.replace("OP", "-"), pivot.replace("OP", "+"), {"rescued": False}, rng, _DECOYS, 0.3)
+    return make
+
+
+# --- resample_closed_label: the `closed` / `label` pair of a resample stamps a bucket before its last bar (a leak) or at it or after it (clean) --------------------
+
+def _rs_make(rng, _unused=None) -> Draw:
+    col = rng.choice(_COLS)
+    nb = rng.choice((3, 4, 6))
+    closed = rng.choice(("left", "right"))
+    agg = rng.choice(("last", "last", "mean", "max", "sum"))
+    if agg != "last" and closed == "right":
+        agg = "last"
+    s, bk = rng.choice((("s", "bucket"), ("px", "agg"), ("series", "bars")))
+    body = (f"{T._note(rng)}\ndef feature(df):\n    {s} = pd.Series(df['{col}'].to_numpy(), index=pd.date_range('2024-01-01', periods=len(df), freq='h'))\n@D@\n    @P@\n"
+            f"    out = {bk}.reindex({s}.index, method='ffill')\n    return out.to_frame('out')")
+    pivot = f"{bk} = {s}.resample('{nb}h', closed='{closed}', label='LBL').{agg}()"
+    return T._two(T._indent_decoy(body), pivot.replace("LBL", "left"), pivot.replace("LBL", "right"), {"rescued": False}, rng, _DECOYS, 0.3)
+
+
+# ------------------------------------------------------------------------------------------------------ the UNCLEAR kinds
+# Each snippet reads one value that a project module holds and the snippet does not show; the two completions give that value (a backward and a forward one), and the
+# repo's own detector runs both: a disagreement is what makes the item UNCLEAR. The value reaches the snippet through the stand-in project modules above (completion keys
+# `_RUNTIME`, `_INHERITED`, `_BASE`, `_HELPER_MODE`, and the plain `consts` of `run_detector`); all of them are plain JSON.
+
+_ROOTS = PROJECT_ROOTS
+_FLAG_KEYS = ("ROLL_CENTER", "SMOOTH_SYMMETRIC", "CAUSAL_ONLY")
+_PKEYS = ("lag", "shift", "offset")
+
+
+def _u_code(rng, body: str, decoy_ok: bool = True) -> str:
+    return T._fill(T._indent_decoy(body), "", rng.choice(T._F_DECOYS) if decoy_ok and rng.random() < 0.3 else "")
+
+
+def _u_env_setting(rng, k=0) -> UDraw:
+    col = rng.choice(_COLS)
+    root = rng.choice(_ROOTS)
+    shape = rng.choice(("int", "int", "flag", "yaml"))
+    w = rng.choice(("3", "5", "8"))
+    var = rng.choice(_ENV_VARS)
+    if shape == "int":
+        key = rng.choice(_ENV_INT_KEYS)
+        reader = rng.choice(("from-import", "alias"))
+        imp = f"from {root}.runtime import env_int" if reader == "from-import" else f"import {root}.runtime as rt"
+        call = f"env_int('{key}')" if reader == "from-import" else f"rt.env_int('{key}')"
+        expr = rng.choice((f"x.shift({var})", f"x.shift({var}).rolling({w}).mean()", f"x.diff({var})", f"x.shift({var}).fillna(0.0)"))
+        body = f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {var} = {call}\n@D@\n    out = {expr}\n    return out.to_frame('out')"
+        comp = [{"consts": {"_RUNTIME": {"env": {key: v}}}} for v in (1, -1)]
+        reason = f"the environment value {key} is not given"
+    elif shape == "flag":
+        key = rng.choice(_FLAG_KEYS)
+        imp = f"from {root}.runtime import env_flag"
+        body = (f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    centered = env_flag('{key}')\n@D@\n"
+                f"    out = x.rolling({w}, center=centered, min_periods=1).mean()\n    return out.to_frame('out')")
+        comp = [{"consts": {"_RUNTIME": {"env": {key: v}}}} for v in ("0", "1")]
+        reason = f"the environment flag {key} is not given"
+    else:
+        key = rng.choice(_PKEYS)
+        path = rng.choice(("params.yaml", "settings.yaml", "research.yaml"))
+        imp = f"from {root}.runtime import load_yaml"
+        body = (f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {var} = load_yaml('{path}')['{key}']\n@D@\n"
+                f"    out = x.shift({var}).rolling({w}, min_periods=1).mean()\n    return out.to_frame('out')")
+        comp = [{"consts": {"_RUNTIME": {"yaml": {key: v}}}} for v in (1, -1)]
+        reason = f"what {path} holds for {key} is not given"
+    return UDraw(_u_code(rng, body), comp, reason, avoid=(var,))
+
+
+def _u_classattr_base(rng, k=0) -> UDraw:
+    col = rng.choice(_COLS)
+    root = rng.choice(_ROOTS)
+    cls = rng.choice(_CLS_POOL)
+    attr = rng.choice(_PKEYS)
+    w = rng.choice(("3", "5", "8"))
+    others = rng.sample([a for a in _ATTR_POOL if a not in (attr, "title", "pages")], rng.choice((1, 2)))
+    imp = f"from {root}.params import BaseParams"
+    expr = rng.choice((f"x.shift({cls}.{attr})", f"x.shift({cls}.{attr}).rolling({w}).mean()", f"x.diff({cls}.{attr})", f"x.shift({cls}.{attr}).fillna(0.0)"))
+    body = (f"{imp}\n\n\nclass {cls}(BaseParams):\n" + "\n".join(_attr_line(rng, a) for a in others)
+            + f"\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {expr}\n    return out.to_frame('out')")
+    comp = [{"consts": {"_INHERITED": {attr: v}}} for v in (1, -1)]
+    return UDraw(_u_code(rng, body), comp, f"what {cls}.{attr} inherits from BaseParams is not given", avoid=(cls,))
+
+
+def _u_dict_override(rng, k=0) -> UDraw:
+    """`{**DEFAULTS, **overrides}`: DEFAULTS is shown (its entry is causal), `overrides` is the caller's argument and is not shown."""
+    col = rng.choice(_COLS)
+    base, name = rng.choice(("DEFAULTS", "BASE_SETTINGS", "BASE_CFG")), rng.choice(_DICT_NAMES)
+    ov = rng.choice(("overrides", "patch", "extra", "user_cfg", "tweaks", "adjust", "local_cfg", "overlay"))
+    key = rng.choice(_PKEYS)
+    w = rng.choice(("3", "5", "8"))
+    other = rng.choice([a for a in _ATTR_POOL if a not in (key, "title", "pages")])
+    merge = rng.choice((f"{{**{base}, **{ov}}}", f"dict({base}, **{ov})", f"{base} | {ov}"))
+    expr = rng.choice((f"x.shift({name}['{key}'])", f"x.shift({name}['{key}']).rolling({w}).mean()", f"x.diff({name}['{key}'])", f"x.shift({name}['{key}']).fillna(0.0)"))
+    body = (f"{base} = {{'{key}': 1, '{other}': {rng.choice((2, 3, 5))}}}\n\n\n{T._note(rng)}\ndef feature(df, {ov}):\n    x = df['{col}']\n    {name} = {merge}\n@D@\n"
+            f"    out = {expr}\n    return out.to_frame('out')")
+    return UDraw(_u_code(rng, body), [{"args": [{}]}, {"args": [{key: -1}]}], f"what the caller's {ov} holds for {key} is not given", avoid=(name, base))
+
+
+def _u_helper_source(rng, k=0) -> UDraw:
+    """A helper imported by name from a project module, its body not shown; a sibling helper of the same module is shown (copied into the notebook), so the omission is
+    local to the one name read."""
+    col = rng.choice(_COLS)
+    root = rng.choice(_ROOTS)
+    fn = rng.choice(("smooth", "scale"))
+    sib = rng.choice(_SIBLINGS)
+    sib_body = _SIBLING_BODY[sib]
+    w = rng.choice(("3", "5", "8"))
+    call = f"{fn}({sib}(x), {w})" if fn == "smooth" else f"{fn}({sib}(x))"
+    style = rng.choice(("from", "alias"))
+    if style == "from":
+        imp, ref = f"from {root}.helpers import {fn}", call
+    else:
+        imp, ref = f"import {root}.helpers as h", f"h.{call}"
+    body = (f"{imp}\n\n\n# {sib}: copied from {root}/helpers.py for the notebook\ndef {sib}(s):\n    {sib_body}\n\n\n"
+            f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {ref}\n    return out.to_frame('out')")
+    comp = [{"consts": {"_HELPER_MODE": m}} for m in ("causal", "forward")]
+    return UDraw(_u_code(rng, body), comp, f"the source of {fn} in {root}.helpers is not given", avoid=(fn, sib))
+
+
+_SORT_KEYS = ("ORDER_KEY", "SORT_KEY", "ORDER_BY", "SORT_COL")
+
+
+def _u_sort_key(rng, k=0) -> UDraw:
+    col = rng.choice(("close", "volume"))
+    name = rng.choice(_SORT_KEYS)
+    w = rng.choice(("3", "5", "8"))
+    agg = rng.choice(("expanding().sum()", "expanding().median()", f"rolling({w}, min_periods=1).mean()", "expanding().mean()"))
+    key_col = "close" if col == "volume" else "volume"
+    body = f"{T._note(rng)}\ndef feature(df):\n@D@\n    ordered = df.sort_values({name})['{col}']\n    out = ordered.{agg}.sort_index()\n    return out.to_frame('out')"
+    return UDraw(_u_code(rng, body), [{"consts": {name: "ts"}}, {"consts": {name: key_col}}], f"what {name} holds is not given", (name,))
+
+
+# ------------------------------------------------------------------------------------------------------ project-module decoys
+# The UNCLEAR kinds above are told by the one line that reads a value a project module holds. So that "the code imports from a project module" (or names `env_int`,
+# `BaseParams`, `BASE_SETTINGS`, `load_yaml`, a `helpers` module) does not give an item away, a share of the decidable items shows the same imports and the same kind of read
+# on a line that has nothing to do with the feature (a run-log level, a report title, an unused import), in both twins alike.
+
+PROJECT_DECOY_P = 0.5
+_CLS_POOL = ("Params", "Settings", "Spec", "Config", "RunInfo", "ReportInfo", "Knobs", "Rules", "Plan", "Rig", "Opts", "Profile")
+_ATTR_POOL = ("title", "pages", "window", "warmup", "span", "lag", "shift", "offset", "depth", "margin", "hold", "budget", "retries", "width")        # (the read attribute of an UNCLEAR class item is one of the last three)
+_DICT_NAMES = ("SETTINGS", "RUN_CFG", "OPTS", "REPORT", "PARAMS", "SETUP", "PLAN_CFG", "KNOBS", "MODEL_CFG", "JOB_CFG", "TRAIN_CFG", "SPEC_CFG", "LIMITS", "TUNING")
+_BASE_NAMES = ("BASE_SETTINGS", "DEFAULTS", "BASE_CFG")
+_ENV_VARS = ("lag", "step", "offset", "ahead", "skip", "delay", "gap", "n")
+_DECOY_ENV = (("LOG_LEVEL", "log_level"), ("N_WORKERS", "n_workers"), ("RETRIES", "retries"), ("TIMEOUT_S", "timeout"))
+_DECOY_FLAGS = (("VERBOSE", "verbose"), ("DRY_RUN", "dry_run"), ("PLOT", "plot"))
+_TITLES = ("daily", "weekly", "nightly")
+_SIBLINGS = ("to_float", "fill_gaps", "as_series", "drop_inf", "as_numeric", "sorted_by_time")
+_SIBLING_BODY = {"to_float": "return s.astype(float)", "fill_gaps": "return s.ffill()", "as_series": "return pd.Series(s)", "drop_inf": "return s.replace([np.inf, -np.inf], np.nan)",
+                 "as_numeric": "return pd.to_numeric(s, errors='coerce')", "sorted_by_time": "return s.sort_index()"}
+_ENV_INT_KEYS = ("FEATURE_LAG", "SIGNAL_SHIFT", "LOOKAHEAD_BARS", "LAG_BARS", "SHIFT_BARS", "HOLD_BARS")
+
+
+def _attr_line(rng, name: str) -> str:
+    return f"    {name} = " + (repr(rng.choice(_TITLES)) if name == "title" else str(rng.choice((1, 2, 3, 5))))
+
+
+def _project_block(rng, root: str) -> str:
+    """The lines of one project-module decoy (imports first, then a statement that no output depends on), as a module-level block."""
+    kind = rng.choice(("env", "env", "flag", "yaml", "alias", "class", "class", "class", "dict", "dict", "dict", "helper", "helper", "helper", "helper"))
+    if kind == "env":
+        key, var = rng.choice(_DECOY_ENV)
+        return f"from {root}.runtime import env_int\n\n\n{var} = env_int('{key}')  # run log only\n\n\n"
+    if kind == "flag":
+        key, var = rng.choice(_DECOY_FLAGS)
+        return f"from {root}.runtime import env_flag\n\n\n{var} = env_flag('{key}')  # run log only\n\n\n"
+    if kind == "yaml":
+        return f"from {root}.runtime import load_yaml\n\n\nREPORT_TITLE = load_yaml('report.yaml')['title']  # report only\n\n\n"
+    if kind == "alias":
+        key, var = rng.choice(_DECOY_ENV)
+        return f"import {root}.runtime as rt\n\n\n{var} = rt.env_int('{key}')  # run log only\n\n\n"
+    if kind == "class":
+        attrs = rng.sample(_ATTR_POOL, rng.choice((1, 2)))
+        return f"from {root}.params import BaseParams\n\n\nclass {rng.choice(_CLS_POOL)}(BaseParams):\n" + "\n".join(_attr_line(rng, a) for a in attrs) + "\n\n\n"
+    if kind == "dict":
+        base, name, key = rng.choice(_BASE_NAMES), rng.choice(_DICT_NAMES), rng.choice(_ATTR_POOL)
+        val = repr(rng.choice(_TITLES)) if key == "title" else str(rng.choice((1, 2, 3, 5)))
+        line = rng.choice((f"{name} = {{**{base}, '{key}': {val}}}", f"{name} = dict({base}, {key}={val})", f"{name} = {base} | {{'{key}': {val}}}"))
+        return f"from {root}.params import {base}\n\n\n{line}\n\n\n"
+    imp = rng.choice((f"from {root}.helpers import smooth", f"from {root}.helpers import scale", f"import {root}.helpers as h"))
+    sib = rng.choice(_SIBLINGS)
+    return imp + f"\n\n\n# {sib}: copied from {root}/helpers.py for the notebook\ndef {sib}(s):\n    {_SIBLING_BODY[sib]}\n\n\n"
+
+
+def _insert_decoy(code: str, block: str) -> str:
+    return code if not code.startswith(T.HEADER) else T.HEADER + block + code[len(T.HEADER):]
+
+
+def _with_project_decoy(tpl: Template, p: float = PROJECT_DECOY_P) -> Template:
+    """The template `tpl`, in `p` of its draws with a project-module decoy (the same lines in both twins)."""
+    inner = tpl.make
+
+    def make(rng, k=None):
+        d = inner(rng, k) if getattr(inner, "indexed", False) else inner(rng)
+        if rng.random() < p:
+            block = _project_block(rng, rng.choice(PROJECT_ROOTS))
+            d.leaky, d.clean = _insert_decoy(d.leaky, block), _insert_decoy(d.clean, block)
+        return d
+    make.indexed = getattr(inner, "indexed", False)
+    return Template(tpl.id, tpl.family, tpl.kind, make, tpl.unclear)
+
+
+# ------------------------------------------------------------------------------------------------------ the template tables
+
+def _structural(fam: str) -> list:
+    return list(T.TEMPLATES[fam])
+
+
+def _rescued_templates(fam: str) -> list:
+    """The new rescued (AST-minimal, CLEAN holds a locally suspicious operation that its context makes causal) templates of a train family."""
+    mk = lambda name, make: _tpl(fam, name, make)                          # noqa: E731
+    if fam in PAIR_FNS:
+        return [mk("rescued", _pair_maker(PAIR_FNS[fam], cols=PAIR_COLS.get(fam, _COLS)))]
+    return {
+        "shift_align": [_tpl(fam, "rescued_series", _sa_rescued_series, "strat"), _tpl(fam, "rescued_inline", _sa_rescued_inline, "strat")],
+        "bfill": [mk("rescued_roll", _bf_rescued_roll), mk("rescued_assign", _bf_rescued_assign)],
+        "event_knowledge": [_tpl(fam, "rescued_search", _ev_rescued_search, "events"), _tpl(fam, "rescued_loop", _ev_rescued_loop, "events")],
+        "fill_close_open": [_tpl(fam, f"rescued_{s}", _fc_rescued(s), "fill") for s in ("series", "where", "numpy")],
+        "index_gather": [mk("rescued", _ig_rescued)],
+        "dataflow_shift": [mk("rescued", _df_rescued)],
+        "reverse_in_function": [mk("rescued", _rif_rescued)],
+        "zero_phase_filter": [mk("rescued", _zpf_rescued)],
+        "full_sample_rank": [mk("rescued", _pair_maker(_p_rank, cols=_COLS))],
+        "asof_merge_direction": [mk("nearest", _as_nearest), mk("forward", _as_forward)],
+        "expanding_vs_full_pipe": [mk("rescued", _pipe_rescued)],
+        "index_expr_slice": [mk("rescued_loop", _ix_rescued_loop), mk("rescued_comp", _ix_rescued_comp)],
+    }.get(fam, [])
+
+
+def _p_rank(rng):
+    form = rng.choice(("pct", "min", "centered", "diff"))
+    return {"pct": ("x.rank(pct=True)", "x.expanding().rank(pct=True)"), "min": ("x.rank(method='min')", "x.expanding().rank(method='min')"),
+            "centered": ("x.rank(pct=True) - 0.5", "x.expanding().rank(pct=True) - 0.5"), "diff": ("x.rank(pct=True).diff()", "x.expanding().rank(pct=True).diff()")}[form] + ("",)
+
+
+def _own_structural(fam: str) -> list:
+    return {"asof_merge_direction": [_tpl(fam, "backward", _as_structural)],
+            "expanding_vs_full_pipe": [_tpl(fam, "structural", _pipe_structural)],
+            "index_expr_slice": []}.get(fam, None)
+
+
+def train_templates() -> dict:
+    out = {}
+    for fam in TRAIN_FAMILIES5:
+        own = _own_structural(fam)
+        structural = _structural(fam) if own is None else own
+        if fam in VISIBLE5:
+            out[fam] = structural
+        else:
+            out[fam] = _spread(structural, _rescued_templates(fam), RESCUE_SHARE[fam])
+        out[fam] = [_with_project_decoy(t) for t in out[fam]]
+    return out
+
+
+def dev_templates() -> dict:
+    out = {f: _structural(f) for f in T.DEV_FAMILIES}
+    out["lagged_helper_net"] = _structural("lagged_helper_net")
+    out["self_join_key_offset"] = [_tpl("self_join_key_offset", "merge", _sj_make("merge")), _tpl("self_join_key_offset", "join", _sj_make("join"))]
+    out["resample_closed_label"] = [_tpl("resample_closed_label", "resample", _rs_make)]
+    return {f: [_with_project_decoy(t) for t in out[f]] for f in DEV_FAMILIES5}
+
+
+def _ut(name: str, make, kind: str = "feature") -> Template:
+    make.indexed = True
+    return Template(f"{name}/run5", name, kind, make, True)
+
+
+def train_unclear_templates() -> dict:
+    new = {"omitted_env_setting": _ut("omitted_env_setting", _u_env_setting), "omitted_classattr_base": _ut("omitted_classattr_base", _u_classattr_base),
+           "omitted_dict_override": _ut("omitted_dict_override", _u_dict_override), "omitted_helper_source": _ut("omitted_helper_source", _u_helper_source)}
+    return {u: (new[u] if u in new else T.UNCLEAR_TEMPLATES[u]) for u in TRAIN_UNCLEAR5}
+
+
+def dev_unclear_templates() -> dict:
+    new = {"unclear_sort_key": _ut("unclear_sort_key", _u_sort_key)}
+    return {u: (new[u] if u in new else T.UNCLEAR_TEMPLATES[u]) for u in DEV_UNCLEAR5}
+
+
+# ------------------------------------------------------------------------------------------------------ the measures: rescued pairs, meta.scope
+
+def ast_sites(a, b) -> int:
+    """The number of places where two syntax trees differ (a changed constant, operator, name, or a node of another kind, is one place; a list of another length is one)."""
+    if type(a) is not type(b):
+        return 1
+    if isinstance(a, ast.AST):
+        return sum(ast_sites(getattr(a, f, None), getattr(b, f, None)) for f in a._fields)
+    if isinstance(a, list):
+        return 1 if len(a) != len(b) else sum(ast_sites(x, y) for x, y in zip(a, b))
+    return 0 if a == b else 1
+
+
+def pair_sites(code_a: str, code_b: str) -> int:
+    try:
+        return ast_sites(ast.parse(code_a), ast.parse(code_b))
+    except SyntaxError:
+        return -1
+
+
+# a primitive that, read alone, looks like a leak: a negative shift or difference, a centered window, a reversal, a backward fill, a roll, a zero-phase filter, a same-length convolution,
+# a group's last value, a bar's `[-1]`, a rank, a bucket cut, a forward / nearest as-of match, a gradient, a sort, an index sum, a full-sample statistic of the series
+_SUSPICIOUS = re.compile("|".join((r"shift\(\s*-", r"(diff|pct_change)\(\s*-", r"center\s*=\s*True", r"\[::-1\]|np\.flip\(", r"\bbfill\b", r"interpolate\(", r"np\.roll\(",
+                                   r"\b(filtfilt|sosfiltfilt)\(", r"mode='same'", r"\.last\(", r"\[-1\]", r"\.tail\(", r"\.rank\(", r"qcut|pd\.cut",
+                                   r"transform\('(mean|max|last|sum|min|median)'\)", r"direction='(forward|nearest)'", r"np\.gradient", r"sort_values\(", r"np\.argsort",
+                                   r"\b(i|idx|j) \+ ", r"np\.arange\([^)]*\)\) \+ ", r"searchsorted\(", r"(?<![\w)\]])x\.(mean|std|max|min|median|sum|quantile)\(")))
+
+
+def _decoy_heads() -> set:
+    heads = set()
+    for mod in (T, sys.modules[__name__]):
+        for nm in dir(mod):
+            if nm.endswith("_DECOYS"):
+                for d in getattr(mod, nm):
+                    heads.add(d.split("  #")[0].strip())
+    return heads
+
+
+_DECOYS_ALL = _decoy_heads()
+
+
+def _logic_text(code: str) -> str:
+    """The code a reader weighs: no comments, no imports, no decoy lines."""
+    out = []
+    for line in code.splitlines():
+        s = line.split("  #")[0].strip()
+        if not s or s.startswith(("#", "import ", "from ")) or s in _DECOYS_ALL:
+            continue
+        out.append(s)
+    return "\n".join(out)
+
+
+def is_rescued(leak_code: str, clean_code: str) -> bool:
+    """A rescued pair: the twins differ at one place of the syntax tree, and the CLEAN twin holds a primitive that looks like a leak when read alone."""
+    return pair_sites(leak_code, clean_code) == 1 and bool(_SUSPICIOUS.search(_logic_text(clean_code)))
+
+
+_FAMILY_SCOPE = {"shift_align": "row", "full_sample_scale": "glob", "bfill": "row", "event_knowledge": "row", "fill_close_open": "row", "centered_window": "win",
+                 "reversed_pass": "glob", "future_shift_feature": "row", "group_aggregate": "grp", "index_gather": "row", "full_sample_rank": "glob",
+                 "convolution_same": "win", "shift_chain_cancel": "row", "dataflow_shift": "row", "reverse_in_function": "glob", "anchor_last": "grp",
+                 "window_then_shift": "win", "mask_then_agg": "glob", "roll_wrap": "row", "zero_phase_filter": "glob", "asof_merge_direction": "row",
+                 "expanding_vs_full_pipe": "glob", "index_expr_slice": "win", "sort_then_cumulate": "glob", "slice_peek": "win", "label_rolling": "win",
+                 "gradient_central": "row", "cumulative_share": "glob", "qcut_bucket": "glob", "lagged_helper_net": "win", "self_join_key_offset": "row",
+                 "resample_closed_label": "grp"}
+
+
+def scope_of(item: dict) -> str:
+    """meta.scope: how much of the series the lookahead (or its absence) reaches: one neighbouring row (row), a window (win), a group (grp) or the whole sample (glob).
+    By family; the families that read a helper, a setting, a config or a callable (the visible_* and UNCLEAR kinds) by what the code does with it."""
+    fam = item["family"]
+    if fam in _FAMILY_SCOPE:
+        return _FAMILY_SCOPE[fam]
+    code = _logic_text(item["code"])
+    if re.search(r"groupby|transform\(|resample\(", code):
+        return "grp"
+    if re.search(r"rolling\(|center|smooth|convolve|window", code):
+        return "win"
+    if re.search(r"expanding\(|\.mean\(\)|\.std\(\)|scale|rank|sort_values|cumsum|\.max\(\)|\.min\(\)", code):
+        return "glob"
+    return "row"
+
+
+# ------------------------------------------------------------------------------------------------------ cousins: what a pair's one difference is made of
+
+def _tokens(node) -> tuple:
+    """The method / function / attribute names, operator kinds and numpy / pandas references a (sub)tree is made of, without variable names and constants."""
+    names = [n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)] + [type(n.op).__name__ for n in ast.walk(node) if isinstance(n, (ast.BinOp, ast.UnaryOp))]
+    names += [n.id for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in ("np", "pd")]
+    return tuple(sorted(set(names)))
+
+
+def _leaf_statements(tree) -> list:
+    return [n for n in ast.walk(tree) if isinstance(n, ast.stmt) and not isinstance(n, (ast.Module, ast.FunctionDef, ast.ClassDef, ast.For, ast.If, ast.With, ast.Import, ast.ImportFrom))]
+
+
+def diff_signature(leak_code: str, clean_code: str):
+    """What a pair's one difference is made of: for every statement that differs between the twins, the token sets (`_tokens`) of its leaky and its clean form, so a
+    changed constant is seen inside the statement that holds it. None for code that does not parse. Two pairs with the same signature are AST cousins."""
+    try:
+        a, b = _leaf_statements(ast.parse(leak_code)), _leaf_statements(ast.parse(clean_code))
+    except SyntaxError:
+        return None
+    if len(a) != len(b):
+        return (("unaligned",), ())
+    pairs = sorted({(_tokens(x), _tokens(y)) for x, y in zip(a, b) if ast.dump(x) != ast.dump(y)})
+    return tuple(pairs)
+
+
+# ------------------------------------------------------------------------------------------------------ the build
+
+LAG_WINDOW_ANCHOR = ("future_shift_feature", "shift_chain_cancel", "dataflow_shift", "centered_window", "window_then_shift", "convolution_same", "anchor_last", "index_gather",
+                     "index_expr_slice", "roll_wrap", "mask_then_agg")
+DATA_NAMES = ("train.jsonl", "dev.jsonl", "replay.jsonl", "c1_dev.jsonl")
+SCOPES = ("row", "win", "grp", "glob")
+_SPLIT_ID = {"train": "train5", "dev": "dev5"}
+
+
+class BuildError(ValueError):
+    """The built data breaks a property of the run-5 composition."""
+
+
+def finish_items(items: list) -> list:
+    """meta.scope on every C2 item, meta.rescued on every LEAK / CLEAN item (measured from the twins: `is_rescued`), a UNCLEAR item without meta.miss. Fixes nothing else."""
+    by_id = {i["id"]: i for i in items}
+    for it in items:
+        meta = dict(it.get("meta") or {})
+        meta.pop("miss", None)
+        meta["scope"] = scope_of(it)
+        if it["truth"] in ("LEAK", "CLEAN"):
+            twin = by_id[it["twin"]]
+            leak, clean = (it, twin) if it["truth"] == "LEAK" else (twin, it)
+            meta["rescued"] = is_rescued(leak["code"], clean["code"])
+        else:
+            meta.pop("rescued", None)
+        it["meta"] = meta
+    return items
+
+
+def build_splits(cfg: dict | None = None, seed: int = RUN5_SEED, quotas: tuple | None = None) -> dict:
+    """{"train": TemplateBuild, "dev": TemplateBuild}: Train and Dev drawn by `build_template_split` over one shared duplicate guard (no snippet is in both).
+    `quotas` = (train pairs, train UNCLEAR items, dev pairs, dev UNCLEAR items) per family replaces the run-5 quotas (a small build for tests)."""
+    cfg = cfg or T.load_config()
+    seen: set = set()
+    out = {}
+    tp, tu, dp, du = quotas or (TRAIN_PAIRS, TRAIN_UNCLEAR_ITEMS, DEV_PAIRS, DEV_UNCLEAR_ITEMS)
+    plan = {"train": (train_templates(), train_unclear_templates(), tp, tu), "dev": (dev_templates(), dev_unclear_templates(), dp, du)}
+    for split, (leak, unclear, pairs, unc_items) in plan.items():
+        b = T.build_template_split(leak, {u: [t] for u, t in unclear.items()}, pairs, unc_items, cfg, seed, split=split, rng_label=f"run5{split}", id_label=_SPLIT_ID[split], seen=seen)
+        if b.unfilled:
+            raise BuildError(f"{split}: the quota of {sorted(b.unfilled)} could not be filled")
+        finish_items(b.items)
+        out[split] = b
+    return out
+
+
+def composition(items: list, split: str) -> dict:
+    """The numbers the ticket's composition is checked by."""
+    leak = [i for i in items if i["truth"] in ("LEAK", "CLEAN")]
+    pairs = [i for i in leak if i["truth"] == "LEAK"]
+    by_fam = Counter(i["family"] for i in pairs)
+    resc = Counter(i["family"] for i in pairs if i["meta"]["rescued"])
+    unc = [i for i in items if i["truth"] == "UNCLEAR"]
+    visible = sum(n for f, n in by_fam.items() if f.startswith("visible_"))
+    lwa = sum(by_fam[f] for f in LAG_WINDOW_ANCHOR)
+    return {"split": split, "items": len(items), "pairs": len(pairs), "leak": sum(i["truth"] == "LEAK" for i in leak), "clean": sum(i["truth"] == "CLEAN" for i in leak),
+            "unclear": len(unc), "unclear_share": round(len(unc) / len(items), 6), "visible_pairs": visible, "visible_share": round(visible / max(len(pairs), 1), 4),
+            "rescued_pairs": sum(resc.values()), "rescued_share": round(sum(resc.values()) / max(len(pairs), 1), 4),
+            "lag_window_anchor_rescued_share": round(sum(resc[f] for f in LAG_WINDOW_ANCHOR) / max(lwa, 1), 4),
+            "pairs_by_family": dict(sorted(by_fam.items())), "rescued_by_family": dict(sorted(resc.items())), "unclear_by_family": dict(sorted(Counter(i["family"] for i in unc).items())),
+            "scope": dict(sorted(Counter(i["meta"]["scope"] for i in items).items())), "scope_by_truth": {t: dict(sorted(Counter(i["meta"]["scope"] for i in items if i["truth"] == t).items())) for t in ("LEAK", "CLEAN", "UNCLEAR")}}
+
+
+def cousin_families(train: list, dev: list) -> list:
+    """The train families with a pair that is an AST cousin (the same `diff_signature`) of a pair of a Dev-Hard6 family."""
+    by_dev, by_train = {i["id"]: i for i in dev}, {i["id"]: i for i in train}
+    hard = {diff_signature(i["code"], by_dev[i["twin"]]["code"]) for i in dev if i["truth"] == "LEAK" and i["family"] in DEV_HARD6}
+    return sorted({i["family"] for i in train if i["truth"] == "LEAK" and diff_signature(i["code"], by_train[i["twin"]]["code"]) in hard})
+
+
+def check_composition(builds: dict, full: bool = True) -> dict:
+    """Raises BuildError unless the built Train and Dev have the ticket's composition; returns the numbers. `full` False (a small build of the tests) leaves out what only
+    the run-5 quotas decide: the pair counts, the 20.0% UNCLEAR share, the visible cap and the rescued shares."""
+    tr, dv = builds["train"].items, builds["dev"].items
+    stats = {"train": composition(tr, "train"), "dev": composition(dv, "dev")}
+    problems = []
+
+    def need(ok: bool, msg: str):
+        if not ok:
+            problems.append(msg)
+
+    t, d = stats["train"], stats["dev"]
+    need(set(t["pairs_by_family"]) == set(TRAIN_FAMILIES5) and len(TRAIN_FAMILIES5) == 30, "train does not hold exactly the 30 train leak families")
+    need(set(d["pairs_by_family"]) == set(DEV_FAMILIES5) and len(DEV_FAMILIES5) == 11, "dev does not hold exactly the 11 dev leak families")
+    need(set(t["unclear_by_family"]) == set(TRAIN_UNCLEAR5), "train UNCLEAR kinds are not the 11 train kinds")
+    need(set(d["unclear_by_family"]) == set(DEV_UNCLEAR5), "dev UNCLEAR kinds are not the 4 dev kinds")
+    need(set(TRAIN_FAMILIES5) & set(DEV_FAMILIES5) == set(), "a family is in train and dev")
+    for s in (t, d):
+        need(s["leak"] == s["clean"], f"{s['split']}: LEAK and CLEAN are not 50/50")
+    if full:
+        need(t["pairs"] == sum(TRAIN_PAIRS.values()) and d["pairs"] == sum(DEV_PAIRS.values()), "a pair quota is not met")
+        for s in (t, d):
+            need(abs(s["unclear_share"] - 0.2) < 5e-7, f"{s['split']}: UNCLEAR is {s['unclear_share']}, not 20.0% of the C2 items")
+            need(set(s["scope"]) == set(SCOPES), f"{s['split']}: meta.scope does not take every one of {SCOPES}")
+        need(t["visible_share"] <= VISIBLE_CAP, f"train: visible_* pairs are {t['visible_share']} of the pairs (cap {VISIBLE_CAP})")
+        need(abs(t["rescued_share"] - TRAIN_RESCUED_SHARE) <= 0.03, f"train: rescued pairs are {t['rescued_share']} of the pairs, not about {TRAIN_RESCUED_SHARE}")
+        need(t["lag_window_anchor_rescued_share"] >= 0.85, f"train: the lag / window / anchor shapes are only {t['lag_window_anchor_rescued_share']} rescued")
+    need(not set(DEV_HARD6) - set(DEV_FAMILIES5), "Dev-Hard6 is not inside the dev families")
+    ids = [i["id"] for i in tr + dv]
+    need(len(ids) == len(set(ids)), "an item id is repeated")
+    ov = T.split_overlap(tr, dv)
+    need(not any(ov.values()), f"train and dev share templates, families, code or pivots: {({k: len(v) for k, v in ov.items() if v})}")
+    for it in tr + dv:
+        m = it["meta"]
+        if m.get("scope") not in SCOPES or m.get("miss") is True or (it["truth"] != "UNCLEAR") != (it.get("twin") is not None):
+            problems.append(f"{it['id']}: meta.scope / meta.miss / twin")
+            break
+    cousins = cousin_families(tr, dv)
+    need(not cousins, f"train families that are AST cousins of a Dev-Hard6 family: {cousins}")
+    if problems:
+        raise BuildError("; ".join(problems))
+    stats["train_cousins_of_dev_hard6"] = cousins
+    return stats
+
+
+def _jsonl_text(items: list) -> str:
+    return T._jsonl(items)
+
+
+def _sha_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def build_c1_dev(cfg: dict) -> list:
+    """C1's in-distribution Call-1 eval slice (a), built exactly as the trainer builds C1's slices (c2_train.build_c1_slices), and apart from C1's held-out Call-1 slice (b)."""
+    TR = _load_sibling("c2_train")
+    slices = TR.build_c1_slices(cfg)
+    a, b = slices[TR.c1.SLICE_A], slices[TR.c1.SLICE_B]
+    if {i["id"] for i in a} & {i["id"] for i in b}:
+        raise BuildError("the C1-dev slice shares an item with C1's held-out Call-1 slice")
+    return [dict(i) for i in a]
+
+
+def build_data5(out_dir, cfg: dict | None = None, seed: int = RUN5_SEED, force: bool = False, quotas: tuple | None = None, replay_n: int | None = None) -> dict:
+    """Writes train.jsonl, dev.jsonl, replay.jsonl, c1_dev.jsonl and manifest.json to `out_dir`; returns the manifest (counts, composition, SHA-256 of every file)."""
+    cfg = cfg or T.load_config()
+    out = Path(out_dir)
+    names = (*DATA_NAMES, "manifest.json")
+    if any((out / n).exists() for n in names) and not force:
+        raise FileExistsError(f"{out} already holds run-5 data: pass --force to replace it")
+    builds = build_splits(cfg, seed, quotas)
+    stats = check_composition(builds, full=quotas is None)
+    replay = T.replay_items(cfg["data"]["replay_items"] if replay_n is None else replay_n)
+    c1_dev = build_c1_dev(cfg)
+    texts = {"train.jsonl": _jsonl_text(builds["train"].items), "dev.jsonl": _jsonl_text(builds["dev"].items), "replay.jsonl": _jsonl_text(replay), "c1_dev.jsonl": _jsonl_text(c1_dev)}
+    manifest = {"generator": GENERATOR_VERSION, "seed": seed,
+                "data_config_sha256": _sha_text(json.dumps({"data": cfg["data"], "forgetting_eval": cfg["forgetting_eval"]}, sort_keys=True)),
+                "detect_lookahead_sha256": T.detect_lookahead.source_sha256,
+                "files": {n: {"items": t.count("\n"), "sha256": _sha_text(t)} for n, t in texts.items()},
+                "train_families": list(TRAIN_FAMILIES5), "train_unclear": list(TRAIN_UNCLEAR5), "dev_families": list(DEV_FAMILIES5), "dev_unclear": list(DEV_UNCLEAR5),
+                "dev_hard6": list(DEV_HARD6), "composition": stats,
+                "dropped_by_executed_truth": {s: dict(b.dropped) for s, b in builds.items()},
+                "duplicates_skipped": {s: b.duplicates_skipped for s, b in builds.items()},
+                "replay": {"source": "decisions.build('kalshi_traps', 'train', 0): call1 + call2", "eval_split_used": False},
+                "c1_dev": {"source": "c1_train slice a_call1_indist under the config's forgetting_eval", "apart_from": "c1_train slice b_call1_heldout"}}
+    out.mkdir(parents=True, exist_ok=True)
+    for n, t in texts.items():
+        (out / n).write_text(t, encoding="utf-8")
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    return manifest
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Build the run-5 C2 data (Train, Dev, C1 replay, C1-dev slice, manifest).")
+    ap.add_argument("--out-dir", required=True, help="the folder the five files are written to")
+    ap.add_argument("--seed", type=int, default=RUN5_SEED, help="the data seed (default: the run-5 constant)")
+    ap.add_argument("--force", action="store_true", help="replace run-5 files already in the folder")
+    args = ap.parse_args(argv)
+    m = build_data5(args.out_dir, seed=args.seed, force=args.force)
+    print(json.dumps({"files": m["files"], "train": {k: m["composition"]["train"][k] for k in ("items", "pairs", "unclear", "unclear_share", "visible_share", "rescued_share")},
+                      "dev": {k: m["composition"]["dev"][k] for k in ("items", "pairs", "unclear", "unclear_share")}}, indent=1, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
