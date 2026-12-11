@@ -275,24 +275,95 @@ def test_a_pair_whose_pivot_is_a_bare_constant_is_compared_by_its_whole_body_and
     assert D.comparable(("cut", ("V",), ("kw:labels=False",))) and not D.comparable(("kw:labels=False",))
 
 
-def test_each_dev_hard5_mechanism_is_seen_in_every_way_it_is_written():
-    mech = lambda e, extra="": D.mechanisms_of(_feat(e, extra))                                              # noqa: E731
+def test_each_dev_hard5_construct_is_seen_in_every_way_it_is_written_and_a_causal_use_is_not():
+    con = lambda e, extra="": D.constructs_of(_feat(e, extra))                                               # noqa: E731
     for e in ("x.shift(-1).rolling(5).mean()", "x.shift(-1).fillna(0.0).expanding().max()", "np.roll(x, -1).cumsum()", "x.diff(-2).ewm(span=3).mean()", "x.iloc[2:].rolling(3).std()",
-              "pd.Series(np.r_[x.to_numpy()[2:], np.full(2, np.nan)], index=x.index).rolling(3).mean()", "(x.shift(-1) / x - 1.0).rolling(5).mean()"):
-        assert mech(e) == ["label_rolling"], e
-    for e in ("x.shift(1).rolling(5).mean()", "x.rolling(5).mean().shift(-1)", "x.where(x.shift(-1) > 0).expanding().mean()", "x.shift(-1)", "x.rolling(5, center=True).mean()", "x.rank(pct=True)"):
-        assert mech(e) == [], e                                                                            # (causal, or the moved series is only a condition, or no statistic of it)
-    assert mech("lag(x, -3).rolling(3).mean()", "def lag(s, k):\n    return s.shift(k)\n\n\n") == ["label_rolling"]
-    assert mech("pd.qcut(x, 3, labels=False)") == mech("pd.cut(x, 3, labels=False)") == mech("x.rolling(8).rank(pct=True)") == mech("x.expanding().rank(pct=True)") == ["qcut_bucket"]
-    assert mech("x.resample('4h', closed='left', label='right').last()") == ["resample_closed_label"]
-    assert mech("df.merge(other, on='ts')") == mech("df.set_index('ts').join(other.set_index('ts'))") == ["self_join_key_offset"] and mech("pd.merge_asof(df, other, on='t')") == []
+              "pd.Series(np.r_[x.to_numpy()[2:], np.full(2, np.nan)], index=x.index).rolling(3).mean()", "(x.shift(-1) / x - 1.0).rolling(5).mean()",
+              "x.shift(-1).rolling(5).agg('var')", "x.shift(-1).rolling(5).aggregate(np.var)"):
+        assert con(e) == ["label_rolling"], e
+    for e in ("x.shift(1).rolling(5).mean()", "x.rolling(5).mean().shift(-1)", "x.where(x.shift(-1) > 0).expanding().mean()", "x.shift(-1)", "x.rolling(5, center=True).mean()"):
+        assert con(e) == [], e                                                                             # (causal, or the moved series is only a condition, or no statistic of it)
+    assert con("lag(x, -3).rolling(3).mean()", "def lag(s, k):\n    return s.shift(k)\n\n\n") == ["label_rolling"]
+    for e in ("pd.qcut(x, 3, labels=False)", "pd.cut(x, 3, labels=False)", "x.rolling(8).rank(pct=True)", "x.expanding().rank(pct=True)", "np.floor(x.rank(pct=True) * 4)",
+              "pd.Series(np.digitize(x, np.quantile(x, [0.25, 0.5, 0.75])), index=x.index)"):
+        assert con(e) == ["qcut_bucket"], e
+    for e in ("x.resample('4h', closed='left', label='right').last()", "x.groupby(df['ts'] // 8).transform('mean').shift(2)", "x.groupby(pd.Grouper(freq='4h', closed='left', label='right')).transform('last')"):
+        assert con(e) == ["resample_closed_label"], e
+    assert con("x.groupby(df['ts'] // 8).transform('mean')") == [] and con("x.groupby(df['ts'] // 8).transform('last')") == ["resample_closed_label"]
+    assert con("df.merge(other, on='ts')") == [] and con("pd.merge_asof(df, other, on='t')") == []            # (a join with no arithmetic on the key is no self-join offset)
+    _f, lk, cl = D.CONSTRUCT_CONTROLS["merge_asof_on_shifted_key"]
+    assert D.constructs_of(lk, cl) == ["self_join_key_offset"] and D.constructs_of(lk, lk) == []             # (the key arithmetic that is the same in both twins does not decide)
     fwd = "def transform(v):\n    return v[::-1].rolling(6, min_periods=1).min()[::-1]\n\n\n"
-    assert D.mechanisms_of(_feat("transform(x)", fwd)) == ["visible_callable"]
-    assert D.mechanisms_of(_feat("x[::-1].rolling(6, min_periods=1).min()[::-1]")) == []                      # (the same reversed pass written in place: the stock reversed_pass family's, no callable)
-    assert D.mechanisms_of(_feat("tame(x)", "def tame(v):\n    return v.rolling(6).min()\n\n\n")) == []
-    assert D.mechanisms_of(_feat("early(x)", "def early(v):\n    return v.shift(-2)\n\n\n")) == ["visible_callable"]
-    assert D.mechanisms_of(_feat("mid(x)", "def mid(v):\n    return v.rolling(5, center=True).mean()\n\n\n")) == ["visible_callable"]
-    assert D.mechanisms_of("def f(:\n") == []
+    assert D.constructs_of(_feat("transform(x)", fwd)) == ["visible_callable"]
+    assert D.constructs_of(_feat("x[::-1].rolling(6, min_periods=1).min()[::-1]")) == []                       # (the same reversed pass written in place: the stock reversed_pass family's, no callable)
+    assert D.constructs_of(_feat("tame(x)", "def tame(v):\n    return v.rolling(6).min()\n\n\n")) == []
+    assert D.constructs_of(_feat("early(x)", "def early(v):\n    return v.shift(-2)\n\n\n")) == ["visible_callable"]
+    assert D.constructs_of(_feat("mid(x)", "def mid(v):\n    return v.rolling(5, center=True).mean()\n\n\n")) == ["visible_callable"]
+    assert D.constructs_of("def f(:\n") == []
+
+
+def test_the_construct_detectors_flag_every_positive_control_and_none_of_the_negatives():
+    """Every control is a real pair of twins that uses a Dev-Hard5 construct in a spelling its templates do not (a rolling agg / aggregate or a sliding window of a forward return, a floor of a rank,
+    a digitize on quantiles, a groupby on ts // w or a Grouper as a resample, a merge_asof / dict map / reindex on a shifted key, a named callable with an iloc slice or a default of -2, a
+    shift amount held in a variable), and the five templates this branch removed; every negative is a pair whose decisive step is none of the constructs."""
+    rep = D.construct_control_report()
+    assert len(D.CONSTRUCT_CONTROLS) == 26 and {v["family"] for v in rep.values()} == set(D.DEV_HARD5) and len(D.DEV_HARD5) == 5
+    missed = {k: v for k, v in rep.items() if v["family"] not in v["flagged"]}
+    assert not missed, missed
+    for must in ("rolling_agg_var", "rolling_aggregate_np_var", "sliding_window_view_mean", "floor_of_rank", "digitize_on_quantiles", "groupby_floor_div_shift", "grouper_closed_label",
+                 "merge_asof_on_shifted_key", "dict_map_on_shifted_key", "reindex_on_shifted_key", "callable_iloc_slice", "callable_default_k", "shift_amount_in_a_variable"):
+        assert must in rep, must
+    assert {k for k in rep if k.startswith("removed:")} == {"removed:" + k for k in D.REMOVED_H1} and len(D.REMOVED_H1) == 5
+    assert all(v["flagged_draws"] == v["draws"] for k, v in rep.items() if k.startswith("removed:"))
+    neg = D.construct_negative_report()
+    assert len(neg) == len(D.CONSTRUCT_NEGATIVES) >= 8 and not {k: v for k, v in neg.items() if v}, neg
+
+
+def test_the_removed_templates_are_out_of_the_rotation_and_every_rescue_comes_from_its_own_familys_spec():
+    ids = {t.id for ts in D.train_templates().values() for t in ts}
+    assert not ids & {"group_aggregate/rescued", "anchor_last/rescued", "asof_merge_direction/nearest", "asof_merge_direction/forward", "full_sample_rank/numpy_one", "bfill/rescued_roll"}
+    assert D.RESCUE_SHARE["group_aggregate"] == 0.0 and D.RESCUE_SHARE["asof_merge_direction"] == 0.0 and D.RESCUE_SHARE["full_sample_rank"] == 0.0
+    for tid in ("anchor_last/rescued_loop", "bfill/rescued_limit", "bfill/rescued_assign"):
+        tpl = next(t for ts in D.train_templates().values() for t in ts if t.id == tid)
+        for lk, cl in D._draws(tpl, 40, "own"):
+            assert D.is_rescued(lk, cl) and D.constructs_of(lk, cl) == [], (tid, lk, cl)
+            if tid.startswith("bfill"):                                   # (the backward fill is in BOTH twins: the shift that reads it back is what differs)
+                assert "bfill" in lk and "bfill" in cl
+            else:                                                         # (the anchor is the last value of the whole series or of the prefix: the `[-1]` is in both twins)
+                assert lk.count("[-1]") == cl.count("[-1]") >= 1 and "groupby" not in lk and "groupby" not in cl
+
+
+def test_a_suspicious_token_does_not_tell_the_truth_in_any_train_family_of_the_built_data(small):
+    tab = D.token_table(small["train"].items)
+    assert D.token_offenders(small["train"].items) == [] or all(n < D.TOKEN_MIN_ITEMS for _f, _t, n, _p in D.token_offenders(small["train"].items))
+    assert D.TOKEN_BAND == (0.3, 0.7) and D.TOKEN_MIN_ITEMS == 20 and len(D.SUSPICIOUS_TOKENS) >= 20
+    assert all(D.TOKEN_BAND[0] <= p <= D.TOKEN_BAND[1] for row in tab.values() for _n, p in row.values())
+
+
+def test_the_token_gate_names_a_family_and_token_whose_leak_share_is_outside_the_band():
+    def items(fam, n_leak, n_clean, code):
+        return [{"id": f"{fam}{j}", "family": fam, "truth": "LEAK" if j < n_leak else "CLEAN", "code": code} for j in range(n_leak + n_clean)]
+    ok = items("bfill", 15, 15, "x = df['x'].bfill()\n")
+    assert D.token_offenders(ok) == [] and D.token_table(ok)["bfill"][r"\bbfill\b"] == (30, 0.5)
+    flip = items("bfill", 5, 25, "x = df['x'].bfill()\n")                       # (the old rescue: 'bfill' on the clean side only)
+    assert D.token_offenders(flip) == [("bfill", r"\bbfill\b", 30, round(5 / 30, 3))]
+    assert D.token_offenders(items("bfill", 3, 12, "x = df['x'].bfill()\n")) == []                          # (fewer than 20 items: not gated)
+    assert D.token_offenders(items("a", 15, 15, "x.shift(-1)\n") + items("b", 20, 0, "x.shift(-1)\n")) == [("b", r"shift\(\s*-", 20, 1.0)]
+    unclear = [{"id": "u", "family": "bfill", "truth": "UNCLEAR", "code": "x.bfill()\n"}] * 40
+    assert D.token_offenders(unclear) == []
+
+
+def test_the_pooled_token_and_length_auc_is_the_seal_s_and_is_reported_not_gated():
+    import numpy as np
+    rng = random.Random(0)
+    items = []
+    for f in ("a", "b", "c"):
+        for j in range(30):
+            lk = rng.random() < 0.5
+            items.append({"id": f"{f}{j}", "family": f, "truth": "LEAK" if lk else "CLEAN", "code": ("x.shift(-1) leakword\n" if lk else "x.shift(1)\n") + "y = 1\n" * rng.randint(0, 3)})
+    assert D.pooled_shortcut_auc(items) > 0.9                                                                 # (a word that gives it away: seen across families)
+    assert D.pooled_shortcut_auc(items[:30]) is None                                                           # (one family: no leave-one-family-out)
+    assert D.pooled_shortcut_auc([]) is None and isinstance(np.float64(0.5), float)
 
 
 def test_the_positive_controls_all_see_the_dev_hard5_draws_they_respell():
@@ -311,25 +382,28 @@ def test_the_cousin_threshold_stands_between_the_controls_and_the_stock_template
     assert cal["negative_max"] < D.COUSIN_TAU <= cal["control_min"] == 1.0, cal
     assert D.COUSIN_TAU - cal["negative_max"] > 0.2 and cal["control_min"] - D.COUSIN_TAU > 0.1                       # (not a hair either side)
     # the stock templates that do show one are the sealed generator's own: reported, never gated
-    assert {k: v["mechanisms"] for k, v in cal["stock_cousins"].items()} == {"dataflow_shift/names": ["label_rolling"], "full_sample_rank/pandas": ["qcut_bucket"],
-                                                                              "lagged_helper_net/helper": ["label_rolling"], "roll_wrap/roll": ["label_rolling"],
-                                                                              "shift_chain_cancel/chain": ["label_rolling"], "reverse_in_function/helper": ["visible_callable"]}
+    assert {k: v["constructs"] for k, v in cal["stock_cousins"].items()} == {"dataflow_shift/names": ["label_rolling"], "full_sample_rank/numpy": ["qcut_bucket"],
+                                                                              "full_sample_rank/pandas": ["qcut_bucket"], "group_aggregate/transform": ["resample_closed_label"],
+                                                                              "index_gather/iloc": ["self_join_key_offset"], "lagged_helper_net/helper": ["label_rolling"],
+                                                                              "roll_wrap/roll": ["label_rolling"], "shift_chain_cancel/chain": ["label_rolling"],
+                                                                              "reverse_in_function/helper": ["visible_callable"]}
 
 
 def test_no_new_train_template_is_a_cousin_of_a_dev_hard5_template_and_each_has_its_nearest_neighbour_reported():
     rep = D.cousin_report(30)
     news = D.new_train_templates()
-    assert len(rep) == len(news) >= 34 and all(not t.id.startswith(tuple(D.DEV_HARD5)) for t in news)
+    assert len(rep) == len(news) >= 32 and all(not t.id.startswith(tuple(D.DEV_HARD5)) for t in news)
     assert {"shift_chain_cancel/rescued", "dataflow_shift/rescued", "shift_align/rescued_series", "shift_align/rescued_inline", "lagged_helper_net/balanced",
-            "fill_close_open/balanced_series", "reversed_pass/reversed_only", "full_sample_rank/numpy_one", "visible_partial/inverted"} <= set(rep)
+            "fill_close_open/balanced_series", "reversed_pass/reversed_only", "anchor_last/rescued_loop", "bfill/rescued_limit", "visible_partial/inverted"} <= set(rep)
+    assert not set(rep) & {"full_sample_rank/numpy_one", "group_aggregate/rescued", "anchor_last/rescued", "asof_merge_direction/nearest", "asof_merge_direction/forward"}
     assert "full_sample_rank/expanding_rank" not in rep and "reverse_in_function/rescued" not in rep
-    assert D.cousins_of(rep) == [] and all(v["mechanisms"] == [] and v["similarity"] < D.COUSIN_TAU and v["nearest"] in D.DEV_HARD5 for v in rep.values() if v["similarity"] > 0)
+    assert D.cousins_of(rep) == [] and all(v["constructs"] == [] and v["similarity"] < D.COUSIN_TAU and v["nearest"] in D.DEV_HARD5 for v in rep.values() if v["similarity"] > 0)
     # the check does see a cousin: a Dev-Hard5 template's own draw is its own nearest neighbour
     ref = D.dev_hard_reference()
     lr = D.dev_templates()["label_rolling"][0]
     lk, cl = D._draws(lr, 1, "x")[0]
-    assert D.nearest(lk, cl, ref)[0] >= D.COUSIN_TAU and D.nearest(lk, cl, ref)[1] == "label_rolling" and D.mechanisms_of(lk) == ["label_rolling"] and D.cousins_of({"t": {"similarity": 1.0, "mechanisms": []}}) == ["t"]
-    assert D.cousins_of({"t": {"similarity": 0.1, "mechanisms": ["qcut_bucket"]}}) == ["t"] and D.cousins_of({"t": {"similarity": 0.8, "mechanisms": []}}) == []
+    assert D.nearest(lk, cl, ref)[0] >= D.COUSIN_TAU and D.nearest(lk, cl, ref)[1] == "label_rolling" and D.constructs_of(lk) == ["label_rolling"] and D.cousins_of({"t": {"similarity": 1.0, "constructs": []}}) == ["t"]
+    assert D.cousins_of({"t": {"similarity": 0.1, "constructs": ["qcut_bucket"]}}) == ["t"] and D.cousins_of({"t": {"similarity": 0.8, "constructs": []}}) == []
 
 
 def test_a_rescue_share_spreads_the_rescued_templates_evenly_into_the_rotation():
@@ -593,7 +667,7 @@ def test_the_decidable_data_a_model_reads_constants_off_is_band_limited_in_every
     assert set(tr) == set(D.TRAIN_FAMILIES5) and len(tr) == 31                                                       # (every family: the stock ones, the visible_* ones and fill_close_open too)
     assert D.auc_offenders(tr, set(D.TRAIN_FAMILIES5)) == []
     assert all(0.35 <= v[k] <= 0.65 for v in tr.values() for k in ("last", "first", "max")) and all(v["pairs"] == D.TRAIN_PAIRS[f] for f, v in tr.items())
-    assert tr["fill_close_open"]["no_integer"][0] < 5 and tr["full_sample_rank"]["no_integer"][0] < 30                  # (the leaks that had no integer carry one now)
+    assert tr["fill_close_open"]["no_integer"][0] < 5 and tr["full_sample_rank"]["no_integer"][0] - tr["full_sample_rank"]["no_integer"][1] <= 10   # (the stock numpy draws, one in nine, put the integer on the clean line only)
     assert set(dv) == set(D.DEV_FAMILIES5)                                                                           # (Dev is reported, not gated)
     assert D.check_properties(built["builds"])["constant_auc"]["train"] == tr
 
@@ -613,7 +687,8 @@ def test_the_run5_templates_of_the_families_whose_stock_constants_tell_put_each_
     for fam in stock:
         a = fam_aucs(fam)
         assert D.auc_offenders({fam: a}, {fam}) == [], (fam, a)
-        assert any(t.id not in {x.id for x in stock[fam]} for t in D.train_templates()[fam])
+        rot_ids = [t.id for t in D.train_templates()[fam]]
+        assert any(t.id not in {x.id for x in stock[fam]} for t in D.train_templates()[fam]) or (fam == "full_sample_rank" and rot_ids.count("full_sample_rank/pandas") == 8 * rot_ids.count("full_sample_rank/numpy"))
         only_stock = D.constant_aucs([{"id": f"{k}{c}", "twin": f"{k}{'C' if c == 'L' else 'L'}", "truth": "LEAK" if c == "L" else "CLEAN", "family": fam,
                                        "code": getattr(stock[fam][k % len(stock[fam])].make(random.Random(f"s/{fam}/{k}")), "leaky" if c == "L" else "clean")} for k in range(240) for c in "LC"])[fam]
         assert bool(D.auc_offenders({fam: only_stock}, {fam})) == (fam != "visible_partial"), (fam, only_stock)      # (the stock templates alone are out of band: that is why the family has run-5 templates)
@@ -685,18 +760,27 @@ def test_in_the_built_train_no_stand_in_or_new_kind_word_gives_unclear_away_unde
 
 def test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks(monkeypatch):
     empty = {"train": SimpleNamespace(items=[]), "dev": SimpleNamespace(items=[])}
-    rep_ok = {"a/b": {"similarity": 0.2, "nearest": "qcut_bucket", "mechanisms": []}}
+    rep_ok = {"a/b": {"similarity": 0.2, "nearest": "qcut_bucket", "constructs": []}}
     cal_ok = {"negative_max": 0.6, "control_min": 1.0, "stock_cousins": {}}
     # the empty builds hold every train family's absence as an AUC offender: the gate is over EVERY train family, so give the fake splits no gated family here
     monkeypatch.setattr(D, "TRAIN_FAMILIES5", ())
-    monkeypatch.setattr(D, "_COUSIN_CACHE", {"report": rep_ok, "controls": {}, "calibration": cal_ok})
+    ctl_ok = {"c1": {"family": "qcut_bucket", "flagged": ["qcut_bucket"]}}
+    monkeypatch.setattr(D, "_COUSIN_CACHE", {"report": rep_ok, "controls": {}, "calibration": cal_ok, "construct_controls": ctl_ok, "construct_negatives": {"n1": []}})
     assert D.check_properties(empty)["dev_hard5_neighbour"] == rep_ok and D.check_properties(empty)["cousin_tau"] == D.COUSIN_TAU
-    for bad, text in (({"a/b": {"similarity": 0.1, "nearest": None, "mechanisms": ["qcut_bucket"]}}, "cousins of a Dev-Hard5 template"),
-                      ({"a/b": {"similarity": 0.9, "nearest": "label_rolling", "mechanisms": []}}, "cousins of a Dev-Hard5 template")):
+    for bad, text in (({"a/b": {"similarity": 0.1, "nearest": None, "constructs": ["qcut_bucket"]}}, "cousins of a Dev-Hard5 template"),
+                      ({"a/b": {"similarity": 0.9, "nearest": "label_rolling", "constructs": []}}, "cousins of a Dev-Hard5 template")):
         monkeypatch.setitem(D._COUSIN_CACHE, "report", bad)
         with pytest.raises(D.BuildError, match=text):
             D.check_properties(empty)
     monkeypatch.setitem(D._COUSIN_CACHE, "report", rep_ok)
+    monkeypatch.setitem(D._COUSIN_CACHE, "construct_controls", {"c1": {"family": "qcut_bucket", "flagged": []}})
+    with pytest.raises(D.BuildError, match="construct controls the cousin test does not flag"):
+        D.check_properties(empty)
+    monkeypatch.setitem(D._COUSIN_CACHE, "construct_controls", ctl_ok)
+    monkeypatch.setitem(D._COUSIN_CACHE, "construct_negatives", {"n1": ["qcut_bucket"]})
+    with pytest.raises(D.BuildError, match="construct negatives the cousin test flags"):
+        D.check_properties(empty)
+    monkeypatch.setitem(D._COUSIN_CACHE, "construct_negatives", {"n1": []})
     for cal in ({"negative_max": 0.95, "control_min": 1.0, "stock_cousins": {}}, {"negative_max": 0.6, "control_min": 0.8, "stock_cousins": {}}):       # (the threshold is not between them)
         monkeypatch.setitem(D._COUSIN_CACHE, "calibration", cal)
         with pytest.raises(D.BuildError, match="COUSIN_TAU"):
@@ -710,6 +794,9 @@ def test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_bre
     with pytest.raises(D.BuildError, match=r"a constant on the pivot lines tells the truth.*shift_align"):
         D.check_properties(leaky)
     monkeypatch.setattr(D, "TRAIN_FAMILIES5", ())
+    flip = [{"id": f"f{j}", "family": "bfill", "truth": "LEAK" if j < 5 else "CLEAN", "code": "x = df['x'].bfill()\n"} for j in range(30)]
+    with pytest.raises(D.BuildError, match=r"a suspicious token tells the truth.*bfill"):
+        D.check_properties({"train": SimpleNamespace(items=flip), "dev": SimpleNamespace(items=[])})
     skew = [{"id": f"i{j}", "truth": "UNCLEAR" if j < 5 else "CLEAN", "code": "from labkit.params import X\n"} for j in range(10)] + [{"id": f"p{j}", "truth": "CLEAN", "code": "x = 1\n"} for j in range(100)]
     with pytest.raises(D.BuildError, match="differs between the items that import a project module"):
         D.check_properties({"train": SimpleNamespace(items=skew), "dev": SimpleNamespace(items=[])})
@@ -738,15 +825,15 @@ def test_every_sibling_helper_of_omitted_helper_source_is_also_written_into_deci
 
 
 def test_a_rank_rewrite_is_structural_and_is_not_counted_as_rescued():
-    tpl = next(t for t in D.new_train_templates() if t.id == "full_sample_rank/numpy_one")
-    assert [D.is_rescued(lk, cl) for lk, cl in D._draws(tpl, 60, "rk")] == [False] * 60
+    ids = [t.id for t in D.train_templates()["full_sample_rank"]]
+    assert "full_sample_rank/numpy_one" not in ids and ids.count("full_sample_rank/pandas") == 8 * ids.count("full_sample_rank/numpy")
     assert not D._SUSPICIOUS.search("out = x.rank(pct=True) - 0.5") and D.RESCUE_SHARE["full_sample_rank"] == 0.0
 
 
 def test_the_built_train_rescued_share_is_between_62_and_68_percent_and_every_flag_is_measured(built):
     byid = {i["id"]: i for i in built["train"]}
     rank = [i for i in built["train"] if i["family"] == "full_sample_rank" and i["truth"] == "LEAK"]
-    assert len(rank) == D.TRAIN_PAIRS["full_sample_rank"] and not any(i["meta"]["rescued"] for i in rank if i["template"] == "full_sample_rank/numpy_one")
+    assert len(rank) == D.TRAIN_PAIRS["full_sample_rank"] and not any(i["meta"]["rescued"] for i in rank)
     pairs = [i for i in built["train"] if i["truth"] == "LEAK"]
     share = sum(i["meta"]["rescued"] for i in pairs) / len(pairs)
     assert 0.62 <= share <= 0.68 and built["stats"]["train"]["rescued_share"] == pytest.approx(share, abs=5e-5)
@@ -821,7 +908,10 @@ K_PIVOT = [("test_every_way_of_moving_a_series_in_time_is_one_operation_and_a_wr
            ("test_a_pair_whose_pivot_is_a_bare_constant_is_compared_by_its_whole_body_and_a_pivot_is_what_differs",)]
 K_CTRL = [("test_the_positive_controls_all_see_the_dev_hard5_draws_they_respell",)]
 K_CAL = [("test_the_cousin_threshold_stands_between_the_controls_and_the_stock_templates_that_show_no_dev_hard5_mechanism",)]
-K_MECH = [("test_each_dev_hard5_mechanism_is_seen_in_every_way_it_is_written",)]
+K_MECH = [("test_each_dev_hard5_construct_is_seen_in_every_way_it_is_written_and_a_causal_use_is_not",)]
+K_CONS = [("test_the_construct_detectors_flag_every_positive_control_and_none_of_the_negatives",)]
+K_TOKEN = [("test_the_token_gate_names_a_family_and_token_whose_leak_share_is_outside_the_band",)]
+K_OWN = [("test_the_removed_templates_are_out_of_the_rotation_and_every_rescue_comes_from_its_own_familys_spec",)]
 K_PROPS = [("test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks",)]
 K_AUC = [("test_the_auc_of_a_constant_on_the_pivot_lines_is_one_for_a_giveaway_and_a_half_for_none_and_a_missing_integer_is_a_cue",)]
 K_LEAD = [("test_every_template_that_draws_a_lead_and_a_gap_draws_the_same_constants_for_leak_and_clean",)]
@@ -855,7 +945,7 @@ MUT = {
     "M22_finish_measures_rescued": ('meta["rescued"] = is_rescued(leak["code"], clean["code"])', 'meta["rescued"] = False', K_FINISH),
     "M23_rescue_share_interleave": ("due_r = ((k + 1) * n_r) // total - (k * n_r) // total", "due_r = 0", K_SPREAD),
     # the repair of the verifier's six findings: one mutant per property, each killed by the test named
-    "M11_cousin_families_check_off": ("        if nearest(lk, cl, ref)[0] >= COUSIN_TAU or mechanisms_of(lk) or mechanisms_of(cl):", "        if False:", K_COUSIN),
+    "M11_cousin_families_check_off": ("        if nearest(lk, cl, ref)[0] >= COUSIN_TAU or constructs_of(lk, cl):", "        if False:", K_COUSIN),
     "M12_cousins_are_refused": ("need(not cousins", "need(True", [("test_a_train_pair_that_is_a_dev_hard5_pair_written_another_way_is_a_cousin",)]),
     "M14_train_families": ('need(set(t["pairs_by_family"]) == set(TRAIN_FAMILIES5) and', 'need(True and', K_CHECK),
     # the repair of the verifier's six findings (round 1): one mutant per property, each killed by the test named
@@ -883,9 +973,24 @@ MUT = {
     "N13_direction_is_dropped": ('return ("SH" if neg is None else "SHF" if neg else "SHB", series)', 'return ("SH", series)', K_PIVOT),
     "N14_threshold_above_the_controls": ("COUSIN_TAU = 0.875", "COUSIN_TAU = 1.01", K_CAL),
     "N15_threshold_at_the_negatives": ("COUSIN_TAU = 0.875", "COUSIN_TAU = 0.5", K_CAL),
-    "N16_label_rolling_predicate_blind": ('MECHANISMS = {"label_rolling": _stat_of_moved, ', "MECHANISMS = {", K_MECH),
-    "N17_carries_moved_ignores_the_window_input": ('    return any(_carries_moved(c) for c in kids)', "    return False", K_MECH),
-    "N18_visible_callable_unseen": ("            self.callable_forward = True\n        return (\"SH\" if neg is None", "            pass\n        return (\"SH\" if neg is None", K_MECH),
+    "T1_token_band_open": ("TOKEN_BAND = (0.3, 0.7) ", "TOKEN_BAND = (0.0, 1.0) ", K_TOKEN),
+    "T2_token_min_items_huge": ("TOKEN_MIN_ITEMS = 20\n", "TOKEN_MIN_ITEMS = 2000\n", K_TOKEN),
+    "T3_token_gate_not_in_check_properties": ("    tok = token_offenders(tr)\n    if tok:", "    tok = token_offenders(tr)\n    if False:", K_PROPS),
+    "T4_token_counts_leak_only": ('if re.search(tk, it["code"]):', 'if re.search(tk, it["code"]) and it["truth"] == "LEAK":', K_TOKEN),
+    # the construct detectors, each blinded in turn: a positive control must catch it
+    "C1_label_rolling_blind": ("        if _stat_of_moved_code(code):\n            found.add(\"label_rolling\")", "        if False:\n            found.add(\"label_rolling\")", K_CONS),
+    "C2_qcut_bucket_blind": ("        if _rank_construct(tree):\n            found.add(\"qcut_bucket\")", "        if False:\n            found.add(\"qcut_bucket\")", K_CONS),
+    "C3_visible_callable_blind": ("        if _visible_callable(tree):\n            found.add(\"visible_callable\")", "        if False:\n            found.add(\"visible_callable\")", K_CONS),
+    "C4_resample_blind": ("    if any(_resample_signature(t) for t in ok):", "    if False:", K_CONS),
+    "C5_self_join_blind": ("    if any(sj) and (len(sj) == 1 or sj[0] != sj[1]):", "    if False:", K_CONS),
+    "C6_agg_is_not_an_aggregate": ('"nanstd", "nanvar", "nansum", "nanmax", "nanmin", "agg", "aggregate"))', '"nanstd", "nanvar", "nansum", "nanmax", "nanmin"))', K_CONS),
+    "C7_sliding_window_view_unseen": ('        if name == "sliding_window_view":\n            return ("WIN", args[0] if args else series)', '        if False:\n            return ("WIN", series)', K_CONS),
+    "C8_grouper_is_not_a_resample": ('if nm in ("resample", "Grouper"):', 'if nm in ("resample",):', K_CONS),
+    "C9_group_floor_shift_unseen": ('if any(isinstance(t, ast.Call) and _call_name(t) == "groupby" and any(_floor_bucket(a) for a in t.args) for t in ast.walk(inner)):\n                        sig.append(ast.unparse(s))                      # a group aggregate of a time bucket, read back by a shift',
+                                    'if False:\n                        sig.append(ast.unparse(s))', K_CONS),
+    "C10_rank_pct_unseen": ('"cut", "digitize"', '"cut", "digitize_"', K_CONS),
+    "C11_callable_default_unseen": ("def _looks_ahead(", "def _looks_ahead_blind(", K_CONS),
+    "C12_a_variable_shift_unseen": ("                self.params[tg.id] = st.value ", "                pass ", K_CONS),
     # round 2: the sibling helper names are written into decidable draws; R3 reads two vectorizers
     "S1_sibling_fixed": ('    sib = rng.choice(_SIBLINGS)\n    return imp + f"', '    sib = _SIBLINGS[0]\n    return imp + f"', K_SIB),
     "S2_one_vectorizer": ("    words = {v: giveaway_words(tr, v) for v in VECTORIZERS}", '    words = {v: giveaway_words(tr, v) for v in ("identifiers",)}', K_WORDS),

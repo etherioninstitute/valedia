@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import ast
 import builtins
+import copy
 import difflib
 import hashlib
 import importlib.util
@@ -81,10 +82,10 @@ DEV_PAIRS = {"sort_then_cumulate": 45, "slice_peek": 45, "label_rolling": 45, "v
              "qcut_bucket": 45, "self_join_key_offset": 70, "resample_closed_label": 70}
 DEV_UNCLEAR_ITEMS = {"unclear_config_object": 62, "unclear_callable_argument": 62, "unclear_partial": 63, "unclear_sort_key": 63}
 # the share of each family's draws that go to its rescued templates (the lag / window / anchor shapes lean to them)
-RESCUE_SHARE = {"shift_align": 0.8, "full_sample_scale": 0.75, "bfill": 0.8, "event_knowledge": 0.6, "fill_close_open": 0.75, "centered_window": 0.9, "reversed_pass": 0.0,
-                "future_shift_feature": 0.9, "group_aggregate": 0.9, "index_gather": 0.9, "full_sample_rank": 0.0, "convolution_same": 0.7, "shift_chain_cancel": 0.9,
-                "dataflow_shift": 0.9, "reverse_in_function": 0.0, "anchor_last": 0.9, "window_then_shift": 1.0, "mask_then_agg": 0.75, "roll_wrap": 0.75,
-                "zero_phase_filter": 0.65, "asof_merge_direction": 0.55, "expanding_vs_full_pipe": 0.6, "index_expr_slice": 1.0, "lagged_helper_net": 0.65}
+RESCUE_SHARE = {"shift_align": 0.95, "full_sample_scale": 0.9, "bfill": 0.95, "event_knowledge": 0.9, "fill_close_open": 0.9, "centered_window": 0.95, "reversed_pass": 0.0,
+                "future_shift_feature": 0.95, "group_aggregate": 0.0, "index_gather": 0.95, "full_sample_rank": 0.0, "convolution_same": 0.9, "shift_chain_cancel": 0.95,
+                "dataflow_shift": 0.95, "reverse_in_function": 0.0, "anchor_last": 0.95, "window_then_shift": 1.0, "mask_then_agg": 0.9, "roll_wrap": 0.9,
+                "zero_phase_filter": 0.9, "asof_merge_direction": 0.0, "expanding_vs_full_pipe": 0.9, "index_expr_slice": 1.0, "lagged_helper_net": 0.9}
 TRAIN_RESCUED_SHARE = 0.65                                   # the ruling's mix: about 65% rescued-CLEAN / corrupted-LEAK twins
 VISIBLE_CAP = 0.12                                           # the `visible_*` train families together, at most this share of the train pairs
 
@@ -433,20 +434,19 @@ def _sa_rescued_inline(rng, _unused=None) -> Draw:
 
 # --- bfill: a backward fill is a forward fill of the reversed series, reversed back --------------------------------------------------------------------------
 
-def _bf_rescued_roll(rng, _unused=None) -> Draw:
-    w = rng.randint(2, 9)
-    form = rng.choice(("iloc", "slice", "numpy"))
-    pair = {"iloc": ("df['x'].iloc[::-1].{a}().iloc[::-1]",), "slice": ("df['x'][::-1].{a}()[::-1]",), "numpy": ("pd.Series(df['x'].to_numpy()[::-1], index=df.index[::-1]).{a}().iloc[::-1]",)}[form][0]
-    body = f"{T._note(rng)}\ndef feature(df):\n@D@\n    @P@\n    feat = x.rolling({w}, min_periods=1).mean()\n    return feat.to_frame('feat')"
-    return T._two(T._indent_decoy(body), "x = " + pair.format(a="ffill"), "x = " + pair.format(a="bfill"), {"rescued": True}, rng, T._BF_DECOYS, 0.25)
+def _bf_rescued_limit(rng, _unused=None) -> Draw:
+    """A backward fill read `lead` bars ahead and then taken back by a shift of `gap` bars: clean when the gap is more than the lead (the fill reaches one bar). The `bfill` and the
+    negative shift are in both twins; the shift that takes the value back is what differs."""
+    ll, gl, lc, gc = _lead_gap(rng, 6, strict=True)
+    body = f"{T._note(rng)}\ndef feature(df):\n@D@\n    @P@\n    return x.to_frame('feat')"
+    return T._two(T._indent_decoy(body), f"x = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"x = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng, T._BF_DECOYS, 0.25)
 
 
 def _bf_rescued_assign(rng, _unused=None) -> Draw:
     k = rng.choice(("volume", "close", "ret"))
-    form = rng.choice(("iloc", "slice"))
-    pair = "df['x'].iloc[::-1].{a}().iloc[::-1]" if form == "iloc" else "df['x'][::-1].{a}()[::-1]"
+    ll, gl, lc, gc = _lead_gap(rng, 6, strict=True)
     body = f"def feature(df):\n    out = df[['x', '{k}']].copy()\n@D@\n    @P@\n    return out"
-    return T._two(T._indent_decoy(body), "out['x'] = " + pair.format(a="ffill"), "out['x'] = " + pair.format(a="bfill"), {"rescued": True}, rng, T._BF_DECOYS, 0.25)
+    return T._two(T._indent_decoy(body), f"out['x'] = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"out['x'] = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng, T._BF_DECOYS, 0.25)
 
 
 # --- event_knowledge (events): a figure is joined on its period, shifted by the stated publication lag (clean) or by less (a leak) -------------------------
@@ -511,6 +511,20 @@ def _fc_rescued(shape: str):
 
 def _fc_structural(shape: str):
     return _fc_run5(shape, False)
+
+
+# --- anchor_last: the anchor of each row is the last value of the whole series (leak) or of the prefix up to the row (clean) -----------------------------------------------------------
+
+def _al_rescued(rng, _unused=None) -> Draw:
+    col = rng.choice(("close", "volume"))
+    i = rng.choice(("k", "n", "m"))
+    whole = rng.choice(("len(x)", "x.size", "len(x.index)"))
+    form = rng.choice(("series", "ratio", "numpy"))
+    pick = {"series": "pd.Series([x.iloc[:{N}].iloc[-1] for {i} in range(len(x))], index=x.index)",
+            "ratio": "x / pd.Series([x.iloc[:{N}].iloc[-1] for {i} in range(len(x))], index=x.index)",
+            "numpy": "x - pd.Series([x.to_numpy()[:{N}][-1] for {i} in range(len(x))], index=x.index)"}[form]
+    body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+    return T._two(T._indent_decoy(body), "out = " + pick.format(N=whole, i=i), "out = " + pick.format(N=f"{i} + 1", i=i), {"rescued": True}, rng, T._F_DECOYS, 0.3)
 
 
 # --- full_sample_rank: the stock numpy spellings have the 1 of `w[-1]` on the clean line only; these carry it on the leak line too (`len(x) - 1`) -------------------------------------------------------------
@@ -997,20 +1011,19 @@ def _structural(fam: str) -> list:
 def _rescued_templates(fam: str) -> list:
     """The new rescued (AST-minimal, CLEAN holds a locally suspicious operation that its context makes causal) templates of a train family."""
     mk = lambda name, make: _tpl(fam, name, make)                          # noqa: E731
-    if fam in ("group_aggregate", "anchor_last"):
-        return [mk("rescued", _grp_make(fam))]
+    if fam == "anchor_last":
+        return [mk("rescued_loop", _al_rescued)]
     if fam in PAIR_FNS:
         return [mk("rescued", _pair_maker(PAIR_FNS[fam], cols=PAIR_COLS.get(fam, _COLS)))]
     return {
         "shift_align": [_tpl(fam, "rescued_series", _sa_rescued_series, "strat"), _tpl(fam, "rescued_inline", _sa_rescued_inline, "strat")],
-        "bfill": [mk("rescued_roll", _bf_rescued_roll), mk("rescued_assign", _bf_rescued_assign)],
+        "bfill": [mk("rescued_limit", _bf_rescued_limit), mk("rescued_assign", _bf_rescued_assign)],
         "event_knowledge": [_tpl(fam, "rescued_search", _ev_rescued_search, "events"), _tpl(fam, "rescued_loop", _ev_rescued_loop, "events")],
         "fill_close_open": [_tpl(fam, f"rescued_{s}", _fc_rescued(s), "fill") for s in ("series", "where", "numpy")],
         "index_gather": [mk("rescued", _ig_rescued)],
         "dataflow_shift": [mk("rescued", _df_rescued)],
         "lagged_helper_net": [mk("balanced", _lhn_balanced)],
         "zero_phase_filter": [mk("rescued", _zpf_rescued)],
-        "asof_merge_direction": [mk("nearest", _as_nearest), mk("forward", _as_forward)],
         "expanding_vs_full_pipe": [mk("rescued", _pipe_rescued)],
         "index_expr_slice": [mk("rescued_loop", _ix_rescued_loop), mk("rescued_comp", _ix_rescued_comp)],
     }.get(fam, [])
@@ -1019,7 +1032,7 @@ def _rescued_templates(fam: str) -> list:
 def _own_structural(fam: str) -> list:
     return {"asof_merge_direction": [_tpl(fam, "backward", _as_structural)],
             "fill_close_open": _structural("fill_close_open") + [_tpl("fill_close_open", f"balanced_{s}", _fc_structural(s), "fill") for s in ("series", "where", "numpy")] * 3,
-            "full_sample_rank": _structural("full_sample_rank") + [_tpl("full_sample_rank", "numpy_one", _fr_numpy)] * 6,
+            "full_sample_rank": _structural("full_sample_rank")[:1] * 8 + _structural("full_sample_rank")[1:],
             "reversed_pass": _structural("reversed_pass") + [_tpl("reversed_pass", "reversed_only", _rp_reversed_only)] * 8,
             "visible_partial": _structural("visible_partial") * 2 + [_tpl("visible_partial", "inverted", _vpa_inverted)],
             "expanding_vs_full_pipe": [_tpl(fam, "structural", _pipe_structural)],
@@ -1035,6 +1048,8 @@ def train_templates() -> dict:
             out[fam] = structural
         else:
             out[fam] = _spread(structural, _rescued_templates(fam), RESCUE_SHARE[fam])
+        if fam in FAMILY_TOKEN_DECOY_SPECS:
+            out[fam] = [_with_token_decoys(t, FAMILY_TOKEN_DECOY_SPECS[fam]) for t in out[fam]]
         out[fam] = [_with_project_decoy(t) for t in out[fam]]
     return out
 
@@ -1084,10 +1099,75 @@ def pair_sites(code_a: str, code_b: str) -> int:
 
 # a primitive that, read alone, looks like a leak: a negative shift or difference, a centered window, a reversal, a backward fill, a roll, a zero-phase filter, a same-length convolution,
 # a group's last value, a bar's `[-1]`, a rank, a bucket cut, a forward / nearest as-of match, a gradient, a sort, an index sum, a full-sample statistic of the series
-_SUSPICIOUS = re.compile("|".join((r"shift\(\s*-", r"(diff|pct_change)\(\s*-", r"center\s*=\s*True", r"\[::-1\]|np\.flip\(", r"\bbfill\b", r"interpolate\(", r"np\.roll\(",
-                                   r"\b(filtfilt|sosfiltfilt)\(", r"mode='same'", r"\.last\(", r"\[-1\]", r"\.tail\(", r"qcut|pd\.cut", r"\blag\([^()]*,\s*-",
-                                   r"transform\('(mean|max|last|sum|min|median)'\)", r"direction='(forward|nearest)'", r"np\.gradient", r"sort_values\(", r"np\.argsort",
-                                   r"\b(i|idx|j) \+ ", r"np\.arange\([^)]*\)\) \+ ", r"searchsorted\(", r"(?<![\w)\]])x\.(mean|std|max|min|median|sum|quantile)\(")))
+SUSPICIOUS_TOKENS = (r"shift\(\s*-", r"(diff|pct_change)\(\s*-", r"center\s*=\s*True", r"\[::-1\]|np\.flip\(", r"\bbfill\b", r"interpolate\(", r"np\.roll\(",
+                     r"\b(filtfilt|sosfiltfilt)\b", r"mode='same'", r"\.last\(", r"\[-1\]", r"\.tail\(", r"qcut|pd\.cut", r"\blag\([^()]*,\s*-",
+                     r"transform\('(mean|max|last|sum|min|median)'\)", r"direction='(forward|nearest)'", r"np\.gradient", r"sort_values\(", r"np\.argsort",
+                     r"\b(i|idx|j) \+ ", r"np\.arange\([^)]*\)\) \+ ", r"searchsorted\(", r"(?<![\w)\]])x\.(mean|std|max|min|median|sum|quantile)\(")
+_SUSPICIOUS = re.compile("|".join(SUSPICIOUS_TOKENS))
+TOKEN_BAND = (0.3, 0.7)                                      # P(LEAK | the code holds a suspicious token) in every train family, for every token held by TOKEN_MIN_ITEMS items or more
+TOKEN_MIN_ITEMS = 20
+
+
+def token_table(items: list) -> dict:
+    """{family: {token: (items holding it, P(LEAK | holds it))}} over the LEAK / CLEAN items (the code as written, comments included), for the tokens held by TOKEN_MIN_ITEMS or more."""
+    cnt: dict = {}
+    for it in items:
+        if it["truth"] not in ("LEAK", "CLEAN"):
+            continue
+        row = cnt.setdefault(it.get("family", ""), {})
+        for tk in SUSPICIOUS_TOKENS:
+            if re.search(tk, it["code"]):
+                n, lk = row.get(tk, (0, 0))
+                row[tk] = (n + 1, lk + (it["truth"] == "LEAK"))
+    return {f: {tk: (n, round(lk / n, 3)) for tk, (n, lk) in sorted(row.items()) if n >= TOKEN_MIN_ITEMS} for f, row in sorted(cnt.items())}
+
+
+def token_offenders(items: list) -> list:
+    """(family, token, items, P(LEAK)) for every family and token outside TOKEN_BAND."""
+    lo, hi = TOKEN_BAND
+    return [(f, tk, n, p) for f, row in token_table(items).items() for tk, (n, p) in row.items() if not lo <= p <= hi]
+
+
+# --- token decoys: a line no output depends on, in BOTH twins of a draw, that holds a suspicious token the family's twins would otherwise hold on one side only
+_NEGSHIFT_DECOYS = ("fwd_label = df['close'].shift(-1)  # evaluation label, not used here", "next_close = df['close'].shift(-2)  # kept for the report")
+_REVERSED_DECOYS = ("order_check = df['close'].to_numpy()[::-1]  # reversed copy for the run log", "tail_view = df['close'].iloc[::-1]  # printed in the run log")
+_DIRECTION_DECOYS = ("join_log = pd.merge_asof(df[['ts']], df[['ts']], on='ts', direction='forward')  # run log only",
+                     "join_view = pd.merge_asof(df[['ts']], df[['ts']], on='ts', direction='nearest')  # printed in the run log")
+_TRANSFORM_DECOYS = ("block_mean = df['close'].groupby(df['ts'] // 8).transform('mean')  # printed in the run log",
+                     "block_max = df['close'].groupby(df['ts'] // 5).transform('max')  # kept for the report")
+_XSTAT_DECOYS = ("describe = lambda x: x.mean()  # run log helper, never called", "peak = lambda x: x.max()  # kept for the report, never called")
+_CENTER_DECOYS = ("smooth_log = df['close'].rolling(5, center=True).mean()  # plotted only",)
+TOKEN_DECOY_LINES = {"negshift": _NEGSHIFT_DECOYS, "reversed": _REVERSED_DECOYS, "direction": _DIRECTION_DECOYS, "transform": _TRANSFORM_DECOYS, "xstat": _XSTAT_DECOYS, "center": _CENTER_DECOYS}
+# the share of a family's draws that carry the decoy (both twins), set so that P(LEAK | token) of the family lies inside TOKEN_BAND (`token_offenders` checks it on the built data)
+FAMILY_TOKEN_DECOY_SPECS: dict = {"full_sample_scale": (("xstat", 0.5),), "fill_close_open": (("negshift", 0.9),), "reversed_pass": (("reversed", 0.7),), "group_aggregate": (("transform", 0.7),),
+                             "reverse_in_function": (("negshift", 0.4),), "asof_merge_direction": (("direction", 0.7),),
+                             "visible_helper": (("center", 0.7), ("xstat", 0.7))}
+
+
+def _insert_before_return(code: str, line: str) -> str:
+    lines = code.split("\n")
+    start = next((k for k, ln in enumerate(lines) if re.match(r"def \w+\(df\b", ln)), None)
+    if start is None:
+        return code
+    for k in range(start + 1, len(lines)):
+        if lines[k].startswith("    return "):
+            return "\n".join(lines[:k] + ["    " + line] + lines[k:])
+    return code
+
+
+def _with_token_decoys(tpl: Template, specs: tuple) -> Template:
+    """The template `tpl`, with, in each of its draws, each decoy of `specs` ((key of TOKEN_DECOY_LINES, probability)) added to both twins."""
+    inner = tpl.make
+
+    def make(rng, k=None):
+        d = inner(rng, k) if getattr(inner, "indexed", False) else inner(rng)
+        for key, q in specs:
+            if rng.random() < q:
+                line = rng.choice(TOKEN_DECOY_LINES[key])
+                d.leaky, d.clean = _insert_before_return(d.leaky, line), _insert_before_return(d.clean, line)
+        return d
+    make.indexed = getattr(inner, "indexed", False)
+    return Template(tpl.id, tpl.family, tpl.kind, make, tpl.unclear)
 
 
 def _decoy_heads() -> set:
@@ -1188,7 +1268,7 @@ _IDENT_FUNCS = frozenset(("float", "int", "list", "asarray", "array", "Series", 
 _PAD_FUNCS = frozenset(("concatenate", "append", "hstack", "vstack", "pad", "r_"))
 _CONST_MAKERS = frozenset(("zeros", "full", "ones", "empty", "nan", "full_like", "zeros_like", "nan_to_num"))
 _AGGS = frozenset(("mean", "median", "var", "std", "skew", "kurt", "kurtosis", "max", "min", "sum", "count", "quantile", "sem", "prod", "first", "last", "nanmean", "nanmedian",
-                   "nanstd", "nanvar", "nansum", "nanmax", "nanmin"))
+                   "nanstd", "nanvar", "nansum", "nanmax", "nanmin", "agg", "aggregate"))
 _WINDOWS = frozenset(("rolling", "expanding", "ewm"))
 _CUMS = frozenset(("cumsum", "cumprod", "cummax", "cummin", "cumcount"))
 _BUILTINS = frozenset(("len", "range", "min", "max", "abs", "sum", "sorted", "enumerate", "zip", "round", "bool", "str", "isinstance", "print", "all", "any", "reversed"))
@@ -1255,6 +1335,8 @@ class _Norm:
         t = self.expr(st.value, env)
         for tg in (st.targets if isinstance(st, ast.Assign) else [st.target]):
             self._bind(tg, t, env)
+            if isinstance(tg, ast.Name) and (isinstance(st.value, ast.Constant) or (isinstance(st.value, ast.UnaryOp) and isinstance(st.value.operand, ast.Constant))):
+                self.params[tg.id] = st.value                          # a number held in a name (`k = -1`) is the number where the name is used
         if record:
             self.stmts.append((ast.dump(st), t))
 
@@ -1416,6 +1498,10 @@ class _Norm:
         for k in n.keywords:
             if k.arg in ("periods", "shift", "lag"):
                 amount = k.value
+        if name == "sliding_window_view":
+            return ("WIN", args[0] if args else series)
+        if name in _AGGS and module and args and args[0][0] == "WIN":
+            return ("WSTAT", args[0][1])
         if name in _MOVE_NAMES:
             return self._move(series, amount)
         if name in _DIFF_NAMES:
@@ -1573,19 +1659,309 @@ def _self_join(t) -> bool:
     return any(n[0] in ("merge", "join") for n in tree_nodes(t))
 
 
-MECHANISMS = {"label_rolling": _stat_of_moved, "qcut_bucket": _quantile_bucket, "resample_closed_label": _resample, "self_join_key_offset": _self_join}
+# --- the Dev-Hard5 constructs, found in the syntax tree (the final definition of a cousin) ----------------------------------------------------------------------------------------------
+# A template this file adds is a cousin of a Dev-Hard5 family when its DECISIVE step (the construct whose change flips the truth) uses that family's construct, in any spelling:
+#   resample_closed_label: time-bucketing (`resample`, `pd.Grouper`, a `groupby` on a floor division of a time key, a bucket stamp `ts // w * w`) where the stamp, `closed` / `label`, or a shift by
+#                          the bucket width decides;
+#   self_join_key_offset:  aligning a frame or series to itself through arithmetic on a time key (`merge`, `merge_asof`, `join`, `map`, `reindex`, a dict lookup) where that arithmetic decides
+#                          (it differs between the twins);
+#   qcut_bucket:           a quantile or rank bucketing or ranking (`qcut`, `cut`, `digitize`, `rank`, `rankdata`, a double `argsort`, a rank written as `expanding().apply(lambda w: (w <= w[-1]).mean())`);
+#   visible_callable:      a function defined in view and called by name whose body (a negative shift, a reversal, `center=True`, an `iloc[k:]`) or default argument decides the direction;
+#   label_rolling:         a windowed aggregate (`rolling` / `expanding` / `ewm` with a statistic, `agg`, `aggregate`, `apply`, `sliding_window_view`, a cumulative sum) of a forward-moved series.
+# The detectors read the tree (calls, keywords, subscripts, arithmetic, the names a value was bound to), never a name string.
+
+_TIME_NAMES = frozenset(("ts", "t", "time", "date", "timestamp", "stamp", "bar", "t0", "idx_time"))
+_FWD_CALLS = frozenset(("shift", "tshift", "lag", "delay", "diff", "pct_change"))
+_KEY_CALLS = frozenset(("merge", "merge_asof", "join", "map", "reindex", "get", "replace"))
+_RANK_CALLS = frozenset(("qcut", "cut", "digitize", "rank", "rankdata", "percentileofscore"))
 
 
-def mechanisms_of(code: str) -> list:
-    """The Dev-Hard5 mechanisms (by family) that the snippet's normalised statements or return value show."""
+def _parse(code: str):
+    try:
+        return ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+
+
+class _Bind(ast.NodeTransformer):
+    """The tree with each name replaced by the value it was bound to (once, up to a depth), so that a value that went through a name is seen where it is used."""
+
+    def __init__(self, env: dict, depth: int = 4):
+        self.env, self.depth = env, depth
+
+    def visit_Name(self, node):
+        if self.depth > 0 and isinstance(node.ctx, ast.Load) and node.id in self.env:
+            v = copy.deepcopy(self.env[node.id])
+            return _Bind({k: x for k, x in self.env.items() if k != node.id}, self.depth - 1).visit(v)
+        return node
+
+
+def _bindings(tree) -> dict:
+    env: dict = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            env[node.targets[0].id] = node.value
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+            env[node.target.id] = node.value
+    return env
+
+
+def _statements(tree) -> list:
+    """Every expression the snippet computes, with its names bound (the value of every assignment, return and expression statement, outermost first)."""
+    env = _bindings(tree)
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.Return, ast.Expr, ast.AugAssign)) and getattr(node, "value", None) is not None:
+            out.append(_Bind(env).visit(copy.deepcopy(node.value)))
+    return out
+
+
+def _call_name(c) -> str | None:
+    return c.func.attr if isinstance(c.func, ast.Attribute) else (c.func.id if isinstance(c.func, ast.Name) else None)
+
+
+def _timeish(n) -> bool:
+    for s in ast.walk(n):
+        if isinstance(s, ast.Subscript) and isinstance(s.slice, ast.Constant) and isinstance(s.slice.value, str) and s.slice.value in _TIME_NAMES:
+            return True
+        if isinstance(s, ast.Name) and s.id in _TIME_NAMES:
+            return True
+        if isinstance(s, ast.Attribute) and s.attr in ("index",):
+            return True
+    return False
+
+
+def _key_arith(n) -> list:
+    """The arithmetic (a sum or a difference) on a time key found in the tree, as source text."""
+    out = []
+    for s in ast.walk(n):
+        if isinstance(s, ast.BinOp) and isinstance(s.op, (ast.Add, ast.Sub)) and (_timeish(s.left) != _timeish(s.right)):
+            out.append(ast.unparse(s))
+    return out
+
+
+def _floor_bucket(n) -> bool:
+    for s in ast.walk(n):
+        if isinstance(s, ast.BinOp) and isinstance(s.op, ast.FloorDiv) and _timeish(s.left):
+            return True
+        if isinstance(s, ast.Call) and _call_name(s) in ("floor", "ceil") and _timeish(s):
+            return True
+    return False
+
+
+def _resample_signature(tree) -> list:
+    """The time-bucketing calls whose stamp, closed / label or shift can decide (empty when the snippet buckets time in no such way)."""
+    sig = []
+    for e in _statements(tree):
+        for s in ast.walk(e):
+            if isinstance(s, ast.Call):
+                nm = _call_name(s)
+                if nm in ("resample", "Grouper"):
+                    sig.append(ast.unparse(s))
+                elif nm == "shift" and isinstance(s.func, ast.Attribute):
+                    inner = s.func.value
+                    if any(isinstance(t, ast.Call) and _call_name(t) == "groupby" and any(_floor_bucket(a) for a in t.args) for t in ast.walk(inner)):
+                        sig.append(ast.unparse(s))                      # a group aggregate of a time bucket, read back by a shift
+                elif nm in ("transform", "agg", "aggregate", "apply", "first", "last") and isinstance(s.func, ast.Attribute):
+                    inner = s.func.value
+                    stamp = nm in ("first", "last") or any(isinstance(a, ast.Constant) and a.value in ("first", "last") for a in s.args) or any(
+                        isinstance(a, ast.Lambda) and any(isinstance(q, ast.Subscript) and isinstance(q.slice, (ast.Constant, ast.UnaryOp)) for q in ast.walk(a)) for a in s.args)
+                    if stamp and any(isinstance(t, ast.Call) and _call_name(t) == "groupby" and any(_floor_bucket(a) for a in t.args) for t in ast.walk(inner)):
+                        sig.append(ast.unparse(s))                      # the first / last value of a time bucket: its stamp
+            if isinstance(s, ast.BinOp) and isinstance(s.op, ast.Mult) and isinstance(s.left, ast.BinOp) and isinstance(s.left.op, ast.FloorDiv) and _timeish(s.left.left):
+                sig.append(ast.unparse(s))                             # a bucket stamp `(ts // w) * w`
+    return sorted(set(sig))
+
+
+def _self_join_signature(tree) -> list:
+    """The key arithmetic on a time key that feeds a merge / join / map / reindex / `get`, or sits in the keys of a dict or in the index of a series built from the data (source text, names bound)."""
+    sig = []
+    for e in _statements(tree):
+        for s in ast.walk(e):
+            if isinstance(s, ast.Call):
+                nm = _call_name(s)
+                if nm in _KEY_CALLS or nm == "dict":
+                    sig += _key_arith(s)
+                elif nm in ("Series", "DataFrame"):
+                    sig += [a for k in s.keywords if k.arg == "index" for a in _key_arith(k.value)]
+            elif isinstance(s, (ast.Dict, ast.DictComp)):
+                sig += _key_arith(s)
+    return sorted(set(sig))
+
+
+def _is_rank_lambda(lam) -> bool:
+    """`lambda w: (w <= w[-1]).mean()` and its kin: a comparison against a value of the window, counted (a rank written out)."""
+    has_cmp = any(isinstance(s, ast.Compare) for s in ast.walk(lam.body))
+    has_count = any(isinstance(s, ast.Call) and _call_name(s) in ("mean", "sum", "count_nonzero", "count") for s in ast.walk(lam.body))
+    return has_cmp and has_count
+
+
+def _rank_construct(tree) -> bool:
+    for s in ast.walk(tree):
+        if isinstance(s, ast.Call):
+            nm = _call_name(s)
+            if nm in _RANK_CALLS:
+                return True
+            if nm == "argsort" and any(isinstance(a, ast.Call) and _call_name(a) == "argsort" for a in ast.walk(s) if a is not s):
+                return True
+            if nm == "apply" and any(isinstance(a, ast.Lambda) and _is_rank_lambda(a) for a in s.args):
+                return True
+    return False
+
+
+def _negative_value(n, defaults: dict) -> bool:
+    if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+        return True
+    if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+        return n.value < 0
+    if isinstance(n, ast.Name) and n.id in defaults:
+        return _negative_value(defaults[n.id], {})
+    return False
+
+
+def _looks_ahead(fn) -> bool:
+    """A function's body (with its default arguments) reads ahead: a negative shift, a centred window, a reversal, a slice that starts after the bar."""
+    args = fn.args
+    pos = args.args[len(args.args) - len(args.defaults):]
+    defaults = {a.arg: d for a, d in zip(pos, args.defaults)} | {a.arg: d for a, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None}
+    for s in ast.walk(fn):
+        if isinstance(s, ast.Call):
+            nm = _call_name(s)
+            arg = s.args[0] if s.args else next((k.value for k in s.keywords if k.arg in ("periods", "shift", "lag")), None)
+            if nm in _FWD_CALLS and arg is not None and _negative_value(arg, defaults):
+                return True
+            if nm == "roll" and len(s.args) > 1 and _negative_value(s.args[1], defaults):
+                return True
+            for k in s.keywords:
+                if k.arg == "center" and ((isinstance(k.value, ast.Constant) and k.value.value is True) or (isinstance(k.value, ast.Name) and isinstance(defaults.get(k.value.id), ast.Constant) and defaults[k.value.id].value is True)):
+                    return True
+            if nm == "flip":
+                return True
+        if isinstance(s, ast.Subscript) and isinstance(s.slice, ast.Slice):
+            sl = s.slice
+            if sl.step is not None and _negative_value(sl.step, {}):
+                return True
+            if sl.lower is not None and sl.upper is None and sl.step is None and isinstance(sl.lower, ast.Constant) and isinstance(sl.lower.value, int) and sl.lower.value > 0:
+                return True
+    return False
+
+
+def _visible_callable(tree) -> bool:
+    defs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    if len(defs) < 2:
+        return False
+    entry = list(defs)[-1] if "feature" not in defs else "feature"
+    called = {_call_name(c) for fn in defs.values() for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+    called |= {c.func.id for c in ast.walk(tree) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+    return any(nm in defs and nm != entry and _looks_ahead(defs[nm]) for nm in called)
+
+
+def _stat_of_moved_code(code: str) -> bool:
     nm = norm_body(code, fwd=True)
-    if nm is None:
-        return []
-    trees = [nm.final_ret] + [t for _d, t in nm.stmts]
-    found = {f for f, fn in MECHANISMS.items() if any(fn(t) for t in trees)}
-    if nm.callable_forward:                                    # visible_callable: a callable the snippet defines that looks ahead by itself
-        found.add("visible_callable")
+    return nm is not None and any(_stat_of_moved(t) for t in [nm.final_ret] + [t for _d, t in nm.stmts])
+
+
+def constructs_of(leak: str, clean: str | None = None) -> list:
+    """The Dev-Hard5 families whose construct is in this snippet (or pair of twins): label_rolling, qcut_bucket and visible_callable when either twin shows the construct;
+    resample_closed_label when a twin buckets time by a stamp, `closed` / `label` or a shift; self_join_key_offset when the key arithmetic of a join / map / reindex is there and (given a
+    pair) is not the same in both twins, so that it is what decides."""
+    twins = [c for c in (leak, clean) if c is not None]
+    trees = [_parse(c) for c in twins]
+    found: set = set()
+    for code, tree in zip(twins, trees):
+        if tree is None:
+            continue
+        if _stat_of_moved_code(code):
+            found.add("label_rolling")
+        if _rank_construct(tree):
+            found.add("qcut_bucket")
+        if _visible_callable(tree):
+            found.add("visible_callable")
+    ok = [t for t in trees if t is not None]
+    if any(_resample_signature(t) for t in ok):
+        found.add("resample_closed_label")
+    sj = [_self_join_signature(t) for t in ok]
+    if any(sj) and (len(sj) == 1 or sj[0] != sj[1]):
+        found.add("self_join_key_offset")
     return sorted(found)
+
+
+
+
+# --- the construct controls: real snippets (a pair of twins each) that use a Dev-Hard5 construct in a spelling the five families' own templates do not, and the templates removed from Train
+# for being cousins; `constructs_of` must name the family of every one of them
+
+def _snip(lines: list, head: str = "") -> str:
+    return head + "def feature(df):\n    x = df['close']\n" + "".join(f"    {ln}\n" for ln in lines) + "    return out.to_frame('out')\n"
+
+
+def _pair_snip(tmpl: list, a: str, b: str, head: str = "") -> tuple:
+    return _snip([ln.replace("@", a) for ln in tmpl], head.replace("@", a)), _snip([ln.replace("@", b) for ln in tmpl], head.replace("@", b))
+
+
+_SWV = "np.lib.stride_tricks.sliding_window_view"
+CONSTRUCT_CONTROLS = {
+    # label_rolling: a windowed aggregate of a forward-moved return
+    "rolling_agg_var": ("label_rolling", *_pair_snip(["ret = x.pct_change().shift(-1)@", "out = ret.rolling(5).agg('var')"], "", ".shift(1)")),
+    "rolling_aggregate_np_var": ("label_rolling", *_pair_snip(["ret = x.pct_change().shift(-1)@", "out = ret.rolling(5).aggregate(np.var)"], "", ".shift(1)")),
+    "sliding_window_view_mean": ("label_rolling", *_pair_snip(["ret = x.pct_change().shift(-1)@.fillna(0.0)", f"v = {_SWV}(ret.to_numpy(), 5)", "out = pd.Series(np.r_[np.full(4, np.nan), v.mean(axis=1)], index=x.index)"], "", ".shift(1)")),
+    "sliding_window_view_np_std": ("label_rolling", *_pair_snip(["ret = x.pct_change().shift(-1)@.fillna(0.0)", f"v = {_SWV}(ret.to_numpy(), 5)", "out = pd.Series(np.r_[np.full(4, np.nan), np.std(v, axis=1)], index=x.index)"], "", ".shift(1)")),
+    "shift_amount_in_a_variable": ("label_rolling", *_pair_snip(["k = @", "out = x.pct_change().shift(k).rolling(5).mean()"], "-1", "1")),
+    "expanding_apply_of_forward": ("label_rolling", *_pair_snip(["ret = x.pct_change().shift(-1)@", "out = ret.expanding().apply(lambda w: w.max() - w.min(), raw=True)"], "", ".shift(1)")),
+    "ewm_of_forward_numpy_roll": ("label_rolling", *_pair_snip(["ret = pd.Series(np.roll(x.pct_change().to_numpy(), -1)@, index=x.index)", "out = ret.ewm(span=5).mean()"], "", "")),
+    "windowed_cumsum": ("label_rolling", *_pair_snip(["ret = x.pct_change().shift(-1)@", "c = ret.cumsum()", "out = c - c.shift(5)"], "", ".shift(1)")),
+    # qcut_bucket: a quantile or rank bucketing or ranking, full against causal
+    "floor_of_rank": ("qcut_bucket", _snip(["out = np.floor(x.rank(pct=True) * 4)"]), _snip(["out = np.floor(x.expanding().rank(pct=True) * 4)"])),
+    "digitize_on_quantiles": ("qcut_bucket", _snip(["out = pd.Series(np.digitize(x, np.quantile(x, [0.25, 0.5, 0.75])), index=x.index)"]),
+                              _snip(["out = x.expanding().apply(lambda w: np.digitize(w[-1], np.quantile(w, [0.25, 0.5, 0.75])), raw=True)"])),
+    "double_argsort": ("qcut_bucket", _snip(["out = pd.Series(np.argsort(np.argsort(x.to_numpy())) / len(x), index=x.index)"]), _snip(["out = x.expanding().apply(lambda w: (w <= w[-1]).mean(), raw=True)"])),
+    "rolling_rank_written_out": ("qcut_bucket", _snip(["out = x.rolling(20).apply(lambda w: (w < w[-1]).sum() / len(w), raw=True)"]), _snip(["out = x.rolling(20).mean()"])),
+    "qcut_labels": ("qcut_bucket", _snip(["out = pd.qcut(x, 4, labels=False)"]), _snip(["out = x.rolling(20).apply(lambda w: pd.qcut(w, 4, labels=False)[-1], raw=False)"])),
+    # resample_closed_label: time-bucketing where the stamp, closed / label or a shift by the width decides
+    "groupby_floor_div_shift": ("resample_closed_label", *_pair_snip(["out = x.groupby(df['ts'] // 8).transform('mean').shift(@)"], "2", "8")),
+    "grouper_closed_label": ("resample_closed_label", *_pair_snip(["out = x.groupby(pd.Grouper(freq='4h', closed='left', label='@')).transform('last')"], "left", "right")),
+    "resample_closed_label": ("resample_closed_label", *_pair_snip(["out = x.resample('4h', closed='@', label='@').last().reindex(x.index, method='ffill')"], "right", "left")),
+    "bucket_stamp_by_floor_division": ("resample_closed_label", *_pair_snip(["stamp = (df['ts'] // 4) * 4", "out = x.groupby(stamp).transform('last').shift(@)"], "1", "4")),
+    # self_join_key_offset: the frame or series aligned to itself through arithmetic on a time key
+    "merge_asof_on_shifted_key": ("self_join_key_offset", *_pair_snip(["left = pd.DataFrame({'t': df['ts'] @ 2})", "right = pd.DataFrame({'t': df['ts'], 'v': x})", "out = pd.merge_asof(left, right, on='t')['v']"], "-", "+")),
+    "dict_map_on_shifted_key": ("self_join_key_offset", *_pair_snip(["d = dict(zip(df['ts'] @ 3, x))", "out = df['ts'].map(d)"], "+", "-")),
+    "reindex_on_shifted_key": ("self_join_key_offset", *_pair_snip(["out = pd.Series(x.to_numpy(), index=df['ts'] @ 2).reindex(df['ts'])"], "-", "+")),
+    "merge_of_a_shifted_copy": ("self_join_key_offset", *_pair_snip(["out = df.merge(df.assign(ts=df['ts'] @ 2), on='ts')['close']"], "-", "+")),
+    # visible_callable: a function defined in view and called by name
+    "callable_iloc_slice": ("visible_callable", _snip(["out = peek(x)"], "def peek(s):\n    return s.iloc[2:].reindex(s.index)\n\n\n"), _snip(["out = peek(x)"], "def peek(s):\n    return s.iloc[:-2].reindex(s.index)\n\n\n")),
+    "callable_default_k": ("visible_callable", *_pair_snip(["out = lagged(x)"], "-2", "2", "def lagged(s, k=@):\n    return s.shift(k)\n\n\n")),
+    "callable_centered_default": ("visible_callable", *_pair_snip(["out = smooth(x)"], "True", "False", "def smooth(s, w=5, mid=@):\n    return s.rolling(w, center=mid).mean()\n\n\n")),
+    "callable_reversed_body": ("visible_callable", _snip(["out = run(x)"], "def run(s):\n    return s[::-1].cummax()[::-1]\n\n\n"), _snip(["out = run(x)"], "def run(s):\n    return s.cummax()\n\n\n")),
+    "callable_negative_shift": ("visible_callable", _snip(["out = nxt(x)"], "def nxt(s):\n    return s.shift(-1)\n\n\n"), _snip(["out = nxt(x)"], "def nxt(s):\n    return s.shift(1)\n\n\n")),
+}
+# the snippets that use none of the constructs (their decisive step is another one); `constructs_of` must name no family for any of them
+CONSTRUCT_NEGATIVES = {
+    "causal_rolling_of_a_lag": _pair_snip(["out = x.pct_change().shift(@).rolling(5).mean()"], "1", "2"),
+    "group_transform_without_a_shift": _pair_snip(["out = x.groupby(df['ts'] // 8).transform('@')"], "mean", "median"),
+    "asof_direction_only": _pair_snip(["left = pd.DataFrame({'t': df['ts'] + 0.5})", "right = pd.DataFrame({'t': df['ts'], 'v': x})", "out = pd.merge_asof(left, right, on='t', direction='@')['v']"], "forward", "backward"),
+    "full_against_expanding_scale": (_snip(["out = (x - x.mean()) / x.std()"]), _snip(["out = (x - x.expanding().mean()) / x.expanding().std()"])),
+    "mask_of_the_future": _pair_snip(["out = x.where(x.shift(@) > 0).rolling(5).mean()"], "-1", "1"),
+    "causal_helper_in_view": _pair_snip(["out = smooth(x)"], "5", "8", "def smooth(s):\n    return s.rolling(@).mean()\n\n\n"),
+    "centered_window_in_place": (_snip(["out = x.rolling(5, center=True).mean()"]), _snip(["out = x.rolling(5).mean()"])),
+    "searchsorted_publication_lag": (_snip(["known = df['ts'].to_numpy() + 2", "out = np.searchsorted(known, df['ts'].to_numpy())"]), _snip(["known = df['ts'].to_numpy() + 4", "out = np.searchsorted(known, df['ts'].to_numpy())"])),
+}
+# the templates this branch removed for being cousins, kept so that the detector is shown to flag them
+REMOVED_H1 = {"group_aggregate/rescued": ("resample_closed_label", _grp_make("group_aggregate")), "anchor_last/rescued": ("resample_closed_label", _grp_make("anchor_last")),
+              "asof_merge_direction/nearest": ("self_join_key_offset", _as_nearest), "asof_merge_direction/forward": ("self_join_key_offset", _as_forward),
+              "full_sample_rank/numpy_one": ("qcut_bucket", _fr_numpy)}
+
+
+def construct_control_report(n: int = 12) -> dict:
+    """{name: {"family": the family it uses the construct of, "flagged": what `constructs_of` names for it (every draw of a removed template, the pair of a control)}}."""
+    out = {name: {"family": fam, "flagged": constructs_of(lk, cl)} for name, (fam, lk, cl) in CONSTRUCT_CONTROLS.items()}
+    for name, (fam, make) in REMOVED_H1.items():
+        hits = [fam in constructs_of(d.leaky, d.clean) for d in (make(random.Random(f"h1/{name}/{i}")) for i in range(n))]
+        out["removed:" + name] = {"family": fam, "flagged": [fam] if all(hits) else [], "draws": n, "flagged_draws": sum(hits)}
+    return out
+
+
+def construct_negative_report() -> dict:
+    return {name: constructs_of(lk, cl) for name, (lk, cl) in CONSTRUCT_NEGATIVES.items()}
 
 
 # --- the reference: draws of the Dev-Hard5 families' own templates
@@ -1660,25 +2036,25 @@ def body_nearest(code: str, ref: dict) -> tuple | None:
 
 
 def cousin_report(n: int = 30, ref: dict | None = None) -> dict:
-    """For each template this file adds to Train: {"similarity": the nearest Dev-Hard5 tree's, "nearest": its family, "mechanisms": the Dev-Hard5 mechanisms its draws show}."""
+    """For each template this file adds to Train: {"similarity": the nearest Dev-Hard5 tree's, "nearest": its family, "constructs": the Dev-Hard5 mechanisms its draws show}."""
     ref = ref or dev_hard_reference()
     out = {}
     for t in new_train_templates():
         best, mech = (0.0, None), set()
         for lk, cl in _draws(t, n, "cousin-new"):
             best = max(best, nearest(lk, cl, ref), key=lambda x: x[0])
-            mech |= set(mechanisms_of(lk)) | set(mechanisms_of(cl))
-        out[t.id] = {"similarity": round(best[0], 3), "nearest": best[1], "mechanisms": sorted(mech)}
+            mech |= set(constructs_of(lk, cl))
+        out[t.id] = {"similarity": round(best[0], 3), "nearest": best[1], "constructs": sorted(mech)}
     return out
 
 
 def cousins_of(report: dict) -> list:
     """The templates of a `cousin_report` that are cousins: a similarity of COUSIN_TAU or more, or a Dev-Hard5 mechanism."""
-    return sorted(k for k, v in report.items() if v["similarity"] >= COUSIN_TAU or v["mechanisms"])
+    return sorted(k for k, v in report.items() if v["similarity"] >= COUSIN_TAU or v["constructs"])
 
 
 def negative_report(n: int = 20, ref: dict | None = None) -> dict:
-    """The stock train templates (those `c2_tasks` has): {id: {"similarity", "nearest", "mechanisms"}}; a template with no mechanism is a negative (it must stay below COUSIN_TAU)."""
+    """The stock train templates (those `c2_tasks` has): {id: {"similarity", "nearest", "constructs"}}; a template with no mechanism is a negative (it must stay below COUSIN_TAU)."""
     ref = ref or dev_hard_reference()
     out = {}
     for fam in tuple(T.TRAIN_FAMILIES) + MOVED_TO_TRAIN:
@@ -1686,8 +2062,8 @@ def negative_report(n: int = 20, ref: dict | None = None) -> dict:
             best, mech = (0.0, None), set()
             for lk, cl in _draws(t, n, "cousin-neg"):
                 best = max(best, nearest(lk, cl, ref), key=lambda x: x[0])
-                mech |= set(mechanisms_of(lk)) | set(mechanisms_of(cl))
-            out[t.id] = {"similarity": round(best[0], 3), "nearest": best[1], "mechanisms": sorted(mech)}
+                mech |= set(constructs_of(lk, cl))
+            out[t.id] = {"similarity": round(best[0], 3), "nearest": best[1], "constructs": sorted(mech)}
     return out
 
 
@@ -1857,7 +2233,7 @@ def control_report(n: int = 6, ref: dict | None = None) -> dict:
                     fam_low[f] = min(s, fam_low.get(f, 1.0))
                     if s < low:
                         low, worst = s, f
-                    if f == "label_rolling" and name in FORWARD_CONTROLS and fn(lk) is not None and "label_rolling" not in mechanisms_of(a):
+                    if f == "label_rolling" and name in FORWARD_CONTROLS and fn(lk) is not None and "label_rolling" not in constructs_of(a):
                         missed += 1
         out[name] = {"pairs": pairs, "min": round(low, 3), "worst": worst, "by_family": {k: round(v, 3) for k, v in sorted(fam_low.items())}, "mechanism_missed": missed}
     return out
@@ -1869,10 +2245,10 @@ def calibration(n: int = 6) -> dict:
     ref = dev_hard_reference()
     ctl = control_report(n, ref)
     neg = negative_report(max(n, 10), ref)
-    plain = {k: v for k, v in neg.items() if not v["mechanisms"]}
+    plain = {k: v for k, v in neg.items() if not v["constructs"]}
     top = max(plain.items(), key=lambda kv: kv[1]["similarity"])
     return {"control_min": min(v["min"] for v in ctl.values() if v["pairs"]), "negative_max": top[1]["similarity"], "negative_max_template": top[0],
-            "stock_cousins": {k: v for k, v in sorted(neg.items()) if v["mechanisms"]}}
+            "stock_cousins": {k: v for k, v in sorted(neg.items()) if v["constructs"]}}
 
 
 # ------------------------------------------------------------------------------------------------------ what a model could read off the data instead of the code
@@ -1990,6 +2366,12 @@ def giveaway_words(items: list, vectorizer: str = "identifiers", min_df: int | N
     return sorted((w, df[w], round(un[w] / df[w], 3)) for w in df if df[w] >= min_df and un[w] / df[w] > TOKEN_CAP and (vdf >= 30 or _chance(un[w], df[w], base) < GIVEAWAY_P_VALUE))
 
 
+def pooled_shortcut_auc(items: list):
+    """The seal's pooled leave-one-family-out token / length AUC (hashed unigrams + length, logistic: `c2_seal.shortcut_auc`) of the LEAK / CLEAN items; report only."""
+    v = _load_sibling("c2_seal").shortcut_auc(items)
+    return None if v is None else round(v, 4)
+
+
 _COUSIN_CACHE: dict = {}
 
 
@@ -1997,7 +2379,8 @@ def cousin_numbers() -> dict:
     """The cousin report of the templates this file adds, the positive controls and the calibration numbers, once per process (the templates do not change)."""
     if not _COUSIN_CACHE:
         ref = dev_hard_reference()
-        _COUSIN_CACHE.update(report=cousin_report(30, ref), controls=control_report(4, ref), calibration=calibration(4))
+        _COUSIN_CACHE.update(report=cousin_report(30, ref), controls=control_report(4, ref), calibration=calibration(4), construct_controls=construct_control_report(),
+                             construct_negatives=construct_negative_report())
     return _COUSIN_CACHE
 
 
@@ -2011,6 +2394,12 @@ def check_properties(builds: dict) -> dict:
     bad = cousins_of(num["report"])
     if bad:
         problems.append(f"new train templates that are cousins of a Dev-Hard5 template: {bad}")
+    missed = sorted(k for k, v in num["construct_controls"].items() if v["family"] not in v["flagged"])
+    if missed:
+        problems.append(f"construct controls the cousin test does not flag: {missed}")
+    flagged = sorted(k for k, v in num["construct_negatives"].items() if v)
+    if flagged:
+        problems.append(f"construct negatives the cousin test flags: {flagged}")
     cal = num["calibration"]
     if not cal["negative_max"] < COUSIN_TAU <= cal["control_min"]:
         problems.append(f"COUSIN_TAU {COUSIN_TAU} is not between the stock negatives' highest similarity {cal['negative_max']} and the controls' lowest {cal['control_min']}")
@@ -2021,6 +2410,9 @@ def check_properties(builds: dict) -> dict:
     for name, items in (("train", tr), ("dev", dv)):
         if balance_offenders(items):
             problems.append(f"{name}: P(UNCLEAR) differs between the items that import a project module and those that do not: {balance_offenders(items)}")
+    tok = token_offenders(tr)
+    if tok:
+        problems.append(f"a suspicious token tells the truth inside a train family (family, token, items, P(LEAK)): {tok}")
     words = {v: giveaway_words(tr, v) for v in VECTORIZERS}
     if any(words.values()):
         problems.append(f"stand-in or new-kind words that give UNCLEAR away: {words}")
@@ -2029,7 +2421,9 @@ def check_properties(builds: dict) -> dict:
     return {"cousin_tau": COUSIN_TAU, "dev_hard5_neighbour": dict(sorted(num["report"].items())), "cousin_controls": num["controls"],
             "cousin_calibration": {k: v for k, v in cal.items() if k != "stock_cousins"}, "stock_cousins_reported": cal["stock_cousins"],
             "constant_auc": {"train": a_tr, "dev": a_dv}, "import_balance": {"train": import_balance(tr), "dev": import_balance(dv)},
-            "giveaway_words": {v: len(w) for v, w in words.items()}}
+            "giveaway_words": {v: len(w) for v, w in words.items()}, "token_gate": token_table(tr),
+            "construct_controls": {k: v["flagged"] for k, v in num["construct_controls"].items()}, "construct_negatives": num["construct_negatives"],
+            "pooled_shortcut_auc": {"train": pooled_shortcut_auc(tr)}}
 
 
 LAG_WINDOW_ANCHOR = ("future_shift_feature", "shift_chain_cancel", "dataflow_shift", "centered_window", "window_then_shift", "convolution_same", "anchor_last", "index_gather",
@@ -2112,7 +2506,7 @@ def cousin_families(train: list, dev: list) -> list:
         if i["truth"] != "LEAK" or not is_new_template(i["template"]) or i["family"] in out:
             continue
         lk, cl = i["code"], by_train[i["twin"]]["code"]
-        if nearest(lk, cl, ref)[0] >= COUSIN_TAU or mechanisms_of(lk) or mechanisms_of(cl):
+        if nearest(lk, cl, ref)[0] >= COUSIN_TAU or constructs_of(lk, cl):
             out.add(i["family"])
     return sorted(out)
 
