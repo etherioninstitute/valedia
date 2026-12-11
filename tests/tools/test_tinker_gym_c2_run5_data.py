@@ -48,17 +48,16 @@ def small():
 
 
 def test_the_families_are_the_tickets_and_train_and_dev_are_apart():
-    assert len(D.TRAIN_FAMILIES5) == 30 and len(set(D.TRAIN_FAMILIES5)) == 30 and len(D.DEV_FAMILIES5) == 11 and len(set(D.DEV_FAMILIES5)) == 11
+    assert len(D.TRAIN_FAMILIES5) == 31 and len(set(D.TRAIN_FAMILIES5)) == 31 and len(D.DEV_FAMILIES5) == 10 and len(set(D.DEV_FAMILIES5)) == 10
     assert set(T.TRAIN_FAMILIES) <= set(D.TRAIN_FAMILIES5) and len(T.TRAIN_FAMILIES) == 20
     assert set(D.MOVED_TO_TRAIN) | set(D.NEW_TRAIN) == set(D.TRAIN_FAMILIES5) - set(T.TRAIN_FAMILIES)
     assert set(D.TRAIN_FAMILIES5).isdisjoint(D.DEV_FAMILIES5)
-    assert set(D.DEV_FAMILIES5) == set(T.DEV_FAMILIES) | {"lagged_helper_net", "self_join_key_offset", "resample_closed_label"}
-    assert D.DEV_HARD6 == ("label_rolling", "visible_callable", "qcut_bucket", "lagged_helper_net", "self_join_key_offset", "resample_closed_label")
+    assert set(D.DEV_FAMILIES5) == set(T.DEV_FAMILIES) | {"self_join_key_offset", "resample_closed_label"} and "lagged_helper_net" in D.MOVED_TO_TRAIN
+    assert D.DEV_HARD5 == ("label_rolling", "visible_callable", "qcut_bucket", "self_join_key_offset", "resample_closed_label")
     assert len(D.TRAIN_UNCLEAR5) == 11 and len(D.DEV_UNCLEAR5) == 4 and set(D.TRAIN_UNCLEAR5).isdisjoint(D.DEV_UNCLEAR5)
     assert set(D.DEV_UNCLEAR5) == {"unclear_config_object", "unclear_callable_argument", "unclear_partial", "unclear_sort_key"}
     assert sum(D.TRAIN_PAIRS.values()) == 2200 and sum(D.TRAIN_UNCLEAR_ITEMS.values()) == 1100 and sum(D.DEV_PAIRS.values()) == 500 and sum(D.DEV_UNCLEAR_ITEMS.values()) == 250
-    assert all(D.DEV_PAIRS[f] >= 60 for f in ("lagged_helper_net", "self_join_key_offset", "resample_closed_label"))
-    assert all(D.DEV_PAIRS[f] == 40 for f in T.DEV_FAMILIES)
+    assert all(D.DEV_PAIRS[f] == 70 for f in ("self_join_key_offset", "resample_closed_label")) and all(D.DEV_PAIRS[f] == 45 for f in T.DEV_FAMILIES)
     assert set(D.TRAIN_PAIRS) == set(D.TRAIN_FAMILIES5) and set(D.TRAIN_UNCLEAR_ITEMS) == set(D.TRAIN_UNCLEAR5)
 
 
@@ -215,57 +214,122 @@ def test_the_rescued_templates_make_rescued_pairs_and_the_structural_ones_do_not
         assert D.is_rescued(it["code"], byid[it["twin"]]["code"]) == it["meta"]["rescued"]
 
 
-def test_no_train_family_is_an_ast_cousin_of_a_dev_hard6_family(built):
-    byid = {i["id"]: i for i in built["train"] + built["dev"]}
-    hard = set(D.dev_hard6_reference()["pivots"])
-    assert len(hard) >= 30
-    for i in built["dev"]:
-        if i["truth"] == "LEAK" and i["family"] in D.DEV_HARD6:
-            hard |= D.pivot_forms(i["code"], byid[i["twin"]]["code"])
-    assert {i["family"] for i in built["train"] if i["truth"] == "LEAK" and D.is_new_template(i["template"]) and D.pivot_forms(i["code"], byid[i["twin"]]["code"]) & hard} == set()
-    assert built["stats"]["train_cousins_of_dev_hard6"] == []
+def test_no_train_family_has_a_pair_that_is_a_cousin_of_a_dev_hard5_pair(built):
+    assert D.cousin_families(built["train"], built["dev"]) == [] and built["stats"]["train_cousins_of_dev_hard5"] == []
+    # the check does see one: Dev-Hard5 pairs filed as a train family's (from a template this file "adds") are cousins
+    dev = built["dev"]
+    by = {i["id"]: i for i in dev}
+    moved = [{**i, "family": "moved_in", "template": "moved_in/t"} for i in dev if i["family"] in D.DEV_HARD5 and i["truth"] == "LEAK"][:200]
+    twins = [{**by[i["twin"]], "family": "moved_in", "template": "moved_in/t"} for i in moved]
+    assert D.cousin_families(moved + twins, dev) == ["moved_in"]
 
 
-def _pf(leak, clean):
-    return D.pivot_forms(leak, clean)
+def _tree(code, fwd=False):
+    return D.body_tree(code, fwd)
 
 
-def test_a_pivot_form_is_the_operation_with_names_and_numbers_masked_however_it_is_written():
-    methods = _pf("def f(s, k):\n    out = s.shift(-3).shift(2)\n", "def f(s, k):\n    out = s.shift(-3).shift(5)\n")
-    funcs = _pf("def g(a, k):\n    out = lag(lag(a, -7), 1)\n", "def g(a, k):\n    out = lag(lag(a, -7), 4)\n")
-    assert methods == funcs and len(methods) == 1                                                                    # (f(s, k), s.shift(k), lag(s, k) are one operation)
-    other = _pf("def f(s):\n    out = s.diff(-3).shift(2)\n", "def f(s):\n    out = s.diff(-3).shift(5)\n")
-    assert other == methods                                                                                          # (diff, pct_change, delay: ways of moving a series in time)
-    assert _pf("def f(s):\n    out = s.rolling(3).mean()\n", "def f(s):\n    out = s.rolling(5).mean()\n") == frozenset({"mean(rolling(V,N))"})
-    assert _pf("def f(s):\n    out = s.rolling(3).mean()\n", "def f(s):\n    out = s.rolling(5).median()\n") != _pf("def f(s):\n    out = s.rolling(3).mean()\n", "def f(s):\n    out = s.rolling(5).mean()\n")
-    inlined = _pf("def f(s):\n    n1 = s.shift(-3)\n    out = n1.shift(2)\n", "def f(s):\n    n1 = s.shift(-3)\n    out = n1.shift(5)\n")
-    assert inlined == methods                                                                                        # (a value that goes through a name is the expression it was bound to)
-    assert _pf("def f(s):\n    n = 3\n    return s\n", "def f(s):\n    n = 4\n    return s\n") == frozenset()           # (a constant on its own is no shape)
-    assert _pf("a = 1\nb = 2\n", "a = 1\n") == frozenset({"unaligned"}) and _pf("def f(:\n", "x = 1\n") == frozenset()
+_FEAT = "def feature(df):\n    x = df['close']\n    out = {e}\n    return out.to_frame('out')\n"
 
 
-def test_the_structure_of_a_snippet_is_its_sub_expressions_of_two_operators_with_names_inlined_and_decoys_left_out():
-    a = D.structure_forms("def f(x):\n    n1 = x.shift(-2)\n    out = n1.rolling(4).mean()\n    return out\n")
-    b = D.structure_forms("def g(v):\n    return lag(v, -9).rolling(7).mean()\n")
-    assert a == b and any(f.startswith("mean(rolling(SH(") for f in a)
-    decoy = "    span = df['high'].max() - df['low'].min()  # printed in the run log\n"
-    assert D.structure_forms("def f(df, x):\n" + decoy + "    return x.rolling(4).mean()\n") == D.structure_forms("def f(df, x):\n    return x.rolling(4).mean()\n")
-    assert D.similarity(a, b) == 1.0 and D.similarity(a, D.structure_forms("def f(x):\n    return x.expanding().max().rank()\n")) < 0.5 and D.similarity(frozenset(), frozenset()) == 0.0
-    assert D.structure_forms("def f(:\n") == frozenset()
+def _feat(e, extra=""):
+    return extra + _FEAT.format(e=e)
 
 
-def test_no_new_train_template_has_a_dev_hard6_pivot_and_none_is_near_a_dev_hard6_structure():
-    rep = D.structure_report()
+def test_every_way_of_moving_a_series_in_time_is_one_operation_and_a_wrapper_is_none():
+    moved = _tree(_feat("x.shift(3)"))
+    assert moved == ("SH", ("V",))
+    same = [_feat("x.shift(periods=3)"), _feat("x.tshift(3)"), _feat("lag(x, 3)"), _feat("np.roll(x, 3)"), _feat("x.rolling(4).apply(lambda v: v[0], raw=True)"),
+            _feat("x.shift(3).fillna(0.0)"), _feat("x.shift(3).ffill().astype(float).copy()"), _feat("x.iloc[:-3].set_axis(x.index[3:]).reindex(x.index)"),
+            _feat("pd.Series(np.r_[np.full(3, np.nan), x.to_numpy()[:-3]], index=x.index)"), _feat("pd.Series(np.concatenate([np.full(3, np.nan), x.to_numpy()[:-3]]), index=x.index)"),
+            _feat("x.shift(3) * 2.0 + 1.0"), _feat("advance(x, 3)", "def advance(s, n):\n    return s.shift(n)\n\n\n"),
+            "def feature(frame):\n    series = frame['close']\n    unused = frame['open'].rolling(9).std()\n    value = series.shift(7)\n    return value.to_frame('out')\n"]
+    assert [i for i, c in enumerate(same) if _tree(c) != moved] == []
+    assert _tree(_feat("advance(x.rolling(3).mean(), 3)", "def advance(s, n):\n    return s.shift(n)\n\n\n")) == ("SH", ("WSTAT", ("V",)))             # (the helper's parameter is the call's argument)
+    assert _tree(_feat("x.rolling(3).mean()")) != moved and _tree(_feat("x.shift(3).rolling(3).mean()")) != moved
+    assert _tree("def f(df):\n    return df['ret']\n") == _tree("def f(df):\n    return df['close'].pct_change()\n") == ("V",)                  # (a `ret` column is the close's pct_change)
+    assert _tree(_feat("x.rolling(4).mean()")) == _tree(_feat("x.rolling(9).median()")) == ("WSTAT", ("V",))                                          # (every aggregate after a window is one operation)
+    assert _tree("def f(:\n") is None
+
+
+def test_a_move_keeps_its_direction_in_the_reading_that_asks_for_it_and_a_helpers_arguments_are_its_own():
+    ahead, back = ("SHF", ("V",)), ("SHB", ("V",))
+    assert _tree(_feat("x.shift(-3)"), True) == ahead and _tree(_feat("x.shift(3)"), True) == back and _tree(_feat("x.shift(-3)")) == ("SH", ("V",))
+    for e in ("np.roll(x, -3)", "x.diff(-3)", "x.pct_change(periods=-3)", "x.iloc[3:]", "pd.Series(np.r_[x.to_numpy()[3:], np.full(3, np.nan)], index=x.index)", "x.shift(-3).fillna(0.0)"):
+        assert _tree(_feat(e), True) == ahead, e
+    for e in ("np.roll(x, 3)", "x.iloc[:-3]", "x.rolling(4).apply(lambda v: v[0], raw=True)", "pd.Series(np.r_[np.full(3, np.nan), x.to_numpy()[:-3]], index=x.index)"):
+        assert _tree(_feat(e), True) == back, e
+    lag = "def lag(s, k):\n    return s.shift(k)\n\n\n"
+    assert _tree(_feat("lag(x, -3)", lag), True) == ahead and _tree(_feat("lag(x, 3)", lag), True) == back          # (the sign is the call's, through the parameter)
+    assert _tree(_feat("lag(x, -N)", lag + "N = 3\n\n\n"), True) == ahead
+
+
+def test_a_pair_whose_pivot_is_a_bare_constant_is_compared_by_its_whole_body_and_a_pivot_is_what_differs():
+    base = "def feature(df):\n    x = df['close']\n    n = {n}\n    out = x.shift(-1).rolling(4).mean()\n    return out.to_frame('out')\n"
+    trees = D.pivot_trees(base.format(n=1), base.format(n=2))
+    assert trees == [("WSTAT", ("SH", ("V",)))] * 2                                                          # (the constant `n` is no shape: the body is compared)
+    a = "def feature(df):\n    x = df['close']\n    out = x.shift(-2)\n    return out.to_frame('out')\n"
+    b = "def feature(df):\n    x = df['close']\n    out = x.rolling(5).mean().shift(1).rolling(3).max()\n    return out.to_frame('out')\n"
+    assert D.pivot_trees(a, b) == [("WSTAT", ("SH", ("WSTAT", ("V",))))]                                      # (only the differing statement; `SH(V)` alone is no mechanism: not compared)
+    assert D.pivot_trees("def f(:\n", a) == [] and D.pivot_trees("x = 1\n", "x = 2\n") == []
+    assert not D.comparable(("WSTAT", ("V",))) and not D.comparable(("SH", ("V",))) and D.comparable(("WSTAT", ("SH", ("V",)))) and D.comparable(("F", ("V",)))
+    assert D.comparable(("cut", ("V",), ("kw:labels=False",))) and not D.comparable(("kw:labels=False",))
+
+
+def test_each_dev_hard5_mechanism_is_seen_in_every_way_it_is_written():
+    mech = lambda e, extra="": D.mechanisms_of(_feat(e, extra))                                              # noqa: E731
+    for e in ("x.shift(-1).rolling(5).mean()", "x.shift(-1).fillna(0.0).expanding().max()", "np.roll(x, -1).cumsum()", "x.diff(-2).ewm(span=3).mean()", "x.iloc[2:].rolling(3).std()",
+              "pd.Series(np.r_[x.to_numpy()[2:], np.full(2, np.nan)], index=x.index).rolling(3).mean()", "(x.shift(-1) / x - 1.0).rolling(5).mean()"):
+        assert mech(e) == ["label_rolling"], e
+    for e in ("x.shift(1).rolling(5).mean()", "x.rolling(5).mean().shift(-1)", "x.where(x.shift(-1) > 0).expanding().mean()", "x.shift(-1)", "x.rolling(5, center=True).mean()", "x.rank(pct=True)"):
+        assert mech(e) == [], e                                                                            # (causal, or the moved series is only a condition, or no statistic of it)
+    assert mech("lag(x, -3).rolling(3).mean()", "def lag(s, k):\n    return s.shift(k)\n\n\n") == ["label_rolling"]
+    assert mech("pd.qcut(x, 3, labels=False)") == mech("pd.cut(x, 3, labels=False)") == mech("x.rolling(8).rank(pct=True)") == mech("x.expanding().rank(pct=True)") == ["qcut_bucket"]
+    assert mech("x.resample('4h', closed='left', label='right').last()") == ["resample_closed_label"]
+    assert mech("df.merge(other, on='ts')") == mech("df.set_index('ts').join(other.set_index('ts'))") == ["self_join_key_offset"] and mech("pd.merge_asof(df, other, on='t')") == []
+    fwd = "def transform(v):\n    return v[::-1].rolling(6, min_periods=1).min()[::-1]\n\n\n"
+    assert D.mechanisms_of(_feat("transform(x)", fwd)) == ["visible_callable"]
+    assert D.mechanisms_of(_feat("x[::-1].rolling(6, min_periods=1).min()[::-1]")) == []                      # (the same reversed pass written in place: the stock reversed_pass family's, no callable)
+    assert D.mechanisms_of(_feat("tame(x)", "def tame(v):\n    return v.rolling(6).min()\n\n\n")) == []
+    assert D.mechanisms_of(_feat("early(x)", "def early(v):\n    return v.shift(-2)\n\n\n")) == ["visible_callable"]
+    assert D.mechanisms_of(_feat("mid(x)", "def mid(v):\n    return v.rolling(5, center=True).mean()\n\n\n")) == ["visible_callable"]
+    assert D.mechanisms_of("def f(:\n") == []
+
+
+def test_the_positive_controls_all_see_the_dev_hard5_draws_they_respell():
+    """Respelled draws of the Dev-Hard5 families' own templates (a fillna in, a pct_change for the ret column, a rolling-apply or numpy-pad or roll or iloc or helper-call shift, renamed
+    names, extra no-op lines, a wrapped read, an outer constant): every one must still be seen, by the similarity alone (the mechanism predicates are tested apart)."""
+    rep = D.control_report()
+    assert set(rep) == set(D.CONTROLS) and len(D.CONTROLS) == 14
+    for name, r in rep.items():
+        assert r["pairs"] >= 5 and r["min"] >= D.COUSIN_TAU, (name, r)
+        assert r["mechanism_missed"] == 0, (name, r)
+    assert sum(len(r["by_family"]) for r in rep.values()) >= 30 and {f for r in rep.values() for f in r["by_family"]} == set(D.DEV_HARD5)
+
+
+def test_the_cousin_threshold_stands_between_the_controls_and_the_stock_templates_that_show_no_dev_hard5_mechanism():
+    cal = D.calibration()
+    assert cal["negative_max"] < D.COUSIN_TAU <= cal["control_min"] == 1.0, cal
+    assert D.COUSIN_TAU - cal["negative_max"] > 0.2 and cal["control_min"] - D.COUSIN_TAU > 0.1                       # (not a hair either side)
+    # the stock templates that do show one are the sealed generator's own: reported, never gated
+    assert {k: v["mechanisms"] for k, v in cal["stock_cousins"].items()} == {"dataflow_shift/names": ["label_rolling"], "full_sample_rank/pandas": ["qcut_bucket"],
+                                                                              "lagged_helper_net/helper": ["label_rolling"], "roll_wrap/roll": ["label_rolling"],
+                                                                              "shift_chain_cancel/chain": ["label_rolling"], "reverse_in_function/helper": ["visible_callable"]}
+
+
+def test_no_new_train_template_is_a_cousin_of_a_dev_hard5_template_and_each_has_its_nearest_neighbour_reported():
+    rep = D.cousin_report(30)
     news = D.new_train_templates()
-    assert len(rep) == len(news) >= 30 and all(not t.id.startswith(tuple(D.DEV_HARD6)) for t in news)
-    assert {"shift_chain_cancel/rescued", "dataflow_shift/rescued", "future_shift_feature/rescued"} <= set(rep)          # (the three the verifier found)
-    assert {k: v["shared_pivots"] for k, v in rep.items() if v["shared_pivots"]} == {}
-    assert {k: v["nearest"] for k, v in rep.items() if v["nearest"] > D.STRUCTURE_MAX} == {}
-    # the check does see a cousin: a template drawn from the sealed Dev-Hard6 shape is its own nearest neighbour
-    ref = D.dev_hard6_reference(30)
-    lhn = D._structural("lagged_helper_net")[0]
-    lk, cl = D._draws(lhn, 1, "x")[0]
-    assert D.pivot_forms(lk, cl) & ref["pivots"] and max(D.similarity(D.structure_forms(lk), r) for r in ref["structures"]) > D.STRUCTURE_MAX
+    assert len(rep) == len(news) >= 34 and all(not t.id.startswith(tuple(D.DEV_HARD5)) for t in news)
+    assert {"shift_chain_cancel/rescued", "dataflow_shift/rescued", "shift_align/rescued_series", "shift_align/rescued_inline", "lagged_helper_net/balanced",
+            "fill_close_open/balanced_series", "reversed_pass/reversed_only", "full_sample_rank/numpy_one", "visible_partial/inverted"} <= set(rep)
+    assert "full_sample_rank/expanding_rank" not in rep and "reverse_in_function/rescued" not in rep
+    assert D.cousins_of(rep) == [] and all(v["mechanisms"] == [] and v["similarity"] < D.COUSIN_TAU and v["nearest"] in D.DEV_HARD5 for v in rep.values() if v["similarity"] > 0)
+    # the check does see a cousin: a Dev-Hard5 template's own draw is its own nearest neighbour
+    ref = D.dev_hard_reference()
+    lr = D.dev_templates()["label_rolling"][0]
+    lk, cl = D._draws(lr, 1, "x")[0]
+    assert D.nearest(lk, cl, ref)[0] >= D.COUSIN_TAU and D.nearest(lk, cl, ref)[1] == "label_rolling" and D.mechanisms_of(lk) == ["label_rolling"] and D.cousins_of({"t": {"similarity": 1.0, "mechanisms": []}}) == ["t"]
+    assert D.cousins_of({"t": {"similarity": 0.1, "mechanisms": ["qcut_bucket"]}}) == ["t"] and D.cousins_of({"t": {"similarity": 0.8, "mechanisms": []}}) == []
 
 
 def test_a_rescue_share_spreads_the_rescued_templates_evenly_into_the_rotation():
@@ -292,7 +356,7 @@ def test_the_same_seed_gives_the_same_items_and_another_seed_other_ones(small):
 
 def test_the_small_build_meets_every_structural_property(small):
     stats = D.check_composition(small, full=False)
-    assert stats["train"]["pairs"] == 60 and stats["dev"]["pairs"] == 22 and stats["train"]["unclear"] == 33 and stats["dev"]["unclear"] == 12
+    assert stats["train"]["pairs"] == 62 and stats["dev"]["pairs"] == 20 and stats["train"]["unclear"] == 33 and stats["dev"]["unclear"] == 12
 
 
 def _fake_replay_and_c1(monkeypatch):
@@ -306,7 +370,7 @@ def test_the_build_writes_five_files_whose_manifest_shas_match_and_refuses_to_ov
         raw = (tmp_path / "d" / name).read_bytes()
         assert m["files"][name]["sha256"] == hashlib.sha256(raw).hexdigest() and m["files"][name]["items"] == len(raw.splitlines())
     assert json.loads((tmp_path / "d" / "manifest.json").read_text()) == m and m["files"]["replay.jsonl"]["items"] == 5
-    assert m["dev_hard6"] == list(D.DEV_HARD6) and m["seed"] == D.RUN5_SEED and m["generator"] == D.GENERATOR_VERSION
+    assert m["dev_hard6"] == list(D.DEV_HARD5) and m["seed"] == D.RUN5_SEED and m["generator"] == D.GENERATOR_VERSION
     with pytest.raises(FileExistsError):
         D.build_data5(tmp_path / "d", CFG, quotas=SMALL, replay_n=5)
     D.build_data5(tmp_path / "d", CFG, quotas=SMALL, replay_n=5, force=True)
@@ -340,7 +404,7 @@ def test_the_built_data_passes_the_trainers_data_contract(tmp_path, small, monke
     stand_in.chmod(0o600)
     cfg["run5"]["heldout"] = {"file": str(stand_in), "sha256": hashlib.sha256(stand_in.read_bytes()).hexdigest()}
     data = TR.r5.load_data5(TR, d, cfg)
-    assert len(data["train"]) == 153 and len(data["dev"]) == 56 and len(data["replay"]) == 12 and data["c1_dev"] and data["heldout"] == []
+    assert len(data["train"]) == 157 and len(data["dev"]) == 52 and len(data["replay"]) == 12 and data["c1_dev"] and data["heldout"] == []
     assert all(i["split"] == "eval" and i["call"] == 1 for i in data["c1_dev"])
 
 
@@ -355,9 +419,9 @@ def test_the_c1_dev_slice_is_c1s_in_distribution_call_one_slice_apart_from_slice
     assert all(i["split"] == "eval" and i["call"] == 1 for i in a)
 
 
-def test_the_committed_config_names_the_six_hard_families_and_the_seals_pin():
+def test_the_committed_config_names_the_five_hard_families_and_the_seals_pin():
     r = CFG["run5"]
-    assert r["dev_hard6"] == list(D.DEV_HARD6) and r["dev_hard6_size"] == 6 and r["c1_dev_file"] == "c1_dev.jsonl"
+    assert r["dev_hard6"] == list(D.DEV_HARD5) and r["dev_hard6_size"] == 5 and r["c1_dev_file"] == "c1_dev.jsonl"
     assert r["heldout"] == {"file": "/Users/burtonchatelain/valedia-data/tinker_gym/sealed_c2_run5/out/heldout_run5.jsonl",
                             "sha256": "32aa960cd3696e38a3198ce713ece1dcbc6e02e6a4297b22598ed438d3a0d43a"}
 
@@ -380,7 +444,7 @@ def test_the_shared_drawing_plumbing_of_c2_tasks_is_the_one_the_sealed_set_was_d
 
 _TRAIN_CODE = ("def f(x):\n    return x.shift({k})\n", "def f(x):\n    return x.diff({k})\n")
 _DEV_CODE = ("def f(x):\n    return x.rolling({k}).sum()\n", "def f(x):\n    return x.rolling({k}).std()\n")
-_COUSIN_CODE = ("def f(x):\n    return x.rolling({k}).var()\n", "def f(x):\n    return x.shift(1).rolling({k}).var()\n")
+_COUSIN_CODE = ("def f(x):\n    return x.shift(-{k}).ewm(span=3).mean()\n", "def f(x):\n    return x.shift({k}).ewm(span=3).mean()\n")          # (a statistic of a series moved ahead: label_rolling's)
 
 
 def _fake_builds(**over):
@@ -428,8 +492,8 @@ def _fake_builds(**over):
                 code = _TRAIN_CODE if split == "train" else _DEV_CODE
                 if split == "dev" and (o["dev_reuses_train_code"] and fam == "slice_peek"):
                     code = _TRAIN_CODE
-                if o["cousin"] and ((split == "train" and fam == "shift_align") or (split == "dev" and fam == "label_rolling")):
-                    code = _COUSIN_CODE if split == "train" else ("def f(y):\n    return y.rolling({k}).var().abs()\n".replace(".abs()", ""), "def f(y):\n    return y.rolling({k}).var().shift(1)\n")
+                if o["cousin"] and split == "train" and fam == "shift_align":
+                    code = _COUSIN_CODE
                 items += pair(split, fam, resc, D.SCOPES[(len(items) // 2) % 4], code)
         for u, c in unc.items():
             for j in range(c + (o["unclear_extra"] if split == "train" and u == "unclear_binding" else 0)):
@@ -452,7 +516,7 @@ def test_the_composition_check_accepts_the_exact_composition_and_names_what_brea
     cases = {"visible_shift": ({"visible_shift": 200}, "visible_* pairs"), "unclear_extra": ({"unclear_extra": 5}, "UNCLEAR is"), "rescued_all": ({"rescued_all": True}, "rescued pairs are"),
              "lwa_low": ({"lwa_low": True}, "lag / window / anchor"), "overlap": ({"dev_reuses_train_code": True}, "share templates, families, code or pivots"),
              "no_scope": ({"no_scope": "glob"}, "meta.scope does not take"), "miss": ({"miss": True}, "meta.scope / meta.miss / twin"),
-             "fam_extra": ({"fam_extra": "not_a_family"}, "30 train leak families")}
+             "fam_extra": ({"fam_extra": "not_a_family"}, "31 train leak families")}
     for name, (over, text) in cases.items():
         with pytest.raises(D.BuildError) as exc:
             D.check_composition(_fake_builds(**over))
@@ -460,11 +524,11 @@ def test_the_composition_check_accepts_the_exact_composition_and_names_what_brea
         assert str(exc.value).count("; ") == 0 or name in ("visible_shift",), (name, str(exc.value))              # (each case breaks the one property it is named for)
 
 
-def test_a_train_pair_with_the_difference_of_a_dev_hard6_pair_is_a_cousin():
+def test_a_train_pair_that_is_a_dev_hard5_pair_written_another_way_is_a_cousin():
     b = _fake_builds(cousin=True)
     assert D.cousin_families(b["train"].items, b["dev"].items) == ["shift_align"]
     assert D.cousin_families(_fake_builds()["train"].items, _fake_builds()["dev"].items) == []
-    with pytest.raises(D.BuildError, match=re.escape("AST cousins of a Dev-Hard6 family: ['shift_align']")):
+    with pytest.raises(D.BuildError, match=re.escape("a pair that is a cousin of a Dev-Hard5 pair: ['shift_align']")):
         D.check_composition(b)
 
 
@@ -489,20 +553,27 @@ def _pair_items(family, pairs):
     return out
 
 
-def test_the_auc_of_a_constant_on_the_pivot_lines_is_one_for_a_giveaway_and_a_half_for_none():
+def test_the_auc_of_a_constant_on_the_pivot_lines_is_one_for_a_giveaway_and_a_half_for_none_and_a_missing_integer_is_a_cue():
     giveaway = _pair_items("gv", [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(40)])
     mixed = _pair_items("mx", [(f"x.shift({k % 6})", f"x.shift({(k + 3 * (k % 2)) % 6})") for k in range(40)])
     few = _pair_items("few", [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(10)])
-    one_sided = _pair_items("os", [("x", f"x.shift({4 + k % 4})") for k in range(40)])                                # (no integer on the LEAK pivot: not counted)
-    a = D.constant_aucs(giveaway + mixed + few + one_sided)
+    one_sided = _pair_items("os", [("x", f"x.shift({4 + k % 4})") for k in range(40)])                                # (no integer on the LEAK pivot only)
+    none = _pair_items("no", [(f"x.rolling({k % 5}).mean()" if k % 2 else "x", "x") for k in range(40)])
+    a = D.constant_aucs(giveaway + mixed + few + one_sided + none)
     assert a["gv"]["pairs"] == 40 and a["gv"]["last"] == a["gv"]["first"] == a["gv"]["max"] == 1.0
-    assert "os" not in a and a["few"]["pairs"] == 10 and all(0.35 <= a["mx"][k] <= 0.65 for k in ("last", "first", "max"))
-    assert D.auc_offenders(a, {"gv", "mx", "few", "os"}) == [("gv", "last", 1.0), ("gv", "first", 1.0), ("gv", "max", 1.0)]    # (10 pairs are reported, not gated)
-    assert D.auc_offenders(a, {"mx"}) == []
+    assert a["os"]["pairs"] == 40 and a["os"]["no_integer"] == (40, 0) and a["os"]["last"] == a["os"]["first"] == a["os"]["max"] == 1.0          # (a missing integer is below every integer)
+    assert a["few"]["pairs"] == 10 and all(0.35 <= a["mx"][k] <= 0.65 for k in ("last", "first", "max")) and a["no"]["no_integer"] == (20, 40)
+    zero = _pair_items("zr", [("x", "x.shift(0)")] * 40)                                                                  # (an integer 0 on the CLEAN pivot only: above a missing one)
+    stock = _pair_items("fill_close_open", [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(40)]) + _pair_items("visible_partial", [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(40)])
+    a.update(D.constant_aucs(zero + stock))
+    assert a["zr"]["last"] == 1.0 and {f for f, _k, _v in D.auc_offenders(a, {"fill_close_open", "visible_partial"})} == {"fill_close_open", "visible_partial"}      # (no family is exempt)
+    every = {"gv", "mx", "few", "os", "no"}
+    got = D.auc_offenders(a, every)
+    assert {f for f, _k, _v in got} == {"gv", "few", "os", "no"} and len(got) == 12                                    # (a family of ten pairs, one that is missing an integer, one with a lone side: all gated)
+    assert D.auc_offenders(a, {"mx"}) == [] and D.auc_offenders(a, {"mx", "absent"}) == [("absent", "missing", None)]    # (a gated family with no pair at all is an offender too)
     assert D.auc([1, 2], [3, 4]) == 0.0 and D.auc([3], [3]) == 0.5 and D.auc([], [1]) is None
     assert D.pivot_integers("def f(x):\n    out = x.shift(-3).shift(12)\n", "def f(x):\n    out = x\n") == [3, 12]            # (unsigned, in reading order)
-    lo, hi = D.AUC_BAND
-    assert (lo, hi) == (0.35, 0.65) and "fill_close_open" in D.AUC_EXEMPT
+    assert D.AUC_BAND == (0.35, 0.65) and not hasattr(D, "AUC_EXEMPT") and not hasattr(D, "AUC_MIN_PAIRS")
 
 
 def test_every_template_that_draws_a_lead_and_a_gap_draws_the_same_constants_for_leak_and_clean():
@@ -517,12 +588,35 @@ def test_every_template_that_draws_a_lead_and_a_gap_draws_the_same_constants_for
         assert D.auc_offenders({"t": rows[tid]}, {"t"}) == [], (tid, rows[tid])
 
 
-def test_the_decidable_data_a_model_reads_constants_off_is_band_limited_in_the_built_train_and_dev(built):
+def test_the_decidable_data_a_model_reads_constants_off_is_band_limited_in_every_built_train_family(built):
     tr, dv = D.constant_aucs(built["train"]), D.constant_aucs(built["dev"])
-    gated = {t.id.split("/")[0] for t in D.new_train_templates()} - set(D.AUC_EXEMPT)
-    assert len(gated) == 22 and D.auc_offenders(tr, gated) == [] and D.auc_offenders(dv, {"lagged_helper_net"}) == []
-    assert tr["fill_close_open"]["last"] > 0.65                                                                      # (the exempt family is reported as it is)
+    assert set(tr) == set(D.TRAIN_FAMILIES5) and len(tr) == 31                                                       # (every family: the stock ones, the visible_* ones and fill_close_open too)
+    assert D.auc_offenders(tr, set(D.TRAIN_FAMILIES5)) == []
+    assert all(0.35 <= v[k] <= 0.65 for v in tr.values() for k in ("last", "first", "max")) and all(v["pairs"] == D.TRAIN_PAIRS[f] for f, v in tr.items())
+    assert tr["fill_close_open"]["no_integer"][0] < 5 and tr["full_sample_rank"]["no_integer"][0] < 30                  # (the leaks that had no integer carry one now)
+    assert set(dv) == set(D.DEV_FAMILIES5)                                                                           # (Dev is reported, not gated)
     assert D.check_properties(built["builds"])["constant_auc"]["train"] == tr
+
+
+def test_the_run5_templates_of_the_families_whose_stock_constants_tell_put_each_family_in_band_by_their_weights():
+    """The stock fill_close_open, full_sample_rank, reversed_pass, visible_partial and lagged_helper_net draws put an integer (or none) on the leak pivot that the clean pivot lacks; the run-5
+    templates of those families carry the opposite or no such cue, and the rotation's weights put the family's draws in band (drawn here from the rotation itself, no build)."""
+    def fam_aucs(fam, n=40):
+        rot = D.train_templates()[fam]
+        items = []
+        for k in range(n * len(rot)):
+            tpl = rot[k % len(rot)]
+            lk, cl = tpl.make(random.Random(f"w/{fam}/{k}")).leaky, tpl.make(random.Random(f"w/{fam}/{k}")).clean
+            items += [{"id": f"{k}L", "twin": f"{k}C", "truth": "LEAK", "family": fam, "code": lk}, {"id": f"{k}C", "twin": f"{k}L", "truth": "CLEAN", "family": fam, "code": cl}]
+        return D.constant_aucs(items)[fam]
+    stock = {f: [t for t in D._structural(f)] for f in ("fill_close_open", "full_sample_rank", "reversed_pass", "visible_partial", "lagged_helper_net")}
+    for fam in stock:
+        a = fam_aucs(fam)
+        assert D.auc_offenders({fam: a}, {fam}) == [], (fam, a)
+        assert any(t.id not in {x.id for x in stock[fam]} for t in D.train_templates()[fam])
+        only_stock = D.constant_aucs([{"id": f"{k}{c}", "twin": f"{k}{'C' if c == 'L' else 'L'}", "truth": "LEAK" if c == "L" else "CLEAN", "family": fam,
+                                       "code": getattr(stock[fam][k % len(stock[fam])].make(random.Random(f"s/{fam}/{k}")), "leaky" if c == "L" else "clean")} for k in range(240) for c in "LC"])[fam]
+        assert bool(D.auc_offenders({fam: only_stock}, {fam})) == (fam != "visible_partial"), (fam, only_stock)      # (the stock templates alone are out of band: that is why the family has run-5 templates)
 
 
 def test_a_project_import_tells_unclear_from_decidable_only_when_its_shares_differ():
@@ -558,44 +652,74 @@ def test_a_stand_in_or_new_kind_word_is_a_giveaway_only_when_most_of_the_code_ho
     assert [w[0] for w in D.giveaway_words(kind)] == ["sort_index"]
 
 
-def test_in_the_built_train_no_stand_in_or_new_kind_word_gives_unclear_away_and_a_bag_of_words_model_finds_none_of_them(built):
-    assert D.giveaway_words(built["train"]) == []
+def test_in_the_built_train_no_stand_in_or_new_kind_word_gives_unclear_away_under_either_vectorizer_and_a_bag_of_words_model_finds_none_of_them(built):
+    assert set(D.VECTORIZERS) == {"identifiers", "countvectorizer"}
+    for vec in D.VECTORIZERS:
+        assert D.giveaway_words(built["train"], vec) == [], vec
+    # the sibling helpers of omitted_helper_source (to_float, fill_gaps, ...) are written into decidable items too: none of them says UNCLEAR
+    for sib in D._SIBLINGS:
+        held = [i for i in built["train"] if re.search(rf"\b{sib}\b", i["code"])]
+        dec = [i for i in held if i["truth"] != "UNCLEAR"]
+        assert len(dec) >= 40 and len(dec) / len(held) >= 0.5, (sib, len(held), len(dec))
     sk = pytest.importorskip("sklearn.feature_extraction.text")
     lm, metrics = pytest.importorskip("sklearn.linear_model"), pytest.importorskip("sklearn.metrics")
     import numpy as np
-    vec = sk.CountVectorizer(token_pattern=r"[A-Za-z_]\w*", binary=True, lowercase=False, min_df=30)
-    xt = vec.fit_transform([i["code"] for i in built["train"]])
-    yt = np.array([i["truth"] == "UNCLEAR" for i in built["train"]])
-    model = lm.LogisticRegression(C=1.0, max_iter=2000).fit(xt, yt)
-    names = np.array(vec.get_feature_names_out())
-    top = [str(names[j]) for j in np.argsort(-model.coef_[0])[:15]]
-    watched = set(D.STAND_IN_WORDS) | D.new_kind_words(built["train"])
-    assert watched and not set(top) & watched, set(top) & watched
-    yd = np.array([i["truth"] == "UNCLEAR" for i in built["dev"]])
-    dev_auc = metrics.roc_auc_score(yd, model.decision_function(vec.transform([i["code"] for i in built["dev"]])))
-    assert dev_auc < 0.8, (dev_auc, top)                                                                              # (reported in the run notes: 0.68 on this build)
+    watched_all = set(D.STAND_IN_WORDS) | D.new_kind_words(built["train"])
+    for name, kw in (("identifiers", {"token_pattern": r"[A-Za-z_]\w*", "lowercase": False, "min_df": 30}), ("lowercased", {"min_df": 2})):
+        vec = sk.CountVectorizer(binary=True, **kw)
+        xt = vec.fit_transform([i["code"] for i in built["train"]])
+        yt = np.array([i["truth"] == "UNCLEAR" for i in built["train"]])
+        model = lm.LogisticRegression(C=1.0, max_iter=2000).fit(xt, yt)
+        names = np.array(vec.get_feature_names_out())
+        top = [str(names[j]) for j in np.argsort(-model.coef_[0])[:15]]
+        watched = {w.lower() for w in watched_all} if name == "lowercased" else watched_all
+        vname = "identifiers" if name == "identifiers" else "countvectorizer"
+        assert watched
+        for w in set(top) & watched:                                                                                   # (a watched word the model leans on is no giveaway: P(UNCLEAR | word) is under the cap)
+            held = [i for i in built["train"] if w in D._words(i["code"], vname)]
+            assert sum(i["truth"] == "UNCLEAR" for i in held) / len(held) <= D.TOKEN_CAP, (name, w, len(held))
+        yd = np.array([i["truth"] == "UNCLEAR" for i in built["dev"]])
+        dev_auc = metrics.roc_auc_score(yd, model.decision_function(vec.transform([i["code"] for i in built["dev"]])))
+        assert dev_auc < 0.8, (name, dev_auc, top)
 
 
 def test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks(monkeypatch):
     empty = {"train": SimpleNamespace(items=[]), "dev": SimpleNamespace(items=[])}
-    good = {"a/b": {"shared_pivots": [], "nearest": 0.2}}
-    monkeypatch.setattr(D, "_STRUCT_CACHE", dict(good))
-    assert D.check_properties(empty)["nearest_dev_hard6_structure"] == {"a/b": 0.2}
-    for bad, text in (({"shared_pivots": ["V"], "nearest": 0.1}, "cousins of a Dev-Hard6 template"), ({"shared_pivots": [], "nearest": 0.9}, "cousins of a Dev-Hard6 template")):
-        monkeypatch.setattr(D, "_STRUCT_CACHE", {"a/b": bad})
+    rep_ok = {"a/b": {"similarity": 0.2, "nearest": "qcut_bucket", "mechanisms": []}}
+    cal_ok = {"negative_max": 0.6, "control_min": 1.0, "stock_cousins": {}}
+    # the empty builds hold every train family's absence as an AUC offender: the gate is over EVERY train family, so give the fake splits no gated family here
+    monkeypatch.setattr(D, "TRAIN_FAMILIES5", ())
+    monkeypatch.setattr(D, "_COUSIN_CACHE", {"report": rep_ok, "controls": {}, "calibration": cal_ok})
+    assert D.check_properties(empty)["dev_hard5_neighbour"] == rep_ok and D.check_properties(empty)["cousin_tau"] == D.COUSIN_TAU
+    for bad, text in (({"a/b": {"similarity": 0.1, "nearest": None, "mechanisms": ["qcut_bucket"]}}, "cousins of a Dev-Hard5 template"),
+                      ({"a/b": {"similarity": 0.9, "nearest": "label_rolling", "mechanisms": []}}, "cousins of a Dev-Hard5 template")):
+        monkeypatch.setitem(D._COUSIN_CACHE, "report", bad)
         with pytest.raises(D.BuildError, match=text):
             D.check_properties(empty)
-    monkeypatch.setattr(D, "_STRUCT_CACHE", dict(good))
-    tpl = D.new_train_templates()[0].id.split("/")[0]
-    leaky = {"train": SimpleNamespace(items=_pair_items(tpl, [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(40)])), "dev": SimpleNamespace(items=[])}
+    monkeypatch.setitem(D._COUSIN_CACHE, "report", rep_ok)
+    for cal in ({"negative_max": 0.95, "control_min": 1.0, "stock_cousins": {}}, {"negative_max": 0.6, "control_min": 0.8, "stock_cousins": {}}):       # (the threshold is not between them)
+        monkeypatch.setitem(D._COUSIN_CACHE, "calibration", cal)
+        with pytest.raises(D.BuildError, match="COUSIN_TAU"):
+            D.check_properties(empty)
+    monkeypatch.setitem(D._COUSIN_CACHE, "calibration", cal_ok)
+    # R2 gates every family: a family the config lists but the data never draws is an offender, and so is a stock family with a constant
+    monkeypatch.setattr(D, "TRAIN_FAMILIES5", ("shift_align",))
     with pytest.raises(D.BuildError, match="a constant on the pivot lines tells the truth"):
+        D.check_properties(empty)
+    leaky = {"train": SimpleNamespace(items=_pair_items("shift_align", [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(40)])), "dev": SimpleNamespace(items=[])}
+    with pytest.raises(D.BuildError, match=r"a constant on the pivot lines tells the truth.*shift_align"):
         D.check_properties(leaky)
+    monkeypatch.setattr(D, "TRAIN_FAMILIES5", ())
     skew = [{"id": f"i{j}", "truth": "UNCLEAR" if j < 5 else "CLEAN", "code": "from labkit.params import X\n"} for j in range(10)] + [{"id": f"p{j}", "truth": "CLEAN", "code": "x = 1\n"} for j in range(100)]
     with pytest.raises(D.BuildError, match="differs between the items that import a project module"):
         D.check_properties({"train": SimpleNamespace(items=skew), "dev": SimpleNamespace(items=[])})
     word = [{"id": f"w{j}", "truth": "UNCLEAR" if j < 30 else "CLEAN", "family": "omitted_env_setting" if j < 30 else "shift_align", "code": "runtime = 1\n"} for j in range(40)]
     with pytest.raises(D.BuildError, match="words that give UNCLEAR away"):
         D.check_properties({"train": SimpleNamespace(items=word), "dev": SimpleNamespace(items=[])})
+    lower = [{"id": f"w{j}", "truth": "UNCLEAR" if j < 6 else "CLEAN", "family": "omitted_env_setting" if j < 6 else "shift_align", "code": "Runtime = 1\n" if j < 6 else "x = 1\n"} for j in range(36)]
+    assert D.giveaway_words(lower, "identifiers") == [] and D.giveaway_words(lower, "countvectorizer")                    # (only the lowercased, small-df vectorizer sees this one)
+    with pytest.raises(D.BuildError, match="words that give UNCLEAR away"):
+        D.check_properties({"train": SimpleNamespace(items=lower), "dev": SimpleNamespace(items=[])})
 
 
 def test_the_project_decoy_rate_puts_a_project_module_into_about_a_third_of_the_decidable_draws():
@@ -604,8 +728,17 @@ def test_the_project_decoy_rate_puts_a_project_module_into_about_a_third_of_the_
     assert 0.25 < hits / 600 < 0.45 and D.PROJECT_DECOY_P == pytest.approx(0.364)
 
 
+def test_every_sibling_helper_of_omitted_helper_source_is_also_written_into_decidable_draws():
+    wrapped = D._with_project_decoy(D._structural("shift_align")[0])
+    seen = Counter()
+    for n in range(1500):
+        lk = wrapped.make(random.Random(f"sib/{n}")).leaky
+        seen.update(sib for sib in D._SIBLINGS if re.search(rf"def {sib}\(", lk))
+    assert set(seen) == set(D._SIBLINGS) and min(seen.values()) >= 5 and max(seen.values()) / min(seen.values()) < 4, seen
+
+
 def test_a_rank_rewrite_is_structural_and_is_not_counted_as_rescued():
-    tpl = next(t for t in D.new_train_templates() if t.id == "full_sample_rank/expanding_rank")
+    tpl = next(t for t in D.new_train_templates() if t.id == "full_sample_rank/numpy_one")
     assert [D.is_rescued(lk, cl) for lk, cl in D._draws(tpl, 60, "rk")] == [False] * 60
     assert not D._SUSPICIOUS.search("out = x.rank(pct=True) - 0.5") and D.RESCUE_SHARE["full_sample_rank"] == 0.0
 
@@ -613,7 +746,7 @@ def test_a_rank_rewrite_is_structural_and_is_not_counted_as_rescued():
 def test_the_built_train_rescued_share_is_between_62_and_68_percent_and_every_flag_is_measured(built):
     byid = {i["id"]: i for i in built["train"]}
     rank = [i for i in built["train"] if i["family"] == "full_sample_rank" and i["truth"] == "LEAK"]
-    assert len(rank) == D.TRAIN_PAIRS["full_sample_rank"] and not any(i["meta"]["rescued"] for i in rank if i["template"] == "full_sample_rank/expanding_rank")
+    assert len(rank) == D.TRAIN_PAIRS["full_sample_rank"] and not any(i["meta"]["rescued"] for i in rank if i["template"] == "full_sample_rank/numpy_one")
     pairs = [i for i in built["train"] if i["truth"] == "LEAK"]
     share = sum(i["meta"]["rescued"] for i in pairs) / len(pairs)
     assert 0.62 <= share <= 0.68 and built["stats"]["train"]["rescued_share"] == pytest.approx(share, abs=5e-5)
@@ -679,18 +812,23 @@ def _kill(mod, killers, tmp_path):
 
 K_MEASURE = [("test_ast_sites_counts_the_places_two_snippets_differ",), ("test_a_rescued_pair_differs_in_one_place_and_its_clean_twin_holds_a_suspicious_primitive",)]
 K_CHECK = [("test_the_composition_check_accepts_the_exact_composition_and_names_what_breaks",)]
-K_COUSIN = [("test_a_train_pair_with_the_difference_of_a_dev_hard6_pair_is_a_cousin",), ("test_the_diff_signature_names_what_a_pairs_difference_is_made_of_and_equal_signatures_are_cousins",)]
+K_COUSIN = [("test_a_train_pair_that_is_a_dev_hard5_pair_written_another_way_is_a_cousin",)]
 K_SCOPE = [("test_scope_is_by_family_and_by_code_for_the_readers",)]
 K_FINISH = [("test_finish_items_sets_scope_and_rescued_and_clears_miss",)]
 K_STUBS = [("test_the_stand_in_project_modules_give_the_completion_value_and_a_decoy_read_a_neutral_one",)]
 K_FILES = [("test_the_build_writes_five_files_whose_manifest_shas_match_and_refuses_to_overwrite",)]
-K_PIVOT = [("test_a_pivot_form_is_the_operation_with_names_and_numbers_masked_however_it_is_written",), ("test_the_structure_of_a_snippet_is_its_sub_expressions_of_two_operators_with_names_inlined_and_decoys_left_out",)]
+K_PIVOT = [("test_every_way_of_moving_a_series_in_time_is_one_operation_and_a_wrapper_is_none",), ("test_a_move_keeps_its_direction_in_the_reading_that_asks_for_it_and_a_helpers_arguments_are_its_own",),
+           ("test_a_pair_whose_pivot_is_a_bare_constant_is_compared_by_its_whole_body_and_a_pivot_is_what_differs",)]
+K_CTRL = [("test_the_positive_controls_all_see_the_dev_hard5_draws_they_respell",)]
+K_CAL = [("test_the_cousin_threshold_stands_between_the_controls_and_the_stock_templates_that_show_no_dev_hard5_mechanism",)]
+K_MECH = [("test_each_dev_hard5_mechanism_is_seen_in_every_way_it_is_written",)]
 K_PROPS = [("test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks",)]
-K_AUC = [("test_the_auc_of_a_constant_on_the_pivot_lines_is_one_for_a_giveaway_and_a_half_for_none",)]
+K_AUC = [("test_the_auc_of_a_constant_on_the_pivot_lines_is_one_for_a_giveaway_and_a_half_for_none_and_a_missing_integer_is_a_cue",)]
 K_LEAD = [("test_every_template_that_draws_a_lead_and_a_gap_draws_the_same_constants_for_leak_and_clean",)]
 K_BAL = [("test_a_project_import_tells_unclear_from_decidable_only_when_its_shares_differ",)]
 K_DECOY = [("test_the_project_decoy_rate_puts_a_project_module_into_about_a_third_of_the_decidable_draws",)]
-K_WORDS = [("test_a_stand_in_or_new_kind_word_is_a_giveaway_only_when_most_of_the_code_holding_it_is_unclear",)]
+K_WORDS = [("test_a_stand_in_or_new_kind_word_is_a_giveaway_only_when_most_of_the_code_holding_it_is_unclear",), ("test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks",)]
+K_SIB = [("test_every_sibling_helper_of_omitted_helper_source_is_also_written_into_decidable_draws",)]
 K_RANK = [("test_a_rank_rewrite_is_structural_and_is_not_counted_as_rescued",)]
 K_SPREAD = [("test_a_rescue_share_spreads_the_rescued_templates_evenly_into_the_rotation",)]
 
@@ -706,10 +844,7 @@ MUT = {
     "M8_rescued_share": ('need(abs(t["rescued_share"] - TRAIN_RESCUED_SHARE) <= 0.03', "need(True", K_CHECK),
     "M9_lag_window_anchor_lean": ('need(t["lag_window_anchor_rescued_share"] >= 0.85', "need(True", K_CHECK),
     "M10_overlap_between_splits": ("need(not any(ov.values())", "need(True", K_CHECK),
-    "M11_cousin_pivot_match": ('by_train[i["twin"]]["code"]) & hard})', 'by_train[i["twin"]]["code"]) - hard})', K_COUSIN),
-    "M12_cousins_are_refused": ("need(not cousins", "need(True", [("test_a_train_pair_with_the_difference_of_a_dev_hard6_pair_is_a_cousin",)]),
     "M13_every_scope": ('need(set(s["scope"]) == set(SCOPES)', "need(True", K_CHECK),
-    "M14_train_families": ('need(set(t["pairs_by_family"]) == set(TRAIN_FAMILIES5) and len(TRAIN_FAMILIES5) == 30', "need(True", K_CHECK),
     "M15_scope_miss_twin": ('or m.get("miss") is True or', "or False or", K_CHECK),
     "M16_refuse_overwrite": ("if any((out / n).exists() for n in names) and not force:", "if False:", K_FILES),
     "M17_manifest_sha": ('"sha256": _sha_text(t)}', '"sha256": "0" * 64}', K_FILES),
@@ -720,15 +855,44 @@ MUT = {
     "M22_finish_measures_rescued": ('meta["rescued"] = is_rescued(leak["code"], clean["code"])', 'meta["rescued"] = False', K_FINISH),
     "M23_rescue_share_interleave": ("due_r = ((k + 1) * n_r) // total - (k * n_r) // total", "due_r = 0", K_SPREAD),
     # the repair of the verifier's six findings: one mutant per property, each killed by the test named
-    "M24_cousin_calls_not_normalised": ('name = "SH" if name in _SHIFT_LIKE else name', "name = name", K_PIVOT),
-    "M25_cousin_names_not_inlined": ('return env.get(node.id, ("V", 0))', 'return ("V", 0)', K_PIVOT),
-    "M26_cousin_gate_off": ('if v["shared_pivots"] or v["nearest"] > STRUCTURE_MAX)', "if False)", K_PROPS),
-    "M27_auc_gate_off": ('if f in gated and v["pairs"] >= AUC_MIN_PAIRS for', 'if False and f in gated and v["pairs"] >= AUC_MIN_PAIRS for', K_AUC),
+    "M11_cousin_families_check_off": ("        if nearest(lk, cl, ref)[0] >= COUSIN_TAU or mechanisms_of(lk) or mechanisms_of(cl):", "        if False:", K_COUSIN),
+    "M12_cousins_are_refused": ("need(not cousins", "need(True", [("test_a_train_pair_that_is_a_dev_hard5_pair_written_another_way_is_a_cousin",)]),
+    "M14_train_families": ('need(set(t["pairs_by_family"]) == set(TRAIN_FAMILIES5) and', 'need(True and', K_CHECK),
+    # the repair of the verifier's six findings (round 1): one mutant per property, each killed by the test named
+    "M26_cousin_gate_off": ('    bad = cousins_of(num["report"])\n    if bad:', '    bad = cousins_of(num["report"])\n    if False:', K_PROPS),
+    "M27_auc_gate_over_no_family": ("    off = auc_offenders(a_tr, set(TRAIN_FAMILIES5))", "    off = auc_offenders(a_tr, set())", K_PROPS),
     "M28_auc_band_open": ("not lo <= v[k] <= hi]", "not lo <= v[k] <= 2.0]", K_AUC),
+    "M34_auc_exempts_stock_families": ("if f in gated for k in _PICK", 'if f in gated and f not in ("fill_close_open", "visible_partial") for k in _PICK', K_AUC),
+    "M35_auc_missing_family_is_fine": ('out = [(f, "missing", None) for f in sorted(gated - set(aucs))]', "out = []", K_AUC),
+    "M36_a_missing_integer_is_no_cue": ("NO_INTEGER = -1 ", "NO_INTEGER = 0 ", K_AUC),
+    "M37_auc_over_decidable_pairs_with_an_integer_only": ('d["LEAK"].append(pivot_integers(it["code"], by[it["twin"]]["code"]))', 'd["LEAK"].append(pivot_integers(it["code"], by[it["twin"]]["code"]) or [3])', K_AUC),
+    # round 2: the normaliser drops one spelling of a time move: a positive control must see the respelling (K_CTRL: the controls alone)
+    "N1_fillna_is_not_identity": ('_IDENT_METHODS = frozenset(("fillna", "ffill",', '_IDENT_METHODS = frozenset(("ffill",', K_CTRL),
+    "N2_pct_change_is_not_the_ret_column": ('            return series if series == _LEAF_V else ("DF", series)', '            return ("DF", series)', K_CTRL),
+    "N3_rolling_apply_first_is_not_a_shift": ("if isinstance(b, ast.Subscript) and isinstance(b.slice, (ast.Constant, ast.UnaryOp)):", "if False:", K_CTRL),
+    "N4_pad_is_not_a_shift": ('"vstack", "pad", "r_"))', '"vstack", "r_"))', K_CTRL),
+    "N4b_np_r_is_not_a_shift": ('n.value.attr == "r_" or', 'n.value.attr == "zz" or', K_CTRL),
+    "N5_concatenate_is_not_a_shift": ('frozenset(("concatenate", "append",', 'frozenset(("append",', K_CTRL),
+    "N6_np_roll_is_not_a_shift": ('"tshift", "roll"))', '"tshift"))', K_CTRL),
+    "N7_helpers_are_not_inlined": ("if isinstance(f, ast.Name) and name in self.fenv and self.depth < 4:", "if isinstance(f, ast.Name) and name in self.fenv and self.depth < 0:", K_CTRL),
+    "N8_a_slice_offset_is_not_a_shift": ('            if not self.fwd:\n                return ("SH", base)\n            if sl.upper is None and sl.lower is not None:', '            if not self.fwd:\n                return base\n            if sl.upper is None and sl.lower is not None:', K_CTRL),
+    "N9_ffill_astype_are_not_identity": ('"ffill", "astype", "to_numpy"', '"to_numpy"', K_CTRL),
+    "N10_helper_arguments_are_not_bound": ("                e2[p] = self.expr(a, env)", "                e2[p] = _LEAF_V", K_PIVOT),
+    "N11_the_pivot_is_not_the_whole_body_when_constant": ("    return out or [t for t in (a.final_ret, b.final_ret) if comparable(t)]", "    return out", K_PIVOT),
+    "N12_everything_is_comparable": ("    return (bool(ops) and (len(ops) + len(moves) >= 2 or", "    return True or (bool(ops) and (len(ops) + len(moves) >= 2 or", K_PIVOT),
+    "N13_direction_is_dropped": ('return ("SH" if neg is None else "SHF" if neg else "SHB", series)', 'return ("SH", series)', K_PIVOT),
+    "N14_threshold_above_the_controls": ("COUSIN_TAU = 0.875", "COUSIN_TAU = 1.01", K_CAL),
+    "N15_threshold_at_the_negatives": ("COUSIN_TAU = 0.875", "COUSIN_TAU = 0.5", K_CAL),
+    "N16_label_rolling_predicate_blind": ('MECHANISMS = {"label_rolling": _stat_of_moved, ', "MECHANISMS = {", K_MECH),
+    "N17_carries_moved_ignores_the_window_input": ('    return any(_carries_moved(c) for c in kids)', "    return False", K_MECH),
+    "N18_visible_callable_unseen": ("            self.callable_forward = True\n        return (\"SH\" if neg is None", "            pass\n        return (\"SH\" if neg is None", K_MECH),
+    # round 2: the sibling helper names are written into decidable draws; R3 reads two vectorizers
+    "S1_sibling_fixed": ('    sib = rng.choice(_SIBLINGS)\n    return imp + f"', '    sib = _SIBLINGS[0]\n    return imp + f"', K_SIB),
+    "S2_one_vectorizer": ("    words = {v: giveaway_words(tr, v) for v in VECTORIZERS}", '    words = {v: giveaway_words(tr, v) for v in ("identifiers",)}', K_WORDS),
     "M29_lead_never_differs": ("    if allow_lead and rng.random() < 0.5:\n        return b + m,", "    if False:\n        return b + m,", K_LEAD),
     "M30_import_balance_off": ("n_i == 0 or abs(p_i - p_p) <= BALANCE_TOL", "n_i == 0 or True", K_BAL),
     "M31_decoy_rate_zero": ("PROJECT_DECOY_P = 0.364 ", "PROJECT_DECOY_P = 0.0 ", K_DECOY),
-    "M32_giveaway_words_off": ("un[w] / df[w] > TOKEN_CAP)", "un[w] / df[w] > 2.0)", K_WORDS),
+    "M32_giveaway_words_off": ("un[w] / df[w] > TOKEN_CAP and", "un[w] / df[w] > 2.0 and", K_WORDS),
     "M33_rank_counted_rescued": ('r"searchsorted\\(", ', 'r"searchsorted\\(", r"\\.rank\\(", ', K_RANK),
 }
 

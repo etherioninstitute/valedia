@@ -2572,8 +2572,14 @@ def step_loss(out) -> float | None:
         return None
     for key in ("loss", *sorted(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):
         v = out.get(key)
-        if isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v):          # (a numpy float is a real number too)
-            return float(v)
+        if isinstance(v, bool) or not isinstance(v, numbers.Real):
+            continue
+        try:                                                           # (a numpy float is a real number too; an int too large for a float, or any value that will not convert, is no loss)
+            x = float(v)
+        except Exception:                                              # noqa: BLE001  (OverflowError for 10**400; whatever else a foreign number type raises)
+            continue
+        if math.isfinite(x):
+            return x
     return None
 
 

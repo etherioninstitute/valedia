@@ -500,11 +500,10 @@
       "label_rolling",
       "visible_callable",
       "qcut_bucket",
-      "lagged_helper_net",
       "self_join_key_offset",
       "resample_closed_label"
     ],
-    "dev_hard6_size": 6,
+    "dev_hard6_size": 5,
     "gates": {
       "valid_json_min": 0.99,
       "call1_margin": 0.01,

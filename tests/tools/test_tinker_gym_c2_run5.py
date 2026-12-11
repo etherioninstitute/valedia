@@ -58,7 +58,7 @@ def unclear(split, family, n, scope="glob"):
     return [c2item(f"{split}-{family}-u{k}", split, family, "UNCLEAR", scope) for k in range(n)]
 
 
-HARD6 = ["hd_a", "hd_b", "hd_c", "hd_d", "hd_e", "hd_f"]
+HARD6 = ["hd_a", "hd_b", "hd_c", "hd_d", "hd_e"]
 
 
 def build_items():
@@ -267,7 +267,7 @@ def test_the_committed_run5_numbers_are_the_rulings():
     assert r["score"] == {"w_hard6": 0.45, "w_worst3": 0.35, "w_abstain": 0.2, "w_ece": 0.5, "tie_within": 0.003, "worst_k": 3}
     assert {k: r["planb"][k] for k in ("margin", "steps", "k", "anchor_share")} == {"margin": 0.04, "steps": 60, "k": 8, "anchor_share": 0.1}
     assert (r["calibration"]["k"], r["calibration"]["temperature"]) == (5, 1.0) and r["bakeoff_arms"] == ["A", "B", "C"]
-    assert r["dev_hard6"] == ["label_rolling", "visible_callable", "qcut_bucket", "lagged_helper_net", "self_join_key_offset", "resample_closed_label"] and r["dev_hard6_size"] == 6
+    assert r["dev_hard6"] == ["label_rolling", "visible_callable", "qcut_bucket", "self_join_key_offset", "resample_closed_label"] and r["dev_hard6_size"] == 5
     assert R5.call1_floor(CFG) == 0.88 and CFG["gates"]["call1_heldout_ba_min"] == 0.87
     assert "tinker-run5-design-2" in r["amendment"]["ruling"] and "neon-run5-plan-1" in r["amendment"]["plan"]
     assert r["heldout"] == {"file": "/Users/burtonchatelain/valedia-data/tinker_gym/sealed_c2_run5/out/heldout_run5.jsonl",      # (the seal ticket's pin: the file is only hashed, by the trainer)
@@ -558,7 +558,7 @@ def test_the_dev_report_measures_hard6_worst3_and_the_lowest_family_on_the_leak_
         raw.append({"id": it["id"], "truth": it["truth"], "family": it["family"], "scores": [2.0 if v == want else 0.0 for v in R5.VERDICTS3]})
     r = R5.dev_report(TR, raw, items, cfg, TR.rw.reward_config(cfg["reward"]), 1.0, 0.95)
     assert r["family_ba"]["hd_a"] == 0.75 and r["family_ba"]["dv_x"] == 0.5 and set(r["family_ba"]) == set(HARD6) | {"dv_x"}
-    assert r["hard6_ba"] == pytest.approx((11 / 12 + 1.0) / 2) and r["worst3_ba"] == pytest.approx((0.5 + 0.75 + 1.0) / 3) and r["min_family_ba"] == 0.5
+    assert r["hard6_ba"] == pytest.approx((9 / 10 + 1.0) / 2) and r["worst3_ba"] == pytest.approx((0.5 + 0.75 + 1.0) / 3) and r["min_family_ba"] == 0.5
     assert r["dev_abstain"] == 1.0 and r["valid_json"] == 1.0 and r["call1_c1dev"] == 0.95
     fit = R5.lofo(raw, R5.t_grid(cfg["run5"]["calibration"]))
     oof = [R5.calibrated_row(TR, x, fit["oof"][x["id"]], items[x["id"]], TR.rw.reward_config(cfg["reward"])) for x in raw]
@@ -618,7 +618,7 @@ def test_data_without_the_contract_or_without_dev_hard6_is_refused(tmp_path):
     assert code == TR.EXIT_REFUSED and "data contract" in err and not b.opened
     data_dir, pin = make_data(tmp_path / "h")
     c = cfg5(pin)
-    c["run5"]["dev_hard6"] = HARD6[:5] + ["nope"]
+    c["run5"]["dev_hard6"] = HARD6[:4] + ["nope"]
     code, _, err, _ = run_main(tmp_path / "h", c, R5Backend(), "--mode", "run5-arm", "--arm", "A", run_id="c2-r5-h")
     assert code == TR.EXIT_REFUSED and "Dev-Hard6" in err
 
@@ -1343,12 +1343,14 @@ MUT5 = {
                                       [("test_a_cost_cap_during_dev_does_not_mark_the_arm_used",)]),
     "L1_loss_logged": ("c2_run5", '"spent_usd": meter.spent, "loss": loss})', '"spent_usd": meter.spent, "loss": None})',
                        [("test_each_run5_step_logs_the_loss_its_call_returned",), ("test_an_arm_run_trains_scores_dev_and_c1_dev_only_and_never_parses_the_held_out_file",)]),
-    "L2_loss_finite_only": ("c2_run5", "and not isinstance(v, bool) and math.isfinite(v):", "and not isinstance(v, bool):",
+    "L2_loss_finite_only": ("c2_run5", "        if math.isfinite(x):\n            return x\n", "        if True:\n            return x\n",
                             [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
-    "L4_loss_numpy_dropped": ("c2_run5", "if isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v):", "if type(v) in (int, float) and math.isfinite(v):",
+    "L4_loss_numpy_dropped": ("c2_run5", "if isinstance(v, bool) or not isinstance(v, numbers.Real):", "if isinstance(v, bool) or type(v) not in (int, float):",
                               [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
-    "L5_loss_bool_taken": ("c2_run5", "if isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v):", "if isinstance(v, numbers.Real) and math.isfinite(v):",
+    "L5_loss_bool_taken": ("c2_run5", "if isinstance(v, bool) or not isinstance(v, numbers.Real):", "if not isinstance(v, numbers.Real):",
                            [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
+    "L6_loss_overflow_raises": ("c2_run5", "        except Exception:                                              # noqa: BLE001", "        except ZeroDivisionError:                                      # noqa: BLE001",
+                               [("test_step_loss_never_raises_and_a_value_that_does_not_convert_is_none",)]),
     "L3_loss_name_order": ("c2_run5", 'for key in ("loss", *sorted(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):',
                            'for key in ("loss", *(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):',
                            [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
@@ -1666,6 +1668,17 @@ def test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none():
         assert type(got) is float and got == float(v), (type(v), got)
     assert R5.step_loss({"loss:sum": np.float64(3.0)}) == 3.0 and R5.step_loss({"loss": np.float32("nan"), "loss:mean": np.float64(2.0)}) == 2.0
     assert R5.step_loss({"loss": np.float64("inf")}) is None and R5.step_loss({"loss": np.bool_(True)}) is None
+
+
+def test_step_loss_never_raises_and_a_value_that_does_not_convert_is_none():
+    """10**400 (an int no float holds: float() raises OverflowError), a Decimal, a 0-d array, inf and nan are no loss; the next metric is tried; nothing is raised."""
+    import decimal
+    import numpy as np
+    for v in (10 ** 400, -10 ** 400, decimal.Decimal("1.5"), decimal.Decimal("NaN"), np.array(0.5), float("inf"), float("-inf"), float("nan"), np.float64("nan"), None, "x", [1.0]):
+        assert R5.step_loss({"loss": v}) is None, v
+        assert R5.step_loss({"loss": v, "loss:mean": 2.5}) == 2.5, v
+    assert R5.step_loss({"loss": 10 ** 400, "loss:mean": 2.5}) == 2.5 and R5.step_loss({"loss": 10 ** 300}) == 1e300
+    assert R5.step_loss({"loss": 10 ** 400, "loss:sum": 10 ** 400}) is None
 
 
 def test_each_run5_step_logs_the_loss_its_call_returned(tmp_path):
