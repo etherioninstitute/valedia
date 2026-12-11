@@ -1343,8 +1343,12 @@ MUT5 = {
                                       [("test_a_cost_cap_during_dev_does_not_mark_the_arm_used",)]),
     "L1_loss_logged": ("c2_run5", '"spent_usd": meter.spent, "loss": loss})', '"spent_usd": meter.spent, "loss": None})',
                        [("test_each_run5_step_logs_the_loss_its_call_returned",), ("test_an_arm_run_trains_scores_dev_and_c1_dev_only_and_never_parses_the_held_out_file",)]),
-    "L2_loss_finite_only": ("c2_run5", "        if type(v) in (int, float) and math.isfinite(v):\n            return float(v)", "        if type(v) in (int, float):\n            return float(v)",
+    "L2_loss_finite_only": ("c2_run5", "and not isinstance(v, bool) and math.isfinite(v):", "and not isinstance(v, bool):",
                             [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
+    "L4_loss_numpy_dropped": ("c2_run5", "if isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v):", "if type(v) in (int, float) and math.isfinite(v):",
+                              [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
+    "L5_loss_bool_taken": ("c2_run5", "if isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v):", "if isinstance(v, numbers.Real) and math.isfinite(v):",
+                           [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
     "L3_loss_name_order": ("c2_run5", 'for key in ("loss", *sorted(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):',
                            'for key in ("loss", *(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):',
                            [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
@@ -1656,6 +1660,12 @@ def test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none():
     assert R5.step_loss({"loss": float("nan"), "loss:mean": 2.0}) == 2.0 and R5.step_loss({"loss": float("inf")}) is None
     assert R5.step_loss({"lr": 1.0}) is None and R5.step_loss({}) is None and R5.step_loss(None) is None and R5.step_loss([0.5]) is None
     assert R5.step_loss({"loss": True}) is None and R5.step_loss({"loss": "0.5"}) is None
+    import numpy as np                                                                      # (what a trainer returns: numpy numbers are real numbers, not bool)
+    for v in (np.float32(0.5), np.float64(0.5), np.int64(1), np.int32(1), np.float16(0.5)):
+        got = R5.step_loss({"loss": v})
+        assert type(got) is float and got == float(v), (type(v), got)
+    assert R5.step_loss({"loss:sum": np.float64(3.0)}) == 3.0 and R5.step_loss({"loss": np.float32("nan"), "loss:mean": np.float64(2.0)}) == 2.0
+    assert R5.step_loss({"loss": np.float64("inf")}) is None and R5.step_loss({"loss": np.bool_(True)}) is None
 
 
 def test_each_run5_step_logs_the_loss_its_call_returned(tmp_path):

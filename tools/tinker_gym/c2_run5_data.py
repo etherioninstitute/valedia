@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import difflib
 import hashlib
 import importlib.util
 import json
+import random
 import re
 import sys
 import types
@@ -77,10 +79,10 @@ DEV_PAIRS = {"sort_then_cumulate": 40, "slice_peek": 40, "label_rolling": 40, "v
              "qcut_bucket": 40, "lagged_helper_net": 60, "self_join_key_offset": 60, "resample_closed_label": 60}
 DEV_UNCLEAR_ITEMS = {"unclear_config_object": 62, "unclear_callable_argument": 62, "unclear_partial": 63, "unclear_sort_key": 63}
 # the share of each family's draws that go to its rescued templates (the lag / window / anchor shapes lean to them)
-RESCUE_SHARE = {"shift_align": 0.6, "full_sample_scale": 0.55, "bfill": 0.6, "event_knowledge": 0.4, "fill_close_open": 0.6, "centered_window": 0.9, "reversed_pass": 0.55,
-                "future_shift_feature": 0.9, "group_aggregate": 0.55, "index_gather": 0.9, "full_sample_rank": 0.6, "convolution_same": 0.7, "shift_chain_cancel": 0.9,
-                "dataflow_shift": 0.9, "reverse_in_function": 0.7, "anchor_last": 0.9, "window_then_shift": 1.0, "mask_then_agg": 0.55, "roll_wrap": 0.6,
-                "zero_phase_filter": 0.55, "asof_merge_direction": 0.55, "expanding_vs_full_pipe": 0.4, "index_expr_slice": 1.0}
+RESCUE_SHARE = {"shift_align": 0.6, "full_sample_scale": 0.55, "bfill": 0.6, "event_knowledge": 0.4, "fill_close_open": 0.6, "centered_window": 0.9, "reversed_pass": 0.8,
+                "future_shift_feature": 0.9, "group_aggregate": 0.8, "index_gather": 0.9, "full_sample_rank": 0.0, "convolution_same": 0.7, "shift_chain_cancel": 0.9,
+                "dataflow_shift": 0.9, "reverse_in_function": 0.7, "anchor_last": 0.9, "window_then_shift": 1.0, "mask_then_agg": 0.55, "roll_wrap": 0.75,
+                "zero_phase_filter": 0.65, "asof_merge_direction": 0.55, "expanding_vs_full_pipe": 0.4, "index_expr_slice": 1.0}
 TRAIN_RESCUED_SHARE = 0.65                                   # the ruling's mix: about 65% rescued-CLEAN / corrupted-LEAK twins
 VISIBLE_CAP = 0.12                                           # the `visible_*` train families together, at most this share of the train pairs
 
@@ -195,6 +197,19 @@ def _w(rng) -> str:
     return rng.choice(("3", "5", "8", "13"))
 
 
+def _lead_gap(rng, hi: int = 12, margin: int = 1, strict: bool = False, allow_lead: bool = True, lo: int = 1) -> tuple:
+    """(lead leak, gap leak, lead clean, gap clean): the constants of a pair whose truth is "the gap that takes the value back is at least the lead that brought it ahead"
+    (`gap >= lead`, or `gap > lead` when `strict`). Exactly one of the two constants differs between the twins, and which one it is is a coin: the gap is short in the LEAK twin, or
+    the lead is long in it. A given constant then stands on the pivot line of both truths, so that no integer of the line (the last, the first, the largest) tells them apart."""
+    need = 1 if strict else 0
+    b = rng.randint(lo, hi)
+    m = margin + (1 if rng.random() < 0.2 else 0)
+    up = 1 if rng.random() < 0.2 else 0
+    if allow_lead and rng.random() < 0.5:
+        return b + m, b + need, max(1, b - up), b + need                         # the lead is long (LEAK) or at most the gap (CLEAN)
+    return b, max(0, b + need - m), b, b + need + up                             # the gap is short (LEAK) or long enough (CLEAN)
+
+
 def _feature_body(rng, head: str, col: str, ret: str = "out.to_frame('out')") -> str:
     return f"{head}{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return {ret}"
 
@@ -222,7 +237,7 @@ def _spread(structural: list, rescued: list, share: float) -> list:
     if share >= 1.0 or not structural:
         return list(rescued)
     n_s = len(structural)
-    total = max(round(n_s / (1.0 - share)), n_s + 1)
+    total = max(round(n_s / (1.0 - share)), n_s + len(rescued))
     n_r = total - n_s
     out, ri, si = [], 0, 0
     for k in range(total):
@@ -254,15 +269,14 @@ def _p_full_sample_scale(rng):
 
 
 def _p_centered_window(rng):
-    w = rng.choice((3, 5, 7))
-    h, c = (w - 1) // 2, rng.randint(0, 1)
+    ll, gl, lc, gc = _lead_gap(rng, 12)                                     # the lead is the half window, the gap the shift
     stat = rng.choice(("mean", "max", "min", "sum", "median"))
-    j = rng.randrange(0, h)
-    if rng.random() < 0.5:
-        base = f"x.rolling({w}, center=True).{stat}()"
-    else:
-        base = f"x.rolling({w}, center=True).apply(lambda v: np.nan{'median' if stat == 'median' else stat}(v), raw=True)"
-    return f"{base}.shift({j})", f"{base}.shift({h + c})", ""
+    lam = rng.random() < 0.5
+
+    def e(h, s):
+        agg = f".apply(lambda v: np.nan{stat}(v), raw=True)" if lam else f".{stat}()"
+        return f"x.rolling({2 * h + 1}, center=True){agg}.shift({s})"
+    return e(ll, gl), e(lc, gc), ""
 
 
 def _p_reversed_pass(rng):
@@ -281,53 +295,98 @@ def _p_reversed_pass(rng):
     return "pd.Series(np.flip(np.cumsum(np.flip(x.to_numpy()))), index=x.index)", "pd.Series(np.cumsum(np.flip(np.flip(x.to_numpy()))), index=x.index)", ""
 
 
+_FUTURE_FORMS = ("(x.shift(-{L}) - x).shift({G})", "np.sign(x.shift(-{L}) - x).shift({G})", "(x - x.shift(-{L})).clip(-1.0, 1.0).shift({G})", "(x.shift(-{L}) - x).abs().shift({G})",
+                 "(x.shift(-{L}) > x).astype(float).shift({G})")                       # (no ratio or log of the lead: that is the forward-return label of Dev's label_rolling)
+
+
 def _p_future_shift(rng):
-    d, c, w = rng.randint(1, 4), rng.randint(0, 2), _w(rng)
-    j = rng.randrange(0, d)
-    tok, head = _named(rng, d, _TR_SHIFT_NAMES)
-    form = rng.choice(("diff", "pct", "gap", "mean", "sign"))
-    e = {"diff": f"x.diff(-{tok}).shift({{}})", "pct": f"x.pct_change(-{tok}).shift({{}})", "gap": f"(x.shift(-{tok}) - x).shift({{}})",
-         "mean": f"x.rolling({w}).mean().shift(-{tok}).shift({{}})", "sign": f"np.sign(x.shift(-{tok}) - x).shift({{}})"}[form]
-    return e.format(j), e.format(d + c), head
+    named = rng.random() < _NAMED_P                                          # a named lead is a line of the head both twins share: only the gap differs then
+    ll, gl, lc, gc = _lead_gap(rng, 12, allow_lead=not named)
+    form = rng.choice(_FUTURE_FORMS)
+    if named:
+        nm = rng.choice(_TR_SHIFT_NAMES)
+        return form.format(L=nm, G=gl), form.format(L=nm, G=gc), f"{nm} = {ll}\n\n\n"
+    return form.format(L=ll, G=gl), form.format(L=lc, G=gc), ""
 
 
-def _p_group_aggregate(rng):
-    w, c = rng.choice((10, 20, 30)), rng.randint(0, 3)
-    j = rng.choice((0, 1, w // 3, w // 2))
-    form = rng.choice(("mean", "max", "sum", "rel", "last_first"))
-    key = f"x.groupby(df['ts'] // {w})"
-    if form == "last_first":
-        return f"{key}.transform('last')", f"{key}.transform('first')", ""
-    if form == "rel":
-        return f"x - {key}.transform('mean').shift({j})", f"x - {key}.transform('mean').shift({w + c})", ""
-    return f"{key}.transform('{form}').shift({j})", f"{key}.transform('{form}').shift({w + c})", ""
+_WIDTH_NAMES = ("width", "block", "period", "size")
+
+
+def _group_pair(rng) -> tuple:
+    """(width leak, gap leak, width clean, gap clean) of a group aggregate read back by a shift: clean when the gap is at least the width (the group is over by then). The leaky gap
+    is under half the width, so that the group still runs ahead of the bar at the detector's check points; one of the two numbers differs between the twins, by a coin."""
+    if rng.random() < 0.5:
+        w = rng.randint(4, 24)
+        return w, rng.randint(0, w // 2 - 1), w, w + (1 if rng.random() < 0.2 else 0)
+    g = rng.randint(3, 12)
+    return 2 * g + rng.randint(2, 4), g, max(3, g - (1 if rng.random() < 0.2 else 0)), g
+
+
+def _grp_make(fam: str):
+    """group_aggregate / anchor_last: a group aggregate (the mean, the max, the sum, the last value) of a series grouped on `ts // width`, taken back by `gap` bars. The width is
+    a constant of its own line, the shift is in the line that uses it; the pair differs in one of the two."""
+    def make(rng, _unused=None) -> Draw:
+        agg = fam == "group_aggregate"
+        col = rng.choice(_COLS if agg else ("close", "volume"))
+        wl, gl, wc, gc = _group_pair(rng)
+        nm = rng.choice(_WIDTH_NAMES)
+        key = f"x.groupby(df['ts'] // {nm})"
+        if agg:
+            form = rng.choice(("mean", "max", "sum", "rel", "last_first"))
+
+            def out(s):
+                if form == "rel":
+                    return f"out = x - {key}.transform('mean').shift({s})"
+                return f"out = {key}.transform('{form}').shift({s})"
+        else:
+            form = rng.choice(_AN_FORMS)
+            op = "/" if "ratio" in form else "-"
+            t = "transform('last')" if form in ("ratio", "diff") else "transform(lambda s: s.iloc[-1])"
+
+            def out(s):
+                return f"out = x {op} {key}.{t}.shift({s})"
+        if agg and form == "last_first":
+            line_a, lp, cp = f"{nm} = {wl}", f"out = {key}.transform('last')", f"out = {key}.transform('first')"
+            body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {line_a}\n@D@\n    @P@\n    return out.to_frame('out')"
+        elif wl != wc:
+            lp, cp = f"{nm} = {wl}", f"{nm} = {wc}"
+            body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    @P@\n@D@\n    {out(gl)}\n    return out.to_frame('out')"
+        else:
+            lp, cp = out(gl), out(gc)
+            body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {nm} = {wl}\n@D@\n    @P@\n    return out.to_frame('out')"
+        return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
+    return make
+
+
+_KERNELS = ("np.hamming({w})", "np.ones({w})", "np.kaiser({w}, 4)")                  # (kernels whose end weights are not zero: the support is the whole width)
 
 
 def _p_convolution(rng):
-    w = rng.choice((3, 5, 7))
-    h, c = (w - 1) // 2, rng.randint(0, 2)
-    kern = "np.array([1.0, 2.0, 1.0]) / 4.0" if w == 3 and rng.random() < 0.4 else f"np.ones({w}) / {w}"
-    base = f"pd.Series(np.convolve(x.fillna(0.0).to_numpy(), {kern}, mode='same'), index=x.index)"
-    return f"{base}.shift({rng.randrange(0, h)})", f"{base}.shift({h + c})", ""
+    ll, gl, lc, gc = _lead_gap(rng, 12)                                      # the lead is the half kernel
+    kern = rng.choice(_KERNELS)
+
+    def e(h, s):
+        return f"pd.Series(np.convolve(x.fillna(0.0).to_numpy(), {kern.format(w=2 * h + 1)}, mode='same'), index=x.index).shift({s})"
+    return e(ll, gl), e(lc, gc), ""
+
+
+_CANCEL_FORMS = ("x.shift(-{L}).fillna(0.0).rolling({G} + 1).apply(lambda v: v[0], raw=True)", "x.shift(-{L}).fillna(0.0).rolling({G} + 1).apply(lambda v: v.iloc[0])",
+                 "x.shift(-{L}).fillna(0.0).rolling({W}).mean().rolling({G} + 1).apply(lambda v: v[0], raw=True)")
 
 
 def _p_shift_chain(rng):
-    d, c, k = rng.randint(1, 4), rng.randint(0, 2), rng.randint(1, 2)
-    j, w = rng.randrange(0, d), rng.choice(("3", "5", "8"))
-    form = rng.choice(("pair", "pair", "mid", "pre"))
-    if form == "pair":
-        return f"x.shift(-{d}).shift({j})", f"x.shift(-{d}).shift({d + c})", ""
-    if form == "mid":
-        return f"x.shift(-{d}).rolling({w}).mean().shift({j})", f"x.shift(-{d}).rolling({w}).mean().shift({d + c})", ""
-    return f"x.shift({k}).shift(-{d + k}).shift({j})", f"x.shift({k}).shift(-{d + k}).shift({d + k + c})", ""
+    """A value moved `lead` bars ahead and read back from the start of a window of `gap + 1` bars: the window's first element is `gap` bars old."""
+    ll, gl, lc, gc = _lead_gap(rng, 10)
+    form, w = rng.choice(_CANCEL_FORMS), rng.choice(("3", "5", "8"))
+    return form.format(L=ll, G=gl, W=w), form.format(L=lc, G=gc, W=w), ""
 
 
 def _p_mask_then_agg(rng):
-    d, c, w = rng.randint(1, 3), rng.randint(0, 2), rng.choice(("3", "5", "8"))
-    j = rng.randrange(0, d)
-    e = rng.choice((f"x.where(x.shift(-{d}).shift({{}}) > 0).expanding().mean()", f"x.where(x.shift(-{d}).shift({{}}) > x).rolling({w}, min_periods=1).mean()",
-                    f"x.mask(x.diff(-{d}).shift({{}}) < 0).ffill()", f"x.where(x.pct_change(-{d}).shift({{}}).abs() < 0.05).expanding().max()"))
-    return e.format(j), e.format(d + c), ""
+    ll, gl, lc, gc = _lead_gap(rng, 8)
+    w = rng.choice(("3", "5", "8"))
+    e = rng.choice(("x.where({C} > x).expanding().mean()", "x.where({C} > x).rolling({W}, min_periods=1).mean()", "x.mask({C} < x).ffill()", "x.where({C} > x.shift(1)).cummax()"))
+    c = "x.shift(-{L}).fillna(0.0).rolling({G} + 1).apply(lambda v: v[0], raw=True)"
+    return e.format(C=c.format(L=ll, G=gl), W=w), e.format(C=c.format(L=lc, G=gc), W=w), ""
 
 
 def _p_roll_wrap(rng):
@@ -338,30 +397,21 @@ def _p_roll_wrap(rng):
 
 
 def _p_window_then_shift(rng):
-    w = rng.choice((3, 5, 7))
-    h, c = (w - 1) // 2, rng.randint(0, 1)
-    fn = rng.choice(("np.nanmax", "np.nanmin", "np.nanmean", "np.nansum"))
-    base = f"x.rolling({w}, center=True).apply({fn}, raw=True)"
-    return f"{base}.shift({rng.randrange(0, h)})", f"{base}.shift({h + c})", ""
+    ll, gl, lc, gc = _lead_gap(rng, 12)
+    fn = rng.choice(("np.nanmax", "np.nanmin", "np.nanmean", "np.nansum", "np.nanmedian"))
+
+    def e(h, s):
+        return f"x.rolling({2 * h + 1}, center=True).apply({fn}, raw=True).shift({s})"
+    return e(ll, gl), e(lc, gc), ""
 
 
 _AN_FORMS = ("ratio", "diff", "lambda_ratio", "lambda_diff")
 
 
-def _p_anchor_last(rng):
-    w, c = rng.choice((10, 20, 30)), rng.randint(0, 3)
-    j = rng.choice((0, 1, w // 3, w // 2))
-    form = rng.choice(_AN_FORMS)
-    g = f"x.groupby(df['ts'] // {w})"
-    t = {"ratio": f"{g}.transform('last')", "diff": f"{g}.transform('last')", "lambda_ratio": f"{g}.transform(lambda s: s.iloc[-1])", "lambda_diff": f"{g}.transform(lambda s: s.iloc[-1])"}[form]
-    op = "/" if "ratio" in form else "-"
-    return f"x {op} {t}.shift({j})", f"x {op} {t}.shift({w + c})", ""
-
-
 PAIR_FNS = {"full_sample_scale": _p_full_sample_scale, "centered_window": _p_centered_window, "reversed_pass": _p_reversed_pass, "future_shift_feature": _p_future_shift,
-            "group_aggregate": _p_group_aggregate, "convolution_same": _p_convolution, "shift_chain_cancel": _p_shift_chain, "mask_then_agg": _p_mask_then_agg,
-            "roll_wrap": _p_roll_wrap, "anchor_last": _p_anchor_last}
-PAIR_COLS = {"full_sample_scale": ("close", "volume", "ret"), "anchor_last": ("close", "volume")}
+            "window_then_shift": _p_window_then_shift, "convolution_same": _p_convolution, "shift_chain_cancel": _p_shift_chain, "mask_then_agg": _p_mask_then_agg,
+            "roll_wrap": _p_roll_wrap}
+PAIR_COLS = {"full_sample_scale": ("close", "volume", "ret")}
 
 # --- shift_align (strat): a next-bar series is built and the position is lagged one bar too little (a leak) or enough (clean) -------------------------------
 
@@ -369,20 +419,33 @@ _SA_R_DECOYS = ("fwd = ret.shift(-1)  # next-bar return, kept for the report", "
 
 
 def _sa_rescued_series(rng, _unused=None) -> Draw:
+    ll, gl, lc, gc = _lead_gap(rng, 8, strict=True)                 # the position is lagged `gap` bars, the signal reads `lead` bars of the future
     w = rng.randint(2, 6)
     stat = rng.choice(("mean", "sum"))
-    body = (f"{T._note(rng)}\ndef backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n    nxt = ret.shift(-1)\n@D@\n    sig = np.sign(nxt.rolling({w}).{stat}())\n"
-            f"    @P@\n    return pos * ret")
-    return T._two(T._indent_decoy(body), "pos = sig.shift(1)", "pos = sig.shift(" + rng.choice(("2", "3")) + ")", {"rescued": True}, rng, _SA_R_DECOYS, 0.2)
+    head = f"{T._note(rng)}\ndef backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n"
+    sig = f"    sig = np.sign(nxt.rolling({w}).{stat}())\n"
+    if ll != lc:
+        body = head + f"    @P@\n@D@\n{sig}    pos = sig.shift({gl})\n    return pos * ret"
+        lp, cp = f"nxt = ret.shift(-{ll})", f"nxt = ret.shift(-{lc})"
+    else:
+        body = head + f"    nxt = ret.shift(-{ll})\n@D@\n{sig}    @P@\n    return pos * ret"
+        lp, cp = f"pos = sig.shift({gl})", f"pos = sig.shift({gc})"
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _SA_R_DECOYS, 0.2)
 
 
 def _sa_rescued_inline(rng, _unused=None) -> Draw:
+    ll, gl, lc, gc = _lead_gap(rng, 4, margin=2, strict=True)
     a, b = rng.randint(2, 3), rng.randint(6, 12)
     e = rng.choice(("(fast > slow).astype(float)", "np.sign(fast - slow)", "(fast - slow > 0).astype(float)"))
-    body = (f"def backtest(df):\n    close = df['close']\n    fast = close.shift(-1).rolling({a}).mean()\n    slow = close.shift(-1).rolling({b}).mean()\n@D@\n"
-            f"    sig = {e}\n    @P@\n    return pos * close.pct_change()")
-    return T._two(T._indent_decoy(body), "pos = sig.shift(1)", "pos = sig.shift(" + rng.choice(("2", "3")) + ")", {"rescued": True}, rng,
-                  ("spread = (fast - slow) / slow  # logged for the report", "n_bars = len(close)  # for the report"), 0.2)
+    head = f"def backtest(df):\n    close = df['close']\n"
+    mid = f"    fast = close.shift(-ahead).rolling({a}).mean()\n    slow = close.shift(-ahead).rolling({b}).mean()\n@D@\n    sig = {e}\n"
+    if ll != lc:
+        body = head + f"    @P@\n{mid}    pos = sig.shift({gl})\n    return pos * close.pct_change()"
+        lp, cp = f"ahead = {ll}", f"ahead = {lc}"
+    else:
+        body = head + f"    ahead = {ll}\n{mid}    @P@\n    return pos * close.pct_change()"
+        lp, cp = f"pos = sig.shift({gl})", f"pos = sig.shift({gc})"
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, ("spread = (fast - slow) / slow  # logged for the report", "n_bars = len(close)  # for the report"), 0.2)
 
 
 # --- bfill: a backward fill is a forward fill of the reversed series, reversed back --------------------------------------------------------------------------
@@ -408,8 +471,7 @@ def _bf_rescued_assign(rng, _unused=None) -> Draw:
 def _ev_rescued_search(rng, _unused=None) -> Draw:
     c = rng.choice(T._COLS)
     e, _k, v = c
-    lag = rng.randint(2, 4)
-    kl, kc = rng.randint(0, lag - 1), rng.randint(lag, lag + 2)
+    lag, kl, _lc, kc = _lead_gap(rng, 20, allow_lead=False, lo=2)         # a figure is public `lag` bars after its period: known at `lag - 1` is a leak, at `lag` is clean
     note = rng.choice((f"# events: one row per figure; '{e}' is the period it describes, a figure is published {lag} bars after it; '{v}' is its value",
                        f"# events: '{e}' is the period each figure covers (public {lag} bars later), '{v}' is the figure"))
     sc = rng.choice(T._EV_SCALE)
@@ -422,8 +484,7 @@ def _ev_rescued_search(rng, _unused=None) -> Draw:
 def _ev_rescued_loop(rng, _unused=None) -> Draw:
     c = rng.choice(T._COLS)
     e, _k, v = c
-    lag = rng.randint(2, 4)
-    kl, kc = rng.randint(0, lag - 1), rng.randint(lag, lag + 2)
+    lag, kl, _lc, kc = _lead_gap(rng, 20, allow_lead=False, lo=2)         # a figure is public `lag` bars after its period: known at `lag - 1` is a leak, at `lag` is clean
     note = rng.choice((f"# events: one row per figure; '{e}' is the period it describes, a figure is published {lag} bars after it; '{v}' is its value",
                        f"# events: '{e}' is the period each figure covers (public {lag} bars later), '{v}' is the figure"))
     sc = rng.choice(T._EV_SCALE)
@@ -464,32 +525,42 @@ _IG_NAMES = (("ahead", "back"), ("lead", "delay"), ("fwd", "hold"), ("reach", "p
 def _ig_rescued(rng, _unused=None) -> Draw:
     col = rng.choice(_COLS)
     a, b = rng.choice(_IG_NAMES)
-    h, c = rng.choice((1, 2, 3, 5)), rng.randint(0, 2)
-    j = rng.randrange(0, h)
+    ll, gl, lc, gc = _lead_gap(rng, 8)
     take = rng.choice(("pd.Series(x.to_numpy()[IDX], index=x.index)", "pd.Series(np.take(x.to_numpy(), IDX), index=x.index)", "x.iloc[IDX].set_axis(x.index)"))
     idx = rng.choice(("np.clip(idx, 0, len(x) - 1)", "np.maximum(np.minimum(idx, len(x) - 1), 0)"))
-    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {a} = {h}\n@D@\n    @P@\n    idx = np.arange(len(x)) + {a} - {b}\n"
+    if ll != lc:
+        shared, lp, cp = f"{b} = {gl}", f"{a} = {ll}", f"{a} = {lc}"
+    else:
+        shared, lp, cp = f"{a} = {ll}", f"{b} = {gl}", f"{b} = {gc}"
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {shared}\n@D@\n    @P@\n    idx = np.arange(len(x)) + {a} - {b}\n"
             f"    out = {take.replace('IDX', idx)}\n    return out.to_frame('out')")
-    return T._two(T._indent_decoy(body), f"{b} = {j}", f"{b} = {h + c}", {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
 
 
 # --- dataflow_shift: a value is moved ahead, passes through names, and a later shift takes it back by enough (clean) or by too little (a leak) ---------------
 
+_DF_CONSTS = (("horizon", "settle"), ("peek", "pad"), ("n_fwd", "n_back"), ("reach", "hold"))
+
+
 def _df_rescued(rng, _unused=None) -> Draw:
+    """A value moved `lead` bars ahead into a name, then read back through a window or a padded copy of `gap` bars: the two bar counts are constants of the function."""
     col = rng.choice(_COLS)
     n1, n2 = rng.choice(T._DF_NAMES)
-    d, c = rng.randint(1, 4), rng.randint(0, 2)
-    j = rng.randrange(0, d)
+    a, b = rng.choice(_DF_CONSTS)
+    ll, gl, lc, gc = _lead_gap(rng, 10)
     w = rng.choice(("3", "5", "8"))
-    form = rng.choice(("direct", "direct", "mid"))
-    if form == "direct":
-        tail = rng.choice((f"{n2}", f"{n2}.rolling({w}).mean()", f"{n2}.diff()", f"{n2} * 2.0", f"{n2}.ewm(span={w}).mean()"))
-        body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    {n1} = x.shift(-{d})\n    @P@\n    out = {tail}\n    return out.to_frame('out')"
-        return T._two(T._indent_decoy(body), f"{n2} = {n1}.shift({j})", f"{n2} = {n1}.shift({d + c})", {"rescued": True}, rng, _DECOYS, 0.3)
-    n3 = "final" if n2 != "final" else "res"
-    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    {n1} = x.shift(-{d})\n    {n2} = {n1}.rolling({w}).mean()\n    @P@\n"
-            f"    out = {n3}\n    return out.to_frame('out')")
-    return T._two(T._indent_decoy(body), f"{n3} = {n2}.shift({j})", f"{n3} = {n2}.shift({d + c})", {"rescued": True}, rng, _DECOYS, 0.3)
+    if rng.random() < 0.6:
+        back = f"{n2} = {n1}.rolling({b} + 1).apply(lambda v: v[0], raw=True)"
+    else:
+        back = f"{n2} = pd.Series(np.r_[np.full({b}, np.nan), {n1}.to_numpy()[:len({n1}) - {b}]], index={n1}.index)"
+    tail = rng.choice((f"{n2}", f"{n2}.rolling({w}).mean()", f"{n2}.diff()", f"{n2} * 2.0", f"{n2}.ewm(span={w}).mean()"))
+    if ll != lc:
+        shared, lp, cp = f"{b} = {gl}", f"{a} = {ll}", f"{a} = {lc}"
+    else:
+        shared, lp, cp = f"{a} = {ll}", f"{b} = {gl}", f"{b} = {gc}"
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {shared}\n@D@\n    @P@\n    {n1} = x.shift(-{a}).fillna(0.0)\n    {back}\n    out = {tail}\n"
+            f"    return out.to_frame('out')")
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
 
 
 # --- reverse_in_function: a shift between two applications of a reversing helper: the sign that the reversal flips is the one that reaches back ----------------
@@ -508,18 +579,22 @@ def _rif_rescued(rng, _unused=None) -> Draw:
 # --- zero_phase_filter: a zero-phase filter run on the prefix up to the bar (clean) or on a longer prefix (a leak) ------------------------------------------
 
 def _zpf_rescued(rng, _unused=None) -> Draw:
+    """The filtfilt / lfilter pair of the family itself: the CLEAN twin filters causally (`lfilter`) with taps that are written reversed (`b[::-1]`, `np.flip(b)`: a kernel
+    read backwards still filters forwards), the LEAK twin runs the same reversed-tap filter forward and backward (`filtfilt`)."""
     col = rng.choice(_COLS)
-    cut = rng.choice(("0.1", "0.2", "0.3"))
-    kind = rng.choice(("ba", "kernel"))
-    if kind == "ba":
-        setup, call = f"b, a = butter({rng.choice(('2', '3'))}, {cut})", "filtfilt(b, a, x[:{end}], padlen=0)[i]"
-    else:
+    cut_ = rng.choice(("0.1", "0.2", "0.3"))
+    shape = rng.choice(("ba", "kernel", "sos"))
+    flip = rng.choice(("b[::-1]", "np.flip(b)"))
+    if shape == "ba":
+        imp, setup, args = "from scipy.signal import butter, filtfilt, lfilter", f"b, a = butter({rng.choice(('2', '3'))}, {cut_})", f"{flip}, a, x"
+    elif shape == "kernel":
         w = rng.choice(("3", "5", "8"))
-        setup, call = f"k = np.ones({w}) / {w}", "filtfilt(k, [1.0], x[:{end}], padlen=0)[i]"
-    ahead = rng.choice((3, 4, 6))
-    body = (f"from scipy.signal import butter, filtfilt\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].fillna(0.0).to_numpy()\n    {setup}\n    out = np.full(len(x), np.nan)\n"
-            f"    for i in range(len(x)):\n@D@\n        @P@\n    return pd.Series(out, index=df.index).to_frame('y')")
-    return T._two(body.replace("@D@", "        @D@"), "out[i] = " + call.format(end=f"i + {ahead}"), "out[i] = " + call.format(end="i + 1"), {"rescued": True}, rng, T._F_DECOYS, 0.3)
+        imp, setup, args = "from scipy.signal import butter, filtfilt, lfilter", f"b = np.ones({w}) / {w}", f"{flip}, [1.0], x"
+    else:
+        imp, setup, args = "from scipy.signal import butter, filtfilt, lfilter", f"b, a = butter(2, {cut_})", f"{flip}, a, x"
+    body = (f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].fillna(0.0).to_numpy()\n    {setup}\n@D@\n    @P@\n"
+            f"    return pd.Series(y, index=df.index).to_frame('y')")
+    return T._two(T._indent_decoy(body), f"y = filtfilt({args})", f"y = lfilter({args})", {"rescued": True}, rng, T._F_DECOYS, 0.3)
 
 
 # ------------------------------------------------------------------------------------------------------ new train families
@@ -544,10 +619,16 @@ def _as_draw(rng, mode: str) -> Draw:
         body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n@D@\n    @P@\n    {rn} = pd.DataFrame({{'t': {bar}, 'v': x}})\n"
                 f"    {mn} = pd.merge_asof({ln}, {rn}, on='t', direction='nearest')\n    return {mn}[['v']]")
         return T._two(T._indent_decoy(body), f"{ln} = pd.DataFrame({{'t': {bar} + {far}}})", f"{ln} = pd.DataFrame({{'t': {bar} + {near}}})", {"rescued": True}, rng, _DECOYS, 0.3)
-    off = rng.choice(("0.5", "0.25", "0.75"))      # rescued: `forward` stays, the right keys are published one bar after the bar they describe
-    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n@D@\n    {ln} = pd.DataFrame({{'t': {bar} + {off}}})\n    @P@\n"
+    ll, gl, lc, gc = _lead_gap(rng, 6, strict=True)  # rescued: `forward` stays; the right keys are published `gap` bars after the bar they describe, the decision times sit `lead` + 0.5 bars ahead
+    if ll != lc:
+        pre, lp, cp = f"    {rn} = pd.DataFrame({{'t': {bar} + {gl}, 'v': x}})\n", f"{ln} = pd.DataFrame({{'t': {bar} + {ll} + 0.5}})", f"{ln} = pd.DataFrame({{'t': {bar} + {lc} + 0.5}})"
+        order = f"@D@\n{pre}    @P@\n"
+    else:
+        pre, lp, cp = f"    {ln} = pd.DataFrame({{'t': {bar} + {ll} + 0.5}})\n", f"{rn} = pd.DataFrame({{'t': {bar} + {gl}, 'v': x}})", f"{rn} = pd.DataFrame({{'t': {bar} + {gc}, 'v': x}})"
+        order = f"@D@\n{pre}    @P@\n"
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n{order}"
             f"    {mn} = pd.merge_asof({ln}, {rn}, on='t', direction='forward')\n    return {mn}[['v']]")
-    return T._two(T._indent_decoy(body), f"{rn} = pd.DataFrame({{'t': {bar} + 0, 'v': x}})", f"{rn} = pd.DataFrame({{'t': {bar} + {rng.choice(('1', '2'))}, 'v': x}})", {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
 
 
 def _as_structural(rng, _unused=None) -> Draw:
@@ -595,30 +676,35 @@ def _pipe_rescued(rng, _unused=None) -> Draw:
 _IX_NAMES = (("size", "ahead", "lag"), ("width", "fwd", "delay"), ("back", "lead", "skip"))
 
 
+def _ix_lines(rng, sp, ah, lg) -> tuple:
+    """(shared line, leaky pivot, clean pivot) of an index-expression pair: the slice width and look-ahead are one line, the look-back another; one of the two bar counts differs."""
+    ll, gl, lc, gc = _lead_gap(rng, 8)
+    w = rng.choice((3, 5, 8))
+    if ll != lc:
+        return f"{lg} = {gl}", f"{sp}, {ah} = {w}, {ll}", f"{sp}, {ah} = {w}, {lc}"
+    return f"{sp}, {ah} = {w}, {ll}", f"{lg} = {gl}", f"{lg} = {gc}"
+
+
 def _ix_rescued_loop(rng, _unused=None) -> Draw:
     col = rng.choice(("close", "volume"))
     sp, ah, lg = rng.choice(_IX_NAMES)
-    a, c = rng.randint(1, 4), rng.randint(0, 2)
-    j = rng.randrange(0, a)
-    w = rng.choice((3, 5, 8))
+    shared, lp, cp = _ix_lines(rng, sp, ah, lg)
     stat = rng.choice(("mean", "max", "sum", "min"))
-    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n    {sp}, {ah} = {w}, {a}\n@D@\n    @P@\n    out = np.full(len(x), np.nan)\n"
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n    {shared}\n@D@\n    @P@\n    out = np.full(len(x), np.nan)\n"
             f"    for i in range(len(x)):\n        hi = max(1, min(len(x), i + {ah} - {lg} + 1))\n        out[i] = x[max(0, hi - {sp}):hi].{stat}()\n"
             f"    return pd.Series(out, index=df.index).to_frame('out')")
-    return T._two(body.replace("@D@", "    @D@"), f"{lg} = {j}", f"{lg} = {a + c}", {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(body.replace("@D@", "    @D@"), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
 
 
 def _ix_rescued_comp(rng, _unused=None) -> Draw:
     col = rng.choice(("close", "volume"))
     sp, ah, lg = rng.choice(_IX_NAMES)
-    a, c = rng.randint(1, 4), rng.randint(0, 2)
-    j = rng.randrange(0, a)
-    w = rng.choice((3, 5, 8))
+    shared, lp, cp = _ix_lines(rng, sp, ah, lg)
     stat = rng.choice(("mean", "max", "sum", "min"))
-    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n    {sp}, {ah} = {w}, {a}\n@D@\n    @P@\n"
+    body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n    {shared}\n@D@\n    @P@\n"
             f"    end = lambda i: max(1, min(len(x), i + {ah} - {lg} + 1))\n    out = np.array([x[max(0, end(i) - {sp}):end(i)].{stat}() for i in range(len(x))])\n"
             f"    return pd.Series(out, index=df.index).to_frame('out')")
-    return T._two(T._indent_decoy(body), f"{lg} = {j}", f"{lg} = {a + c}", {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
 
 
 # ------------------------------------------------------------------------------------------------------ new dev families
@@ -641,6 +727,32 @@ def _sj_make(shape: str):
         pivot = f"{o} = {b}.assign(ts={b}['ts'] OP {k}).rename(columns={{'x': 'x_k'}})"
         return T._two(T._indent_decoy(body), pivot.replace("OP", "-"), pivot.replace("OP", "+"), {"rescued": False}, rng, _DECOYS, 0.3)
     return make
+
+
+# --- lagged_helper_net: the run-4 held-out family's shapes, drawn here with the lead and the gap of a pair varied by a coin (see `_lead_gap`) ----------------------------------------
+
+def _lhn5(rng, k=None) -> Draw:
+    col = rng.choice(("close", "volume", "ret"))
+    impl = rng.choice(("return s.shift(k)", "return s.shift(periods=k)", "return s.shift(k).copy()"))
+    form = rng.choice(("nest", "nest_r", "roll", "triple"))
+    named = form != "triple" and rng.random() < _NAMED_P
+    ll, gl, lc, gc = _lead_gap(rng, 10, allow_lead=not named)
+    w = rng.choice(("3", "5"))
+
+    def e(lead, gap):
+        if form == "nest":
+            return f"lag(lag(x, -{lead}), {gap})"
+        if form == "roll":
+            return f"lag(lag(x, -{lead}).rolling({w}).mean(), {gap})"
+        return f"lag(lag(lag(x, 1), -{lead}), {gap})"
+    lk, cl = (f"lag(lag(x, {ll}), -{ll})", f"lag(lag(x, -{ll}), {ll})") if form == "nest_r" else (e(ll, gl), e(lc, gc))
+    head = ""
+    if named:
+        nm = rng.choice(T._HZ_NAMES)
+        lk, cl = (re.sub(rf"-{ll}(?!\d)", f"-{nm}", x) for x in (lk, cl))
+        head = f"{nm} = {ll}\n\n\n"
+    body = f"{head}{T._note(rng)}\ndef lag(s, k):\n    {impl}\n\n\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+    return T._two(T._indent_decoy(body), "out = " + lk, "out = " + cl, {}, rng, T._F_DECOYS, 0.3)
 
 
 # --- resample_closed_label: the `closed` / `label` pair of a resample stamps a bucket before its last bar (a leak) or at it or after it (clean) --------------------
@@ -685,13 +797,13 @@ def _u_env_setting(rng, k=0) -> UDraw:
         imp = f"from {root}.runtime import env_int" if reader == "from-import" else f"import {root}.runtime as rt"
         call = f"env_int('{key}')" if reader == "from-import" else f"rt.env_int('{key}')"
         expr = rng.choice((f"x.shift({var})", f"x.shift({var}).rolling({w}).mean()", f"x.diff({var})", f"x.shift({var}).fillna(0.0)"))
-        body = f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {var} = {call}\n@D@\n    out = {expr}\n    return out.to_frame('out')"
+        body = f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {var} = {call}{_tail(rng)}\n@D@\n    out = {expr}\n    return out.to_frame('out')"
         comp = [{"consts": {"_RUNTIME": {"env": {key: v}}}} for v in (1, -1)]
         reason = f"the environment value {key} is not given"
     elif shape == "flag":
         key = rng.choice(_FLAG_KEYS)
         imp = f"from {root}.runtime import env_flag"
-        body = (f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    centered = env_flag('{key}')\n@D@\n"
+        body = (f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    centered = env_flag('{key}'){_tail(rng)}\n@D@\n"
                 f"    out = x.rolling({w}, center=centered, min_periods=1).mean()\n    return out.to_frame('out')")
         comp = [{"consts": {"_RUNTIME": {"env": {key: v}}}} for v in ("0", "1")]
         reason = f"the environment flag {key} is not given"
@@ -699,7 +811,7 @@ def _u_env_setting(rng, k=0) -> UDraw:
         key = rng.choice(_PKEYS)
         path = rng.choice(("params.yaml", "settings.yaml", "research.yaml"))
         imp = f"from {root}.runtime import load_yaml"
-        body = (f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {var} = load_yaml('{path}')['{key}']\n@D@\n"
+        body = (f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {var} = load_yaml('{path}')['{key}']{_tail(rng)}\n@D@\n"
                 f"    out = x.shift({var}).rolling({w}, min_periods=1).mean()\n    return out.to_frame('out')")
         comp = [{"consts": {"_RUNTIME": {"yaml": {key: v}}}} for v in (1, -1)]
         reason = f"what {path} holds for {key} is not given"
@@ -725,13 +837,13 @@ def _u_dict_override(rng, k=0) -> UDraw:
     """`{**DEFAULTS, **overrides}`: DEFAULTS is shown (its entry is causal), `overrides` is the caller's argument and is not shown."""
     col = rng.choice(_COLS)
     base, name = rng.choice(("DEFAULTS", "BASE_SETTINGS", "BASE_CFG")), rng.choice(_DICT_NAMES)
-    ov = rng.choice(("overrides", "patch", "extra", "user_cfg", "tweaks", "adjust", "local_cfg", "overlay"))
+    ov = rng.choice(_OVERRIDE_NAMES)
     key = rng.choice(_PKEYS)
     w = rng.choice(("3", "5", "8"))
     other = rng.choice([a for a in _ATTR_POOL if a not in (key, "title", "pages")])
     merge = rng.choice((f"{{**{base}, **{ov}}}", f"dict({base}, **{ov})", f"{base} | {ov}"))
     expr = rng.choice((f"x.shift({name}['{key}'])", f"x.shift({name}['{key}']).rolling({w}).mean()", f"x.diff({name}['{key}'])", f"x.shift({name}['{key}']).fillna(0.0)"))
-    body = (f"{base} = {{'{key}': 1, '{other}': {rng.choice((2, 3, 5))}}}\n\n\n{T._note(rng)}\ndef feature(df, {ov}):\n    x = df['{col}']\n    {name} = {merge}\n@D@\n"
+    body = (f"{base} = {{'{key}': 1, '{other}': {rng.choice((2, 3, 5))}}}\n\n\n{T._note(rng)}\ndef feature(df, {ov}):\n    x = df['{col}']\n    {name} = {merge}{_tail(rng)}\n@D@\n"
             f"    out = {expr}\n    return out.to_frame('out')")
     return UDraw(_u_code(rng, body), [{"args": [{}]}, {"args": [{key: -1}]}], f"what the caller's {ov} holds for {key} is not given", avoid=(name, base))
 
@@ -750,7 +862,8 @@ def _u_helper_source(rng, k=0) -> UDraw:
     if style == "from":
         imp, ref = f"from {root}.helpers import {fn}", call
     else:
-        imp, ref = f"import {root}.helpers as h", f"h.{call}"
+        al = rng.choice(_ALIASES)
+        imp, ref = f"import {root}.helpers as {al}", f"{al}.{call}"
     body = (f"{imp}\n\n\n# {sib}: copied from {root}/helpers.py for the notebook\ndef {sib}(s):\n    {sib_body}\n\n\n"
             f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {ref}\n    return out.to_frame('out')")
     comp = [{"consts": {"_HELPER_MODE": m}} for m in ("causal", "forward")]
@@ -775,19 +888,27 @@ def _u_sort_key(rng, k=0) -> UDraw:
 # `BaseParams`, `BASE_SETTINGS`, `load_yaml`, a `helpers` module) does not give an item away, a share of the decidable items shows the same imports and the same kind of read
 # on a line that has nothing to do with the feature (a run-log level, a report title, an unused import), in both twins alike.
 
-PROJECT_DECOY_P = 0.5
+PROJECT_DECOY_P = 0.364                                      # (train only: with it, UNCLEAR is 20% of the items that name a project module and of those that do not)
 _CLS_POOL = ("Params", "Settings", "Spec", "Config", "RunInfo", "ReportInfo", "Knobs", "Rules", "Plan", "Rig", "Opts", "Profile")
 _ATTR_POOL = ("title", "pages", "window", "warmup", "span", "lag", "shift", "offset", "depth", "margin", "hold", "budget", "retries", "width")        # (the read attribute of an UNCLEAR class item is one of the last three)
 _DICT_NAMES = ("SETTINGS", "RUN_CFG", "OPTS", "REPORT", "PARAMS", "SETUP", "PLAN_CFG", "KNOBS", "MODEL_CFG", "JOB_CFG", "TRAIN_CFG", "SPEC_CFG", "LIMITS", "TUNING")
 _BASE_NAMES = ("BASE_SETTINGS", "DEFAULTS", "BASE_CFG")
+_OVERRIDE_NAMES = ("overrides", "patch", "extra", "user_cfg", "tweaks", "adjust", "local_cfg", "overlay")
 _ENV_VARS = ("lag", "step", "offset", "ahead", "skip", "delay", "gap", "n")
 _DECOY_ENV = (("LOG_LEVEL", "log_level"), ("N_WORKERS", "n_workers"), ("RETRIES", "retries"), ("TIMEOUT_S", "timeout"))
 _DECOY_FLAGS = (("VERBOSE", "verbose"), ("DRY_RUN", "dry_run"), ("PLOT", "plot"))
 _TITLES = ("daily", "weekly", "nightly")
+_ALIASES = ("h", "hp", "hl", "hx", "hh", "lh")
 _SIBLINGS = ("to_float", "fill_gaps", "as_series", "drop_inf", "as_numeric", "sorted_by_time")
 _SIBLING_BODY = {"to_float": "return s.astype(float)", "fill_gaps": "return s.ffill()", "as_series": "return pd.Series(s)", "drop_inf": "return s.replace([np.inf, -np.inf], np.nan)",
                  "as_numeric": "return pd.to_numeric(s, errors='coerce')", "sorted_by_time": "return s.sort_index()"}
+_TAILS = ("", "", "  # set per run", "  # read once per run", "  # from the job config")
 _ENV_INT_KEYS = ("FEATURE_LAG", "SIGNAL_SHIFT", "LOOKAHEAD_BARS", "LAG_BARS", "SHIFT_BARS", "HOLD_BARS")
+
+
+def _tail(rng) -> str:
+    """The comment after a read of a project value: the same pool for an UNCLEAR kind and for a decoy, so that a comment does not tell them apart."""
+    return rng.choice(_TAILS)
 
 
 def _attr_line(rng, name: str) -> str:
@@ -795,28 +916,33 @@ def _attr_line(rng, name: str) -> str:
 
 
 def _project_block(rng, root: str) -> str:
-    """The lines of one project-module decoy (imports first, then a statement that no output depends on), as a module-level block."""
-    kind = rng.choice(("env", "env", "flag", "yaml", "alias", "class", "class", "class", "dict", "dict", "dict", "helper", "helper", "helper", "helper"))
+    """The lines of one project-module decoy as a module-level block: the same reads, from the same name pools and in the same kinds and shares as the four UNCLEAR kinds
+    (an environment value, an inherited class, a dict merged with an argument, a helper from a project module), on lines that no output depends on."""
+    kind = rng.choice(("env", "class", "dict", "helper"))
     if kind == "env":
-        key, var = rng.choice(_DECOY_ENV)
-        return f"from {root}.runtime import env_int\n\n\n{var} = env_int('{key}')  # run log only\n\n\n"
-    if kind == "flag":
-        key, var = rng.choice(_DECOY_FLAGS)
-        return f"from {root}.runtime import env_flag\n\n\n{var} = env_flag('{key}')  # run log only\n\n\n"
-    if kind == "yaml":
-        return f"from {root}.runtime import load_yaml\n\n\nREPORT_TITLE = load_yaml('report.yaml')['title']  # report only\n\n\n"
-    if kind == "alias":
-        key, var = rng.choice(_DECOY_ENV)
-        return f"import {root}.runtime as rt\n\n\n{var} = rt.env_int('{key}')  # run log only\n\n\n"
+        shape = rng.choice(("int", "int", "flag", "yaml"))
+        var = rng.choice(_ENV_VARS)
+        if shape == "int":
+            key = rng.choice(_ENV_INT_KEYS)
+            if rng.random() < 0.5:
+                return f"from {root}.runtime import env_int\n\n\n{var} = env_int('{key}'){_tail(rng)}\n\n\n"
+            return f"import {root}.runtime as rt\n\n\n{var} = rt.env_int('{key}'){_tail(rng)}\n\n\n"
+        if shape == "flag":
+            return f"from {root}.runtime import env_flag\n\n\ncentered = env_flag('{rng.choice(_FLAG_KEYS)}'){_tail(rng)}\n\n\n"
+        path, key = rng.choice(("params.yaml", "settings.yaml", "research.yaml")), rng.choice(_PKEYS)
+        return f"from {root}.runtime import load_yaml\n\n\n{var} = load_yaml('{path}')['{key}']{_tail(rng)}\n\n\n"
     if kind == "class":
-        attrs = rng.sample(_ATTR_POOL, rng.choice((1, 2)))
-        return f"from {root}.params import BaseParams\n\n\nclass {rng.choice(_CLS_POOL)}(BaseParams):\n" + "\n".join(_attr_line(rng, a) for a in attrs) + "\n\n\n"
+        attr = rng.choice(_PKEYS)
+        others = rng.sample([a for a in _ATTR_POOL if a not in (attr, "title", "pages")], rng.choice((1, 2)))
+        return f"from {root}.params import BaseParams\n\n\nclass {rng.choice(_CLS_POOL)}(BaseParams):\n" + "\n".join(_attr_line(rng, a) for a in others) + "\n\n\n"
     if kind == "dict":
-        base, name, key = rng.choice(_BASE_NAMES), rng.choice(_DICT_NAMES), rng.choice(_ATTR_POOL)
-        val = repr(rng.choice(_TITLES)) if key == "title" else str(rng.choice((1, 2, 3, 5)))
-        line = rng.choice((f"{name} = {{**{base}, '{key}': {val}}}", f"{name} = dict({base}, {key}={val})", f"{name} = {base} | {{'{key}': {val}}}"))
-        return f"from {root}.params import {base}\n\n\n{line}\n\n\n"
-    imp = rng.choice((f"from {root}.helpers import smooth", f"from {root}.helpers import scale", f"import {root}.helpers as h"))
+        base, name, ov = rng.choice(_BASE_NAMES), rng.choice(_DICT_NAMES), rng.choice(_OVERRIDE_NAMES)
+        key = rng.choice(_PKEYS)
+        other = rng.choice([a for a in _ATTR_POOL if a not in (key, "title", "pages")])
+        merge = rng.choice((f"{{**{base}, **{ov}}}", f"dict({base}, **{ov})", f"{base} | {ov}"))
+        return f"{base} = {{'{key}': 1, '{other}': {rng.choice((2, 3, 5))}}}\n{ov} = {{}}\n\n\n{name} = {merge}{_tail(rng)}\n\n\n"
+    fn = rng.choice(("smooth", "scale"))
+    imp = rng.choice((f"from {root}.helpers import {fn}", f"import {root}.helpers as {rng.choice(_ALIASES)}"))
     sib = rng.choice(_SIBLINGS)
     return imp + f"\n\n\n# {sib}: copied from {root}/helpers.py for the notebook\ndef {sib}(s):\n    {_SIBLING_BODY[sib]}\n\n\n"
 
@@ -848,6 +974,8 @@ def _structural(fam: str) -> list:
 def _rescued_templates(fam: str) -> list:
     """The new rescued (AST-minimal, CLEAN holds a locally suspicious operation that its context makes causal) templates of a train family."""
     mk = lambda name, make: _tpl(fam, name, make)                          # noqa: E731
+    if fam in ("group_aggregate", "anchor_last"):
+        return [mk("rescued", _grp_make(fam))]
     if fam in PAIR_FNS:
         return [mk("rescued", _pair_maker(PAIR_FNS[fam], cols=PAIR_COLS.get(fam, _COLS)))]
     return {
@@ -859,7 +987,6 @@ def _rescued_templates(fam: str) -> list:
         "dataflow_shift": [mk("rescued", _df_rescued)],
         "reverse_in_function": [mk("rescued", _rif_rescued)],
         "zero_phase_filter": [mk("rescued", _zpf_rescued)],
-        "full_sample_rank": [mk("rescued", _pair_maker(_p_rank, cols=_COLS))],
         "asof_merge_direction": [mk("nearest", _as_nearest), mk("forward", _as_forward)],
         "expanding_vs_full_pipe": [mk("rescued", _pipe_rescued)],
         "index_expr_slice": [mk("rescued_loop", _ix_rescued_loop), mk("rescued_comp", _ix_rescued_comp)],
@@ -874,6 +1001,7 @@ def _p_rank(rng):
 
 def _own_structural(fam: str) -> list:
     return {"asof_merge_direction": [_tpl(fam, "backward", _as_structural)],
+            "full_sample_rank": [_tpl(fam, "expanding_rank", _pair_maker(_p_rank, cols=_COLS, rescued=False))] + ([] if fam != "full_sample_rank" else _structural(fam)),
             "expanding_vs_full_pipe": [_tpl(fam, "structural", _pipe_structural)],
             "index_expr_slice": []}.get(fam, None)
 
@@ -893,10 +1021,10 @@ def train_templates() -> dict:
 
 def dev_templates() -> dict:
     out = {f: _structural(f) for f in T.DEV_FAMILIES}
-    out["lagged_helper_net"] = _structural("lagged_helper_net")
+    out["lagged_helper_net"] = [_tpl("lagged_helper_net", "helper", _lhn5)]
     out["self_join_key_offset"] = [_tpl("self_join_key_offset", "merge", _sj_make("merge")), _tpl("self_join_key_offset", "join", _sj_make("join"))]
     out["resample_closed_label"] = [_tpl("resample_closed_label", "resample", _rs_make)]
-    return {f: [_with_project_decoy(t) for t in out[f]] for f in DEV_FAMILIES5}
+    return out
 
 
 def _ut(name: str, make, kind: str = "feature") -> Template:
@@ -938,7 +1066,7 @@ def pair_sites(code_a: str, code_b: str) -> int:
 # a primitive that, read alone, looks like a leak: a negative shift or difference, a centered window, a reversal, a backward fill, a roll, a zero-phase filter, a same-length convolution,
 # a group's last value, a bar's `[-1]`, a rank, a bucket cut, a forward / nearest as-of match, a gradient, a sort, an index sum, a full-sample statistic of the series
 _SUSPICIOUS = re.compile("|".join((r"shift\(\s*-", r"(diff|pct_change)\(\s*-", r"center\s*=\s*True", r"\[::-1\]|np\.flip\(", r"\bbfill\b", r"interpolate\(", r"np\.roll\(",
-                                   r"\b(filtfilt|sosfiltfilt)\(", r"mode='same'", r"\.last\(", r"\[-1\]", r"\.tail\(", r"\.rank\(", r"qcut|pd\.cut",
+                                   r"\b(filtfilt|sosfiltfilt)\(", r"mode='same'", r"\.last\(", r"\[-1\]", r"\.tail\(", r"qcut|pd\.cut",
                                    r"transform\('(mean|max|last|sum|min|median)'\)", r"direction='(forward|nearest)'", r"np\.gradient", r"sort_values\(", r"np\.argsort",
                                    r"\b(i|idx|j) \+ ", r"np\.arange\([^)]*\)\) \+ ", r"searchsorted\(", r"(?<![\w)\]])x\.(mean|std|max|min|median|sum|quantile)\(")))
 
@@ -1023,6 +1151,313 @@ def diff_signature(leak_code: str, clean_code: str):
     return tuple(pairs)
 
 
+# ------------------------------------------------------------------------------------------------------ strong cousins: normalised pivots and normalised structure
+# `diff_signature` above only sees equal token sets. These two see what a reader of the code sees as the same shape: a call is one operation however it is written (`f(s, k)`,
+# `s.f(k)`, `lag(s, k)`), every way of moving a series in time is one operation (SH), names and numbers are masked, and a name bound by a plain assignment is the expression it was
+# bound to (a value that passes through names is the same value written inline).
+
+_SHIFT_LIKE = frozenset(("shift", "lag", "delay", "diff", "pct_change"))
+
+
+def _canon(node, env: dict, acc: list | None = None) -> tuple:
+    """(normalised text, operator count) of an expression; every sub-expression of at least two operators is appended to `acc`."""
+    def sub(n):
+        return _canon(n, env, acc)
+
+    def done(text: str, ops: int) -> tuple:
+        if acc is not None and ops >= 2:
+            acc.append(text)
+        return text, ops
+    if isinstance(node, ast.Call):
+        f = node.func
+        pieces = ([f.value] if isinstance(f, ast.Attribute) else []) + list(node.args) + [k.value for k in node.keywords]
+        name = f.attr if isinstance(f, ast.Attribute) else ("SH" if len(node.args) == 2 and not node.keywords else "F")
+        name = "SH" if name in _SHIFT_LIKE else name
+        parts = [sub(p) for p in pieces]
+        return done(f"{name}(" + ",".join(t for t, _ in parts) + ")", 1 + sum(o for _, o in parts))
+    if isinstance(node, ast.Name):
+        return env.get(node.id, ("V", 0))
+    if isinstance(node, ast.Constant):
+        return ("N" if isinstance(node.value, (int, float)) and not isinstance(node.value, bool) else "S"), 0
+    if isinstance(node, ast.Attribute):
+        t, o = sub(node.value)
+        return f"A({t})", o
+    if isinstance(node, (ast.BinOp, ast.UnaryOp, ast.Compare, ast.BoolOp)):
+        kids = [node.left, node.right] if isinstance(node, ast.BinOp) else [node.operand] if isinstance(node, ast.UnaryOp) else \
+            [node.left, *node.comparators] if isinstance(node, ast.Compare) else list(node.values)
+        tag = type(node.op).__name__ if hasattr(node, "op") else "Cmp" + "".join(type(o).__name__ for o in node.ops)
+        parts = [sub(k) for k in kids]
+        return done(f"{tag}(" + ",".join(t for t, _ in parts) + ")", 1 + sum(o for _, o in parts))
+    if isinstance(node, ast.Subscript):
+        (a, oa), (b, ob) = sub(node.value), sub(node.slice)
+        return done(f"Sub({a},{b})", 1 + oa + ob)
+    if isinstance(node, ast.Slice):
+        parts = [sub(k) if k is not None else ("_", 0) for k in (node.lower, node.upper, node.step)]
+        return "Sl(" + ",".join(t for t, _ in parts) + ")", sum(o for _, o in parts)
+    if isinstance(node, ast.Lambda):
+        t, o = sub(node.body)
+        return f"Lam({t})", o
+    kids = [sub(c) for c in ast.iter_child_nodes(node) if isinstance(c, ast.expr)]
+    return f"{type(node).__name__}(" + ",".join(t for t, _ in kids) + ")", sum(o for _, o in kids)
+
+
+def _stmt_value(st) -> object:
+    return st.value if isinstance(st, (ast.Assign, ast.AugAssign, ast.Expr, ast.Return)) else None
+
+
+def _ordered(tree) -> list:
+    """The plain statements of a snippet in source order (function and class bodies, loops and branches opened), each with the names bound before it: (statement, env)."""
+    out: list = []
+    env: dict = {}
+
+    def walk(body):
+        for st in body:
+            if isinstance(st, (ast.FunctionDef, ast.ClassDef, ast.If, ast.For, ast.While, ast.With)):
+                walk(st.body)
+            elif not isinstance(st, (ast.Import, ast.ImportFrom, ast.Pass)):
+                out.append((st, dict(env)))
+                v = _stmt_value(st)
+                if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and v is not None:
+                    env[st.targets[0].id] = _canon(v, env)
+    walk(tree.body)
+    return out
+
+
+def pivot_forms(leak_code: str, clean_code: str) -> frozenset:
+    """The masked, call-normalised forms of the statements (and function signatures) that differ between the twins, both twins' versions, with the names bound before the statement
+    replaced by what they were bound to: `out = lag(lag(x, -3), 2)`, `out = x.shift(-3).shift(2)` and `n1 = x.shift(-3)` followed by `out = n1.shift(2)` all have one form."""
+    try:
+        ta, tb = ast.parse(leak_code), ast.parse(clean_code)
+    except SyntaxError:
+        return frozenset()
+    a, b = _ordered(ta), _ordered(tb)
+    fa, fb = [n for n in ast.walk(ta) if isinstance(n, ast.FunctionDef)], [n for n in ast.walk(tb) if isinstance(n, ast.FunctionDef)]
+    if len(a) != len(b) or len(fa) != len(fb):
+        return frozenset({"unaligned"})
+    out = set()
+    for (x, ex), (y, ey) in zip(a, b):
+        if ast.dump(x) != ast.dump(y):
+            for st, env in ((x, ex), (y, ey)):
+                v = _stmt_value(st)
+                text, ops = _canon(v, env) if v is not None else ("", 0)
+                if ops:                                    # (a constant or a name on its own is no shape: `LAG = 3` is the pivot of many families)
+                    out.add(text)
+    for x, y in zip(fa, fb):
+        if ast.dump(x.args) != ast.dump(y.args):
+            for f in (x, y):
+                out.add("Def:" + ",".join(_canon(d, {})[0] for d in f.args.defaults + [d for d in f.args.kw_defaults if d is not None]))
+    return frozenset(out)
+
+
+def structure_forms(code: str) -> frozenset:
+    """The normalised structure of a snippet: every sub-expression of at least two operators of its statements, with the names bound by plain assignments replaced by the
+    expression they were bound to (a value that goes through names is seen as written inline)."""
+    try:
+        tree = ast.parse("\n".join(l for l in code.splitlines() if l.split("  #")[0].strip() not in _DECOYS_ALL))             # (a decoy line is no part of the feature: both splits draw the same ones)
+    except SyntaxError:
+        return frozenset()
+    acc: list = []
+    for st, env in _ordered(tree):
+        v = _stmt_value(st)
+        if v is not None and not isinstance(st, ast.AugAssign):
+            _canon(v, env, acc)
+    return frozenset(acc)
+
+
+def similarity(a: frozenset, b: frozenset) -> float:
+    """Jaccard similarity of two structures (0 when neither has a sub-expression of two operators)."""
+    return len(a & b) / len(a | b) if (a or b) else 0.0
+
+
+def is_new_template(tid: str) -> bool:
+    """True for a template this file adds (one the sealed `c2_tasks` does not have)."""
+    return tid not in {t.id for ts in T.TEMPLATES.values() for t in ts}
+
+
+def new_train_templates() -> list:
+    """The templates of Train this file adds, one per id (the rotation of a family repeats a template to weight it)."""
+    seen: dict = {}
+    for ts in train_templates().values():
+        for t in ts:
+            if is_new_template(t.id):
+                seen.setdefault(t.id, t)
+    return list(seen.values())
+
+
+def _draws(tpl: Template, n: int, label: str) -> list:
+    out = []
+    for i in range(n):
+        d = tpl.make(random.Random(f"{label}/{tpl.id}/{i}"))
+        out.append((d.leaky, d.clean))
+    return out
+
+
+def dev_hard6_reference(n: int = 200) -> dict:
+    """{"pivots": forms of the pivots, "structures": structures} of draws of the six Dev-Hard6 families' templates (this file's, and the sealed generator's own for lagged_helper_net)."""
+    tpls = [t for f in DEV_HARD6 for t in dev_templates()[f]] + _structural("lagged_helper_net")
+    pivots: set = set()
+    structures: list = []
+    for t in tpls:
+        for lk, cl in _draws(t, n, "cousin-ref"):
+            pivots |= pivot_forms(lk, cl)
+            structures += [structure_forms(lk), structure_forms(cl)]
+    return {"pivots": frozenset(pivots), "structures": [x for x in structures if x]}
+
+
+def cousin_report(n: int = 60, ref: dict | None = None) -> dict:
+    """For each template this file adds to Train: the pivot forms it shares with a Dev-Hard6 pivot (must be none) and its nearest neighbour among the Dev-Hard6 structures."""
+    ref = ref or dev_hard6_reference()
+    out = {}
+    for t in new_train_templates():
+        shared, best = set(), 0.0
+        for lk, cl in _draws(t, n, "cousin-new"):
+            shared |= pivot_forms(lk, cl) & ref["pivots"]
+            for code in (lk, cl):
+                sf = structure_forms(code)
+                if sf:
+                    best = max(best, max((similarity(sf, r) for r in ref["structures"]), default=0.0))
+        out[t.id] = {"shared_pivots": sorted(shared), "nearest": round(best, 3)}
+    return out
+
+
+# ------------------------------------------------------------------------------------------------------ what a model could read off the data instead of the code
+# F2: a constant on the pivot line must not tell the truth (the lead and the gap are drawn so that a given integer is as likely on a LEAK pivot as on a CLEAN one).
+# F3: naming a project module must not tell UNCLEAR from decidable. F1: the nearest Dev-Hard6 structure of a new template.
+
+AUC_BAND = (0.35, 0.65)
+AUC_EXEMPT = {"fill_close_open": "the twins differ in which column is read (the close, or the next bar's open as `.shift(-1)`): the -1 of the fix is the mechanism, there is no lead or gap to draw"}
+AUC_MIN_PAIRS = 30                                         # (a family with fewer pairs that carry an integer on both pivot lines is reported, not gated)
+BALANCE_TOL = 0.05
+TOKEN_CAP = 0.35                                           # P(UNCLEAR | the code holds a stand-in word or a word of a new kind) at most this, among the words held by 30 items or more
+STRUCTURE_MAX = 0.4                                        # the nearest Dev-Hard6 structure of a new train template (Jaccard of its sub-expressions of two operators or more); measured max 0.33
+_UINT = re.compile(r"(?<![\w.])\d+(?![\w.])")
+_IMPORT_LINE = re.compile(r"^\s*(?:from|import)\s+(?:" + "|".join(PROJECT_ROOTS) + r")\b", re.M)
+STAND_IN_WORDS = (*PROJECT_ROOTS, "params", "runtime", "helpers")
+
+
+def pivot_text(code: str, other: str) -> list:
+    """The lines of `code` that its twin `other` does not have, in order."""
+    a, b = code.splitlines(), other.splitlines()
+    out = []
+    for tag, i1, i2, _j1, _j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag != "equal":
+            out += a[i1:i2]
+    return out
+
+
+def pivot_integers(code: str, other: str) -> list:
+    """The unsigned integers written on the pivot lines of `code`, in reading order."""
+    return [int(m.group()) for line in pivot_text(code, other) for m in _UINT.finditer(line)]
+
+
+def auc(pos: list, neg: list) -> float | None:
+    """P(a draw of `pos` is above a draw of `neg`), ties half; None when a side is empty."""
+    if not pos or not neg:
+        return None
+    return sum(1.0 if p > q else 0.5 if p == q else 0.0 for p in pos for q in neg) / (len(pos) * len(neg))
+
+
+_PICK = {"last": lambda v: v[-1], "first": lambda v: v[0], "max": max}
+
+
+def constant_aucs(items: list) -> dict:
+    """{family: {"pairs": n, "last": auc, "first": auc, "max": auc}}: how well the last, the first or the largest unsigned integer on a pair's pivot lines tells CLEAN (high) from
+    LEAK, over the pairs that carry an integer on both twins' pivot lines (0.5 = no information)."""
+    by = {i["id"]: i for i in items}
+    side: dict = {}
+    for it in items:
+        if it["truth"] != "LEAK" or it.get("twin") not in by:
+            continue
+        lk, cl = pivot_integers(it["code"], by[it["twin"]]["code"]), pivot_integers(by[it["twin"]]["code"], it["code"])
+        if lk and cl:
+            d = side.setdefault(it["family"], {"LEAK": [], "CLEAN": []})
+            d["LEAK"].append(lk)
+            d["CLEAN"].append(cl)
+    return {fam: {"pairs": len(d["LEAK"]), **{k: auc([f(v) for v in d["CLEAN"]], [f(v) for v in d["LEAK"]]) for k, f in _PICK.items()}} for fam, d in sorted(side.items())}
+
+
+def auc_offenders(aucs: dict, gated: set) -> list:
+    """(family, which, auc) for every gated family with at least AUC_MIN_PAIRS pairs whose last / first / max integer is outside the band."""
+    lo, hi = AUC_BAND
+    return [(f, k, round(v[k], 3)) for f, v in aucs.items() if f in gated and v["pairs"] >= AUC_MIN_PAIRS for k in _PICK if v[k] is not None and not lo <= v[k] <= hi]
+
+
+def import_balance(items: list) -> dict:
+    """{"import": (items, P(UNCLEAR)), "plain": (items, P(UNCLEAR))} for the items whose code imports from a stand-in project module and those that do not."""
+    out = {}
+    for name, flag in (("import", True), ("plain", False)):
+        rows = [i for i in items if bool(_IMPORT_LINE.search(i["code"])) is flag]
+        out[name] = (len(rows), (sum(i["truth"] == "UNCLEAR" for i in rows) / len(rows)) if rows else None)
+    return out
+
+
+def balance_offenders(items: list) -> list:
+    b = import_balance(items)
+    (n_i, p_i), (_n_p, p_p) = b["import"], b["plain"]
+    return [] if n_i == 0 or abs(p_i - p_p) <= BALANCE_TOL else [("import", round(p_i, 3), "plain", round(p_p, 3))]
+
+
+def _words(code: str) -> set:
+    return set(re.findall(r"[A-Za-z_]\w*", code))
+
+
+def new_kind_words(items: list) -> set:
+    """The words of the four new UNCLEAR kinds' code that no other UNCLEAR kind's code has."""
+    new, old = set(), set()
+    for i in items:
+        if i["truth"] == "UNCLEAR":
+            (new if i.get("family") in OMITTED else old).update(_words(i["code"]))
+    return new - old
+
+
+def giveaway_words(items: list, min_df: int = 30) -> list:
+    """(word, df, P(UNCLEAR | the code holds the word)) for the stand-in words and the words of the new kinds with P above TOKEN_CAP."""
+    watch = set(STAND_IN_WORDS) | new_kind_words(items)
+    df: Counter = Counter()
+    un: Counter = Counter()
+    for i in items:
+        for w in _words(i["code"]) & watch:
+            df[w] += 1
+            un[w] += i["truth"] == "UNCLEAR"
+    return sorted((w, df[w], round(un[w] / df[w], 3)) for w in df if df[w] >= min_df and un[w] / df[w] > TOKEN_CAP)
+
+
+_STRUCT_CACHE: dict = {}
+
+
+def structure_report() -> dict:
+    """`cousin_report()`, once per process (the templates do not change)."""
+    if not _STRUCT_CACHE:
+        _STRUCT_CACHE.update(cousin_report())
+    return _STRUCT_CACHE
+
+
+def check_properties(builds: dict) -> dict:
+    """Raises BuildError unless the built data hold F1 (no new train template shares a Dev-Hard6 pivot or a structure above STRUCTURE_MAX), F2 (no constant on the pivot lines tells
+    the truth), F3 (a project import does not tell UNCLEAR from decidable; no stand-in or new-kind word is a giveaway); returns the numbers."""
+    tr, dv = builds["train"].items, builds["dev"].items
+    gated_train = {t.id.split("/")[0] for t in new_train_templates()} - set(AUC_EXEMPT)
+    problems = []
+    rep = structure_report()
+    near = {k: v["nearest"] for k, v in rep.items()}
+    bad = sorted(k for k, v in rep.items() if v["shared_pivots"] or v["nearest"] > STRUCTURE_MAX)
+    if bad:
+        problems.append(f"new train templates that are cousins of a Dev-Hard6 template: {bad}")
+    a_tr, a_dv = constant_aucs(tr), constant_aucs(dv)
+    off = auc_offenders(a_tr, gated_train) + auc_offenders(a_dv, {"lagged_helper_net"})
+    if off:
+        problems.append(f"a constant on the pivot lines tells the truth (family, which, AUC): {off}")
+    for name, items in (("train", tr), ("dev", dv)):
+        if balance_offenders(items):
+            problems.append(f"{name}: P(UNCLEAR) differs between the items that import a project module and those that do not: {balance_offenders(items)}")
+    words = giveaway_words(tr)
+    if words:
+        problems.append(f"stand-in or new-kind words that give UNCLEAR away: {words}")
+    if problems:
+        raise BuildError("; ".join(problems))
+    return {"nearest_dev_hard6_structure": dict(sorted(near.items())), "constant_auc": {"train": a_tr, "dev": a_dv}, "import_balance": {"train": import_balance(tr), "dev": import_balance(dv)}}
+
+
 # ------------------------------------------------------------------------------------------------------ the build
 
 LAG_WINDOW_ANCHOR = ("future_shift_feature", "shift_chain_cancel", "dataflow_shift", "centered_window", "window_then_shift", "convolution_same", "anchor_last", "index_gather",
@@ -1088,10 +1523,14 @@ def composition(items: list, split: str) -> dict:
 
 
 def cousin_families(train: list, dev: list) -> list:
-    """The train families with a pair that is an AST cousin (the same `diff_signature`) of a pair of a Dev-Hard6 family."""
+    """The train families with a LEAK / CLEAN pair, drawn by a template this file adds, whose pivot form (`pivot_forms`: names and numbers masked, calls normalised, names inlined)
+    is one of a Dev-Hard6 pair's, in the built Dev or in draws of the six families' templates."""
     by_dev, by_train = {i["id"]: i for i in dev}, {i["id"]: i for i in train}
-    hard = {diff_signature(i["code"], by_dev[i["twin"]]["code"]) for i in dev if i["truth"] == "LEAK" and i["family"] in DEV_HARD6}
-    return sorted({i["family"] for i in train if i["truth"] == "LEAK" and diff_signature(i["code"], by_train[i["twin"]]["code"]) in hard})
+    hard = set(dev_hard6_reference()["pivots"])
+    for i in dev:
+        if i["truth"] == "LEAK" and i["family"] in DEV_HARD6:
+            hard |= pivot_forms(i["code"], by_dev[i["twin"]]["code"])
+    return sorted({i["family"] for i in train if i["truth"] == "LEAK" and is_new_template(i["template"]) and pivot_forms(i["code"], by_train[i["twin"]]["code"]) & hard})
 
 
 def check_composition(builds: dict, full: bool = True) -> dict:
@@ -1166,6 +1605,8 @@ def build_data5(out_dir, cfg: dict | None = None, seed: int = RUN5_SEED, force: 
         raise FileExistsError(f"{out} already holds run-5 data: pass --force to replace it")
     builds = build_splits(cfg, seed, quotas)
     stats = check_composition(builds, full=quotas is None)
+    if quotas is None:
+        stats["properties"] = check_properties(builds)
     replay = T.replay_items(cfg["data"]["replay_items"] if replay_n is None else replay_n)
     c1_dev = build_c1_dev(cfg)
     texts = {"train.jsonl": _jsonl_text(builds["train"].items), "dev.jsonl": _jsonl_text(builds["dev"].items), "replay.jsonl": _jsonl_text(replay), "c1_dev.jsonl": _jsonl_text(c1_dev)}

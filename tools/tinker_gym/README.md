@@ -466,12 +466,25 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
 - **Dev:** 11 leak families (the 8 original and `lagged_helper_net`, `self_join_key_offset`, `resample_closed_label`), 500 pairs; 4 UNCLEAR kinds, 250 items (20.0%).
   Dev-Hard6 = label_rolling, visible_callable, qcut_bucket, lagged_helper_net, self_join_key_offset, resample_closed_label (`run5.dev_hard6`).
 - Every item has `meta.scope` (row / win / grp / glob; twins share it) and every LEAK / CLEAN item `meta.rescued` (measured: `is_rescued`); LEAK and CLEAN items never
-  have `meta.miss`. Twins link by `twin`. No train family is an AST cousin (`diff_signature`) of a Dev-Hard6 family; no code, template or pivot is in both splits.
+  have `meta.miss`. Twins link by `twin`. No code, template or pivot is in both splits.
+- **Cousins of Dev-Hard6 (`check_properties`):** a pivot is compared as a normalised form (names and numbers masked; `f(s, k)`, `s.shift(k)`, `lag(s, k)` and `diff` /
+  `pct_change` are one operation; a value that goes through a name is the expression it was bound to). No new train template draws a Dev-Hard6 pivot form, and each is
+  below `STRUCTURE_MAX` (0.4) in Jaccard similarity of its sub-expressions (two operators or more, decoy lines left out) to every Dev-Hard6 draw; the nearest
+  neighbour of each template is in the manifest (`properties.nearest_dev_hard6_structure`).
+- **No constant gives the truth away:** the lead and the gap of a lag shape are drawn so that either one differs between the twins (a coin), so the last, the first
+  and the largest unsigned integer on the pivot lines have an AUC in [0.35, 0.65] for every train family that has a new template (`fill_close_open` is exempt and
+  reported: its twins differ in the column read, the -1 is the fix itself) and for Dev's `lagged_helper_net`.
+- **Project imports do not tell UNCLEAR from decidable:** P(UNCLEAR | the code imports a stand-in project module) equals P(UNCLEAR | no import) within 0.05 in Train
+  (about 0.20 each; Dev has no project import). No stand-in word (`labkit`, `alphalab`, `quantkit`, `params`, `runtime`, `helpers`) or word of the four new kinds has
+  P(UNCLEAR) above 0.35 among the words held by 30 items or more.
+- `full_sample_rank` is a structural rewrite (not rescued); rescued pairs are 62-68% of the train pairs. `zero_phase_filter` rescues contrast filtfilt with causal
+  lfilter (taps reversed), with no prefix slice.
 - The UNCLEAR kinds that read a value from a project module (`omitted_env_setting`, `omitted_classattr_base`, `omitted_helper_source`) are run against stand-in
   `labkit` / `alphalab` / `quantkit` packages the module registers in `sys.modules`; a share of the decidable items shows the same imports on a line no output depends on,
   so the import alone does not give an UNCLEAR item away.
 - `replay.jsonl` is `c2_tasks.replay_items(600)` (as run 4); `c1_dev.jsonl` is C1's in-distribution Call-1 eval slice (a), built as the trainer builds C1's slices.
   `run5.heldout` (`file`, `sha256`) is the seal ticket's pin; the held-out file is never read here.
-- **Per-step loss:** every `run5_step` line of `metrics.jsonl` now carries `loss` (the step's returned `loss`, else its first `loss...` metric; `null` when none).
+- **Per-step loss:** every `run5_step` line of `metrics.jsonl` now carries `loss` (the step's returned `loss`, else its first `loss...` metric, any finite real number
+  that is not a bool, numpy floats included, as a float; `null` when none).
 - **Tests:** `tests/tools/test_tinker_gym_c2_run5_data.py` (composition, rescued measure, scope, twins, dual witnesses, disjointness, cousins, determinism, the files and
-  manifest, the trainer's own `load_data5`, a mutant table). Run through `test-slot`; the module builds the real data once (about 90 s).
+  manifest, the trainer's own `load_data5`, the cousin / constant / import-balance / giveaway-word properties and a bag-of-words check, a mutant table). Run through `test-slot`; the module builds the real data once (about 90 s).

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import random
 import re
 import sys
 import types
@@ -216,10 +217,55 @@ def test_the_rescued_templates_make_rescued_pairs_and_the_structural_ones_do_not
 
 def test_no_train_family_is_an_ast_cousin_of_a_dev_hard6_family(built):
     byid = {i["id"]: i for i in built["train"] + built["dev"]}
-    hard = {D.diff_signature(i["code"], byid[i["twin"]]["code"]) for i in built["dev"] if i["truth"] == "LEAK" and i["family"] in D.DEV_HARD6}
-    assert len(hard) >= 6
-    assert {i["family"] for i in built["train"] if i["truth"] == "LEAK" and D.diff_signature(i["code"], byid[i["twin"]]["code"]) in hard} == set()
+    hard = set(D.dev_hard6_reference()["pivots"])
+    assert len(hard) >= 30
+    for i in built["dev"]:
+        if i["truth"] == "LEAK" and i["family"] in D.DEV_HARD6:
+            hard |= D.pivot_forms(i["code"], byid[i["twin"]]["code"])
+    assert {i["family"] for i in built["train"] if i["truth"] == "LEAK" and D.is_new_template(i["template"]) and D.pivot_forms(i["code"], byid[i["twin"]]["code"]) & hard} == set()
     assert built["stats"]["train_cousins_of_dev_hard6"] == []
+
+
+def _pf(leak, clean):
+    return D.pivot_forms(leak, clean)
+
+
+def test_a_pivot_form_is_the_operation_with_names_and_numbers_masked_however_it_is_written():
+    methods = _pf("def f(s, k):\n    out = s.shift(-3).shift(2)\n", "def f(s, k):\n    out = s.shift(-3).shift(5)\n")
+    funcs = _pf("def g(a, k):\n    out = lag(lag(a, -7), 1)\n", "def g(a, k):\n    out = lag(lag(a, -7), 4)\n")
+    assert methods == funcs and len(methods) == 1                                                                    # (f(s, k), s.shift(k), lag(s, k) are one operation)
+    other = _pf("def f(s):\n    out = s.diff(-3).shift(2)\n", "def f(s):\n    out = s.diff(-3).shift(5)\n")
+    assert other == methods                                                                                          # (diff, pct_change, delay: ways of moving a series in time)
+    assert _pf("def f(s):\n    out = s.rolling(3).mean()\n", "def f(s):\n    out = s.rolling(5).mean()\n") == frozenset({"mean(rolling(V,N))"})
+    assert _pf("def f(s):\n    out = s.rolling(3).mean()\n", "def f(s):\n    out = s.rolling(5).median()\n") != _pf("def f(s):\n    out = s.rolling(3).mean()\n", "def f(s):\n    out = s.rolling(5).mean()\n")
+    inlined = _pf("def f(s):\n    n1 = s.shift(-3)\n    out = n1.shift(2)\n", "def f(s):\n    n1 = s.shift(-3)\n    out = n1.shift(5)\n")
+    assert inlined == methods                                                                                        # (a value that goes through a name is the expression it was bound to)
+    assert _pf("def f(s):\n    n = 3\n    return s\n", "def f(s):\n    n = 4\n    return s\n") == frozenset()           # (a constant on its own is no shape)
+    assert _pf("a = 1\nb = 2\n", "a = 1\n") == frozenset({"unaligned"}) and _pf("def f(:\n", "x = 1\n") == frozenset()
+
+
+def test_the_structure_of_a_snippet_is_its_sub_expressions_of_two_operators_with_names_inlined_and_decoys_left_out():
+    a = D.structure_forms("def f(x):\n    n1 = x.shift(-2)\n    out = n1.rolling(4).mean()\n    return out\n")
+    b = D.structure_forms("def g(v):\n    return lag(v, -9).rolling(7).mean()\n")
+    assert a == b and any(f.startswith("mean(rolling(SH(") for f in a)
+    decoy = "    span = df['high'].max() - df['low'].min()  # printed in the run log\n"
+    assert D.structure_forms("def f(df, x):\n" + decoy + "    return x.rolling(4).mean()\n") == D.structure_forms("def f(df, x):\n    return x.rolling(4).mean()\n")
+    assert D.similarity(a, b) == 1.0 and D.similarity(a, D.structure_forms("def f(x):\n    return x.expanding().max().rank()\n")) < 0.5 and D.similarity(frozenset(), frozenset()) == 0.0
+    assert D.structure_forms("def f(:\n") == frozenset()
+
+
+def test_no_new_train_template_has_a_dev_hard6_pivot_and_none_is_near_a_dev_hard6_structure():
+    rep = D.structure_report()
+    news = D.new_train_templates()
+    assert len(rep) == len(news) >= 30 and all(not t.id.startswith(tuple(D.DEV_HARD6)) for t in news)
+    assert {"shift_chain_cancel/rescued", "dataflow_shift/rescued", "future_shift_feature/rescued"} <= set(rep)          # (the three the verifier found)
+    assert {k: v["shared_pivots"] for k, v in rep.items() if v["shared_pivots"]} == {}
+    assert {k: v["nearest"] for k, v in rep.items() if v["nearest"] > D.STRUCTURE_MAX} == {}
+    # the check does see a cousin: a template drawn from the sealed Dev-Hard6 shape is its own nearest neighbour
+    ref = D.dev_hard6_reference(30)
+    lhn = D._structural("lagged_helper_net")[0]
+    lk, cl = D._draws(lhn, 1, "x")[0]
+    assert D.pivot_forms(lk, cl) & ref["pivots"] and max(D.similarity(D.structure_forms(lk), r) for r in ref["structures"]) > D.STRUCTURE_MAX
 
 
 def test_a_rescue_share_spreads_the_rescued_templates_evenly_into_the_rotation():
@@ -431,6 +477,161 @@ def test_finish_items_sets_scope_and_rescued_and_clears_miss():
     assert unc["meta"] == {"completions": [], "scope": "row"}
 
 
+# ------------------------------------------------------------------------------------------------------------ what a model could read off the data
+
+def _pair_items(family, pairs):
+    """Items of one family: `pairs` is a list of (leak line, clean line); the code is the line in a function."""
+    out = []
+    for n, (lk, cl) in enumerate(pairs):
+        a, b = f"{family}-{n}-L", f"{family}-{n}-C"
+        for iid, tw, truth, line in ((a, b, "LEAK", lk), (b, a, "CLEAN", cl)):
+            out.append({"id": iid, "twin": tw, "truth": truth, "family": family, "code": f"def f(x):\n    out = {line}\n    return out\n"})
+    return out
+
+
+def test_the_auc_of_a_constant_on_the_pivot_lines_is_one_for_a_giveaway_and_a_half_for_none():
+    giveaway = _pair_items("gv", [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(40)])
+    mixed = _pair_items("mx", [(f"x.shift({k % 6})", f"x.shift({(k + 3 * (k % 2)) % 6})") for k in range(40)])
+    few = _pair_items("few", [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(10)])
+    one_sided = _pair_items("os", [("x", f"x.shift({4 + k % 4})") for k in range(40)])                                # (no integer on the LEAK pivot: not counted)
+    a = D.constant_aucs(giveaway + mixed + few + one_sided)
+    assert a["gv"]["pairs"] == 40 and a["gv"]["last"] == a["gv"]["first"] == a["gv"]["max"] == 1.0
+    assert "os" not in a and a["few"]["pairs"] == 10 and all(0.35 <= a["mx"][k] <= 0.65 for k in ("last", "first", "max"))
+    assert D.auc_offenders(a, {"gv", "mx", "few", "os"}) == [("gv", "last", 1.0), ("gv", "first", 1.0), ("gv", "max", 1.0)]    # (10 pairs are reported, not gated)
+    assert D.auc_offenders(a, {"mx"}) == []
+    assert D.auc([1, 2], [3, 4]) == 0.0 and D.auc([3], [3]) == 0.5 and D.auc([], [1]) is None
+    assert D.pivot_integers("def f(x):\n    out = x.shift(-3).shift(12)\n", "def f(x):\n    out = x\n") == [3, 12]            # (unsigned, in reading order)
+    lo, hi = D.AUC_BAND
+    assert (lo, hi) == (0.35, 0.65) and "fill_close_open" in D.AUC_EXEMPT
+
+
+def test_every_template_that_draws_a_lead_and_a_gap_draws_the_same_constants_for_leak_and_clean():
+    rows = {}
+    for tid in ("future_shift_feature/rescued", "shift_chain_cancel/rescued", "centered_window/rescued", "window_then_shift/rescued", "dataflow_shift/rescued", "index_gather/rescued"):
+        tpl = next(t for t in D.new_train_templates() if t.id == tid)
+        items = []
+        for n, (lk, cl) in enumerate(D._draws(tpl, 300, "auc")):
+            items += [{"id": f"{n}L", "twin": f"{n}C", "truth": "LEAK", "family": "t", "code": lk}, {"id": f"{n}C", "twin": f"{n}L", "truth": "CLEAN", "family": "t", "code": cl}]
+        rows[tid] = D.constant_aucs(items).get("t")
+        assert rows[tid] and rows[tid]["pairs"] >= 250, (tid, rows[tid])
+        assert D.auc_offenders({"t": rows[tid]}, {"t"}) == [], (tid, rows[tid])
+
+
+def test_the_decidable_data_a_model_reads_constants_off_is_band_limited_in_the_built_train_and_dev(built):
+    tr, dv = D.constant_aucs(built["train"]), D.constant_aucs(built["dev"])
+    gated = {t.id.split("/")[0] for t in D.new_train_templates()} - set(D.AUC_EXEMPT)
+    assert len(gated) == 22 and D.auc_offenders(tr, gated) == [] and D.auc_offenders(dv, {"lagged_helper_net"}) == []
+    assert tr["fill_close_open"]["last"] > 0.65                                                                      # (the exempt family is reported as it is)
+    assert D.check_properties(built["builds"])["constant_auc"]["train"] == tr
+
+
+def test_a_project_import_tells_unclear_from_decidable_only_when_its_shares_differ():
+    def items(n_imp, u_imp, n_pl, u_pl):
+        rows = []
+        for n, (count, u, code) in enumerate(((n_imp, u_imp, "from labkit.params import X\n"), (n_pl, u_pl, "import numpy as np\n"))):
+            rows += [{"id": f"{n}-{j}", "truth": "UNCLEAR" if j < u else "CLEAN", "code": code} for j in range(count)]
+        return rows
+    assert D.import_balance(items(10, 5, 100, 20)) == {"import": (10, 0.5), "plain": (100, 0.2)}
+    assert D.balance_offenders(items(10, 5, 100, 20)) == [("import", 0.5, "plain", 0.2)]
+    assert D.balance_offenders(items(100, 20, 100, 20)) == [] and D.balance_offenders(items(100, 24, 100, 20)) == []
+    assert D.balance_offenders(items(100, 26, 100, 20)) != [] and D.balance_offenders(items(100, 14, 100, 20)) != []
+    assert D.balance_offenders(items(0, 0, 100, 20)) == []                                                          # (Dev names no project module: nothing to balance)
+    two = D.import_balance([{"id": "a", "truth": "CLEAN", "code": "import alphalab.helpers as h\n"}, {"id": "b", "truth": "UNCLEAR", "code": "y = 'from quantkit import z'\n"}])
+    assert two == {"import": (1, 0.0), "plain": (1, 1.0)}                                                            # (an import line, not a word in a string)
+
+
+def test_in_the_built_train_a_project_import_is_as_likely_unclear_as_no_import_and_dev_has_none(built):
+    b = D.import_balance(built["train"])
+    (n_i, p_i), (n_p, p_p) = b["import"], b["plain"]
+    assert n_i > 500 and n_p > 2000 and abs(p_i - p_p) <= D.BALANCE_TOL and abs(p_i - 0.2) <= 0.03
+    assert D.import_balance(built["dev"])["import"] == (0, None) and D.balance_offenders(built["train"]) == [] and D.balance_offenders(built["dev"]) == []
+    assert 0.2 < sum(bool(D._IMPORT_LINE.search(i["code"])) for i in built["train"] if i["truth"] != "UNCLEAR") / sum(i["truth"] != "UNCLEAR" for i in built["train"]) < 0.4
+
+
+def test_a_stand_in_or_new_kind_word_is_a_giveaway_only_when_most_of_the_code_holding_it_is_unclear():
+    def items(word, n, u, fam="omitted_env_setting"):
+        return [{"id": f"{word}{j}", "truth": "UNCLEAR" if j < u else "CLEAN", "family": fam if j < u else "shift_align", "code": f"{word} = 1\n"} for j in range(n)]
+    rows = items("labkit", 40, 30) + items("params", 40, 8) + items("alphalab", 20, 18) + items("quantkit", 60, 30)
+    assert D.giveaway_words(rows) == [("labkit", 40, 0.75), ("quantkit", 60, 0.5)]                                    # (alphalab: under 30 items; params: 20% is the base rate)
+    kind = items("sort_index", 50, 40) + items("sort_values", 50, 40, fam="unclear_binding")                          # (a word of a new kind only; a word an old kind has is reported, not gated)
+    assert D.new_kind_words(kind) == {"sort_index"}
+    assert [w[0] for w in D.giveaway_words(kind)] == ["sort_index"]
+
+
+def test_in_the_built_train_no_stand_in_or_new_kind_word_gives_unclear_away_and_a_bag_of_words_model_finds_none_of_them(built):
+    assert D.giveaway_words(built["train"]) == []
+    sk = pytest.importorskip("sklearn.feature_extraction.text")
+    lm, metrics = pytest.importorskip("sklearn.linear_model"), pytest.importorskip("sklearn.metrics")
+    import numpy as np
+    vec = sk.CountVectorizer(token_pattern=r"[A-Za-z_]\w*", binary=True, lowercase=False, min_df=30)
+    xt = vec.fit_transform([i["code"] for i in built["train"]])
+    yt = np.array([i["truth"] == "UNCLEAR" for i in built["train"]])
+    model = lm.LogisticRegression(C=1.0, max_iter=2000).fit(xt, yt)
+    names = np.array(vec.get_feature_names_out())
+    top = [str(names[j]) for j in np.argsort(-model.coef_[0])[:15]]
+    watched = set(D.STAND_IN_WORDS) | D.new_kind_words(built["train"])
+    assert watched and not set(top) & watched, set(top) & watched
+    yd = np.array([i["truth"] == "UNCLEAR" for i in built["dev"]])
+    dev_auc = metrics.roc_auc_score(yd, model.decision_function(vec.transform([i["code"] for i in built["dev"]])))
+    assert dev_auc < 0.8, (dev_auc, top)                                                                              # (reported in the run notes: 0.68 on this build)
+
+
+def test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks(monkeypatch):
+    empty = {"train": SimpleNamespace(items=[]), "dev": SimpleNamespace(items=[])}
+    good = {"a/b": {"shared_pivots": [], "nearest": 0.2}}
+    monkeypatch.setattr(D, "_STRUCT_CACHE", dict(good))
+    assert D.check_properties(empty)["nearest_dev_hard6_structure"] == {"a/b": 0.2}
+    for bad, text in (({"shared_pivots": ["V"], "nearest": 0.1}, "cousins of a Dev-Hard6 template"), ({"shared_pivots": [], "nearest": 0.9}, "cousins of a Dev-Hard6 template")):
+        monkeypatch.setattr(D, "_STRUCT_CACHE", {"a/b": bad})
+        with pytest.raises(D.BuildError, match=text):
+            D.check_properties(empty)
+    monkeypatch.setattr(D, "_STRUCT_CACHE", dict(good))
+    tpl = D.new_train_templates()[0].id.split("/")[0]
+    leaky = {"train": SimpleNamespace(items=_pair_items(tpl, [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(40)])), "dev": SimpleNamespace(items=[])}
+    with pytest.raises(D.BuildError, match="a constant on the pivot lines tells the truth"):
+        D.check_properties(leaky)
+    skew = [{"id": f"i{j}", "truth": "UNCLEAR" if j < 5 else "CLEAN", "code": "from labkit.params import X\n"} for j in range(10)] + [{"id": f"p{j}", "truth": "CLEAN", "code": "x = 1\n"} for j in range(100)]
+    with pytest.raises(D.BuildError, match="differs between the items that import a project module"):
+        D.check_properties({"train": SimpleNamespace(items=skew), "dev": SimpleNamespace(items=[])})
+    word = [{"id": f"w{j}", "truth": "UNCLEAR" if j < 30 else "CLEAN", "family": "omitted_env_setting" if j < 30 else "shift_align", "code": "runtime = 1\n"} for j in range(40)]
+    with pytest.raises(D.BuildError, match="words that give UNCLEAR away"):
+        D.check_properties({"train": SimpleNamespace(items=word), "dev": SimpleNamespace(items=[])})
+
+
+def test_the_project_decoy_rate_puts_a_project_module_into_about_a_third_of_the_decidable_draws():
+    wrapped = D._with_project_decoy(D._structural("shift_align")[0])                                                 # (the sealed template, unwrapped)
+    hits = sum(bool(D._IMPORT_LINE.search(wrapped.make(random.Random(f"decoy/{n}")).leaky)) for n in range(600))
+    assert 0.25 < hits / 600 < 0.45 and D.PROJECT_DECOY_P == pytest.approx(0.364)
+
+
+def test_a_rank_rewrite_is_structural_and_is_not_counted_as_rescued():
+    tpl = next(t for t in D.new_train_templates() if t.id == "full_sample_rank/expanding_rank")
+    assert [D.is_rescued(lk, cl) for lk, cl in D._draws(tpl, 60, "rk")] == [False] * 60
+    assert not D._SUSPICIOUS.search("out = x.rank(pct=True) - 0.5") and D.RESCUE_SHARE["full_sample_rank"] == 0.0
+
+
+def test_the_built_train_rescued_share_is_between_62_and_68_percent_and_every_flag_is_measured(built):
+    byid = {i["id"]: i for i in built["train"]}
+    rank = [i for i in built["train"] if i["family"] == "full_sample_rank" and i["truth"] == "LEAK"]
+    assert len(rank) == D.TRAIN_PAIRS["full_sample_rank"] and not any(i["meta"]["rescued"] for i in rank if i["template"] == "full_sample_rank/expanding_rank")
+    pairs = [i for i in built["train"] if i["truth"] == "LEAK"]
+    share = sum(i["meta"]["rescued"] for i in pairs) / len(pairs)
+    assert 0.62 <= share <= 0.68 and built["stats"]["train"]["rescued_share"] == pytest.approx(share, abs=5e-5)
+    for it in pairs[:400]:
+        assert D.is_rescued(it["code"], byid[it["twin"]]["code"]) == it["meta"]["rescued"]
+    for tid in ("zero_phase_filter/rescued", "shift_chain_cancel/rescued", "dataflow_shift/rescued", "future_shift_feature/rescued", "centered_window/rescued"):
+        t = next(t for t in D.new_train_templates() if t.id == tid)
+        got = [D.is_rescued(lk, cl) for lk, cl in D._draws(t, 40, "acct")]
+        assert sum(got) >= 0.9 * len(got), (tid, sum(got))
+
+
+def test_the_zero_phase_filter_rescues_stay_inside_its_own_spec_forward_backward_against_causal_filtering():
+    tpl = next(t for t in D.new_train_templates() if t.id == "zero_phase_filter/rescued")
+    for lk, cl in D._draws(tpl, 60, "zpf"):
+        assert "filtfilt" in D._logic_text(lk) and "lfilter" in D._logic_text(cl) and "filtfilt" not in D._logic_text(cl)
+        assert not re.search(r"\[[^\]]*:[^\]]*\]", D._logic_text(lk).replace("[::-1]", "")) and not re.search(r"iloc\[\s*:|\[:\s*\w+\s*\]", D._logic_text(cl))   # (no prefix slice: that is another family's mechanism)
+
+
 # ------------------------------------------------------------------------------------------------------------ the mutants (one per property, named killers)
 
 D0 = D
@@ -483,6 +684,14 @@ K_SCOPE = [("test_scope_is_by_family_and_by_code_for_the_readers",)]
 K_FINISH = [("test_finish_items_sets_scope_and_rescued_and_clears_miss",)]
 K_STUBS = [("test_the_stand_in_project_modules_give_the_completion_value_and_a_decoy_read_a_neutral_one",)]
 K_FILES = [("test_the_build_writes_five_files_whose_manifest_shas_match_and_refuses_to_overwrite",)]
+K_PIVOT = [("test_a_pivot_form_is_the_operation_with_names_and_numbers_masked_however_it_is_written",), ("test_the_structure_of_a_snippet_is_its_sub_expressions_of_two_operators_with_names_inlined_and_decoys_left_out",)]
+K_PROPS = [("test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks",)]
+K_AUC = [("test_the_auc_of_a_constant_on_the_pivot_lines_is_one_for_a_giveaway_and_a_half_for_none",)]
+K_LEAD = [("test_every_template_that_draws_a_lead_and_a_gap_draws_the_same_constants_for_leak_and_clean",)]
+K_BAL = [("test_a_project_import_tells_unclear_from_decidable_only_when_its_shares_differ",)]
+K_DECOY = [("test_the_project_decoy_rate_puts_a_project_module_into_about_a_third_of_the_decidable_draws",)]
+K_WORDS = [("test_a_stand_in_or_new_kind_word_is_a_giveaway_only_when_most_of_the_code_holding_it_is_unclear",)]
+K_RANK = [("test_a_rank_rewrite_is_structural_and_is_not_counted_as_rescued",)]
 K_SPREAD = [("test_a_rescue_share_spreads_the_rescued_templates_evenly_into_the_rotation",)]
 
 MUT = {
@@ -497,7 +706,7 @@ MUT = {
     "M8_rescued_share": ('need(abs(t["rescued_share"] - TRAIN_RESCUED_SHARE) <= 0.03', "need(True", K_CHECK),
     "M9_lag_window_anchor_lean": ('need(t["lag_window_anchor_rescued_share"] >= 0.85', "need(True", K_CHECK),
     "M10_overlap_between_splits": ("need(not any(ov.values())", "need(True", K_CHECK),
-    "M11_cousin_signature_match": ("if i[\"truth\"] == \"LEAK\" and diff_signature(i[\"code\"], by_train[i[\"twin\"]][\"code\"]) in hard}", "if i[\"truth\"] == \"LEAK\" and diff_signature(i[\"code\"], by_train[i[\"twin\"]][\"code\"]) not in hard}", K_COUSIN),
+    "M11_cousin_pivot_match": ('by_train[i["twin"]]["code"]) & hard})', 'by_train[i["twin"]]["code"]) - hard})', K_COUSIN),
     "M12_cousins_are_refused": ("need(not cousins", "need(True", [("test_a_train_pair_with_the_difference_of_a_dev_hard6_pair_is_a_cousin",)]),
     "M13_every_scope": ('need(set(s["scope"]) == set(SCOPES)', "need(True", K_CHECK),
     "M14_train_families": ('need(set(t["pairs_by_family"]) == set(TRAIN_FAMILIES5) and len(TRAIN_FAMILIES5) == 30', "need(True", K_CHECK),
@@ -510,6 +719,17 @@ MUT = {
     "M21_finish_clears_miss": ('        meta.pop("miss", None)\n', "", K_FINISH),
     "M22_finish_measures_rescued": ('meta["rescued"] = is_rescued(leak["code"], clean["code"])', 'meta["rescued"] = False', K_FINISH),
     "M23_rescue_share_interleave": ("due_r = ((k + 1) * n_r) // total - (k * n_r) // total", "due_r = 0", K_SPREAD),
+    # the repair of the verifier's six findings: one mutant per property, each killed by the test named
+    "M24_cousin_calls_not_normalised": ('name = "SH" if name in _SHIFT_LIKE else name', "name = name", K_PIVOT),
+    "M25_cousin_names_not_inlined": ('return env.get(node.id, ("V", 0))', 'return ("V", 0)', K_PIVOT),
+    "M26_cousin_gate_off": ('if v["shared_pivots"] or v["nearest"] > STRUCTURE_MAX)', "if False)", K_PROPS),
+    "M27_auc_gate_off": ('if f in gated and v["pairs"] >= AUC_MIN_PAIRS for', 'if False and f in gated and v["pairs"] >= AUC_MIN_PAIRS for', K_AUC),
+    "M28_auc_band_open": ("not lo <= v[k] <= hi]", "not lo <= v[k] <= 2.0]", K_AUC),
+    "M29_lead_never_differs": ("    if allow_lead and rng.random() < 0.5:\n        return b + m,", "    if False:\n        return b + m,", K_LEAD),
+    "M30_import_balance_off": ("n_i == 0 or abs(p_i - p_p) <= BALANCE_TOL", "n_i == 0 or True", K_BAL),
+    "M31_decoy_rate_zero": ("PROJECT_DECOY_P = 0.364 ", "PROJECT_DECOY_P = 0.0 ", K_DECOY),
+    "M32_giveaway_words_off": ("un[w] / df[w] > TOKEN_CAP)", "un[w] / df[w] > 2.0)", K_WORDS),
+    "M33_rank_counted_rescued": ('r"searchsorted\\(", ', 'r"searchsorted\\(", r"\\.rank\\(", ', K_RANK),
 }
 
 

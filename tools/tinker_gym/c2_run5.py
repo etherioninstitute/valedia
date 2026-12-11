@@ -25,6 +25,7 @@ from __future__ import annotations
 import fcntl
 import json
 import math
+import numbers
 import os
 import random
 import tempfile
@@ -2566,12 +2567,12 @@ def open_trainer(backend, state_path: str, ttl: int, spec: dict):
 
 def step_loss(out) -> float | None:
     """The train loss a training step returned (run-4 diagnostics found none logged): the metric `loss`, else the first metric whose name starts with `loss`
-    (Tinker names its sums and means `loss:sum`, `loss:mean`), as a finite float; None when the call returned no such number (a missing loss is never made up)."""
+    (Tinker names its sums and means `loss:sum`, `loss:mean`), as a finite float (any real number that is not a bool: a numpy float32 or int64 counts); None when the call returned no such number (a missing loss is never made up)."""
     if not isinstance(out, dict):
         return None
     for key in ("loss", *sorted(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):
         v = out.get(key)
-        if type(v) in (int, float) and math.isfinite(v):
+        if isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(v):          # (a numpy float is a real number too)
             return float(v)
     return None
 
