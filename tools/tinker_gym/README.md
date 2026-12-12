@@ -460,7 +460,7 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
 ```
 
 - **Train:** 31 leak families (the 20 original, the 7 moved from run 4's held-out set, `lagged_helper_net` with its stock template, `asof_merge_direction`,
-  `expanding_vs_full_pipe`, `index_expr_slice`), 2200 pairs, 50/50; the `visible_*` families are under 12% of the pairs (11.7%); 65.27% of the pairs are *rescued* (the
+  `expanding_vs_full_pipe`, `index_expr_slice`), 2200 pairs, 50/50; the `visible_*` families are under 12% of the pairs (11.7%); 65.23% of the pairs are *rescued* (the
   twins differ in one place of the syntax tree and the CLEAN twin holds a primitive that looks like a leak when read alone: a negative shift, `center=True`, a reversal,
   `[-1]`, `np.roll`, `filtfilt` ...), weighted to the lag / window / anchor shapes. 11 UNCLEAR kinds, 1100 items (20.0% of the C2 items).
 - **Dev:** 10 leak families (the 8 original at 45 pairs, `self_join_key_offset` and `resample_closed_label` at 70), 500 pairs; 4 UNCLEAR kinds, 250 items (20.0%).
@@ -490,7 +490,7 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   (`x.expanding().apply(lambda s: s.iloc[-1] - <level>.iloc[-1])`), and the twins differ in one name: the level of the prefix `s` (CLEAN: the level as of the row, a drawdown
   from the peak, a ratio to the trailing mean) or of the whole series `x` (LEAK: the period's end, broadcast back). Repair 6 removed its identity slice
   (`ref.iloc[:len(ref)]`) and its unused loop. `bfill/rescued_limit` and `/rescued_assign` keep `bfill` in both twins and differ in the shift that reads it back; their lead
-  and gap are drawn with a 2-bar margin and a base of up to 10 bars (R2 stays in band), so the LEAK twin's two shifts never cancel (repair 6: 56 LEAK twins had `.shift(-k).shift(k)`). The nearest Dev-Hard5
+  and gap are drawn with a 2-bar margin and a base of up to 14 bars (R2 stays in band), so the LEAK twin's two shifts never cancel (repair 6: 56 LEAK twins had `.shift(-k).shift(k)`). The nearest Dev-Hard5
   neighbour of every new template is in `properties.dev_hard5_neighbour`.
 - **No dead code and no no-op in the run-5 templates' items (R3a, R3b):** the per-family token gate and its decoy lines (`FAMILY_TOKEN_DECOY_SPECS`, the `_two` decoys of the
   run-5 templates) are gone. `dead_bindings` is an AST def-use pass from the entry functions (`feature`, `backtest`, `decide`, `split`) back through every binding: a statement whose
@@ -521,14 +521,23 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   higher than the whole one, so run 5 does not add to it. The model learns from Train only, where length tells nothing, so this Dev correlation cannot become a
   learned shortcut; a Dev score on UNCLEAR may still partly reward a length rule. Changing the Dev composition was rejected because it would gut the per-family
   Dev counts. Recorded in the manifest as `properties.length_auc.dev_known_limitation`.
-- **An integer of the pivot line seen again elsewhere does not tell CLEAN (M1):** the rule "the pivot line (the line that differs from the twin, comments
-  stripped) holds an integer other than 0 and 1 that appears again in the rest of the code: CLEAN; else LEAK" may score, in each train family, an accuracy of at
-  most max(0.65, run 4's accuracy for the family + 0.05), and 0.65 for a family run 4 lacks (`equal_constant_accuracy`, `equal_constant_offenders`). It is read
-  twice, over the live lines and over every line, and both readings are gated (`properties.equal_constant`, with run 4's). In repair 6's data it scored 0.88
-  (dataflow_shift), 0.86 (index_gather), 0.87 (index_expr_slice) and 0.78 (future_shift_feature), against about 0.50 in run 4: a CLEAN twin took the value back by
-  exactly the constant that brought it ahead in 80% of the draws. In those four families the CLEAN twin now takes it back by more than the lead in 60% of the
-  draws (`M1_P_UP`), and a shared, live third constant (the slice width, a warm-up, the window of a trailing-volatility scale) is the LEAK twin's pivot integer
-  by a coin (`M1_ECHO_P`, `_echo`), so a repeated integer carries no label. A lag equal to the lead still teaches that the boundary is CLEAN.
+- **An integer of the pivot line seen again elsewhere does not tell CLEAN, nor LEAK (M1):** the rule "the pivot line (the line that differs from the twin, comments
+  stripped) holds an integer other than 0 and 1 that appears again in the rest of the code: CLEAN; else LEAK" and its inverse may each score, in each train family,
+  at most max(0.65, run 4's two-sided accuracy for the family + 0.05), and 0.65 for a family run 4 lacks (two-sided: max(acc, 1 - acc); `equal_constant_accuracy`,
+  `equal_constant_offenders`). It is read twice, over the live lines and over every line, and both readings are gated (`properties.equal_constant`, with run 4's).
+  In repair 6's data it scored 0.88 (dataflow_shift), 0.86 (index_gather), 0.87 (index_expr_slice) and 0.78 (future_shift_feature), against about 0.50 in run 4,
+  and shift_align's inverse 0.74: a CLEAN twin took the value back by exactly the constant that brought it ahead in 80% of the draws. In those families a shared,
+  live third constant (the slice width, a warm-up, the window of a trailing-volatility scale of the signal or the position) is, by a coin per pair, the LEAK
+  twin's or the CLEAN twin's pivot integer (`M1_ECHO_P` 0.5, `_echo`), so a repeated integer carries no label either way.
+- **The boundary twin is not over-taught (R8):** a net-offset rescue is CLEAN when the gap that takes a value back is at least the lead that brought it ahead (more
+  than it, when strict). The twin on that boundary (lag == lead) is true semantics, so "lead and gap equal: CLEAN" is a correct rule, but it must not be the usual
+  CLEAN twin. Every run-5 template that draws a lead and a gap (`_lead_gap`, also where they are written as `2*h+1`, `(W-1)/2` or `rolling(k+1)`) puts its CLEAN
+  twin past the boundary in 70% of the draws (`M1_P_UP`; it was 20%), and, where a strict rule makes the LEAK twin the boundary one, that twin a bar further off
+  in 70% (`M1_P_FAR`). The drawn offsets and the echo constant go into the draw's meta (`_recorded`); the gates read them, not the numbers of the text, and the
+  writer drops both keys (`GEN_META`): a data file never holds them. Per train family, gated in `check_properties` (`boundary_offenders`;
+  `properties.boundary`): the share of CLEAN twins on the boundary is at most 0.45 (`boundary_shares`); "lead and gap equal: CLEAN" scores at most 0.75
+  two-sided (`role_equal_accuracy`; its semantic ceiling is 0.5 + 0.5 x the boundary share); and "the shared constant equals the twin's lead or gap: LEAK",
+  where it fires on 20 items or more, scores in [0.35, 0.65] (`echo_rule`). Stock templates' items carry no drawn offsets and are not counted.
 - **No CLEAN item of a run-5 template reads a whole-series statistic (M2):** a mean, median, std, var, quantile, min, max, sum or rank of the whole series (the
   pandas methods and the numpy functions, `np.argsort` as a rank) reads the future, and the stock families label it LEAK (`full_sample_scale`, `full_sample_rank`,
   `cumulative_share`). `whole_series_stats` finds one in the live code unless it is taken in an explicitly bounded window: a `.rolling`, `.expanding`, `.ewm` or `.resample`
@@ -546,7 +555,7 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   run-5 templates and weights that put the family in band. Dev is reported (`properties.constant_auc.dev`), not gated.
 - **Project imports do not tell UNCLEAR from decidable:** P(UNCLEAR | the code imports a stand-in project module) equals P(UNCLEAR | no import) within 0.05 in Train
   (about 0.20 each; Dev has no project import). The sibling helper names of `omitted_helper_source` (`to_float`, `fill_gaps`, ...) also stand in decidable items.
-- `full_sample_rank` is a structural rewrite (not rescued); rescued pairs are 62-68% of the train pairs (65.27%; the manifest's
+- `full_sample_rank` is a structural rewrite (not rescued); rescued pairs are 62-68% of the train pairs (65.23%; the manifest's
   `composition.train.rescued_share`). `zero_phase_filter` rescues contrast filtfilt with causal
   lfilter (taps reversed), with no prefix slice. Reversing symmetric taps is by design: it teaches that a kernel's orientation is not time's orientation.
 - The UNCLEAR kinds that read a value from a project module (`omitted_env_setting`, `omitted_classattr_base`, `omitted_helper_source`) are run against stand-in

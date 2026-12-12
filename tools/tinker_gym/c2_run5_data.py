@@ -203,35 +203,47 @@ def _w(rng) -> str:
     return rng.choice(("3", "5", "8", "13"))
 
 
-M1_P_UP = 0.6                                      # (repair 7: the CLEAN twins of future_shift_feature, index_gather, dataflow_shift and index_expr_slice take the value back
-                                                   # by MORE than the lead in 60% of the draws, by exactly the lead in 40%; it was 20% / 80%, and equal constants told CLEAN)
+M1_P_UP = 0.7                                      # (repairs 7-8: every run-5 template that draws a lead and a gap puts its CLEAN twin past the boundary, the gap MORE than the
+                                                   # least clean one, in 70% of the draws; it was 20%, and 80% of the CLEAN twins sat exactly on the boundary, lag == lead)
+M1_P_FAR = 0.7                                     # (repair 8: where the boundary twin is the LEAK one, a strict rule with a 1-bar margin, the LEAK twin is a bar further off in 70%)
 
 
-M1_ECHO_P = 0.35                                   # (repair 7: the chance that a shared, live third constant of the same four families, a window or a warm-up, is the LEAK twin's
-                                                   # pivot integer, so that a pivot integer seen again elsewhere is no longer a CLEAN twin's mark)
+M1_ECHO_P = 0.5                                    # (repairs 7-8: the chance that a shared, live third constant, a window, a slice width or a warm-up, is a pivot integer of the pair:
+                                                   # the LEAK twin's or the CLEAN twin's, a coin per pair, so that it equals a lead or gap of either twin equally often)
+
+_LG_LOG: list = []                                 # (the offsets `_lead_gap` drew and the constant `_echo` chose for the draw being made: `_recorded` puts them into its meta)
+_ECHO_LOG: list = []
 
 
-def _echo(rng, leak_int: int, pool: tuple) -> int:
-    """A shared third constant (a window, a slice width, a warm-up): the LEAK twin's pivot integer with chance M1_ECHO_P (when it is 2 or more), else one of `pool`."""
+def _echo(rng, leak_int: int, clean_int: int, pool: tuple) -> int:
+    """A shared third constant (a window, a slice width, a warm-up): with chance M1_ECHO_P a pivot integer of the pair, the LEAK twin's or the CLEAN twin's by a coin
+    (when it is 2 or more), else one of `pool`."""
     hit = rng.random() < M1_ECHO_P
+    side = rng.random() < 0.5
     pick = rng.choice(pool)
-    return leak_int if hit and leak_int >= 2 else pick
+    want = leak_int if side else clean_int
+    out = want if hit and want >= 2 else pick
+    _ECHO_LOG.append(out)
+    return out
 
 
-def _lead_gap(rng, hi: int = 12, margin: int = 1, strict: bool = False, allow_lead: bool = True, lo: int = 1, p_up: float = 0.2) -> tuple:
+def _lead_gap(rng, hi: int = 12, margin: int = 1, strict: bool = False, allow_lead: bool = True, lo: int = 1, p_up: float | None = None, p_far: float = 0.2) -> tuple:
     """(lead leak, gap leak, lead clean, gap clean): the constants of a pair whose truth is "the gap that takes the value back is at least the lead that brought it ahead"
     (`gap >= lead`, or `gap > lead` when `strict`). Exactly one of the two constants differs between the twins, and which one it is is a coin: the gap is short in the LEAK twin, or
     the lead is long in it. A given constant then stands on the pivot line of both truths, so that no integer of the line (the last, the first, the largest) tells them apart.
     No constant is 0: the smallest base is the one whose short gap is still 1 bar (a gap of 0 would be written as a no-op: `.shift(0)`, `+ 0`, `rolling(0 + 1)`).
-    `p_up` is the chance that the CLEAN twin's gap is MORE than its lead (by a bar) rather than equal to it (the minimum); M1 (repair 7) raises it where a CLEAN twin
-    that repeats one constant as lead and gap would otherwise be the rule."""
+    `p_up` (default M1_P_UP) is the chance that the CLEAN twin is a bar past the boundary (the least clean gap) rather than on it; `p_far` the chance that the LEAK
+    twin is a bar further from it than `margin`. The drawn offsets are logged for the draw's meta (`_recorded`; repair 8's boundary gates read them)."""
     need = 1 if strict else 0
     b = rng.randint(max(lo, margin + 2 - need), hi)
-    m = margin + (1 if rng.random() < 0.2 else 0)
-    up = 1 if rng.random() < p_up else 0
+    m = margin + (1 if rng.random() < p_far else 0)
+    up = 1 if rng.random() < (M1_P_UP if p_up is None else p_up) else 0
     if allow_lead and rng.random() < 0.5:
-        return b + m, b + need, max(1, b - up), b + need                         # the lead is long (LEAK) or at most the gap (CLEAN)
-    return b, max(0, b + need - m), b, b + need + up                             # the gap is short (LEAK) or long enough (CLEAN)
+        out = b + m, b + need, max(1, b - up), b + need                          # the lead is long (LEAK) or at most the gap (CLEAN)
+    else:
+        out = b, max(0, b + need - m), b, b + need + up                          # the gap is short (LEAK) or long enough (CLEAN)
+    _LG_LOG.append({"need": need, "leak": out[:2], "clean": out[2:]})
+    return out
 
 
 def _feature_body(rng, head: str, col: str, ret: str = "out.to_frame('out')", post: str = "") -> str:
@@ -249,8 +261,26 @@ def _pair_maker(fn, *, cols=_COLS, rescued: bool = True):
     return make
 
 
+def _recorded(make):
+    """`make`, with the offsets its `_lead_gap` drew and the constant its `_echo` chose put into the draw's meta (`offsets`, `echo`) for the gates of repair 8; the
+    writer drops both keys (`GEN_META`), so no data file holds them (they would give the truth away)."""
+    def g(rng, *a):
+        _LG_LOG.clear()
+        _ECHO_LOG.clear()
+        d = make(rng, *a)
+        if isinstance(d, Draw) and len(_LG_LOG) == 1:
+            d.meta = dict(d.meta, offsets=_LG_LOG[0], **({"echo": _ECHO_LOG[0]} if len(_ECHO_LOG) == 1 else {}))
+        return d
+    if getattr(make, "indexed", False):
+        g.indexed = True
+    return g
+
+
+GEN_META = ("offsets", "echo")
+
+
 def _tpl(family: str, name: str, make, kind: str = "feature") -> Template:
-    return Template(f"{family}/{name}", family, kind, make)
+    return Template(f"{family}/{name}", family, kind, _recorded(make))
 
 
 def _spread(structural: list, rescued: list, share: float) -> list:
@@ -311,8 +341,8 @@ def _p_future_shift(rng):
     named = rng.random() < _NAMED_P                                          # a named lead is a line of the head both twins share: only the gap differs then
     ll, gl, lc, gc = _lead_gap(rng, 16, allow_lead=not named, p_up=M1_P_UP)
     form = rng.choice(_FUTURE_FORMS)
-    # (M1, repair 7: the signal is scaled by the trailing volatility of the bar over a window that is, by a coin, the LEAK twin's pivot integer)
-    post = f"    out = out / x.rolling({_echo(rng, ll if ll != lc else gl, (5, 10, 20))}, min_periods=2).std()\n"
+    # (M1, repairs 7-8: the signal is scaled by the trailing volatility of the bar over a window that is, by a coin, a pivot integer of either twin)
+    post = f"    out = out / x.rolling({_echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20))}, min_periods=2).std()\n"
     if named:
         nm = rng.choice(_TR_SHIFT_NAMES)
         return form.format(L=nm, G=gl), form.format(L=nm, G=gc), f"{nm} = {ll}\n\n\n", post
@@ -430,16 +460,18 @@ PAIR_COLS = {"full_sample_scale": ("close", "volume", "ret")}
 # --- shift_align (strat): a next-bar series is built and the position is lagged one bar too little (a leak) or enough (clean) -------------------------------
 
 def _sa_rescued_series(rng, _unused=None) -> Draw:
-    ll, gl, lc, gc = _lead_gap(rng, 8, strict=True)                 # the position is lagged `gap` bars, the signal reads `lead` bars of the future
+    ll, gl, lc, gc = _lead_gap(rng, 8, strict=True, p_far=M1_P_FAR)  # the position is lagged `gap` bars, the signal reads `lead` bars of the future
     head = f"{T._note(rng)}\ndef backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n"
     # (M2, repair 6: the threshold is a constant, not the full-sample median of the signal, which the stock full_sample_scale labels LEAK; an expanding median of
     # `nxt` would be a window statistic of moved code, the label_rolling construct)
     sig = f"    sig = {rng.choice(('np.sign(nxt)', '(nxt > 0).astype(float)', 'np.sign(nxt - 0.0005)', 'np.sign(nxt) * (nxt.abs() > 0.001)'))}\n"
+    # (R8.3, repair 8: the position is scaled by the trailing volatility of the returns over a window that is, by a coin, a pivot integer of either twin)
+    scale = f"    pos = pos / ret.rolling({_echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20))}, min_periods=2).std()\n"
     if ll != lc:
-        body = head + f"    @P@\n@D@\n{sig}    pos = sig.shift({gl})\n    return pos * ret"
+        body = head + f"    @P@\n@D@\n{sig}    pos = sig.shift({gl})\n{scale}    return pos * ret"
         lp, cp = f"nxt = ret.shift(-{ll})", f"nxt = ret.shift(-{lc})"
     else:
-        body = head + f"    nxt = ret.shift(-{ll})\n@D@\n{sig}    @P@\n    return pos * ret"
+        body = head + f"    nxt = ret.shift(-{ll})\n@D@\n{sig}    @P@\n{scale}    return pos * ret"
         lp, cp = f"pos = sig.shift({gl})", f"pos = sig.shift({gc})"
     return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
 
@@ -449,11 +481,12 @@ def _sa_rescued_inline(rng, _unused=None) -> Draw:
     e = rng.choice(("(fwd > close).astype(float)", "np.sign(fwd - close)", "(fwd - close > 0).astype(float)", "np.sign(fwd / close - 1.0)"))
     head = f"def backtest(df):\n    close = df['close']\n"
     mid = f"    fwd = close.shift(-ahead)\n@D@\n    sig = {e}\n"
+    scale = f"    pos = pos / close.pct_change().rolling({_echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20))}, min_periods=2).std()\n"   # (R8.3)
     if ll != lc:
-        body = head + f"    @P@\n{mid}    pos = sig.shift({gl})\n    return pos * close.pct_change()"
+        body = head + f"    @P@\n{mid}    pos = sig.shift({gl})\n{scale}    return pos * close.pct_change()"
         lp, cp = f"ahead = {ll}", f"ahead = {lc}"
     else:
-        body = head + f"    ahead = {ll}\n{mid}    @P@\n    return pos * close.pct_change()"
+        body = head + f"    ahead = {ll}\n{mid}    @P@\n{scale}    return pos * close.pct_change()"
         lp, cp = f"pos = sig.shift({gl})", f"pos = sig.shift({gc})"
     return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
 
@@ -463,15 +496,15 @@ def _sa_rescued_inline(rng, _unused=None) -> Draw:
 def _bf_rescued_limit(rng, _unused=None) -> Draw:
     """A backward fill read `lead` bars ahead and then taken back by a shift of `gap` bars: clean when the gap is more than the lead (the fill reaches one bar). The `bfill` and the
     negative shift are in both twins; the shift that takes the value back is what differs. The margin is 2 bars, so the LEAK twin's two shifts never cancel: it reads 1 or 2
-    bars ahead (`.shift(-k).shift(k)` would be a no-op; repair 6). The base reaches 10 bars (was 6) so that the gap constants of the two truths still overlap (R2)."""
-    ll, gl, lc, gc = _lead_gap(rng, 10, margin=2, strict=True)
+    bars ahead (`.shift(-k).shift(k)` would be a no-op; repair 6). The base reaches 14 bars (6 before repair 6, 10 before repair 8) so that the gap constants of the two truths still overlap (R2)."""
+    ll, gl, lc, gc = _lead_gap(rng, 14, margin=2, strict=True)
     body = f"{T._note(rng)}\ndef feature(df):\n@D@\n    @P@\n    return x.to_frame('feat')"
     return T._two(T._indent_decoy(body), f"x = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"x = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng)
 
 
 def _bf_rescued_assign(rng, _unused=None) -> Draw:
     k = rng.choice(("volume", "close", "ret"))
-    ll, gl, lc, gc = _lead_gap(rng, 10, margin=2, strict=True)                          # (margin 2: the LEAK twin's shifts never cancel; repair 6)
+    ll, gl, lc, gc = _lead_gap(rng, 14, margin=2, strict=True)                          # (margin 2: the LEAK twin's shifts never cancel; repair 6)
     body = f"def feature(df):\n    out = df[['x', '{k}']].copy()\n@D@\n    @P@\n    return out"
     return T._two(T._indent_decoy(body), f"out['x'] = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"out['x'] = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng)
 
@@ -610,7 +643,7 @@ def _ig_rescued(rng, _unused=None) -> Draw:
     col = rng.choice(_COLS)
     a, b = rng.choice(_IG_NAMES)
     ll, gl, lc, gc = _lead_gap(rng, 8, p_up=M1_P_UP)
-    warm = _echo(rng, ll if ll != lc else gl, (5, 10, 20))                  # (M1, repair 7: a warm-up of `warm` bars, by a coin the LEAK twin's pivot integer)
+    warm = _echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20))                  # (M1, repairs 7-8: a warm-up of `warm` bars, by a coin a pivot integer of either twin)
     take = rng.choice(("pd.Series(x.to_numpy()[IDX], index=x.index)", "pd.Series(np.take(x.to_numpy(), IDX), index=x.index)", "x.iloc[IDX].set_axis(x.index)"))
     idx = rng.choice(("np.clip(idx, 0, len(x) - 1)", "np.maximum(np.minimum(idx, len(x) - 1), 0)"))
     if ll != lc:
@@ -633,7 +666,7 @@ def _df_rescued(rng, _unused=None) -> Draw:
     n1, n2 = rng.choice(T._DF_NAMES)
     a, b = rng.choice(_DF_CONSTS)
     ll, gl, lc, gc = _lead_gap(rng, 10, p_up=M1_P_UP)
-    vol = _echo(rng, ll if ll != lc else gl, (5, 10, 20))                   # (M1, repair 7: scaled by the trailing volatility over a window that is, by a coin, the LEAK pivot)
+    vol = _echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20))                   # (M1, repairs 7-8: scaled by the trailing volatility over a window that is, by a coin, a pivot of either twin)
     w = rng.choice(("3", "5", "8"))
     if rng.random() < 0.6:
         back = f"{n2} = {n1}.rolling({b} + 1).apply(lambda v: v[0], raw=True)"
@@ -693,7 +726,7 @@ def _as_draw(rng, mode: str) -> Draw:
         body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n@D@\n    @P@\n    {rn} = pd.DataFrame({{'t': {bar}, 'v': x}})\n"
                 f"    {mn} = pd.merge_asof({ln}, {rn}, on='t', direction='nearest')\n    return {mn}[['v']]")
         return T._two(T._indent_decoy(body), f"{ln} = pd.DataFrame({{'t': {bar} + {far}}})", f"{ln} = pd.DataFrame({{'t': {bar} + {near}}})", {"rescued": True}, rng)
-    ll, gl, lc, gc = _lead_gap(rng, 6, strict=True)  # rescued: `forward` stays; the right keys are published `gap` bars after the bar they describe, the decision times sit `lead` + 0.5 bars ahead
+    ll, gl, lc, gc = _lead_gap(rng, 6, strict=True, p_far=M1_P_FAR)  # rescued: `forward` stays; the right keys are published `gap` bars after the bar they describe, the decision times sit `lead` + 0.5 bars ahead
     if ll != lc:
         pre, lp, cp = f"    {rn} = pd.DataFrame({{'t': {bar} + {gl}, 'v': x}})\n", f"{ln} = pd.DataFrame({{'t': {bar} + {ll} + 0.5}})", f"{ln} = pd.DataFrame({{'t': {bar} + {lc} + 0.5}})"
         order = f"@D@\n{pre}    @P@\n"
@@ -753,7 +786,7 @@ _IX_NAMES = (("size", "ahead", "lag"), ("width", "fwd", "delay"), ("back", "lead
 def _ix_lines(rng, sp, ah, lg) -> tuple:
     """(shared lines, leaky pivot, clean pivot) of an index-expression pair: the slice width, the look-ahead and the look-back; one of the two bar counts differs."""
     ll, gl, lc, gc = _lead_gap(rng, 8, p_up=M1_P_UP)
-    w = _echo(rng, ll if ll != lc else gl, (3, 5, 8))                        # (M1, repair 7: the slice width is, by a coin, the LEAK twin's pivot integer; on a line of its own)
+    w = _echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (3, 5, 8))                        # (M1, repairs 7-8: the slice width is, by a coin, a pivot integer of either twin; on a line of its own)
     if ll != lc:
         return f"{sp} = {w}\n    {lg} = {gl}", f"{ah} = {ll}", f"{ah} = {lc}"
     return f"{sp}, {ah} = {w}, {ll}", f"{lg} = {gl}", f"{lg} = {gc}"
@@ -3094,15 +3127,86 @@ def equal_constant_accuracy(items: list, live_only: bool = True) -> dict:
     return {f: round(ok / n, 4) for f, (ok, n) in sorted(hit.items())}
 
 
+def _two_sided(v: float) -> float:
+    return round(max(v, 1 - v), 4)
+
+
 def equal_constant_offenders(acc: dict, ref: dict | None) -> list:
-    """(family, accuracy, bound) for each family whose M1 accuracy is above max(0.65, run 4's + 0.05); a family run 4 does not have is bound at 0.65."""
+    """(family, two-sided accuracy, bound) for each family whose M1 rule, or its inverse, is right more often than max(0.65, run 4's two-sided accuracy + 0.05)
+    (two-sided: max(acc, 1 - acc), repair 8); a family run 4 does not have is bound at 0.65."""
     out = []
     for f, v in acc.items():
         r = (ref or {}).get(f)
-        bound = round(max(EQUAL_CONST_FLOOR, (r if r is not None else 0.0) + EQUAL_CONST_SLACK), 4)
-        if v > bound:
-            out.append((f, v, bound))
+        bound = round(max(EQUAL_CONST_FLOOR, (_two_sided(r) if r is not None else 0.0) + EQUAL_CONST_SLACK), 4)
+        if _two_sided(v) > bound:
+            out.append((f, _two_sided(v), bound))
     return out
+
+
+# --- R8: the boundary twin, read from the offsets the generator drew (repair 8)
+# A net-offset rescue is CLEAN when the gap that takes a value back is at least the lead that brought it ahead (`gap >= lead`; `gap > lead` when strict). The twin
+# ON the boundary (the least clean gap) is true semantics, but it must not be most of the CLEAN twins, or "not on the boundary: LEAK" becomes a rule. The offsets come
+# from the draw's meta (`_recorded`), never from the numbers of the text; an item without them (a stock template's) is not counted.
+
+BOUNDARY_MAX = 0.45                                         # (the share of a family's CLEAN twins on the boundary)
+ROLE_EQUAL_MAX = 0.75                                       # (the two-sided accuracy of "lead == gap: CLEAN"; its semantic ceiling is 0.5 + 0.5 x the boundary share)
+ECHO_BAND = (0.35, 0.65)                                    # (the accuracy of "the shared constant equals a lead or gap of the twin: LEAK", where it fires on 20+ items)
+ECHO_MIN_ITEMS = 20
+
+
+def _offsets(item: dict):
+    """(need, lead, gap) of the item's own twin, from its meta; None without them."""
+    o = (item.get("meta") or {}).get("offsets")
+    if not o or item["truth"] not in ("LEAK", "CLEAN"):
+        return None
+    lead, gap = o["leak"] if item["truth"] == "LEAK" else o["clean"]
+    return o["need"], lead, gap
+
+
+def boundary_shares(items: list) -> dict:
+    """{family: the share of its CLEAN twins (with drawn offsets) whose gap is the least clean one, `gap - lead == need`}."""
+    hit: dict = {}
+    for i in items:
+        o = _offsets(i)
+        if o is None or i["truth"] != "CLEAN":
+            continue
+        need, lead, gap = o
+        k, n = hit.get(i["family"], (0, 0))
+        hit[i["family"]] = (k + (gap - lead == need), n + 1)
+    return {f: round(k / n, 4) for f, (k, n) in sorted(hit.items())}
+
+
+def role_equal_accuracy(items: list) -> dict:
+    """{family: the accuracy of "lead == gap: CLEAN, else LEAK" over its LEAK / CLEAN twins with drawn offsets}."""
+    hit: dict = {}
+    for i in items:
+        o = _offsets(i)
+        if o is None:
+            continue
+        _need, lead, gap = o
+        k, n = hit.get(i["family"], (0, 0))
+        hit[i["family"]] = (k + ((lead == gap) == (i["truth"] == "CLEAN")), n + 1)
+    return {f: round(k / n, 4) for f, (k, n) in sorted(hit.items())}
+
+
+def echo_rule(items: list) -> dict:
+    """{family: (items the rule fires on, its accuracy)} for "the shared third constant (`_echo`) equals the twin's lead or gap: LEAK", over the twins with both."""
+    hit: dict = {}
+    for i in items:
+        o, e = _offsets(i), (i.get("meta") or {}).get("echo")
+        if o is None or e is None or e not in o[1:]:
+            continue
+        k, n = hit.get(i["family"], (0, 0))
+        hit[i["family"]] = (k + (i["truth"] == "LEAK"), n + 1)
+    return {f: (n, round(k / n, 4)) for f, (k, n) in sorted(hit.items())}
+
+
+def boundary_offenders(items: list) -> list:
+    """("boundary" | "role_equal" | "echo", family, value, bound) for each breach of R8.1 and R8.2."""
+    out = [("boundary", f, v, BOUNDARY_MAX) for f, v in boundary_shares(items).items() if v > BOUNDARY_MAX]
+    out += [("role_equal", f, _two_sided(v), ROLE_EQUAL_MAX) for f, v in role_equal_accuracy(items).items() if _two_sided(v) > ROLE_EQUAL_MAX]
+    lo, hi = ECHO_BAND
+    return out + [("echo", f, v, ECHO_BAND) for f, (n, v) in echo_rule(items).items() if n >= ECHO_MIN_ITEMS and not lo <= v <= hi]
 
 
 # --- F2: no item of a run-5 template computes a constant (repair 5): its executed output varies across rows
@@ -3254,6 +3358,9 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
         eq_off = equal_constant_offenders(acc, ref.get("equal_constant", {}).get(r))
         if eq_off:
             problems.append(f"train: an integer of the pivot line seen again elsewhere tells CLEAN (M1, {r} reading; family, accuracy, bound): {eq_off}")
+    edge = boundary_offenders(tr)
+    if edge:
+        problems.append(f"train: the boundary twin is over-taught (R8; rule, family, value, bound): {edge}")
     whole = whole_stat_offenders(tr + dv)
     if whole:
         problems.append(f"CLEAN items of run-5 templates with a whole-series statistic outside a bounded window (M2; id, template, statistic): {whole[:20]} ({len(whole)} in all)")
@@ -3275,7 +3382,11 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
                            "gated": "train: max(0.60, run 4's + 0.05); dev: run 5's contribution, the stock-only AUC + 0.02", "dev_known_limitation": DEV_LENGTH_NOTE},
             "constant_outputs": {"checked": flat["checked"], "constant": len(flat["constant"]), "unrun": flat["unrun"]},
             "whole_series_stats_in_clean": len(whole),
-            "equal_constant": {"data5": equal, "data4": ref.get("equal_constant"), "bound": "max(0.65, run 4's accuracy for the family + 0.05); 0.65 for a family run 4 lacks"}}
+            "equal_constant": {"data5": equal, "data4": ref.get("equal_constant"),
+                               "bound": "two-sided, max(acc, 1 - acc) <= max(0.65, run 4's two-sided accuracy for the family + 0.05); 0.65 for a family run 4 lacks"},
+            "boundary": {"clean_share_on_boundary": boundary_shares(tr), "role_equal_accuracy": role_equal_accuracy(tr),
+                         "echo_rule": {f: list(v) for f, v in echo_rule(tr).items()},
+                         "bounds": {"boundary_share": BOUNDARY_MAX, "role_equal_two_sided": ROLE_EQUAL_MAX, "echo_band": list(ECHO_BAND), "echo_min_items": ECHO_MIN_ITEMS}}}
 
 
 LAG_WINDOW_ANCHOR = ("future_shift_feature", "shift_chain_cancel", "dataflow_shift", "centered_window", "window_then_shift", "convolution_same", "anchor_last", "index_gather",
@@ -3409,7 +3520,8 @@ def check_composition(builds: dict, full: bool = True) -> dict:
 
 
 def _jsonl_text(items: list) -> str:
-    return T._jsonl(items)
+    """The items as JSON lines, without the generator's own meta (`GEN_META`: the drawn offsets and the echo constant, which would give the truth away)."""
+    return T._jsonl([dict(i, meta={k: v for k, v in i["meta"].items() if k not in GEN_META}) if isinstance(i.get("meta"), dict) else i for i in items])
 
 
 def _sha_text(text: str) -> str:

@@ -412,12 +412,40 @@ def test_the_equal_constant_rule_reads_a_pivot_integer_seen_again_and_the_bound_
     assert D.equal_constant_accuracy(items) == {"f": 0.8}                                                      # (16 right of 20: the two echoed LEAK twins and two CLEAN twins miss)
     assert D.equal_constant_offenders({"f": 0.8, "g": 0.6}, None) == [("f", 0.8, 0.65)]                        # (a family run 4 lacks: 0.65)
     assert D.equal_constant_offenders({"f": 0.8}, {"f": 0.76}) == [] and D.equal_constant_offenders({"f": 0.82}, {"f": 0.76}) == [("f", 0.82, 0.81)]
-    assert (D.EQUAL_CONST_FLOOR, D.EQUAL_CONST_SLACK, D.M1_P_UP, D.M1_ECHO_P) == (0.65, 0.05, 0.6, 0.35)
+    assert (D.EQUAL_CONST_FLOOR, D.EQUAL_CONST_SLACK, D.M1_P_UP, D.M1_P_FAR, D.M1_ECHO_P) == (0.65, 0.05, 0.7, 0.7, 0.5)
+    assert D.equal_constant_offenders({"f": 0.2, "g": 0.4}, None) == [("f", 0.8, 0.65)]                         # (two-sided: the inverse rule fails too; repair 8)
+    assert D.equal_constant_offenders({"f": 0.3}, {"f": 0.25}) == [] and D.equal_constant_offenders({"f": 0.19}, {"f": 0.25}) == [("f", 0.81, 0.8)]
     for tid in ("future_shift_feature/rescued", "index_gather/rescued", "dataflow_shift/rescued", "index_expr_slice/rescued_loop", "index_expr_slice/rescued_comp"):
         pairs = [{"id": f"{t}{n}", "twin": f"{'CL'[t == 'C']}{n}", "family": "f", "truth": {"L": "LEAK", "C": "CLEAN"}[t], "code": c}
                  for n, (lk, cl) in enumerate(D._draws(next(t for t in D.new_train_templates() if t.id == tid), 200, "m1")) for t, c in (("L", lk), ("C", cl))]
         for live in (True, False):
-            assert D.equal_constant_accuracy(pairs, live_only=live)["f"] <= 0.6, (tid, live)                   # (the source: no longer the rule it was, 0.78-0.88)
+            assert D._two_sided(D.equal_constant_accuracy(pairs, live_only=live)["f"]) <= 0.65, (tid, live)                   # (the source: no longer the rule it was, 0.78-0.88)
+
+
+def test_the_boundary_twin_is_read_from_the_drawn_offsets_and_each_r8_rule_is_measured():
+    def item(i, truth, fam, lead, gap, need=0, echo=None, other=(9, 9)):
+        off = {"need": need, "leak": (lead, gap) if truth == "LEAK" else other, "clean": (lead, gap) if truth == "CLEAN" else other}
+        return {"id": i, "truth": truth, "family": fam, "code": "", "meta": dict(offsets=off, **({} if echo is None else {"echo": echo}))}
+    on = [item(f"c{j}", "CLEAN", "f", 4, 4) for j in range(6)] + [item(f"d{j}", "CLEAN", "f", 4, 5) for j in range(4)]
+    lk = [item(f"l{j}", "LEAK", "f", 5, 4) for j in range(10)]
+    assert D.boundary_shares(on + lk) == {"f": 0.6}                                                       # (6 of the 10 CLEAN twins have gap == lead)
+    assert D.boundary_shares([item("s", "CLEAN", "g", 3, 4, need=1), item("t", "CLEAN", "g", 3, 5, need=1)]) == {"g": 0.5}   # (strict: the boundary is gap == lead + 1)
+    assert D.role_equal_accuracy(on + lk) == {"f": 0.8}                                                    # (16 of 20: the 4 CLEAN twins past the boundary miss)
+    assert D.role_equal_accuracy([item("e", "LEAK", "g", 3, 3, need=1)] * 4 + [item("k", "CLEAN", "g", 3, 4, need=1)] * 4) == {"g": 0.0}   # (strict: equal is LEAK)
+    assert D.boundary_shares([{"id": "x", "truth": "CLEAN", "family": "f", "code": "", "meta": {}}]) == {}     # (no drawn offsets: not counted)
+    echo = [item(f"e{j}", "LEAK", "h", 5, 4, echo=5) for j in range(15)] + [item(f"k{j}", "CLEAN", "h", 4, 5, echo=4) for j in range(5)] + [item("z", "CLEAN", "h", 4, 5, echo=7)]
+    assert D.echo_rule(echo) == {"h": (20, 0.75)}                                                         # (fires on 20, 15 of them LEAK; the item with echo 7 is not read)
+    offs = D.boundary_offenders(on + lk + echo)
+    assert offs == [("boundary", "f", 0.6, 0.45), ("role_equal", "f", 0.8, 0.75), ("echo", "h", 0.75, (0.35, 0.65))], offs
+    assert D.boundary_offenders(echo[:10] + echo[15:]) == []                                              # (fewer than 20 items: the echo rule is not gated)
+    assert D.boundary_offenders([item("e", "LEAK", "g", 3, 3, need=1)] * 4 + [item("k", "CLEAN", "g", 3, 4, need=1)] * 4) == [("boundary", "g", 1.0, 0.45),
+                                                                                                         ("role_equal", "g", 1.0, 0.75)]   # (two-sided)
+    assert (D.BOUNDARY_MAX, D.ROLE_EQUAL_MAX, D.ECHO_BAND, D.ECHO_MIN_ITEMS) == (0.45, 0.75, (0.35, 0.65), 20)
+    tpl = next(t for t in D.new_train_templates() if t.id == "index_gather/rescued")                    # (the drawn offsets and the echo reach the draw's meta)
+    d = tpl.make(random.Random("r8"))
+    assert set(d.meta) >= {"offsets", "echo"} and d.meta["offsets"]["need"] == 0 and len(d.meta["offsets"]["leak"]) == 2
+    text = D._jsonl_text([{"id": "a", "meta": dict(d.meta, scope="row")}, {"id": "b"}])                    # (the writer drops them: they would give the truth away)
+    assert '"offsets"' not in text and '"echo"' not in text and '"scope": "row"' in text and set(D.GEN_META) == {"offsets", "echo"}
 
 
 def test_a_whole_series_statistic_in_a_clean_item_is_caught_unless_it_is_taken_in_a_bounded_window():
@@ -1052,6 +1080,10 @@ def test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_n
     run4 = {"live": {"f": 0.96, "g": 0.96}, "all": {"f": 0.96, "g": 0.96}}
     got = D.check_properties(split(train=eq), reference=dict(_REF, pooled_shortcut_auc=1.0, equal_constant=run4))["equal_constant"]
     assert got["data5"] == {"live": {"f": 1.0, "g": 1.0}, "all": {"f": 1.0, "g": 1.0}} and got["data4"] == run4
+    edge = [{"id": f"{t}{j}", "twin": f"{'LC'[t == 'L']}{j}", "family": "e", "truth": {"L": "LEAK", "C": "CLEAN"}[t], "code": f"y = {j}\n",
+             "meta": {"offsets": {"need": 0, "leak": (5, 4), "clean": (4, 4)}}} for j in range(20) for t in "LC"]
+    with pytest.raises(D.BuildError, match=r"train: the boundary twin is over-taught \(R8; rule, family, value, bound\): \[\('boundary', 'e', 1.0, 0.45\), \('role_equal', 'e', 1.0, 0.75\)\]"):
+        D.check_properties(split(train=edge), reference=dict(_REF, pooled_shortcut_auc=1.0))
     flat = [{"id": "c", "template": "centered_window/rescued", "truth": "CLEAN", "detector": "feature", "meta": {}, "code": r5.replace("x.shift(2)", "x - x")}]
     with pytest.raises(D.BuildError, match=r"items of run-5 templates whose executed output is constant across rows \(F2\): \[\('c', 'centered_window/rescued'\)\]"):
         D.check_properties(split(train=flat), reference=_REF)
@@ -1169,6 +1201,7 @@ K_R3A = [("test_r3a_passes_over_the_decorations_counts_the_project_ones_and_catc
 K_NOOP = [("test_a_no_op_is_an_identity_operation_and_a_real_operation_is_not",)]
 K_NOOP6 = [("test_a_slice_to_the_full_length_and_two_shifts_that_cancel_are_no_ops",)]
 K_EQ = [("test_the_equal_constant_rule_reads_a_pivot_integer_seen_again_and_the_bound_is_run_4s_value_plus_slack",)]
+K_R8 = [("test_the_boundary_twin_is_read_from_the_drawn_offsets_and_each_r8_rule_is_measured",)]
 K_WHOLE = [("test_a_whole_series_statistic_in_a_clean_item_is_caught_unless_it_is_taken_in_a_bounded_window",)]
 K_R3C = [("test_comments_are_stripped_before_the_pooled_auc_and_it_is_the_seals_shortcut_auc",)]
 K_R4TOK = [("test_a_token_tells_unclear_when_most_items_holding_it_are_unclear_whatever_word_it_is",)]
@@ -1252,7 +1285,7 @@ MUT = {
     "C12_a_variable_shift_unseen": ("                self.params[tg.id] = st.value ", "                pass ", K_CONS),
     # round 2: the sibling helper names are written into decidable draws; R3 reads two vectorizers
     "S1_sibling_fixed": ('    sib = rng.choice(_SIBLINGS)\n    return imp + f"', '    sib = _SIBLINGS[0]\n    return imp + f"', K_SIB),
-    "M29_lead_never_differs": ("    if allow_lead and rng.random() < 0.5:\n        return b + m,", "    if False:\n        return b + m,", K_LEAD),
+    "M29_lead_never_differs": ("    if allow_lead and rng.random() < 0.5:\n        out = b + m,", "    if False:\n        out = b + m,", K_LEAD),
     "M30_import_balance_off": ("n_i == 0 or abs(p_i - p_p) <= BALANCE_TOL", "n_i == 0 or True", K_BAL),
     "M31_decoy_rate_zero": ("PROJECT_DECOY_P = 0.364 ", "PROJECT_DECOY_P = 0.0 ", K_DECOY),
     "M33_rank_counted_rescued": ('r"searchsorted\\(", ', 'r"searchsorted\\(", r"\\.rank\\(", ', K_RANK),
@@ -1273,7 +1306,15 @@ MUT = {
     "M2_gate_off": ("    if whole:\n", "    if False:\n", K_PROPS),
     "M1_gate_off": ("        if eq_off:\n", "        if False:\n", K_PROPS),
     "M1_compared_with_itself": ('        eq_off = equal_constant_offenders(acc, ref.get("equal_constant", {}).get(r))\n', "        eq_off = equal_constant_offenders(acc, acc)\n", K_PROPS),
-    "M1_bound_ignores_run_4": ("        bound = round(max(EQUAL_CONST_FLOOR, (r if r is not None else 0.0) + EQUAL_CONST_SLACK), 4)\n", "        bound = EQUAL_CONST_FLOOR\n", K_EQ),
+    "M1_bound_ignores_run_4": ("        bound = round(max(EQUAL_CONST_FLOOR, (_two_sided(r) if r is not None else 0.0) + EQUAL_CONST_SLACK), 4)\n", "        bound = EQUAL_CONST_FLOOR\n", K_EQ),
+    "R8_m1_one_sided": ("        if _two_sided(v) > bound:\n", "        if v > bound:\n", K_EQ),
+    "R8_gate_off": ("    if edge:\n", "    if False:\n", K_PROPS),
+    "R8_boundary_unchecked": ('    out = [("boundary", f, v, BOUNDARY_MAX) for f, v in boundary_shares(items).items() if v > BOUNDARY_MAX]\n', "    out = []\n", K_R8),
+    "R8_role_equal_unchecked": ('    out += [("role_equal", f, _two_sided(v), ROLE_EQUAL_MAX) for f, v in role_equal_accuracy(items).items() if _two_sided(v) > ROLE_EQUAL_MAX]\n',
+                                "    out += []\n", K_R8),
+    "R8_echo_unchecked": ('    return out + [("echo", f, v, ECHO_BAND) for f, (n, v) in echo_rule(items).items() if n >= ECHO_MIN_ITEMS and not lo <= v <= hi]\n', "    return out\n", K_R8),
+    "R8_offsets_kept_in_files": ('    return T._jsonl([dict(i, meta={k: v for k, v in i["meta"].items() if k not in GEN_META}) if isinstance(i.get("meta"), dict) else i for i in items])\n',
+                                 "    return T._jsonl(items)\n", K_R8),
     "M1_dead_lines_read_live": ("    lines = _live_lines(tree, marks) if live_only else set(ints)\n", "    lines = set(ints)\n", K_EQ),
     "M2_every_window_lambda_exempt": ("            if (_is_window(recv) and p.func.attr != \"pipe\") or (names and names <= outer):\n", "            if True:\n", K_WHOLE),
     "M2_numpy_statistics_unseen": ("            if f.attr not in _NP_WHOLE_STATS or not n.args:\n", "            if True:\n", K_WHOLE),
