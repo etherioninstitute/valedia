@@ -486,13 +486,16 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   (`_fr_numpy`); their makers stay as `REMOVED_H1`, the controls. The stock templates that show a construct (nine: `dataflow_shift/names`, `full_sample_rank/numpy`, `full_sample_rank/pandas`,
   `group_aggregate/transform`, `index_gather/iloc`, `lagged_helper_net/helper`, `roll_wrap/roll`, `shift_chain_cancel/chain`, `reverse_in_function/helper`) are the sealed generator's own:
   reported in the manifest (`properties.stock_cousins_reported`), never gated. Every rescue now comes from its own family's spec (RUN5_BLOCKLIST.md): `anchor_last/rescued_loop` measures the bar against
-  a running level of its series (the running peak or trough, an expanding, rolling or exponential mean) read at `ref.iloc[:N][-1]`: `N = len(ref)` anchors every row to the
-  level's last value (the whole period's end, broadcast back: LEAK), `k + 1` to the level as of the row (CLEAN: a drawdown from the peak, a ratio to the trailing mean; never
-  the bar against itself, whose output was constant in repair 4), `bfill/rescued_limit` and `/rescued_assign` keep `bfill` in both twins and differ in the shift that reads it back. The nearest Dev-Hard5
+  a running level of its series (the running peak or trough, an expanding, rolling or exponential mean). Each row is computed over the prefix up to it
+  (`x.expanding().apply(lambda s: s.iloc[-1] - <level>.iloc[-1])`), and the twins differ in one name: the level of the prefix `s` (CLEAN: the level as of the row, a drawdown
+  from the peak, a ratio to the trailing mean) or of the whole series `x` (LEAK: the period's end, broadcast back). Repair 6 removed its identity slice
+  (`ref.iloc[:len(ref)]`) and its unused loop. `bfill/rescued_limit` and `/rescued_assign` keep `bfill` in both twins and differ in the shift that reads it back; their lead
+  and gap are drawn with a 2-bar margin and a base of up to 10 bars (R2 stays in band), so the LEAK twin's two shifts never cancel (repair 6: 56 LEAK twins had `.shift(-k).shift(k)`). The nearest Dev-Hard5
   neighbour of every new template is in `properties.dev_hard5_neighbour`.
 - **No dead code and no no-op in the run-5 templates' items (R3a, R3b):** the per-family token gate and its decoy lines (`FAMILY_TOKEN_DECOY_SPECS`, the `_two` decoys of the
   run-5 templates) are gone. `dead_bindings` is an AST def-use pass from the entry functions (`feature`, `backtest`, `decide`, `split`) back through every binding: a statement whose
-  value never reaches an output is dead. `noop_sites` finds identity arithmetic and slices (`x*1`, `x/1`, `x**1`, `x+0`, `x-0`, `[::1]`, `[:]`, `.shift(0)`, `np.roll(x, 0)`, ...).
+  value never reaches an output is dead. `noop_sites` finds identity arithmetic and slices (`x*1`, `x/1`, `x**1`, `x+0`, `x-0`, `[::1]`, `[:]`, `[0:]`, `.shift(0)`, `np.roll(x, 0)`, ...), slices to the full length
+  of their own series (`x[:len(x)]`, `x[:x.size]`, `x[:len(x.index)]`, `x[:x.shape[0]]`, `x.iloc[:len(x)]`) and two adjacent shifts that cancel (`x.shift(-k).shift(k)`).
   `check_properties` refuses a build with either in an item of a run-5 template (stock `c2_tasks` templates and the module-level decoration blocks are outside the check; the items whose
   project-module decoration is dead are counted in `properties.honesty`). A rescued pair (`is_rescued`) holds the suspicious operation (`SUSPICIOUS_TOKENS`) in the LIVE code of both
   twins, the CLEAN twin's operations a subset of the LEAK twin's.
@@ -518,6 +521,14 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   higher than the whole one, so run 5 does not add to it. The model learns from Train only, where length tells nothing, so this Dev correlation cannot become a
   learned shortcut; a Dev score on UNCLEAR may still partly reward a length rule. Changing the Dev composition was rejected because it would gut the per-family
   Dev counts. Recorded in the manifest as `properties.length_auc.dev_known_limitation`.
+- **No CLEAN item of a run-5 template reads a whole-series statistic (M2):** a mean, median, std, var, quantile, min, max, sum or rank of the whole series (the
+  pandas methods and the numpy functions, `np.argsort` as a rank) reads the future, and the stock families label it LEAK (`full_sample_scale`, `full_sample_rank`,
+  `cumulative_share`). `whole_series_stats` finds one in the live code unless it is taken in an explicitly bounded window: a `.rolling`, `.expanding`, `.ewm` or `.resample`
+  object, a slice with an explicit bound (`x[lo:hi]`), or the window argument of a function such an object applies (and a `.pipe` / `.apply` of a series made of that
+  window only). Row-wise statistics (`axis=1`) are not series statistics. `check_properties` refuses a build with one (`whole_stat_offenders`; count in
+  `properties.whole_series_stats_in_clean`). The repair-6 audit of every run-5 template's CLEAN twin (80 draws each, Train and Dev) found one: `shift_align/rescued_series`
+  thresholded the signal at its full-sample median (`np.sign(nxt - nxt.median())`, 10 CLEAN items); it now uses a constant threshold
+  (`np.sign(nxt - 0.0005)`; an expanding median of the moved `nxt` would be the label_rolling construct, a Dev-Hard5 cousin).
 - **No run-5 item computes a constant (F2):** every LEAK / CLEAN item of a run-5 template is run on the frame its detector reads (`executed_output`); none may return an
   output that is constant across rows (`constant_output_items`; counts in `properties.constant_outputs`).
 - Run 4's data (the references of R3c, R4 and F1) is read from `~/valedia-bigrun/tinker-c2r35/data4` (`DATA4_DIR`) or from `--data4-dir`.
@@ -527,13 +538,19 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   run-5 templates and weights that put the family in band. Dev is reported (`properties.constant_auc.dev`), not gated.
 - **Project imports do not tell UNCLEAR from decidable:** P(UNCLEAR | the code imports a stand-in project module) equals P(UNCLEAR | no import) within 0.05 in Train
   (about 0.20 each; Dev has no project import). The sibling helper names of `omitted_helper_source` (`to_float`, `fill_gaps`, ...) also stand in decidable items.
-- `full_sample_rank` is a structural rewrite (not rescued); rescued pairs are 62-68% of the train pairs (66.45%). `zero_phase_filter` rescues contrast filtfilt with causal
+- `full_sample_rank` is a structural rewrite (not rescued); rescued pairs are 62-68% of the train pairs (65.27%; the manifest's
+  `composition.train.rescued_share`). `zero_phase_filter` rescues contrast filtfilt with causal
   lfilter (taps reversed), with no prefix slice. Reversing symmetric taps is by design: it teaches that a kernel's orientation is not time's orientation.
 - The UNCLEAR kinds that read a value from a project module (`omitted_env_setting`, `omitted_classattr_base`, `omitted_helper_source`) are run against stand-in
   `labkit` / `alphalab` / `quantkit` packages the module registers in `sys.modules`; a share of the decidable items shows the same imports on a line no output depends on,
   so the import alone does not give an UNCLEAR item away. These project-module blocks are DEAD BY DESIGN (about 1170 train items): module-level lines no output depends
   on, realistic noise of the same kind as `c2_tasks`' own decoration. They remove the cue "a project import or a config read means UNCLEAR" and write no word that gives
   UNCLEAR away; R3a passes over them and counts them (`properties.honesty.*.project_decoration_items`).
+- **Other known limitations (reported, not gated):**
+  - Near-constant outputs (L4): F2 refuses only outputs that are exactly constant across rows; an output that varies on a few rows only passes.
+  - The binary def-count variant (L5): F1 measures the number of top-level defs; "two or more defs" as a yes / no reads a different AUC and is not gated.
+  - Character length (L6): F1 gates the line count and the def count, not the number of characters.
+  - The as-of cousin (R1): the as-of merge construct's likeness to a Dev-Hard5 template is reported, not gated (the lead's ruling).
 - `replay.jsonl` is `c2_tasks.replay_items(600)` (as run 4); `c1_dev.jsonl` is C1's in-distribution Call-1 eval slice (a), built as the trainer builds C1's slices.
   `run5.heldout` (`file`, `sha256`) is the seal ticket's pin; the held-out file is never read here.
 - **Per-step loss:** every `run5_step` line of `metrics.jsonl` now carries `loss` (the step's returned `loss`, else its first `loss...` metric, any finite real number

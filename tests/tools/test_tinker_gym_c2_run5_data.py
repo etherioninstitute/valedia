@@ -316,6 +316,8 @@ def test_the_removed_templates_are_out_of_the_rotation_and_every_rescue_comes_fr
                 assert "bfill" in lk and "bfill" in cl
             else:                                                         # (the anchor is the last value of the whole series or of the prefix: the `[-1]` is in both twins)
                 assert lk.count("[-1]") == cl.count("[-1]") >= 1 and "groupby" not in lk and "groupby" not in cl
+                assert "range(" not in lk + cl and ":len(" not in lk + cl and ".size" not in lk + cl         # (repair 6: no identity slice, no unused loop)
+            assert D.noop_sites(lk) == [] and D.noop_sites(cl) == [] and D.whole_series_stats(cl) == [], (tid, lk, cl)   # (repair 6: the bfill shifts never cancel)
 
 
 _R5_BODY = "import numpy as np\nimport pandas as pd\n\n\n# one row per bar\ndef feature(df):\n    x = df['close']\n    out = x.rolling(5, center=True).mean().shift(3)\n    return out.to_frame('out')\n"
@@ -380,6 +382,39 @@ def test_a_no_op_is_an_identity_operation_and_a_real_operation_is_not():
     for e in ("x * 2", "x - 1", "0 - 1", "x[::-1]", "x[1:]", "x[:-1]", "x.shift(1)", "x + 0.5", "len(x) - 1", "-x", "x.shift(-1)", "np.roll(x, 1)", "bool(1)"):
         assert D.noop_sites(f"y = {e}\n") == [], e
     assert D.noop_sites("y = (\n") is None
+
+
+def test_a_slice_to_the_full_length_and_two_shifts_that_cancel_are_no_ops():
+    for e in ("x[:len(x)]", "x[:x.size]", "x[:len(x.index)]", "x.iloc[:len(x)]", "x.to_numpy()[:x.shape[0]]", "x.values[0:len(x)]", "ref.iloc[:len(ref)]"):
+        assert D.noop_sites(f"y = {e}\n") == [e], e
+    for e in ("x.shift(-2).shift(2)", "x.shift(3).shift(-3)", "x.bfill(limit=1).shift(-4).shift(4)"):
+        assert D.noop_sites(f"y = {e}\n") == [e], e
+    for e in ("x[:len(y)]", "x[1:len(x)]", "x.iloc[:k + 1]", "x[:len(x) - 1]", "x.shift(-2).shift(3)", "x.shift(-2).shift(-2)", "x.shift(-k).shift(2)", "x.shift(1).rolling(2).mean().shift(-1)"):
+        assert D.noop_sites(f"y = {e}\n") == [], e
+
+
+def test_a_whole_series_statistic_in_a_clean_item_is_caught_unless_it_is_taken_in_a_bounded_window():
+    def stats(e):
+        return D.whole_series_stats(f"def feature(df):\n    x = df['close']\n    out = {e}\n    return out\n")
+    for e, want in (("x / x.sum()", ["x.sum()"]), ("x.rank(pct=True)", ["x.rank(pct=True)"]), ("x - x.median()", ["x.median()"]), ("x.quantile(0.9)", ["x.quantile(0.9)"]),
+                    ("x.clip(upper=x.max())", ["x.max()"]), ("x.rolling(5).mean().max()", ["x.rolling(5).mean().max()"]), ("x[:len(x)].sum()", ["x[:len(x)].sum()"]),
+                    ("np.nanmean(x.to_numpy())", ["np.nanmean(x.to_numpy())"]), ("x.expanding().apply(lambda w: w.max() - x.max())", ["x.max()"]),
+                    ("x.pipe(lambda s: s.mean())", ["s.mean()"])):
+        assert stats(e) == want, e
+    for e in ("x.rolling(5).mean()", "x.expanding().max()", "x.ewm(alpha=0.2).mean()", "x.resample('4h', closed='left').sum()", "x[2:10].sum()",
+              "x.expanding().apply(lambda w: (w <= w[-1]).mean(), raw=True)", "x.expanding().apply(lambda w: pd.Series(w).pipe(lambda s: s.iloc[-1] / s.std()), raw=True)",
+              "df[['open', 'close']].mean(axis=1)", "x.rolling(5).apply(np.nanmax, raw=True)", "x - x.expanding().median()"):
+        assert stats(e) == [], e
+    assert D.whole_series_stats("def feature(df):\n    m = df['close'].mean()\n    return df['close']\n") == []        # (a dead statement is not read)
+    assert D.whole_series_stats("def f(:\n") is None
+    r5, st = "centered_window/rescued", D._structural("centered_window")[0].id
+    code = "def feature(df):\n    x = df['close']\n    out = x / x.std()\n    return out\n"
+    items = [{"id": "c", "template": r5, "truth": "CLEAN", "code": code}, {"id": "l", "template": r5, "truth": "LEAK", "code": code},
+             {"id": "s", "template": st, "truth": "CLEAN", "code": code}, {"id": "n", "truth": "CLEAN", "code": code}]
+    assert D.whole_stat_offenders(items) == [("c", r5, "x.std()")]                       # (CLEAN items of run-5 templates only)
+    tpl = next(t for t in D.new_train_templates() if t.id == "shift_align/rescued_series")   # (M2: its threshold was the full-sample median of the signal)
+    pairs = D._draws(tpl, 60, "m2")
+    assert all(D.whole_series_stats(cl) == [] for _lk, cl in pairs) and any("np.sign(nxt - 0.0005)" in cl for _lk, cl in pairs) and not any("median" in lk + cl for lk, cl in pairs)
 
 
 def test_the_positive_controls_a_dead_line_and_a_times_one_inserted_into_a_run5_item_are_caught(small):
@@ -975,6 +1010,10 @@ def test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_n
              [dict(i, id="s" + i["id"], code="def feature(df):\n    return df\n") for i in longer if i["truth"] == "UNCLEAR"]
     with pytest.raises(D.BuildError, match=r"dev: the run-5 items raise the length AUC above the stock-only split's \(F1; measure, AUC, stock-only AUC, bound\): \[\('lines', 0.75, 0.5, 0.52\)"):
         D.check_properties(split(dev=raised), reference=_REF)
+    whole = [{"id": "m", "template": "centered_window/rescued", "truth": "CLEAN", "code": r5.replace("x.shift(2)", "x.shift(2) / x.std()")}]
+    with pytest.raises(D.BuildError, match=r"CLEAN items of run-5 templates with a whole-series statistic outside a bounded window \(M2; id, template, statistic\): \[\('m', 'centered_window/rescued', 'x.std\(\)'\)\]"):
+        D.check_properties(split(train=whole), reference=_REF)
+    assert D.check_properties(split(train=ok), reference=_REF)["whole_series_stats_in_clean"] == 0
     flat = [{"id": "c", "template": "centered_window/rescued", "truth": "CLEAN", "detector": "feature", "meta": {}, "code": r5.replace("x.shift(2)", "x - x")}]
     with pytest.raises(D.BuildError, match=r"items of run-5 templates whose executed output is constant across rows \(F2\): \[\('c', 'centered_window/rescued'\)\]"):
         D.check_properties(split(train=flat), reference=_REF)
@@ -1007,6 +1046,7 @@ def test_the_built_train_rescued_share_is_between_62_and_68_percent_and_every_fl
     pairs = [i for i in built["train"] if i["truth"] == "LEAK"]
     share = sum(i["meta"]["rescued"] for i in pairs) / len(pairs)
     assert 0.62 <= share <= 0.68 and built["stats"]["train"]["rescued_share"] == pytest.approx(share, abs=5e-5)
+    assert f"train pairs ({100 * built['stats']['train']['rescued_share']:.2f}%;" in (GYM / "README.md").read_text(encoding="utf-8")   # (L7: the README states the built share)
     for it in pairs[:400]:
         assert D.is_rescued(it["code"], byid[it["twin"]]["code"]) == it["meta"]["rescued"]
     for tid in ("zero_phase_filter/rescued", "shift_chain_cancel/rescued", "dataflow_shift/rescued", "future_shift_feature/rescued", "centered_window/rescued"):
@@ -1085,6 +1125,8 @@ K_PROPS = [("test_check_properties_names_what_a_cousin_a_constant_a_balance_dead
 K_DEAD = [("test_dead_code_is_every_binding_whose_value_never_reaches_the_output",)]
 K_R3A = [("test_r3a_passes_over_the_decorations_counts_the_project_ones_and_catches_dead_template_code",)]
 K_NOOP = [("test_a_no_op_is_an_identity_operation_and_a_real_operation_is_not",)]
+K_NOOP6 = [("test_a_slice_to_the_full_length_and_two_shifts_that_cancel_are_no_ops",)]
+K_WHOLE = [("test_a_whole_series_statistic_in_a_clean_item_is_caught_unless_it_is_taken_in_a_bounded_window",)]
 K_R3C = [("test_comments_are_stripped_before_the_pooled_auc_and_it_is_the_seals_shortcut_auc",)]
 K_R4TOK = [("test_a_token_tells_unclear_when_most_items_holding_it_are_unclear_whatever_word_it_is",)]
 K_LEN = [("test_the_length_aucs_read_lines_and_top_level_defs_and_the_bound_is_run_4s_value_plus_slack",)]
@@ -1180,7 +1222,15 @@ MUT = {
     "R3a_stock_templates_only": ("    return tid not in _stock_ids()", "    return tid in _stock_ids()", K_R3A),
     "R3b_gate_off": ('        if h["no_op"]:\n', "        if False:\n", K_PROPS),
     "R3b_times_one_unseen": ('if op in ("Mult", "Div", "FloorDiv", "Pow") and _const(n.right, 1):', 'if op in ("Div", "FloorDiv", "Pow") and _const(n.right, 1):', K_NOOP),
-    "R3b_identity_slice_unseen": ("        return (sl.lower is None or _const(sl.lower, 0)) and sl.upper is None", "        return False and sl.upper is None", K_NOOP),
+    "R3b_identity_slice_unseen": ("        return head and (sl.upper is None or _full_length_of(sl.upper, _series_root(n.value)))",
+                                  "        return False and (sl.upper is None or _full_length_of(sl.upper, _series_root(n.value)))", K_NOOP),
+    "H1_full_length_slice_unseen": ("        return head and (sl.upper is None or _full_length_of(sl.upper, _series_root(n.value)))", "        return head and (sl.upper is None)", K_NOOP6),
+    "H1_view_of_the_series_unread": ("        if isinstance(n, ast.Attribute) and n.attr in _VIEWS:\n", "        if False:\n", K_NOOP6),
+    "L3_cancelling_shifts_unseen": ("        if inner is not None and inner[1] + outer[1] == 0 and inner[1] != 0:\n", "        if False:\n", K_NOOP6),
+    "M2_gate_off": ("    if whole:\n", "    if False:\n", K_PROPS),
+    "M2_every_window_lambda_exempt": ("            if (_is_window(recv) and p.func.attr != \"pipe\") or (names and names <= outer):\n", "            if True:\n", K_WHOLE),
+    "M2_numpy_statistics_unseen": ("            if f.attr not in _NP_WHOLE_STATS or not n.args:\n", "            if True:\n", K_WHOLE),
+    "M2_stock_items_checked": ('if i.get("truth") == "CLEAN" and is_run5_item(i) for t in', 'if i.get("truth") == "CLEAN" for t in', K_WHOLE),
     "R3b_plus_zero_unseen": ('        if op in ("Add", "Sub") and _const(n.right, 0):', '        if op in ("Sub",) and _const(n.right, 0):', K_NOOP),
     "R3c_gate_off": ('or ref["pooled_shortcut_auc"] is None or pooled > ref["pooled_shortcut_auc"]):', 'or ref["pooled_shortcut_auc"] is None or False):', K_PROPS),
     "R3c_comments_kept": ("def pooled_shortcut_auc(items: list, strip: bool = True):", "def pooled_shortcut_auc(items: list, strip: bool = False):", K_R3C),

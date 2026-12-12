@@ -413,7 +413,9 @@ PAIR_COLS = {"full_sample_scale": ("close", "volume", "ret")}
 def _sa_rescued_series(rng, _unused=None) -> Draw:
     ll, gl, lc, gc = _lead_gap(rng, 8, strict=True)                 # the position is lagged `gap` bars, the signal reads `lead` bars of the future
     head = f"{T._note(rng)}\ndef backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n"
-    sig = f"    sig = {rng.choice(('np.sign(nxt)', '(nxt > 0).astype(float)', 'np.sign(nxt - nxt.median())', 'np.sign(nxt) * (nxt.abs() > 0.001)'))}\n"
+    # (M2, repair 6: the threshold is a constant, not the full-sample median of the signal, which the stock full_sample_scale labels LEAK; an expanding median of
+    # `nxt` would be a window statistic of moved code, the label_rolling construct)
+    sig = f"    sig = {rng.choice(('np.sign(nxt)', '(nxt > 0).astype(float)', 'np.sign(nxt - 0.0005)', 'np.sign(nxt) * (nxt.abs() > 0.001)'))}\n"
     if ll != lc:
         body = head + f"    @P@\n@D@\n{sig}    pos = sig.shift({gl})\n    return pos * ret"
         lp, cp = f"nxt = ret.shift(-{ll})", f"nxt = ret.shift(-{lc})"
@@ -441,15 +443,16 @@ def _sa_rescued_inline(rng, _unused=None) -> Draw:
 
 def _bf_rescued_limit(rng, _unused=None) -> Draw:
     """A backward fill read `lead` bars ahead and then taken back by a shift of `gap` bars: clean when the gap is more than the lead (the fill reaches one bar). The `bfill` and the
-    negative shift are in both twins; the shift that takes the value back is what differs."""
-    ll, gl, lc, gc = _lead_gap(rng, 6, strict=True)
+    negative shift are in both twins; the shift that takes the value back is what differs. The margin is 2 bars, so the LEAK twin's two shifts never cancel: it reads 1 or 2
+    bars ahead (`.shift(-k).shift(k)` would be a no-op; repair 6). The base reaches 10 bars (was 6) so that the gap constants of the two truths still overlap (R2)."""
+    ll, gl, lc, gc = _lead_gap(rng, 10, margin=2, strict=True)
     body = f"{T._note(rng)}\ndef feature(df):\n@D@\n    @P@\n    return x.to_frame('feat')"
     return T._two(T._indent_decoy(body), f"x = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"x = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng)
 
 
 def _bf_rescued_assign(rng, _unused=None) -> Draw:
     k = rng.choice(("volume", "close", "ret"))
-    ll, gl, lc, gc = _lead_gap(rng, 6, strict=True)
+    ll, gl, lc, gc = _lead_gap(rng, 10, margin=2, strict=True)                          # (margin 2: the LEAK twin's shifts never cancel; repair 6)
     body = f"def feature(df):\n    out = df[['x', '{k}']].copy()\n@D@\n    @P@\n    return out"
     return T._two(T._indent_decoy(body), f"out['x'] = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"out['x'] = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng)
 
@@ -512,25 +515,22 @@ def _fc_rescued(shape: str):
 
 # --- anchor_last: the anchor of each row is the last value of the whole series (leak) or of the prefix up to the row (clean) -----------------------------------------------------------
 
-# The bar is measured against an anchor: a running level of its series (the running peak, the running trough, an expanding, rolling or exponential mean). LEAK anchors every
-# row to the level's LAST value, the end of the whole period broadcast back (`ref.iloc[:len(ref)].iloc[-1]`); CLEAN anchors it to the level as of the row's own time
-# (`ref.iloc[:k + 1].iloc[-1]`). Both twins read the level the same way; the CLEAN feature is the bar against its own running level (a drawdown from the peak, a ratio to the
-# trailing mean), never the bar against itself.
-_AL_LEVELS = ("x.cummax()", "x.cummin()", "x.expanding().mean()", "x.rolling({w}, min_periods=1).mean()", "x.ewm(alpha={a}).mean()")
+# The bar is measured against an anchor: a running level of its series (the running peak, the running trough, an expanding, rolling or exponential mean). Each row is
+# computed over the prefix of the series up to it (`x.expanding().apply(lambda s: ...)`), and the anchor is the level's last value, `.iloc[-1]`. CLEAN takes the level of the
+# prefix `s` (the level as of the row: a drawdown from the running peak, a ratio to the trailing mean); LEAK takes the level of the whole series `x`, the end of the period
+# broadcast back to every row. The twins differ in one name. (Repair 6: no identity slice and no unused loop.)
+_AL_LEVELS = ("{s}.cummax()", "{s}.cummin()", "{s}.expanding().mean()", "{s}.rolling({w}, min_periods=1).mean()", "{s}.ewm(alpha={a}).mean()")
 
 
 def _al_rescued(rng, _unused=None) -> Draw:
     col = rng.choice(("close", "volume"))
-    i = rng.choice(("k", "n", "t"))                                                      # (not `i` / `j`: `j + 1` on the CLEAN line alone reads as index arithmetic)
-    ref = rng.choice(("ref", "base", "level"))
-    level = rng.choice(_AL_LEVELS).format(w=rng.choice(("5", "10", "20")), a=rng.choice(("0.1", "0.2")))
-    whole = rng.choice((f"len({ref})", f"{ref}.size", f"len({ref}.index)"))
-    form = rng.choice(("ratio", "diff", "numpy"))
-    pick = {"ratio": "x / pd.Series([{r}.iloc[:{N}].iloc[-1] for {i} in range(len(x))], index=x.index)",
-            "diff": "x - pd.Series([{r}.iloc[:{N}].iloc[-1] for {i} in range(len(x))], index=x.index)",
-            "numpy": "x - pd.Series([{r}.to_numpy()[:{N}][-1] for {i} in range(len(x))], index=x.index)"}[form]
-    body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {ref} = {level}\n@D@\n    @P@\n    return out.to_frame('out')"
-    return T._two(T._indent_decoy(body), "out = " + pick.format(r=ref, N=whole, i=i), "out = " + pick.format(r=ref, N=f"{i} + 1", i=i), {"rescued": True}, rng)
+    s = rng.choice(("s", "w", "win"))
+    level = rng.choice(_AL_LEVELS).replace("{w}", rng.choice(("5", "10", "20"))).replace("{a}", rng.choice(("0.1", "0.2")))
+    pick = rng.choice(("x.expanding().apply(lambda {s}: {s}.iloc[-1] / {A}.iloc[-1])", "x.expanding().apply(lambda {s}: {s}.iloc[-1] - {A}.iloc[-1])",
+                       "x.expanding().apply(lambda {s}: {s}.iloc[-1] - {A}.to_numpy()[-1])"))
+    body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
+    lk, cl = (pick.format(s=s, A=level.format(s=a)) for a in ("x", s))
+    return T._two(T._indent_decoy(body), "out = " + lk, "out = " + cl, {"rescued": True}, rng)
 
 
 # --- full_sample_rank: the stock numpy spellings have the 1 of `w[-1]` on the clean line only; these carry it on the leak line too (`len(x) - 1`) -------------------------------------------------------------
@@ -1353,13 +1353,59 @@ def live_text(code: str) -> str:
 
 # ------------------------------------------------------------------------------------------------------ no-op spellings
 # An operation that returns its operand unchanged: `x * 1`, `x / 1`, `x // 1`, `x ** 1`, `1 * x`, `x + 0`, `0 + x`, `x - 0`, `--x`, `+x`, an identity slice (`[::1]`, `[:]`,
-# `[0:]`, `[0::1]`), `.shift(0)`, `np.roll(x, 0)`.
+# `[0:]`, `[0::1]`), a slice to the full length of its own series (`x[:len(x)]`, `x[:x.size]`, `x[:len(x.index)]`, `x[:x.shape[0]]`, `x.iloc[:len(x)]`,
+# `x.to_numpy()[:len(x)]`), `.shift(0)`, `np.roll(x, 0)`, and two adjacent shifts that cancel (`x.shift(-k).shift(k)`, `x.shift(k).shift(-k)`).
 
 def _const(n, v) -> bool:
     return isinstance(n, ast.Constant) and not isinstance(n.value, bool) and isinstance(n.value, (int, float)) and n.value == v
 
 
+_VIEWS = ("iloc", "loc", "values", "array", "index")
+
+
+def _series_root(n) -> str:
+    """The text of the series a view or length reads: `x` for `x`, `x.iloc`, `x.values`, `x.to_numpy()`, `x.index`."""
+    while True:
+        if isinstance(n, ast.Attribute) and n.attr in _VIEWS:
+            n = n.value
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "to_numpy" and not n.args:
+            n = n.func.value
+        else:
+            return ast.unparse(n)
+
+
+def _full_length_of(n, root: str) -> bool:
+    """`n` is the length of the series `root`: `len(root)`, `len(root.index)`, `root.size`, `root.shape[0]`."""
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "len" and len(n.args) == 1:
+        return _series_root(n.args[0]) == root
+    if isinstance(n, ast.Attribute) and n.attr == "size":
+        return _series_root(n.value) == root
+    if isinstance(n, ast.Subscript) and _const(n.slice, 0) and isinstance(n.value, ast.Attribute) and n.value.attr == "shape":
+        return _series_root(n.value.value) == root
+    return False
+
+
+def _shift_of(n):
+    """(receiver, k) for `receiver.shift(k)` with a literal k (a negative literal too); None otherwise."""
+    if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "shift"):
+        return None
+    args = list(n.args) + [k.value for k in n.keywords if k.arg == "periods"]
+    if len(args) != 1:
+        return None
+    a = args[0]
+    if isinstance(a, ast.UnaryOp) and isinstance(a.op, ast.USub) and isinstance(a.operand, ast.Constant) and isinstance(a.operand.value, int):
+        return n.func.value, -a.operand.value
+    if isinstance(a, ast.Constant) and isinstance(a.value, int) and not isinstance(a.value, bool):
+        return n.func.value, a.value
+    return None
+
+
 def _noop(n) -> bool:
+    outer = _shift_of(n)
+    if outer is not None:
+        inner = _shift_of(outer[0])
+        if inner is not None and inner[1] + outer[1] == 0 and inner[1] != 0:
+            return True
     if isinstance(n, ast.BinOp):
         op = type(n.op).__name__
         if op in ("Mult", "Div", "FloorDiv", "Pow") and _const(n.right, 1):
@@ -1373,7 +1419,8 @@ def _noop(n) -> bool:
         return isinstance(n.op, ast.UAdd) or (isinstance(n.op, ast.USub) and isinstance(n.operand, ast.UnaryOp) and isinstance(n.operand.op, ast.USub))
     if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Slice):
         sl = n.slice
-        return (sl.lower is None or _const(sl.lower, 0)) and sl.upper is None and (sl.step is None or _const(sl.step, 1))
+        head = (sl.lower is None or _const(sl.lower, 0)) and (sl.step is None or _const(sl.step, 1))
+        return head and (sl.upper is None or _full_length_of(sl.upper, _series_root(n.value)))
     if isinstance(n, ast.Call):
         name = n.func.attr if isinstance(n.func, ast.Attribute) else n.func.id if isinstance(n.func, ast.Name) else ""
         args = list(n.args) + [k.value for k in n.keywords if k.arg in ("periods", "shift")]
@@ -1390,6 +1437,89 @@ def noop_sites(code: str) -> list:
     except SyntaxError:
         return None
     return [ast.unparse(n) for n in ast.walk(tree) if _noop(n)]
+
+
+# ------------------------------------------------------------------------------------------------------ whole-series statistics (M2, repair 6)
+# A statistic of the whole series (its mean, median, std, var, quantile, min, max, sum or rank) reads every row, the future too: the stock families (full_sample_scale,
+# full_sample_rank, cumulative_share, qcut_bucket) label it LEAK. No CLEAN item of a run-5 template may hold one in its live code, unless it is taken inside an explicitly
+# bounded window: on a `.rolling(...)`, `.expanding()`, `.ewm(...)` or `.resample(...)` object, on a slice with an explicit bound (`x[lo:hi]`), or on the window argument
+# of a function that such an object applies (`.apply(lambda w: ...)`, and a `.pipe` / `.apply` of a series made of that window only).
+
+WHOLE_STATS = frozenset({"mean", "median", "std", "var", "quantile", "min", "max", "sum", "rank"})
+_NP_WHOLE_STATS = WHOLE_STATS - {"rank"} | {"percentile", "amin", "amax", "argsort", "nanmean", "nanmedian", "nanstd", "nanvar", "nanquantile", "nanpercentile",
+                                            "nanmin", "nanmax", "nansum"}
+_STAT_WINDOWS = ("rolling", "expanding", "ewm", "resample")
+
+
+def _is_window(n) -> bool:
+    """`n` is a window: a `<series>.rolling(...)`, `.expanding(...)`, `.ewm(...)` or `.resample(...)` object, or a slice with an explicit bound (`x[lo:hi]`, `x.iloc[:hi]`,
+    not `x[:]`, `x[0:]` or `x[:len(x)]`)."""
+    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in _STAT_WINDOWS:
+        return True
+    if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Slice):
+        sl = n.slice
+        full_up = sl.upper is None or _full_length_of(sl.upper, _series_root(n.value))
+        return not (full_up and (sl.lower is None or _const(sl.lower, 0)))
+    return False
+
+
+def _row_wise(call) -> bool:
+    return any(k.arg == "axis" and isinstance(k.value, ast.Constant) and k.value.value in (1, "columns") for k in call.keywords)
+
+
+def whole_series_stats(code: str) -> list:
+    """The text of every whole-series statistic in the live code of `code` (see above); None when it does not parse."""
+    lv = _liveness(code)
+    if lv is None:
+        return None
+    tree, marks = lv
+    parent = {id(c): n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+
+    def live(n) -> bool:
+        while n is not None and not isinstance(n, ast.stmt):
+            n = parent.get(id(n))
+        return n is not None and id(n) in marks
+
+    def window_args(n) -> set:
+        """The argument names of the window functions around `n`: a lambda that a window object applies, or that a series made of window arguments only pipes or applies."""
+        while n is not None and not isinstance(n, ast.Lambda):
+            n = parent.get(id(n))
+        if n is None:
+            return set()
+        p = parent.get(id(n))
+        outer = window_args(p)
+        if isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute) and p.func.attr in ("apply", "agg", "aggregate", "pipe"):
+            recv = p.func.value
+            names = {m.id for m in ast.walk(recv) if isinstance(m, ast.Name)} - {"np", "pd"}
+            if (_is_window(recv) and p.func.attr != "pipe") or (names and names <= outer):
+                return outer | {a.arg for a in n.args.args}
+        return outer
+
+    out = []
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)) or _row_wise(n):
+            continue
+        f = n.func
+        if isinstance(f.value, ast.Name) and f.value.id == "np":
+            if f.attr not in _NP_WHOLE_STATS or not n.args:
+                continue
+            subject = n.args[0]
+        elif f.attr in WHOLE_STATS:
+            subject = f.value
+        else:
+            continue
+        if _is_window(subject) or not live(n):
+            continue
+        names = {m.id for m in ast.walk(subject) if isinstance(m, ast.Name)} - {"np", "pd"}
+        if not names or names <= window_args(n):                               # (a constant, or the window itself)
+            continue
+        out.append(ast.unparse(n))
+    return out
+
+
+def whole_stat_offenders(items: list) -> list:
+    """(id, template, statistic) for every whole-series statistic in a CLEAN item of a run-5 template."""
+    return [(i["id"], i["template"], t) for i in items if i.get("truth") == "CLEAN" and is_run5_item(i) for t in (whole_series_stats(i["code"]) or [])]
 
 
 # ------------------------------------------------------------------------------------------------------ rescued pairs
@@ -3020,6 +3150,9 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
     added = length_run5_offenders(dv)
     if added:
         problems.append(f"dev: the run-5 items raise the length AUC above the stock-only split's (F1; measure, AUC, stock-only AUC, bound): {added}")
+    whole = whole_stat_offenders(tr + dv)
+    if whole:
+        problems.append(f"CLEAN items of run-5 templates with a whole-series statistic outside a bounded window (M2; id, template, statistic): {whole[:20]} ({len(whole)} in all)")
     flat = constant_output_items(tr + dv, cfg)
     if flat["constant"]:
         problems.append(f"items of run-5 templates whose executed output is constant across rows (F2): {flat['constant'][:20]} ({len(flat['constant'])} in all)")
@@ -3036,7 +3169,8 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
             "unclear_dev_auc": {"data5": bow, "data4": ref["unclear_dev_auc"]},
             "length_auc": {"data5": lengths, "data4": ref.get("length_auc"), "dev_stock_only": length_aucs(without_run5(dv)),
                            "gated": "train: max(0.60, run 4's + 0.05); dev: run 5's contribution, the stock-only AUC + 0.02", "dev_known_limitation": DEV_LENGTH_NOTE},
-            "constant_outputs": {"checked": flat["checked"], "constant": len(flat["constant"]), "unrun": flat["unrun"]}}
+            "constant_outputs": {"checked": flat["checked"], "constant": len(flat["constant"]), "unrun": flat["unrun"]},
+            "whole_series_stats_in_clean": len(whole)}
 
 
 LAG_WINDOW_ANCHOR = ("future_shift_feature", "shift_chain_cancel", "dataflow_shift", "centered_window", "window_then_shift", "convolution_same", "anchor_last", "index_gather",
