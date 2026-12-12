@@ -375,7 +375,11 @@ def _p_shift_chain(rng):
 def _p_mask_then_agg(rng):
     ll, gl, lc, gc = _lead_gap(rng, 8)
     w = rng.choice(("3", "5", "8"))
-    e = rng.choice(("x.where({C} > x).expanding().mean()", "x.where({C} > x).rolling({W}, min_periods=1).mean()", "x.mask({C} < x).ffill()", "x.where({C} > x.shift(1)).cummax()"))
+    # (the realigned value is compared with the trailing mean of the bars: compared with a bar, a cancel that lands on that very bar masks every row or none, a constant
+    # output; repair 5)
+    m = "x.rolling({W}, min_periods=1).mean()"
+    e = rng.choice((f"x.where({{C}} > {m}).expanding().mean()", f"x.where({{C}} > {m}).rolling({{W}}, min_periods=1).mean()", f"x.mask({{C}} < {m}).ffill()",
+                    f"x.where({{C}} > {m}).cummax()"))
     c = "x.shift(-{L}).fillna(0.0).rolling({G} + 1).apply(lambda v: v[0], raw=True)"
     return e.format(C=c.format(L=ll, G=gl), W=w), e.format(C=c.format(L=lc, G=gc), W=w), ""
 
@@ -508,16 +512,25 @@ def _fc_rescued(shape: str):
 
 # --- anchor_last: the anchor of each row is the last value of the whole series (leak) or of the prefix up to the row (clean) -----------------------------------------------------------
 
+# The bar is measured against an anchor: a running level of its series (the running peak, the running trough, an expanding, rolling or exponential mean). LEAK anchors every
+# row to the level's LAST value, the end of the whole period broadcast back (`ref.iloc[:len(ref)].iloc[-1]`); CLEAN anchors it to the level as of the row's own time
+# (`ref.iloc[:k + 1].iloc[-1]`). Both twins read the level the same way; the CLEAN feature is the bar against its own running level (a drawdown from the peak, a ratio to the
+# trailing mean), never the bar against itself.
+_AL_LEVELS = ("x.cummax()", "x.cummin()", "x.expanding().mean()", "x.rolling({w}, min_periods=1).mean()", "x.ewm(alpha={a}).mean()")
+
+
 def _al_rescued(rng, _unused=None) -> Draw:
     col = rng.choice(("close", "volume"))
-    i = rng.choice(("k", "n", "m"))
-    whole = rng.choice(("len(x)", "x.size", "len(x.index)"))
-    form = rng.choice(("series", "ratio", "numpy"))
-    pick = {"series": "pd.Series([x.iloc[:{N}].iloc[-1] for {i} in range(len(x))], index=x.index)",
-            "ratio": "x / pd.Series([x.iloc[:{N}].iloc[-1] for {i} in range(len(x))], index=x.index)",
-            "numpy": "x - pd.Series([x.to_numpy()[:{N}][-1] for {i} in range(len(x))], index=x.index)"}[form]
-    body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
-    return T._two(T._indent_decoy(body), "out = " + pick.format(N=whole, i=i), "out = " + pick.format(N=f"{i} + 1", i=i), {"rescued": True}, rng)
+    i = rng.choice(("k", "n", "t"))                                                      # (not `i` / `j`: `j + 1` on the CLEAN line alone reads as index arithmetic)
+    ref = rng.choice(("ref", "base", "level"))
+    level = rng.choice(_AL_LEVELS).format(w=rng.choice(("5", "10", "20")), a=rng.choice(("0.1", "0.2")))
+    whole = rng.choice((f"len({ref})", f"{ref}.size", f"len({ref}.index)"))
+    form = rng.choice(("ratio", "diff", "numpy"))
+    pick = {"ratio": "x / pd.Series([{r}.iloc[:{N}].iloc[-1] for {i} in range(len(x))], index=x.index)",
+            "diff": "x - pd.Series([{r}.iloc[:{N}].iloc[-1] for {i} in range(len(x))], index=x.index)",
+            "numpy": "x - pd.Series([{r}.to_numpy()[:{N}][-1] for {i} in range(len(x))], index=x.index)"}[form]
+    body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {ref} = {level}\n@D@\n    @P@\n    return out.to_frame('out')"
+    return T._two(T._indent_decoy(body), "out = " + pick.format(r=ref, N=whole, i=i), "out = " + pick.format(r=ref, N=f"{i} + 1", i=i), {"rescued": True}, rng)
 
 
 # --- full_sample_rank: the stock numpy spellings have the 1 of `w[-1]` on the clean line only; these carry it on the leak line too (`len(x) - 1`) -------------------------------------------------------------
@@ -536,8 +549,9 @@ def _fr_numpy(rng, _unused=None) -> Draw:
 # write it, with no integer: `sort_index(ascending=False)` ... `.sort_index()`, `np.flip(...)`. The pass runs over the reversed series and is read back in time order (LEAK), or runs
 # forward in time (CLEAN) --------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-_RP_PANDAS = ("cumsum()", "cummax()", "cummin()", "expanding().mean()", "expanding().max()", "ewm(alpha=0.2).mean()", "ewm(alpha=0.1).mean()")
-_RP_NUMPY = ("np.cumsum", "np.maximum.accumulate", "np.minimum.accumulate")
+# (no running maximum: on a drifting series the reversed pass is the final peak on every row, a constant output; repair 5)
+_RP_PANDAS = ("cumsum()", "cummin()", "expanding().mean()", "expanding().min()", "ewm(alpha=0.2).mean()", "ewm(alpha=0.1).mean()")
+_RP_NUMPY = ("np.cumsum", "np.minimum.accumulate")
 
 
 def _rp_unnumbered(rng, _unused=None) -> Draw:
@@ -604,7 +618,8 @@ def _df_rescued(rng, _unused=None) -> Draw:
         back = f"{n2} = {n1}.rolling({b} + 1).apply(lambda v: v[0], raw=True)"
     else:
         back = f"{n2} = pd.Series(np.r_[np.full({b}, np.nan), {n1}.to_numpy()[:len({n1}) - {b}]], index={n1}.index)"
-    tail = rng.choice((f"{n2}", f"{n2}.abs()", f"{n2}.diff()", f"{n2} * 2.0", f"np.sign({n2})", f"{n2}.clip(-{w}, {w})"))
+    tail = rng.choice((f"{n2}", f"{n2}.abs()", f"{n2}.diff()", f"{n2} * 2.0", f"np.sign({n2}.diff())", f"{n2}.diff().clip(-{w}, {w})"))      # (the sign or the clip of a
+    # change, not of a level: the sign of a price is 1 on every row; repair 5)
     if ll != lc:
         shared, lp, cp = f"{b} = {gl}", f"{a} = {ll}", f"{a} = {lc}"
     else:
@@ -2461,7 +2476,7 @@ R4_MIN_ITEMS = 30
 R4_TOKEN_CAP = 0.35                                        # (the base rate of UNCLEAR is 0.20 in each split)
 R4_DESIGN_KINDS = {"unclear_partial": "visible_partial"}    # (RUN5_BLOCKLIST 3b, 14: its decidable twin is a train family, so in Dev no decidable item writes its call form)
 R4_ORIGIN_DRAWS = 60                                        # (raw draws per template / kind that make up the vocabulary each source can write)
-DATA4_DIR = Path("/Users/burtonchatelain/valedia-bigrun/tinker-c2r35/data4")        # run 4's data: read-only references of R3c and R4
+DATA4_DIR = Path("~/valedia-bigrun/tinker-c2r35/data4")                         # run 4's data (read-only references of R3c, R4 and the length gate); `--data4-dir` replaces it
 
 
 def pivot_text(code: str, other: str) -> list:
@@ -2543,6 +2558,11 @@ def _stock_ids() -> frozenset:
 def is_run5_template(tid: str) -> bool:
     """True for a template of this file (leak or UNCLEAR, Train or Dev), False for a template of `c2_tasks`."""
     return tid not in _stock_ids()
+
+
+def is_run5_item(item: dict) -> bool:
+    """An item drawn by a run-5 template (an item that names no template is not one)."""
+    return bool(item.get("template")) and is_run5_template(item["template"])
 
 
 def _decoration_of(node) -> str | None:
@@ -2689,13 +2709,23 @@ def without_project_decoration(code: str) -> str:
 
 def without_run5(items: list) -> list:
     """The split as the stock generator alone would write it: the items of `c2_tasks` templates and kinds only, without the run-5 project decoration."""
-    return [dict(i, code=without_project_decoration(i["code"])) for i in items if not is_run5_template(i.get("template") or "")]
+    return [dict(i, code=without_project_decoration(i["code"])) for i in items if not is_run5_item(i)]
 
 
 def _vocab(codes) -> frozenset:
     from sklearn.feature_extraction.text import CountVectorizer
     an = CountVectorizer().build_analyzer()
     return frozenset(t for c in codes for t in an(c))
+
+
+def split_dead_lines(code: str) -> tuple:
+    """(the text of `code` without its dead statements, the text of its dead statements with their comments): a stock decoy line is a statement no output depends on."""
+    nodes = _dead_nodes(code)
+    if not nodes:
+        return code, ""
+    lines = code.split("\n")
+    dead = {k for _ln, _m, n in nodes for k in range(n.lineno - 1, n.end_lineno)}
+    return "\n".join(x for k, x in enumerate(lines) if k not in dead), "\n".join(x for k, x in enumerate(lines) if k in dead)
 
 
 def _raw_codes(tpl: Template, n: int, label: str) -> list:
@@ -2715,23 +2745,33 @@ _VOCAB_CACHE: dict = {}
 
 def origin_vocabularies(split: str) -> dict:
     """{"run5": the tokens run-5 code writes into the split (raw draws of its run-5 templates and kinds, and of the project decoration), "kind": the tokens the stock UNCLEAR
-    kinds of the split write, "template": the tokens the stock decidable templates of the split write}; drawn once per process, before `c2_tasks` decorates anything."""
+    kinds of the split write in their own code, "template": the same for the stock decidable templates, "decoy": the tokens of the stock decoy lines (the dead statements of
+    those draws)}; drawn once per process, before `c2_tasks` decorates anything."""
     if split not in _VOCAB_CACHE:
         n = R4_ORIGIN_DRAWS
         leak = {t.id: t for ts in (train_templates() if split == "train" else dev_templates()).values() for t in ts}
         unc = train_unclear_templates() if split == "train" else dev_unclear_templates()
         stock_tpl = {s.id: s for ts in T.TEMPLATES.values() for s in ts}
-        run5, kind, tpl = [], [], []
+        run5, kind, tpl, decoy = [], [], [], []
         for t in leak.values():
             if is_run5_template(t.id):
                 run5 += _raw_codes(t, n, split)
             else:
-                tpl += _raw_codes(stock_tpl[t.id], n, split)                            # (the stock template itself, without the run-5 decoration)
+                for c in _raw_codes(stock_tpl[t.id], n, split):                          # (the stock template itself, without the run-5 decoration)
+                    own, dead = split_dead_lines(c)
+                    tpl.append(own)
+                    decoy.append(dead)
         for u in unc.values():
-            (run5 if is_run5_template(u.id) else kind).extend(_raw_codes(u, n, split))
+            for c in _raw_codes(u, n, split):
+                if is_run5_template(u.id):
+                    run5.append(c)
+                else:
+                    own, dead = split_dead_lines(c)
+                    kind.append(own)
+                    decoy.append(dead)
         if split == "train":
             run5 += [_project_block(random.Random(f"origin/project/{k}"), PROJECT_ROOTS[k % len(PROJECT_ROOTS)]) for k in range(n * 20)]
-        _VOCAB_CACHE[split] = {"run5": _vocab(run5), "kind": _vocab(kind), "template": _vocab(tpl)}
+        _VOCAB_CACHE[split] = {"run5": _vocab(run5), "kind": _vocab(kind), "template": _vocab(tpl), "decoy": _vocab(decoy)}
     return _VOCAB_CACHE[split]
 
 
@@ -2758,7 +2798,8 @@ def unclear_token_origins(items: list, split: str) -> list:
             origin, source = "stock", "blocklist 3b design"
         else:
             origin = "stock"
-            source = "stock UNCLEAR kind" if t in voc["kind"] else "stock template" if t in voc["template"] else "c2_tasks decoration"
+            source = ("stock UNCLEAR kind" if t in voc["kind"] else "stock template" if t in voc["template"] else "stock decoy line" if t in voc.get("decoy", ())
+                      else "c2_tasks decoration")
         rows.append((t, n, p, origin, source, p0, dict(kinds.most_common(3))))
     return rows
 
@@ -2781,15 +2822,137 @@ def unclear_bow_auc(train: list, dev: list):
     return round(float(roc_auc_score(yd, clf.decision_function(cv.transform([i["code"] for i in dev])))), 4)
 
 
+# --- F1: the length of the code does not tell UNCLEAR (repair 5): the AUC of the line count and of the number of top-level defs, UNCLEAR against decidable.
+# Train is gated outright. Dev is gated on run 5's contribution only (the lead's ruling (a)+(c)): the model learns from Train alone, and Dev's own
+# length signal comes from the stock kinds and the R6 composition, so it is reported (DEV_LENGTH_NOTE), not gated.
+
+LENGTH_AUC_FLOOR = 0.60
+LENGTH_AUC_SLACK = 0.05                                     # (Train's bound is max(LENGTH_AUC_FLOOR, run 4's value + LENGTH_AUC_SLACK))
+LENGTH_RUN5_SLACK = 0.02                                    # (Dev's bound: the stock-only split's AUC + LENGTH_RUN5_SLACK)
+DEV_LENGTH_NOTE = ("known limitation of the Dev UNCLEAR measurement, reported and not gated: in Dev the line count and the number of top-level defs tell UNCLEAR "
+                   "from decidable (AUC 0.72 / 0.68 at repair 5). The source is stock code: the stock kinds unclear_partial (about 26 lines, two or more defs in every "
+                   "item) and unclear_callable_argument (two or more defs in about 65%) against the short stock Dev families, under the R6 composition of 8 x 45 + "
+                   "2 x 70 pairs, which holds the long visible_callable and visible_config families to 45 pairs each. The stock-only Dev split reads higher than "
+                   "the whole one, so run 5 does not add to it; that is gated (F1 dev). Train, which the model learns from, is gated outright.")
+
+
+def _top_defs(code: str) -> int:
+    try:
+        return sum(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) for n in ast.parse(code).body)
+    except SyntaxError:
+        return 0
+
+
+def length_aucs(items: list) -> dict:
+    """{"lines": AUC of the line count, "defs": AUC of the number of top-level defs} for UNCLEAR (1) against decidable (0); None when a class is missing."""
+    from sklearn.metrics import roc_auc_score
+    y = [i["truth"] == "UNCLEAR" for i in items]
+    if len(set(y)) < 2:
+        return {"lines": None, "defs": None}
+    lines = [len(i["code"].rstrip("\n").split("\n")) for i in items]
+    defs = [_top_defs(i["code"]) for i in items]
+    return {"lines": round(float(roc_auc_score(y, lines)), 4), "defs": round(float(roc_auc_score(y, defs)), 4)}
+
+
+def length_offenders(items: list, ref: dict | None) -> list:
+    """(measure, AUC, bound) for each length AUC of the split above max(0.60, run 4's same AUC + 0.05)."""
+    got, out = length_aucs(items), []
+    for k, v in got.items():
+        r = (ref or {}).get(k)
+        bound = round(max(LENGTH_AUC_FLOOR, (r if r is not None else 0.0) + LENGTH_AUC_SLACK), 4)
+        if v is not None and v > bound:
+            out.append((k, v, bound))
+    return out
+
+
+def length_run5_offenders(items: list) -> list:
+    """(measure, AUC, stock-only AUC, bound) for each length AUC that the run-5 items and the run-5 decoration raise above the stock-only split's (`without_run5`)
+    AUC + LENGTH_RUN5_SLACK. With no stock-only AUC (one class only), the bound is LENGTH_AUC_FLOOR."""
+    got, base, out = length_aucs(items), length_aucs(without_run5(items)), []
+    for k, v in got.items():
+        b = base[k]
+        bound = round(b + LENGTH_RUN5_SLACK, 4) if b is not None else LENGTH_AUC_FLOOR
+        if v is not None and v > bound:
+            out.append((k, v, b, bound))
+    return out
+
+
+# --- F2: no item of a run-5 template computes a constant (repair 5): its executed output varies across rows
+
+np, pd = T.np, T.pd                                        # (the snippets' own libraries, as `c2_tasks` imports them)
+
+def executed_output(item: dict, cfg: dict):
+    """The output frame of a LEAK / CLEAN item, run on the frame its detector reads (feature, strat, fill, events); None for a detector without a per-row output (split)."""
+    d = cfg["data"]
+    seed, kind, meta = d["seed"], item.get("detector", "feature"), item.get("meta") or {}
+    if kind == "feature":
+        fn = T._compile(item["code"], "feature", dict(meta.get("consts", {})) or None)
+        import inspect
+        required = [p for p in inspect.signature(fn).parameters.values() if p.default is p.empty]
+        df = T.make_frame(seed + 1, d["series_len_feature"], nan_frac=0.3, nan_checks=d["n_checks"], drift=0.003)
+        return T._as_frame(fn(df.copy(), *([None] * (len(required) - 1))))
+    if kind == "strat":
+        return T._as_frame(T._compile(item["code"], "backtest")(T.make_frame(seed + 2, d["series_len_exploit"]).copy()))
+    if kind == "fill":
+        out = T._compile(item["code"], "decide")(T.make_frame(seed + 3, d["series_len_fill"], reversion=0.6).copy())
+        return out if isinstance(out, pd.DataFrame) else pd.DataFrame(dict(out))
+    if kind == "events":
+        df = T.make_frame(seed + 4, d["series_len_events"])
+        ev = T.make_events(df, meta["lag"], tuple(meta["cols"]))
+        fn = T._compile(item["code"], "feature")
+        if meta.get("series"):
+            macro = pd.Series(np.nan, index=df.index)
+            macro.iloc[: len(ev)] = ev[meta["cols"][2]].to_numpy()
+            f = fn(df.copy(), macro)
+        else:
+            evt = ev.copy()
+            if "ts_means" in meta:
+                c = meta["cols"][0] if meta["ts_means"] == "event" else meta["cols"][1]
+                evt = pd.DataFrame({"ts": ev[c].to_numpy(), "value": ev[meta["cols"][2]].to_numpy()})
+            f = fn(df.copy(), evt)
+        return pd.DataFrame({"f": np.asarray(f, dtype=float)})
+    return None
+
+
+def is_constant(frame) -> bool:
+    """True when every column of the output holds at most one distinct value over its rows (missing values aside)."""
+    for c in frame.columns:
+        v = pd.to_numeric(frame[c], errors="coerce").dropna()
+        if v.nunique() > 1:
+            return False
+    return True
+
+
+def constant_output_items(items: list, cfg: dict | None = None) -> dict:
+    """{"constant": [(id, template)], "checked": n, "unrun": [(id, template, why)]} over the LEAK / CLEAN items of the run-5 templates."""
+    cfg = cfg or T.load_config()
+    const, unrun, n = [], [], 0
+    for it in items:
+        if it["truth"] not in ("LEAK", "CLEAN") or not is_run5_item(it):
+            continue
+        try:
+            out = executed_output(it, cfg)
+        except Exception as exc:                                                        # noqa: BLE001 - a snippet that does not run is reported
+            unrun.append((it["id"], it["template"], f"{type(exc).__name__}: {exc}"[:120]))
+            continue
+        if out is None:
+            continue
+        n += 1
+        if is_constant(out):
+            const.append((it["id"], it["template"]))
+    return {"constant": const, "checked": n, "unrun": unrun}
+
+
 _REF4: dict = {}
 
 
 def data4_reference() -> dict:
     """Run 4's numbers under the same code (read-only): R3c's pooled AUC of its Train (comments stripped) and R4's Dev AUC; once per process."""
     if not _REF4:
-        tr, dv = _read_jsonl(DATA4_DIR / "train.jsonl"), _read_jsonl(DATA4_DIR / "dev.jsonl")
+        d4 = Path(DATA4_DIR).expanduser()
+        tr, dv = _read_jsonl(d4 / "train.jsonl"), _read_jsonl(d4 / "dev.jsonl")
         _REF4.update(pooled_shortcut_auc=pooled_shortcut_auc(tr), unclear_dev_auc=unclear_bow_auc(tr, dv), unclear_offenders={"train": len(unclear_token_offenders(tr)),
-                     "dev": len(unclear_token_offenders(dv))})
+                     "dev": len(unclear_token_offenders(dv))}, length_auc={"train": length_aucs(tr), "dev": length_aucs(dv)})
     return dict(_REF4)
 
 
@@ -2805,7 +2968,7 @@ def cousin_numbers() -> dict:
     return _COUSIN_CACHE
 
 
-def check_properties(builds: dict, reference: dict | None = None) -> dict:
+def check_properties(builds: dict, reference: dict | None = None, cfg: dict | None = None) -> dict:
     """Raises BuildError unless the built data hold R1 (no new train template is a cousin of a Dev-Hard5 template, and the cousin test's controls are all seen and its negatives none), R2 (no
     constant on the pivot lines of any train family tells the truth), R3 (no dead code and no no-op spelling in the run-5 templates' items; the pooled token / length AUC of Train no higher
     than run 4's; a project import does not tell UNCLEAR), R4 (no token of run-5 code tells UNCLEAR in either split; Train's bag of words tells Dev's UNCLEAR no better than run 4's); returns the numbers.
@@ -2850,6 +3013,16 @@ def check_properties(builds: dict, reference: dict | None = None) -> dict:
     bow = unclear_bow_auc(tr, dv)
     if (bow is None and tr and dv) or (bow is not None and (ref["unclear_dev_auc"] is None or bow > ref["unclear_dev_auc"])):
         problems.append(f"a bag-of-words model fitted on Train tells Dev's UNCLEAR with AUC {bow}, above run 4's {ref['unclear_dev_auc']} (R4)")
+    lengths = {name: length_aucs(items) for name, items in (("train", tr), ("dev", dv))}
+    long_ = length_offenders(tr, ref.get("length_auc", {}).get("train"))
+    if long_:
+        problems.append(f"train: the length of the code tells UNCLEAR from decidable (F1; measure, AUC, bound): {long_}")
+    added = length_run5_offenders(dv)
+    if added:
+        problems.append(f"dev: the run-5 items raise the length AUC above the stock-only split's (F1; measure, AUC, stock-only AUC, bound): {added}")
+    flat = constant_output_items(tr + dv, cfg)
+    if flat["constant"]:
+        problems.append(f"items of run-5 templates whose executed output is constant across rows (F2): {flat['constant'][:20]} ({len(flat['constant'])} in all)")
     if problems:
         raise BuildError("; ".join(problems))
     return {"cousin_tau": COUSIN_TAU, "dev_hard5_neighbour": dict(sorted(num["report"].items())), "cousin_controls": num["controls"],
@@ -2860,7 +3033,10 @@ def check_properties(builds: dict, reference: dict | None = None) -> dict:
                         for k, h in honest.items()},
             "pooled_shortcut_auc": {"train_comments_stripped": pooled, "data4_train_comments_stripped": ref["pooled_shortcut_auc"]},
             "unclear_tokens": {name: {"top10": unclear_token_table(items)[:10], "over_cap": [list(r) for r in origins[name]]} for name, items in (("train", tr), ("dev", dv))},
-            "unclear_dev_auc": {"data5": bow, "data4": ref["unclear_dev_auc"]}}
+            "unclear_dev_auc": {"data5": bow, "data4": ref["unclear_dev_auc"]},
+            "length_auc": {"data5": lengths, "data4": ref.get("length_auc"), "dev_stock_only": length_aucs(without_run5(dv)),
+                           "gated": "train: max(0.60, run 4's + 0.05); dev: run 5's contribution, the stock-only AUC + 0.02", "dev_known_limitation": DEV_LENGTH_NOTE},
+            "constant_outputs": {"checked": flat["checked"], "constant": len(flat["constant"]), "unrun": flat["unrun"]}}
 
 
 LAG_WINDOW_ANCHOR = ("future_shift_feature", "shift_chain_cancel", "dataflow_shift", "centered_window", "window_then_shift", "convolution_same", "anchor_last", "index_gather",
@@ -3021,7 +3197,7 @@ def build_data5(out_dir, cfg: dict | None = None, seed: int = RUN5_SEED, force: 
     builds = build_splits(cfg, seed, quotas)
     stats = check_composition(builds, full=quotas is None)
     if quotas is None:
-        stats["properties"] = check_properties(builds)
+        stats["properties"] = check_properties(builds, cfg=cfg)
     replay = T.replay_items(cfg["data"]["replay_items"] if replay_n is None else replay_n)
     c1_dev = build_c1_dev(cfg)
     texts = {"train.jsonl": _jsonl_text(builds["train"].items), "dev.jsonl": _jsonl_text(builds["dev"].items), "replay.jsonl": _jsonl_text(replay), "c1_dev.jsonl": _jsonl_text(c1_dev)}
@@ -3047,7 +3223,12 @@ def main(argv=None) -> int:
     ap.add_argument("--out-dir", required=True, help="the folder the five files are written to")
     ap.add_argument("--seed", type=int, default=RUN5_SEED, help="the data seed (default: the run-5 constant)")
     ap.add_argument("--force", action="store_true", help="replace run-5 files already in the folder")
+    ap.add_argument("--data4-dir", default=None, help="run 4's data folder, read for the reference numbers (default: ~/valedia-bigrun/tinker-c2r35/data4)")
     args = ap.parse_args(argv)
+    if args.data4_dir:
+        global DATA4_DIR
+        DATA4_DIR = Path(args.data4_dir)
+        _REF4.clear()
     m = build_data5(args.out_dir, seed=args.seed, force=args.force)
     print(json.dumps({"files": m["files"], "train": {k: m["composition"]["train"][k] for k in ("items", "pairs", "unclear", "unclear_share", "visible_share", "rescued_share")},
                       "dev": {k: m["composition"]["dev"][k] for k in ("items", "pairs", "unclear", "unclear_share")}}, indent=1, sort_keys=True))

@@ -245,7 +245,7 @@ def _jsonl_bytes(raw: bytes) -> list:
 
 def heldout5_path(data_dir: Path, cfg: dict) -> Path:
     f = cfg["run5"]["heldout"]["file"]
-    p = Path(f)
+    p = Path(f).expanduser()
     return p if p.is_absolute() else Path(data_dir) / p
 
 
@@ -2568,19 +2568,22 @@ def open_trainer(backend, state_path: str, ttl: int, spec: dict):
 def step_loss(out) -> float | None:
     """The train loss a training step returned (run-4 diagnostics found none logged): the metric `loss`, else the first metric whose name starts with `loss`
     (Tinker names its sums and means `loss:sum`, `loss:mean`), as a finite float (any real number that is not a bool: a numpy float32 or int64 counts); None when the call returned no such number (a missing loss is never made up)."""
-    if not isinstance(out, dict):
+    try:                                                               # (it never raises: a dict subclass whose .get raises, a key whose startswith raises, ... give None)
+        if not isinstance(out, dict):
+            return None
+        for key in ("loss", *sorted(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):
+            v = out.get(key)
+            if isinstance(v, bool) or not isinstance(v, numbers.Real):
+                continue
+            try:                                                       # (a numpy float is a real number too; an int too large for a float, or any value that will not convert, is no loss)
+                x = float(v)
+            except Exception:                                          # noqa: BLE001  (OverflowError for 10**400; whatever else a foreign number type raises)
+                continue
+            if math.isfinite(x):
+                return x
         return None
-    for key in ("loss", *sorted(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):
-        v = out.get(key)
-        if isinstance(v, bool) or not isinstance(v, numbers.Real):
-            continue
-        try:                                                           # (a numpy float is a real number too; an int too large for a float, or any value that will not convert, is no loss)
-            x = float(v)
-        except Exception:                                              # noqa: BLE001  (OverflowError for 10**400; whatever else a foreign number type raises)
-            continue
-        if math.isfinite(x):
-            return x
-    return None
+    except Exception:                                                  # noqa: BLE001
+        return None
 
 
 def train_sft(TR, ctx, trainer, batches: list[list[tuple]], lrs: list[float], fmt: str, meter, reserve: float, name: str, replay_per_step: int) -> dict:

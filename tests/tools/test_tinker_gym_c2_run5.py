@@ -270,7 +270,7 @@ def test_the_committed_run5_numbers_are_the_rulings():
     assert r["dev_hard6"] == ["label_rolling", "visible_callable", "qcut_bucket", "self_join_key_offset", "resample_closed_label"] and r["dev_hard6_size"] == 5
     assert R5.call1_floor(CFG) == 0.88 and CFG["gates"]["call1_heldout_ba_min"] == 0.87
     assert "tinker-run5-design-2" in r["amendment"]["ruling"] and "neon-run5-plan-1" in r["amendment"]["plan"]
-    assert r["heldout"] == {"file": "/Users/burtonchatelain/valedia-data/tinker_gym/sealed_c2_run5/out/heldout_run5.jsonl",      # (the seal ticket's pin: the file is only hashed, by the trainer)
+    assert r["heldout"] == {"file": "~/valedia-data/tinker_gym/sealed_c2_run5/out/heldout_run5.jsonl",      # (the seal ticket's pin: the file is only hashed, by the trainer)
                             "sha256": "32aa960cd3696e38a3198ce713ece1dcbc6e02e6a4297b22598ed438d3a0d43a"}
 
 
@@ -1343,14 +1343,17 @@ MUT5 = {
                                       [("test_a_cost_cap_during_dev_does_not_mark_the_arm_used",)]),
     "L1_loss_logged": ("c2_run5", '"spent_usd": meter.spent, "loss": loss})', '"spent_usd": meter.spent, "loss": None})',
                        [("test_each_run5_step_logs_the_loss_its_call_returned",), ("test_an_arm_run_trains_scores_dev_and_c1_dev_only_and_never_parses_the_held_out_file",)]),
-    "L2_loss_finite_only": ("c2_run5", "        if math.isfinite(x):\n            return x\n", "        if True:\n            return x\n",
+    "L2_loss_finite_only": ("c2_run5", "            if math.isfinite(x):\n                return x\n", "            if True:\n                return x\n",
                             [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
     "L4_loss_numpy_dropped": ("c2_run5", "if isinstance(v, bool) or not isinstance(v, numbers.Real):", "if isinstance(v, bool) or type(v) not in (int, float):",
                               [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
     "L5_loss_bool_taken": ("c2_run5", "if isinstance(v, bool) or not isinstance(v, numbers.Real):", "if not isinstance(v, numbers.Real):",
                            [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
-    "L6_loss_overflow_raises": ("c2_run5", "        except Exception:                                              # noqa: BLE001", "        except ZeroDivisionError:                                      # noqa: BLE001",
+    "L6_loss_overflow_raises": ("c2_run5", "            except Exception:                                          # noqa: BLE001", "            except ZeroDivisionError:                                  # noqa: BLE001",
                                [("test_step_loss_never_raises_and_a_value_that_does_not_convert_is_none",)]),
+    "L7_loss_foreign_dict_raises": ("c2_run5", "    except Exception:                                                  # noqa: BLE001\n        return None\n",
+                                    "    except ZeroDivisionError:                                          # noqa: BLE001\n        return None\n",
+                                    [("test_step_loss_returns_none_for_a_dict_whose_get_or_a_key_whose_startswith_raises",)]),
     "L3_loss_name_order": ("c2_run5", 'for key in ("loss", *sorted(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):',
                            'for key in ("loss", *(k for k in out if isinstance(k, str) and k.startswith("loss") and k != "loss")):',
                            [("test_step_loss_is_the_loss_the_call_returned_as_a_finite_float_else_none",)]),
@@ -1679,6 +1682,25 @@ def test_step_loss_never_raises_and_a_value_that_does_not_convert_is_none():
         assert R5.step_loss({"loss": v, "loss:mean": 2.5}) == 2.5, v
     assert R5.step_loss({"loss": 10 ** 400, "loss:mean": 2.5}) == 2.5 and R5.step_loss({"loss": 10 ** 300}) == 1e300
     assert R5.step_loss({"loss": 10 ** 400, "loss:sum": 10 ** 400}) is None
+
+
+def test_step_loss_returns_none_for_a_dict_whose_get_or_a_key_whose_startswith_raises():
+    class BadGet(dict):
+        def get(self, *a, **k):
+            raise RuntimeError("no get")
+
+    class BadKey(str):
+        def startswith(self, *a, **k):
+            raise RuntimeError("no startswith")
+
+    assert R5.step_loss(BadGet({"loss": 1.5})) is None and R5.step_loss({BadKey("loss:mean"): 2.0}) is None
+    assert R5.step_loss(dict(BadGet({"loss": 1.5}))) == 1.5                                                   # (the same values in a plain dict are a loss)
+
+
+def test_the_held_out_path_of_the_config_is_home_relative_and_expanded():
+    cfg = {"run5": {"heldout": {"file": "~/x/heldout.jsonl"}}}
+    assert R5.heldout5_path(Path("/data"), cfg) == Path.home() / "x" / "heldout.jsonl"
+    assert R5.heldout5_path(Path("/data"), {"run5": {"heldout": {"file": "h.jsonl"}}}) == Path("/data") / "h.jsonl"
 
 
 def test_each_run5_step_logs_the_loss_its_call_returned(tmp_path):

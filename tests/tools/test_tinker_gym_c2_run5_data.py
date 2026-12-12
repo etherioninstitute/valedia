@@ -30,6 +30,8 @@ def _load(name, file=None):
 D = _load("c2_run5_data")
 T = D.T
 CFG = T.load_config()
+if (REPO.parent / "data4").is_dir():                                                    # (run 4's data beside the worktree: read-only references; the default is home-relative)
+    D.DATA4_DIR = REPO.parent / "data4"
 
 SMALL = ({f: 2 for f in D.TRAIN_FAMILIES5}, {u: 3 for u in D.TRAIN_UNCLEAR5}, {f: 2 for f in D.DEV_FAMILIES5}, {u: 3 for u in D.DEV_UNCLEAR5})
 
@@ -435,8 +437,61 @@ def test_a_bag_of_words_model_fitted_on_train_tells_devs_unclear_only_when_a_wor
     assert D.unclear_bow_auc(tr, [i for i in fresh if i["truth"] == "CLEAN"]) is None
 
 
+def test_the_length_aucs_read_lines_and_top_level_defs_and_the_bound_is_run_4s_value_plus_slack():
+    short = [{"id": f"s{j}", "truth": "CLEAN", "code": "def feature(df):\n    return df\n"} for j in range(40)]
+    long_ = [{"id": f"l{j}", "truth": "UNCLEAR", "code": "def g(s):\n    return s\n\n\ndef feature(df):\n    y = g(df)\n    return y\n"} for j in range(10)]
+    a = D.length_aucs(short + long_)
+    assert a == {"lines": 1.0, "defs": 1.0} and D.length_aucs(short) == {"lines": None, "defs": None}
+    assert D.length_offenders(short + long_, None) == [("lines", 1.0, 0.6), ("defs", 1.0, 0.6)]
+    assert D.length_offenders(short + long_, {"lines": 0.97, "defs": 0.2}) == [("defs", 1.0, 0.6)]                 # (bound: max(0.60, run 4's + 0.05))
+    alike = [dict(i, code=long_[0]["code"]) for i in short]                                                          # (as long and as many defs: nothing to read)
+    assert D.length_aucs(alike + long_) == {"lines": 0.5, "defs": 0.5}
+    two = [dict(i, code="def g(s):\n    return s\n\n\ndef feature(df):\n    return g(df)\n") for i in short]
+    assert D.length_aucs(two + long_)["defs"] == 0.5 and D.length_aucs(two + long_)["lines"] == 1.0
+    assert (D.LENGTH_AUC_FLOOR, D.LENGTH_AUC_SLACK, D.LENGTH_RUN5_SLACK) == (0.60, 0.05, 0.02)
+    # Dev: only run 5's contribution is gated, against the stock-only split (`without_run5`)
+    r5 = [dict(i, id="r" + i["id"], template="centered_window/rescued") for i in long_]
+    st_long = [dict(i, id="t" + i["id"], template=D._structural("centered_window")[0].id) for i in long_]
+    st_short = [dict(i, id="u" + i["id"], code=short[0]["code"]) for i in st_long]
+    assert D.length_run5_offenders(short + st_long) == []                                                             # (stock alone is long: reported, not gated)
+    assert D.length_run5_offenders(short + st_long + r5) == []                                                        # (run 5 adds nothing)
+    assert D.length_run5_offenders(short + st_short + r5) == [("lines", 0.75, 0.5, 0.52), ("defs", 0.75, 0.5, 0.52)]   # (run 5 raises it)
+    assert D.length_run5_offenders(short + r5) == [("lines", 1.0, None, 0.6), ("defs", 1.0, None, 0.6)]               # (no stock UNCLEAR: the floor)
+
+
+def test_a_run5_item_whose_executed_output_is_constant_is_caught_and_a_varying_one_is_not():
+    r5, st = "centered_window/rescued", D._structural("centered_window")[0].id
+    vary = "import pandas as pd\n\n\ndef feature(df):\n    x = df['close']\n    out = x - x.expanding().mean()\n    return out.to_frame('out')\n"
+    flat = vary.replace("x - x.expanding().mean()", "x - x")
+    ratio = vary.replace("x - x.expanding().mean()", "x / x")
+    items = [{"id": "v", "template": r5, "truth": "LEAK", "detector": "feature", "meta": {}, "code": vary},
+             {"id": "f", "template": r5, "truth": "CLEAN", "detector": "feature", "meta": {}, "code": flat},
+             {"id": "r", "template": r5, "truth": "CLEAN", "detector": "feature", "meta": {}, "code": ratio},
+             {"id": "s", "template": st, "truth": "CLEAN", "detector": "feature", "meta": {}, "code": flat},                  # (a stock template's item is not checked)
+             {"id": "u", "template": r5, "truth": "UNCLEAR", "detector": "feature", "meta": {}, "code": flat},
+             {"id": "x", "template": r5, "truth": "LEAK", "detector": "feature", "meta": {}, "code": "def feature(:\n"}]
+    got = D.constant_output_items(items + [{"id": "n", "truth": "CLEAN", "code": flat}], CFG)                           # (an item naming no template is not run 5's)
+    assert got["constant"] == [("f", r5), ("r", r5)] and got["checked"] == 3 and [u[0] for u in got["unrun"]] == ["x"]
+    assert D.is_constant(T.pd.DataFrame({"a": [1.0, 1.0, None], "b": [2, 2, 2]})) and not D.is_constant(T.pd.DataFrame({"a": [1.0, 1.0], "b": [2, 3]}))
+    tpl = next(t for t in D.new_train_templates() if t.id == "anchor_last/rescued_loop")
+    for n, (lk, cl) in enumerate(D._draws(tpl, 12, "flat")):
+        rows = [{"id": f"{n}{t}", "template": tpl.id, "truth": t, "detector": "feature", "meta": {}, "code": c} for t, c in (("LEAK", lk), ("CLEAN", cl))]
+        assert D.constant_output_items(rows, CFG)["constant"] == [], (lk, cl)                                         # (the anchor rescue: never the bar against itself)
+
+
+def test_run_4s_folder_is_home_relative_and_read_from_where_it_is_given(tmp_path, monkeypatch):
+    assert 'DATA4_DIR = Path("~/valedia-bigrun/tinker-c2r35/data4")' in (GYM / "c2_run5_data.py").read_text(encoding="utf-8")       # (home-relative, never an owner's path)
+    for name in ("train", "dev"):
+        rows = [{"id": f"{name}{j}", "family": "fg"[j % 2], "truth": ("UNCLEAR" if j % 5 == 0 else "LEAK" if j % 2 else "CLEAN"), "code": f"v{j % 3} = 1\n"} for j in range(60)]
+        (tmp_path / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    monkeypatch.setattr(D, "DATA4_DIR", tmp_path)
+    monkeypatch.setattr(D, "_REF4", {})
+    ref = D.data4_reference()
+    assert set(ref) >= {"pooled_shortcut_auc", "unclear_dev_auc", "length_auc"} and ref["length_auc"]["dev"] == {"lines": 0.5, "defs": 0.5}
+
+
 def test_a_token_over_the_cap_is_gated_only_when_run5_code_writes_it_and_the_stock_split_does_not_hold_it_over_the_cap(monkeypatch):
-    voc = {"run5": frozenset({"fresh", "shared", "diluted"}), "kind": frozenset({"oldkind", "shared", "diluted"}), "template": frozenset({"tplword"})}
+    voc = {"run5": frozenset({"fresh", "shared", "diluted"}), "kind": frozenset({"oldkind", "shared", "diluted"}), "template": frozenset({"tplword"}), "decoy": frozenset({"decoyline"})}
     monkeypatch.setattr(D, "_VOCAB_CACHE", {"train": voc, "dev": voc})
     r5, st = "centered_window/rescued", D._structural("centered_window")[0].id
     def rows(word, n, u, tid, kind="unclear_setting"):
@@ -445,15 +500,23 @@ def test_a_token_over_the_cap_is_gated_only_when_run5_code_writes_it_and_the_sto
     filler = [{"id": f"p{j}", "template": st, "family": "shift_align", "truth": "CLEAN", "code": "x = 1\n"} for j in range(300)]
     items = (rows("fresh", 40, 20, r5) + rows("oldkind", 40, 20, st) + rows("shared", 40, 20, st) + rows("decoword", 40, 20, st) + rows("tplword", 40, 20, st)
              + rows("diluted", 20, 20, st) + [dict(i, id="r" + i["id"], template=r5, truth="CLEAN", family="shift_align") for i in rows("diluted", 20, 0, r5)]
-             + rows("partial", 40, 40, st, kind="unclear_partial") + filler)
+             + rows("partial", 40, 40, st, kind="unclear_partial") + rows("decoyline", 40, 20, st) + filler)
     got = {t: (o, src) for t, _n, _p, o, src, _p0, _k in D.unclear_token_origins(items, "train")}
     assert got == {"fresh": ("run-5", "run-5 code"), "oldkind": ("stock", "stock UNCLEAR kind"), "shared": ("stock", "stock UNCLEAR kind"),
                    "decoword": ("stock", "c2_tasks decoration"), "tplword": ("stock", "stock template"), "diluted": ("stock", "stock UNCLEAR kind"),
-                   "partial": ("stock", "blocklist 3b design")}                                                 # (shared / diluted: run 5 writes them too, but the stock split holds them over)
+                   "partial": ("stock", "blocklist 3b design"), "decoyline": ("stock", "stock decoy line")}                                                 # (shared / diluted: run 5 writes them too, but the stock split holds them over)
     assert [r[0] for r in D.run5_token_offenders(items, "train")] == ["fresh"] and D.R4_DESIGN_KINDS == {"unclear_partial": "visible_partial"}
     assert D.without_project_decoration("from labkit.runtime import env_int\n\n\nlag = env_int('LAG_BARS')  # set per run\n\n\n# to_float: copied\ndef to_float(s):\n"
                                         "    return s\n\n\ndef feature(df):\n    return df\n").strip() == "def feature(df):\n    return df"
     assert D.unclear_token_origins(filler, "train") == []
+
+
+def test_a_stock_decoy_line_is_told_from_the_code_of_its_template_or_kind():
+    own, dead = D.split_dead_lines("def feature(df):\n    n_rows = len(df)  # for the run log\n    out = df['x'].shift(1)\n    return out\n")
+    assert "n_rows" in dead and "run log" in dead and "n_rows" not in own and "shift(1)" in own and D.split_dead_lines("def f(:\n") == ("def f(:\n", "")
+    voc = D.origin_vocabularies("train")
+    for w in ("next_bar", "n_rows", "first_close"):                                     # (the stock pools' decoy lines: `_F_DECOYS`)
+        assert w in voc["decoy"] and w not in voc["kind"] and w not in voc["template"], w
 
 
 def test_no_token_of_run5_code_tells_unclear_and_trains_bag_of_words_tells_devs_no_better_than_run_4s(built):
@@ -598,7 +661,7 @@ def test_the_c1_dev_slice_is_c1s_in_distribution_call_one_slice_apart_from_slice
 def test_the_committed_config_names_the_five_hard_families_and_the_seals_pin():
     r = CFG["run5"]
     assert r["dev_hard6"] == list(D.DEV_HARD5) and r["dev_hard6_size"] == 5 and r["c1_dev_file"] == "c1_dev.jsonl"
-    assert r["heldout"] == {"file": "/Users/burtonchatelain/valedia-data/tinker_gym/sealed_c2_run5/out/heldout_run5.jsonl",
+    assert r["heldout"] == {"file": "~/valedia-data/tinker_gym/sealed_c2_run5/out/heldout_run5.jsonl",
                             "sha256": "32aa960cd3696e38a3198ce713ece1dcbc6e02e6a4297b22598ed438d3a0d43a"}
 
 
@@ -819,7 +882,8 @@ def test_in_the_built_train_a_project_import_is_as_likely_unclear_as_no_import_a
     assert 0.2 < sum(bool(D._IMPORT_LINE.search(i["code"])) for i in built["train"] if i["truth"] != "UNCLEAR") / sum(i["truth"] != "UNCLEAR" for i in built["train"]) < 0.4
 
 
-_REF = {"pooled_shortcut_auc": 0.6, "unclear_dev_auc": 0.6, "unclear_offenders": {"train": 0, "dev": 0}}
+_REF = {"pooled_shortcut_auc": 0.6, "unclear_dev_auc": 0.6, "unclear_offenders": {"train": 0, "dev": 0},
+        "length_auc": {"train": {"lines": 0.5, "defs": 0.5}, "dev": {"lines": 0.5, "defs": 0.5}}}
 
 
 def test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_no_op_a_pooled_auc_or_a_token_breaks(monkeypatch):
@@ -899,7 +963,21 @@ def test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_n
     two = [dict(i, family="fg"[j % 2], truth=i["truth"] if i["truth"] == "UNCLEAR" else ("LEAK" if j % 4 < 2 else "CLEAN")) for j, i in enumerate(carry)]   # (two families, both labels: R3c is defined)
     assert D.check_properties(split(train=two, dev=[dict(i, id="d" + i["id"]) for i in two]), reference=dict(_REF, unclear_dev_auc=1.0, pooled_shortcut_auc=1.0))["unclear_dev_auc"] \
         == {"data5": 1.0, "data4": 1.0}
-
+    longer = [{"id": f"g{j}", "family": "fg"[j % 2], "truth": "UNCLEAR" if j < 20 else ("LEAK" if j % 4 < 2 else "CLEAN"),
+               "code": "def g(s):\n    return s\n\n\ndef feature(df):\n    y = g(df)\n    return y\n" if j < 20 else "def feature(df):\n    return df\n"} for j in range(100)]
+    with pytest.raises(D.BuildError, match=r"train: the length of the code tells UNCLEAR from decidable \(F1; measure, AUC, bound\): \[\('lines', 1.0, 0.6\), \('defs', 1.0, 0.6\)\]"):
+        D.check_properties(split(train=longer), reference=dict(_REF, pooled_shortcut_auc=1.0))
+    assert D.check_properties(split(train=longer), reference=dict(_REF, pooled_shortcut_auc=1.0, length_auc={"train": {"lines": 0.96, "defs": 0.96}}))["length_auc"]["data5"]["train"] \
+        == {"lines": 1.0, "defs": 1.0}
+    got = D.check_properties(split(dev=longer), reference=_REF)["length_auc"]                                       # (stock Dev code that is long: reported, not gated)
+    assert got["data5"]["dev"] == got["dev_stock_only"] == {"lines": 1.0, "defs": 1.0} and got["dev_known_limitation"] == D.DEV_LENGTH_NOTE
+    raised = [dict(i, template="centered_window/rescued") if i["truth"] == "UNCLEAR" else i for i in longer] + \
+             [dict(i, id="s" + i["id"], code="def feature(df):\n    return df\n") for i in longer if i["truth"] == "UNCLEAR"]
+    with pytest.raises(D.BuildError, match=r"dev: the run-5 items raise the length AUC above the stock-only split's \(F1; measure, AUC, stock-only AUC, bound\): \[\('lines', 0.75, 0.5, 0.52\)"):
+        D.check_properties(split(dev=raised), reference=_REF)
+    flat = [{"id": "c", "template": "centered_window/rescued", "truth": "CLEAN", "detector": "feature", "meta": {}, "code": r5.replace("x.shift(2)", "x - x")}]
+    with pytest.raises(D.BuildError, match=r"items of run-5 templates whose executed output is constant across rows \(F2\): \[\('c', 'centered_window/rescued'\)\]"):
+        D.check_properties(split(train=flat), reference=_REF)
 
 def test_the_project_decoy_rate_puts_a_project_module_into_about_a_third_of_the_decidable_draws():
     wrapped = D._with_project_decoy(D._structural("shift_align")[0])                                                 # (the sealed template, unwrapped)
@@ -1009,6 +1087,9 @@ K_R3A = [("test_r3a_passes_over_the_decorations_counts_the_project_ones_and_catc
 K_NOOP = [("test_a_no_op_is_an_identity_operation_and_a_real_operation_is_not",)]
 K_R3C = [("test_comments_are_stripped_before_the_pooled_auc_and_it_is_the_seals_shortcut_auc",)]
 K_R4TOK = [("test_a_token_tells_unclear_when_most_items_holding_it_are_unclear_whatever_word_it_is",)]
+K_LEN = [("test_the_length_aucs_read_lines_and_top_level_defs_and_the_bound_is_run_4s_value_plus_slack",)]
+K_FLAT = [("test_a_run5_item_whose_executed_output_is_constant_is_caught_and_a_varying_one_is_not",)]
+K_STOCKDECOY = [("test_a_stock_decoy_line_is_told_from_the_code_of_its_template_or_kind",)]
 K_R4ORIG = [("test_a_token_over_the_cap_is_gated_only_when_run5_code_writes_it_and_the_stock_split_does_not_hold_it_over_the_cap",)]
 K_AUC = [("test_the_auc_of_a_constant_on_the_pivot_lines_is_one_for_a_giveaway_and_a_half_for_none_and_a_missing_integer_is_a_cue",)]
 K_LEAD = [("test_every_template_that_draws_a_lead_and_a_gap_draws_the_same_constants_for_leak_and_clean",)]
@@ -1107,11 +1188,23 @@ MUT = {
     "R4_token_gate_off": ("        if gated:\n", "        if False:\n", K_PROPS),
     "R4_ignores_run5_tokens": ('        if t in voc["run5"] and not (', '        if False and t in voc["run5"] and not (', K_R4ORIG),
     "R4_gates_stock_tokens": ('        gated = [r[:3] for r in rows if r[3] == "run-5"]', "        gated = [r[:3] for r in rows]", K_PROPS),
-    "R4_stock_split_keeps_run5_items": ('if not is_run5_template(i.get("template") or "")]', "]", K_R4ORIG),
+    "R4_stock_split_keeps_run5_items": ('for i in items if not is_run5_item(i)]', "for i in items]", K_R4ORIG),
     "R4_token_cap_open": ("R4_TOKEN_CAP = 0.35 ", "R4_TOKEN_CAP = 1.0 ", K_R4TOK),
     "R4_min_items_huge": ("R4_MIN_ITEMS = 30\n", "R4_MIN_ITEMS = 3000\n", K_R4TOK),
     "R4_tokens_case_sensitive": ("    cv = CountVectorizer(min_df=2, binary=True)\n", "    cv = CountVectorizer(min_df=2, binary=True, lowercase=False)\n", K_R4TOK),
     "R4_dev_auc_gate_off": ('    if (bow is None and tr and dv) or (bow is not None and (ref["unclear_dev_auc"] is None or bow > ref["unclear_dev_auc"])):', "    if False:", K_PROPS),
+    "F1_train_gate_off": ("    if long_:\n", "    if False:\n", K_PROPS),
+    "F1_run5_contribution_gate_off": ("    if added:\n", "    if False:\n", K_PROPS),
+    "F1_stock_dev_gated": ("    added = length_run5_offenders(dv)\n", '    added = length_offenders(dv, ref.get("length_auc", {}).get("dev"))\n', K_PROPS),
+    "F1_run5_compared_with_itself": ("    got, base, out = length_aucs(items), length_aucs(without_run5(items)), []\n", "    got, base, out = length_aucs(items), length_aucs(items), []\n", K_LEN),
+    "F1_bound_ignores_run_4": ("        bound = round(max(LENGTH_AUC_FLOOR, (r if r is not None else 0.0) + LENGTH_AUC_SLACK), 4)", "        bound = LENGTH_AUC_FLOOR", K_LEN),
+    "F1_lines_unmeasured": ('    lines = [len(i["code"].rstrip("\\n").split("\\n")) for i in items]', "    lines = [0 for i in items]", K_LEN),
+    "F1_defs_unmeasured": ('    defs = [_top_defs(i["code"]) for i in items]', "    defs = [0 for i in items]", K_LEN),
+    "F2_gate_off": ('    if flat["constant"]:\n', "    if False:\n", K_PROPS),
+    "F2_nothing_is_constant": ("        if v.nunique() > 1:\n", "        if v.nunique() > 0:\n", K_FLAT),
+    "F2_stock_items_checked": ('        if it["truth"] not in ("LEAK", "CLEAN") or not is_run5_item(it):', '        if it["truth"] not in ("LEAK", "CLEAN"):', K_FLAT),
+    "F3_decoy_source_dropped": ('else "stock decoy line" if t in voc.get("decoy", ())', 'else "stock decoy line" if False', K_R4ORIG),
+    "F3_decoys_read_as_template_code": ("                    tpl.append(own)\n", "                    tpl.append(c)\n", K_STOCKDECOY),
     "R4_dev_auc_not_relative": ('or bow > ref["unclear_dev_auc"])):', "or bow > 1.0)):", K_PROPS),
 }
 

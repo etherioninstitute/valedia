@@ -485,8 +485,10 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   `group_aggregate/rescued` (`groupby(ts // w).transform` shifted by the width), `asof_merge_direction/nearest` and `/forward` (key arithmetic decides), `full_sample_rank/numpy_one`
   (`_fr_numpy`); their makers stay as `REMOVED_H1`, the controls. The stock templates that show a construct (nine: `dataflow_shift/names`, `full_sample_rank/numpy`, `full_sample_rank/pandas`,
   `group_aggregate/transform`, `index_gather/iloc`, `lagged_helper_net/helper`, `roll_wrap/roll`, `shift_chain_cancel/chain`, `reverse_in_function/helper`) are the sealed generator's own:
-  reported in the manifest (`properties.stock_cousins_reported`), never gated. Every rescue now comes from its own family's spec (RUN5_BLOCKLIST.md): `anchor_last/rescued_loop` anchors on
-  `x.iloc[:N][-1]` (`N = len(x)` against `k + 1`), `bfill/rescued_limit` and `/rescued_assign` keep `bfill` in both twins and differ in the shift that reads it back. The nearest Dev-Hard5
+  reported in the manifest (`properties.stock_cousins_reported`), never gated. Every rescue now comes from its own family's spec (RUN5_BLOCKLIST.md): `anchor_last/rescued_loop` measures the bar against
+  a running level of its series (the running peak or trough, an expanding, rolling or exponential mean) read at `ref.iloc[:N][-1]`: `N = len(ref)` anchors every row to the
+  level's last value (the whole period's end, broadcast back: LEAK), `k + 1` to the level as of the row (CLEAN: a drawdown from the peak, a ratio to the trailing mean; never
+  the bar against itself, whose output was constant in repair 4), `bfill/rescued_limit` and `/rescued_assign` keep `bfill` in both twins and differ in the shift that reads it back. The nearest Dev-Hard5
   neighbour of every new template is in `properties.dev_hard5_neighbour`.
 - **No dead code and no no-op in the run-5 templates' items (R3a, R3b):** the per-family token gate and its decoy lines (`FAMILY_TOKEN_DECOY_SPECS`, the `_two` decoys of the
   run-5 templates) are gone. `dead_bindings` is an AST def-use pass from the entry functions (`feature`, `backtest`, `decide`, `split`) back through every binding: a statement whose
@@ -500,11 +502,25 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   vocabulary, fitted on Train, scores Dev's UNCLEAR with an AUC no higher than run 4's data under the same code (`unclear_bow_auc`; both in `properties.unclear_dev_auc`). Every
   token held by 30 items or more with P(UNCLEAR | token) above 0.35 gets an origin (`unclear_token_origins`): "run-5" when run-5 code writes it (raw draws of the run-5
   templates, kinds and project decoration, `origin_vocabularies`) and the split as the stock generator alone would write it (`without_run5`) does not hold it over the cap;
-  only those are gated. The rest are reported in `properties.unclear_tokens.*.over_cap` with their source: a stock UNCLEAR kind, a stock template, `c2_tasks` decoration, or
-  blocklist 3b's design (`R4_DESIGN_KINDS`: `unclear_partial`, whose decidable twin is a train family).
+  only those are gated. The rest are reported in `properties.unclear_tokens.*.over_cap` with their source, by provenance: a stock UNCLEAR kind or a stock template
+  (its own code), a stock decoy line (a dead statement of those draws, e.g. `_F_DECOYS`' `next_bar`, `n_rows`, `first_close`), `c2_tasks` decoration, or blocklist 3b's design (`R4_DESIGN_KINDS`: `unclear_partial`, whose decidable twin is a train family).
   Dev's UNCLEAR quotas were re-balanced for this: `unclear_sort_key` drops from 63 to 24 items (config_object 75, callable_argument 75, partial 76; still 250, 20%), because
   every one of its items writes `sort_values` and `sort_index` and only the 45 decidable `sort_then_cumulate` items of Dev do, which put those run-5 words at P(UNCLEAR) 0.58;
   a quota, not a new spelling (manifest `dev_unclear_quota_change`).
+- **The length of the code does not tell UNCLEAR in Train, and run 5 adds none in Dev (F1):** in Train the AUC of the line count and of the number of top-level
+  defs, UNCLEAR against decidable, is at most max(0.60, run 4's same AUC + 0.05) (`length_aucs`, `length_offenders`). In Dev only run 5's contribution is gated:
+  each AUC is at most the stock-only split's (`without_run5`) + 0.02 (`length_run5_offenders`). Both runs and the stock-only Dev numbers are in
+  `properties.length_auc`.
+- **Known limitation of the Dev UNCLEAR measurement (reported, not gated):** in Dev the line count tells UNCLEAR from decidable with AUC about 0.72 and the
+  top-level-def count with about 0.68 (run 4: 0.51 / 0.52). The cause is stock code under the R6 composition. The stock kinds `unclear_partial` (about 26 lines,
+  two or more defs in every item) and `unclear_callable_argument` (two or more defs in about 65%) are longer than the short stock Dev families. R6's 8 x 45 + 2 x 70
+  pairs hold the long `visible_callable` and `visible_config` families to 45 pairs each, where run 4's Dev had 158 items of each. The stock-only Dev split reads
+  higher than the whole one, so run 5 does not add to it. The model learns from Train only, where length tells nothing, so this Dev correlation cannot become a
+  learned shortcut; a Dev score on UNCLEAR may still partly reward a length rule. Changing the Dev composition was rejected because it would gut the per-family
+  Dev counts. Recorded in the manifest as `properties.length_auc.dev_known_limitation`.
+- **No run-5 item computes a constant (F2):** every LEAK / CLEAN item of a run-5 template is run on the frame its detector reads (`executed_output`); none may return an
+  output that is constant across rows (`constant_output_items`; counts in `properties.constant_outputs`).
+- Run 4's data (the references of R3c, R4 and F1) is read from `~/valedia-bigrun/tinker-c2r35/data4` (`DATA4_DIR`) or from `--data4-dir`.
 - **No constant gives the truth away (R2), in every train family, none exempt:** the lead and the gap of a lag shape are drawn so that either one differs between the
   twins (a coin), so the last, the first and the largest unsigned integer on the pivot lines (a pivot line with no integer counts as the value below every integer) have an
   AUC in [0.35, 0.65]. Stock families whose own draws are out of band (`fill_close_open`, `full_sample_rank`, `reversed_pass`, `lagged_helper_net`, `visible_partial`) get
@@ -512,10 +528,12 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
 - **Project imports do not tell UNCLEAR from decidable:** P(UNCLEAR | the code imports a stand-in project module) equals P(UNCLEAR | no import) within 0.05 in Train
   (about 0.20 each; Dev has no project import). The sibling helper names of `omitted_helper_source` (`to_float`, `fill_gaps`, ...) also stand in decidable items.
 - `full_sample_rank` is a structural rewrite (not rescued); rescued pairs are 62-68% of the train pairs (66.45%). `zero_phase_filter` rescues contrast filtfilt with causal
-  lfilter (taps reversed), with no prefix slice.
+  lfilter (taps reversed), with no prefix slice. Reversing symmetric taps is by design: it teaches that a kernel's orientation is not time's orientation.
 - The UNCLEAR kinds that read a value from a project module (`omitted_env_setting`, `omitted_classattr_base`, `omitted_helper_source`) are run against stand-in
   `labkit` / `alphalab` / `quantkit` packages the module registers in `sys.modules`; a share of the decidable items shows the same imports on a line no output depends on,
-  so the import alone does not give an UNCLEAR item away (module-level decoration; reported, see R3a).
+  so the import alone does not give an UNCLEAR item away. These project-module blocks are DEAD BY DESIGN (about 1170 train items): module-level lines no output depends
+  on, realistic noise of the same kind as `c2_tasks`' own decoration. They remove the cue "a project import or a config read means UNCLEAR" and write no word that gives
+  UNCLEAR away; R3a passes over them and counts them (`properties.honesty.*.project_decoration_items`).
 - `replay.jsonl` is `c2_tasks.replay_items(600)` (as run 4); `c1_dev.jsonl` is C1's in-distribution Call-1 eval slice (a), built as the trainer builds C1's slices.
   `run5.heldout` (`file`, `sha256`) is the seal ticket's pin; the held-out file is never read here.
 - **Per-step loss:** every `run5_step` line of `metrics.jsonl` now carries `loss` (the step's returned `loss`, else its first `loss...` metric, any finite real number
