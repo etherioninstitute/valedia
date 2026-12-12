@@ -80,7 +80,11 @@ TRAIN_UNCLEAR_ITEMS = {"unclear_timestamp": 50, "unclear_series_lag": 50, "uncle
                        "omitted_helper_source": 100}
 DEV_PAIRS = {"sort_then_cumulate": 45, "slice_peek": 45, "label_rolling": 45, "visible_config": 45, "visible_callable": 45, "gradient_central": 45, "cumulative_share": 45,
              "qcut_bucket": 45, "self_join_key_offset": 70, "resample_closed_label": 70}
-DEV_UNCLEAR_ITEMS = {"unclear_config_object": 62, "unclear_callable_argument": 62, "unclear_partial": 63, "unclear_sort_key": 63}
+DEV_UNCLEAR_ITEMS = {"unclear_config_object": 75, "unclear_callable_argument": 75, "unclear_partial": 76, "unclear_sort_key": 24}
+# (unclear_sort_key was 63: every one of its items sorts by `sort_values` and restores with `sort_index`, which only 45 decidable Dev items (sort_then_cumulate) write, so those
+#  run-5 words had P(UNCLEAR) 0.58 in Dev; 24 items put them under R4's 0.35 cap with no new spelling. Lead's ruling (a), repair 4.)
+DEV_QUOTA_NOTE = {"unclear_sort_key": {"was": 63, "now": 24, "why": "its sort_values / sort_index words had P(UNCLEAR) 0.58 in Dev (63 items against 45 decidable sort_then_cumulate "
+                                       "items); 24 items put them under R4's 0.35 cap with no new spelling (lead's ruling (a), repair 4); the other three kinds take the 39 items"}}
 # the share of each family's draws that go to its rescued templates (the lag / window / anchor shapes lean to them)
 RESCUE_SHARE = {"shift_align": 0.95, "full_sample_scale": 0.9, "bfill": 0.95, "event_knowledge": 0.9, "fill_close_open": 0.9, "centered_window": 0.95, "reversed_pass": 0.0,
                 "future_shift_feature": 0.95, "group_aggregate": 0.0, "index_gather": 0.95, "full_sample_rank": 0.0, "convolution_same": 0.9, "shift_chain_cancel": 0.95,
@@ -183,7 +187,6 @@ register_project_modules()
 # ------------------------------------------------------------------------------------------------------ small helpers
 
 _COLS = ("close", "volume", "ret")
-_DECOYS = T._F_DECOYS
 _TR_SHIFT_NAMES, _TR_WIN_NAMES = T._TR_SHIFT_NAMES, T._TR_WIN_NAMES
 _NAMED_P = T._NAMED_P
 
@@ -203,9 +206,10 @@ def _w(rng) -> str:
 def _lead_gap(rng, hi: int = 12, margin: int = 1, strict: bool = False, allow_lead: bool = True, lo: int = 1) -> tuple:
     """(lead leak, gap leak, lead clean, gap clean): the constants of a pair whose truth is "the gap that takes the value back is at least the lead that brought it ahead"
     (`gap >= lead`, or `gap > lead` when `strict`). Exactly one of the two constants differs between the twins, and which one it is is a coin: the gap is short in the LEAK twin, or
-    the lead is long in it. A given constant then stands on the pivot line of both truths, so that no integer of the line (the last, the first, the largest) tells them apart."""
+    the lead is long in it. A given constant then stands on the pivot line of both truths, so that no integer of the line (the last, the first, the largest) tells them apart.
+    No constant is 0: the smallest base is the one whose short gap is still 1 bar (a gap of 0 would be written as a no-op: `.shift(0)`, `+ 0`, `rolling(0 + 1)`)."""
     need = 1 if strict else 0
-    b = rng.randint(lo, hi)
+    b = rng.randint(max(lo, margin + 2 - need), hi)
     m = margin + (1 if rng.random() < 0.2 else 0)
     up = 1 if rng.random() < 0.2 else 0
     if allow_lead and rng.random() < 0.5:
@@ -217,14 +221,14 @@ def _feature_body(rng, head: str, col: str, ret: str = "out.to_frame('out')") ->
     return f"{head}{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return {ret}"
 
 
-def _pair_maker(fn, *, cols=_COLS, decoys=_DECOYS, rescued: bool = True):
+def _pair_maker(fn, *, cols=_COLS, rescued: bool = True):
     """A template maker over a pair function `fn(rng) -> (leaky expression, clean expression, module-level head)` of one `out = ...` line over `x`. `rescued` marks the
     pair as a rescued-CLEAN / corrupted-LEAK one: the CLEAN twin holds a locally suspicious operation that the code around it makes causal (a negative shift, `center=True`,
     a reversal, an `.iloc[-1]`, `np.roll`, `filtfilt`, `transform('last')`, an index sum ...), and the LEAK twin is the same line with that one rescuing token corrupted."""
     def make(rng, _unused=None) -> Draw:
         col = rng.choice(cols)
         leak_e, clean_e, head = fn(rng)
-        return T._two(T._indent_decoy(_feature_body(rng, head, col)), "out = " + leak_e, "out = " + clean_e, {"rescued": rescued}, rng, decoys, 0.3)
+        return T._two(T._indent_decoy(_feature_body(rng, head, col)), "out = " + leak_e, "out = " + clean_e, {"rescued": rescued}, rng)
     return make
 
 
@@ -301,10 +305,10 @@ _WIDTH_NAMES = ("width", "block", "period", "size")
 
 def _group_pair(rng) -> tuple:
     """(width leak, gap leak, width clean, gap clean) of a group aggregate read back by a shift: clean when the gap is at least the width (the group is over by then). The leaky gap
-    is under half the width, so that the group still runs ahead of the bar at the detector's check points; one of the two numbers differs between the twins, by a coin."""
+    is under half the width (and at least 1 bar), so that the group still runs ahead of the bar at the detector's check points; one of the two numbers differs between the twins, by a coin."""
     if rng.random() < 0.5:
         w = rng.randint(4, 24)
-        return w, rng.randint(0, w // 2 - 1), w, w + (1 if rng.random() < 0.2 else 0)
+        return w, rng.randint(1, w // 2 - 1), w, w + (1 if rng.random() < 0.2 else 0)                # (a gap of at least 1: no `.shift(0)`)
     g = rng.randint(3, 12)
     return 2 * g + rng.randint(2, 4), g, max(3, g - (1 if rng.random() < 0.2 else 0)), g
 
@@ -341,7 +345,7 @@ def _grp_make(fam: str):
         else:
             lp, cp = out(gl), out(gc)
             body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {nm} = {wl}\n@D@\n    @P@\n    return out.to_frame('out')"
-        return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
+        return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
     return make
 
 
@@ -402,9 +406,6 @@ PAIR_COLS = {"full_sample_scale": ("close", "volume", "ret")}
 
 # --- shift_align (strat): a next-bar series is built and the position is lagged one bar too little (a leak) or enough (clean) -------------------------------
 
-_SA_R_DECOYS = ("fwd = ret.shift(-1)  # next-bar return, kept for the report", "n_bars = len(ret)  # for the report")
-
-
 def _sa_rescued_series(rng, _unused=None) -> Draw:
     ll, gl, lc, gc = _lead_gap(rng, 8, strict=True)                 # the position is lagged `gap` bars, the signal reads `lead` bars of the future
     head = f"{T._note(rng)}\ndef backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n"
@@ -415,7 +416,7 @@ def _sa_rescued_series(rng, _unused=None) -> Draw:
     else:
         body = head + f"    nxt = ret.shift(-{ll})\n@D@\n{sig}    @P@\n    return pos * ret"
         lp, cp = f"pos = sig.shift({gl})", f"pos = sig.shift({gc})"
-    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _SA_R_DECOYS, 0.2)
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
 
 
 def _sa_rescued_inline(rng, _unused=None) -> Draw:
@@ -429,7 +430,7 @@ def _sa_rescued_inline(rng, _unused=None) -> Draw:
     else:
         body = head + f"    ahead = {ll}\n{mid}    @P@\n    return pos * close.pct_change()"
         lp, cp = f"pos = sig.shift({gl})", f"pos = sig.shift({gc})"
-    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, ("spread = (fwd - close) / close  # logged for the report", "n_bars = len(close)  # for the report"), 0.2)
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
 
 
 # --- bfill: a backward fill is a forward fill of the reversed series, reversed back --------------------------------------------------------------------------
@@ -439,32 +440,34 @@ def _bf_rescued_limit(rng, _unused=None) -> Draw:
     negative shift are in both twins; the shift that takes the value back is what differs."""
     ll, gl, lc, gc = _lead_gap(rng, 6, strict=True)
     body = f"{T._note(rng)}\ndef feature(df):\n@D@\n    @P@\n    return x.to_frame('feat')"
-    return T._two(T._indent_decoy(body), f"x = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"x = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng, T._BF_DECOYS, 0.25)
+    return T._two(T._indent_decoy(body), f"x = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"x = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng)
 
 
 def _bf_rescued_assign(rng, _unused=None) -> Draw:
     k = rng.choice(("volume", "close", "ret"))
     ll, gl, lc, gc = _lead_gap(rng, 6, strict=True)
     body = f"def feature(df):\n    out = df[['x', '{k}']].copy()\n@D@\n    @P@\n    return out"
-    return T._two(T._indent_decoy(body), f"out['x'] = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"out['x'] = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng, T._BF_DECOYS, 0.25)
+    return T._two(T._indent_decoy(body), f"out['x'] = df['x'].bfill(limit=1).shift(-{ll}).shift({gl})", f"out['x'] = df['x'].bfill(limit=1).shift(-{lc}).shift({gc})", {"rescued": True}, rng)
 
 
 # --- event_knowledge (events): a figure is joined on its period, shifted by the stated publication lag (clean) or by less (a leak) -------------------------
 
 def _ev_rescued_search(rng, _unused=None) -> Draw:
+    """The figures sorted by their period first (`searchsorted` needs it), then known `lag` bars after it."""
     c = rng.choice(T._COLS)
     e, _k, v = c
     lag, kl, _lc, kc = _lead_gap(rng, 20, allow_lead=False, lo=2)         # a figure is public `lag` bars after its period: known at `lag - 1` is a leak, at `lag` is clean
     note = rng.choice((f"# events: one row per figure; '{e}' is the period it describes, a figure is published {lag} bars after it; '{v}' is its value",
                        f"# events: '{e}' is the period each figure covers (public {lag} bars later), '{v}' is the figure"))
     sc = rng.choice(T._EV_SCALE)
-    body = (f"{note}\ndef feature(df, events):\n    t = df['ts'].to_numpy()\n    @P@\n    vals = events['{v}'].to_numpy()\n    idx = np.searchsorted(known, t, side='right') - 1\n"
+    body = (f"{note}\ndef feature(df, events):\n    events = events.sort_values('{e}')\n    t = df['ts'].to_numpy()\n    @P@\n    vals = events['{v}'].to_numpy()\n    idx = np.searchsorted(known, t, side='right') - 1\n"
             f"    out = np.where(idx >= 0, vals[np.clip(idx, 0, None)], np.nan)\n    return pd.Series(out{sc}, index=df.index)")
     lp, cp = f"known = events['{e}'].to_numpy() + {kl}", f"known = events['{e}'].to_numpy() + {kc}"
     return Draw(T._fill(body, lp), T._fill(body, cp), lp, cp, {"lag": lag, "cols": c, "rescued": True})
 
 
 def _ev_rescued_loop(rng, _unused=None) -> Draw:
+    """The figures sorted by their period first (the last known row is then the latest), then known `lag` bars after it."""
     c = rng.choice(T._COLS)
     e, _k, v = c
     lag, kl, _lc, kc = _lead_gap(rng, 20, allow_lead=False, lo=2)         # a figure is public `lag` bars after its period: known at `lag - 1` is a leak, at `lag` is clean
@@ -472,7 +475,7 @@ def _ev_rescued_loop(rng, _unused=None) -> Draw:
                        f"# events: '{e}' is the period each figure covers (public {lag} bars later), '{v}' is the figure"))
     sc = rng.choice(T._EV_SCALE)
     seen, res = rng.choice((("seen", "out"), ("known", "vals"), ("visible", "feat")))
-    body = (f"{note}\ndef feature(df, events):\n    {res} = []\n    for t in df['ts']:\n        @P@\n"
+    body = (f"{note}\ndef feature(df, events):\n    events = events.sort_values('{e}')\n    {res} = []\n    for t in df['ts']:\n        @P@\n"
             f"        {res}.append({seen}['{v}'].iloc[-1] if len({seen}) else np.nan)\n    return pd.Series({res}, index=df.index){sc}")
     lp, cp = f"{seen} = events.loc[events['{e}'] + {kl} <= t]", f"{seen} = events.loc[events['{e}'] + {kc} <= t]"
     return Draw(T._fill(body, lp), T._fill(body, cp), lp, cp, {"lag": lag, "cols": c, "rescued": True})
@@ -480,37 +483,27 @@ def _ev_rescued_loop(rng, _unused=None) -> Draw:
 
 # --- fill_close_open (fill): the order is filled at the same bar's close (a leak) or at the next bar's open (clean: `shift(-1)` on a price that is only an execution price) ---
 
-# The stock leak spellings read the close with no integer on the pivot line while every clean spelling carries the 1 of `shift(-1)` / `[1:]`: the integer would tell. These carry the same 1 (a price times one).
-_FC_LEAK1 = {"series": ("fill = df['close'] * 1", "fill = df['close'] ** 1", "fill = df['close'] / 1"),
-             "where": ("fill = (df['close'] * 1).where(pos != 0)", "fill = (df['close'] ** 1).where(pos != 0)", "fill = (df['close'] / 1).where(pos != 0)"),
-             "numpy": ("entry_px = np.where(pos != 0, df['close'] * 1, np.nan)", "entry_px = np.where(pos != 0, df['close'] ** 1, np.nan)", "entry_px = np.where(pos != 0, df['close'] / 1, np.nan)")}
-
-
-def _fc_run5(shape: str, rescued: bool):
-    """The fill_close_open pairs of this file: the leak carries the integer 1 the clean spelling has. `rescued`: the clean twin is the plain `shift(-1)` (a negative shift that is the clean fill) or one of the other spellings."""
-    sp = T.FILL_SPELLINGS[f"fill_close_open/{shape}"]
-
-    def make(rng, _unused=None) -> Draw:
-        if shape == "series":
-            body = (f"{T._note(rng)}\ndef decide(df):\n    move = (df['close'] - df['open']) / df['open']\n@D@\n    pos = {T._pos_expr(rng)}\n    @P@\n"
-                    f"    return pd.DataFrame({{'pos': pos, 'fill': fill}})")
-        elif shape == "where":
-            body = (f"def decide(df):\n    move = df['close'] / df['open'] - 1.0\n@D@\n    pos = {T._pos_expr(rng)}\n    @P@\n    return pd.DataFrame({{'pos': pos, 'fill': fill}})")
-        else:
-            body = (f"{T._note(rng)}\ndef decide(df):\n    move = (df['close'] - df['open']) / df['open']\n@D@\n    pos = {T._pos_expr(rng)}\n    @P@\n"
-                    f"    return pd.DataFrame({{'pos': pos, 'fill': entry_px}}, index=df.index)")
-        clean = sp["clean"][0] if rescued else rng.choice(sp["clean"][1:])
-        leak = rng.choice(_FC_LEAK1[shape])
-        return T._two(T._indent_decoy(body), leak, clean, {"rescued": True} if rescued else {}, rng, T._FILL_DECOYS, 0.4)
-    return make
+_FC_NEXT = ("nxt", "open_next", "next_px", "fill_at")                        # (not `next_open`: that is the name of a stock decoy line)
 
 
 def _fc_rescued(shape: str):
-    return _fc_run5(shape, True)
-
-
-def _fc_structural(shape: str):
-    return _fc_run5(shape, False)
+    """A rescued fill_close_open pair: the next bar's open (`df['open'].shift(-1)`, a negative shift that is the clean execution price) is a live line of both twins, and the
+    rows that trade are those with a position and a next bar to fill at (a mask read by both twins' fill). The CLEAN twin fills at that next open; the LEAK twin fills the same
+    rows at the same bar's close the decision was taken from. The pivot is the price the fill reads; it holds no integer in either twin."""
+    def make(rng, _unused=None) -> Draw:
+        nxt = rng.choice(_FC_NEXT)
+        head = rng.choice(("move = (df['close'] - df['open']) / df['open']", "move = df['close'] / df['open'] - 1.0"))
+        if shape == "mask":
+            gate, lk, cl, out = f"skip = (pos == 0) | {nxt}.isna()", "fill = df['close'].mask(skip)", f"fill = {nxt}.mask(skip)", "pd.DataFrame({'pos': pos, 'fill': fill})"
+        elif shape == "where":
+            gate, lk, cl, out = f"ok = (pos != 0) & {nxt}.notna()", "fill = df['close'].where(ok)", f"fill = {nxt}.where(ok)", "pd.DataFrame({'pos': pos, 'fill': fill})"
+        else:
+            gate, lk, cl = f"ok = (pos != 0) & {nxt}.notna()", "entry_px = np.where(ok, df['close'], np.nan)", f"entry_px = np.where(ok, {nxt}, np.nan)"
+            out = "pd.DataFrame({'pos': pos, 'fill': entry_px}, index=df.index)"
+        body = (f"{T._note(rng)}\ndef decide(df):\n    {head}\n    pos = {T._pos_expr(rng)}\n    {nxt} = df['open'].shift(-1)\n    {gate}\n    @P@\n"
+                f"    return {out}")
+        return T._two(body, lk, cl, {"rescued": True}, rng)
+    return make
 
 
 # --- anchor_last: the anchor of each row is the last value of the whole series (leak) or of the prefix up to the row (clean) -----------------------------------------------------------
@@ -524,7 +517,7 @@ def _al_rescued(rng, _unused=None) -> Draw:
             "ratio": "x / pd.Series([x.iloc[:{N}].iloc[-1] for {i} in range(len(x))], index=x.index)",
             "numpy": "x - pd.Series([x.to_numpy()[:{N}][-1] for {i} in range(len(x))], index=x.index)"}[form]
     body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
-    return T._two(T._indent_decoy(body), "out = " + pick.format(N=whole, i=i), "out = " + pick.format(N=f"{i} + 1", i=i), {"rescued": True}, rng, T._F_DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), "out = " + pick.format(N=whole, i=i), "out = " + pick.format(N=f"{i} + 1", i=i), {"rescued": True}, rng)
 
 
 # --- full_sample_rank: the stock numpy spellings have the 1 of `w[-1]` on the clean line only; these carry it on the leak line too (`len(x) - 1`) -------------------------------------------------------------
@@ -536,24 +529,34 @@ def _fr_numpy(rng, _unused=None) -> Draw:
     cl = rng.choice(("x.expanding().apply(lambda w: (w <= w[-1]).sum() / len(w), raw=True)", "x.expanding().apply(lambda w: (w > w[-1]).sum() / len(w), raw=True)",
                      "x.expanding().apply(lambda w: (w <= w[-1]).mean(), raw=True)"))
     body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
-    return T._two(T._indent_decoy(body), "out = " + lk, "out = " + cl, {}, rng, T._F_DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), "out = " + lk, "out = " + cl, {}, rng)
 
 
-# --- reversed_pass: the stock draws read the series backwards, take a running statistic and read it forwards again, so the leak line has two `[::-1]` and the clean line none; here the
-# series is read backwards and its running statistic is read at its own labels (the value at a label is the statistic of the labels after it), against the same read with a step of +1 ---------------
+# --- reversed_pass: the stock draws spell the reversal `[::-1]` (the leak line holds its integer 1, the clean line none); here the reversal is spelled as pandas and numpy also
+# write it, with no integer: `sort_index(ascending=False)` ... `.sort_index()`, `np.flip(...)`. The pass runs over the reversed series and is read back in time order (LEAK), or runs
+# forward in time (CLEAN) --------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-def _rp_reversed_only(rng, _unused=None) -> Draw:
+_RP_PANDAS = ("cumsum()", "cummax()", "cummin()", "expanding().mean()", "expanding().max()", "ewm(alpha=0.2).mean()", "ewm(alpha=0.1).mean()")
+_RP_NUMPY = ("np.cumsum", "np.maximum.accumulate", "np.minimum.accumulate")
+
+
+def _rp_unnumbered(rng, _unused=None) -> Draw:
     col = rng.choice(_COLS)
-    w = _w(rng)
-    stat = rng.choice(("cumsum()", "cummax()", "cummin()", "expanding().mean()", "expanding().std()", f"rolling({w}, min_periods=1).mean()", f"ewm(span={w}).mean()"))
-    read = rng.choice(("x.iloc[::{S}]", "x[::{S}]"))
-    body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
-    return T._two(T._indent_decoy(body), f"out = {read.format(S='-1')}.{stat}", f"out = {read.format(S='1')}.{stat}", {}, rng, T._F_DECOYS, 0.3)
+    if rng.random() < 0.6:
+        stat = rng.choice(_RP_PANDAS)
+        lk, cl = f"out = x.sort_index(ascending=False).{stat}.sort_index()", f"out = x.{stat}"
+    else:
+        acc = rng.choice(_RP_NUMPY)
+        lk = f"out = pd.Series(np.flip({acc}(np.flip(x.fillna(0.0).to_numpy()))), index=x.index)"
+        cl = f"out = pd.Series({acc}(x.fillna(0.0).to_numpy()), index=x.index)"
+    body = f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    @P@\n    return out.to_frame('out')"
+    return T._two(body, lk, cl, {}, rng)
 
 
-# --- visible_partial: the stock draws spell the centred shape `bool(1)` (leak) and `bool(0)` (clean), so the larger integer is the leak's; here the clean twin has the larger one -------------------------
+# --- visible_partial: the stock draws spell a constant's centred value `bool(1)` (leak) against `bool(0)` (clean), so the larger integer is the leak's; here the constant is written
+# plainly (`HOLD = True` / `HOLD = False`, `HOLD = -1` / `HOLD = 1`): no integer, or the same one, on both pivots -------------------------------------------------------------------------
 
-def _vpa_inverted(rng, k=None) -> Draw:
+def _vpa_plain(rng, k=None) -> Draw:
     col = rng.choice(("close", "volume", "ret"))
     fn = rng.choice(T._PARTIAL_NAMES)
     w = rng.choice(("3", "5", "8"))
@@ -561,9 +564,8 @@ def _vpa_inverted(rng, k=None) -> Draw:
     lk, cl = ("-1", "1") if shape == "shift" else ("True", "False")
     const = rng.choice(T._PARTIAL_CONSTS)
     imp, helper, line = T._partial_text(rng, shape, w, style, fn, const)
-    spell = {"-1": "0 - 1", "1": "2 - 1", "True": "bool(1)", "False": "bool(2 - 2)"}
-    body = f"{imp}\n\n\n@P@\n\n\n{helper}\n\n\n{line}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n@D@\n    out = {fn}(x)\n    return out.to_frame('out')"
-    return T._two(T._indent_decoy(body), f"{const} = {spell[lk]}", f"{const} = {spell[cl]}", {}, rng, T._F_DECOYS, 0.3)
+    body = f"{imp}\n\n\n@P@\n\n\n{helper}\n\n\n{line}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    out = {fn}(x)\n    return out.to_frame('out')"
+    return T._two(body, f"{const} = {lk}", f"{const} = {cl}", {}, rng)
 
 
 # --- index_gather: an index sum reaches `ahead` bars forward and a later subtraction takes it back (clean) or not far enough (a leak) -------------------------
@@ -583,7 +585,7 @@ def _ig_rescued(rng, _unused=None) -> Draw:
         shared, lp, cp = f"{a} = {ll}", f"{b} = {gl}", f"{b} = {gc}"
     body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {shared}\n@D@\n    @P@\n    idx = np.arange(len(x)) + {a} - {b}\n"
             f"    out = {take.replace('IDX', idx)}\n    return out.to_frame('out')")
-    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
 
 
 # --- dataflow_shift: a value is moved ahead, passes through names, and a later shift takes it back by enough (clean) or by too little (a leak) ---------------
@@ -609,7 +611,7 @@ def _df_rescued(rng, _unused=None) -> Draw:
         shared, lp, cp = f"{a} = {ll}", f"{b} = {gl}", f"{b} = {gc}"
     body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {shared}\n@D@\n    @P@\n    {n1} = x.shift(-{a}).fillna(0.0)\n    {back}\n    out = {tail}\n"
             f"    return out.to_frame('out')")
-    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
 
 
 # --- zero_phase_filter: a zero-phase filter run on the prefix up to the bar (clean) or on a longer prefix (a leak) ------------------------------------------
@@ -630,7 +632,7 @@ def _zpf_rescued(rng, _unused=None) -> Draw:
         imp, setup, args = "from scipy.signal import butter, filtfilt, lfilter", f"b, a = butter(2, {cut_})", f"{flip}, a, x"
     body = (f"{imp}\n\n\n{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].fillna(0.0).to_numpy()\n    {setup}\n@D@\n    @P@\n"
             f"    return pd.Series(y, index=df.index).to_frame('y')")
-    return T._two(T._indent_decoy(body), f"y = filtfilt({args})", f"y = lfilter({args})", {"rescued": True}, rng, T._F_DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), f"y = filtfilt({args})", f"y = lfilter({args})", {"rescued": True}, rng)
 
 
 # ------------------------------------------------------------------------------------------------------ new train families
@@ -645,16 +647,16 @@ def _as_draw(rng, mode: str) -> Draw:
     ln, rn, mn = rng.choice(_AS_NAMES)
     bar = rng.choice(("bar", "t0", "stamp"))
     if mode == "backward":                       # structural: the same keys, the direction alone
-        off, lag = rng.choice(("0.5", "0.25", "0.75")), "0"
+        off = rng.choice(("0.5", "0.25", "0.75"))
         lk_line, cl_line = (f"{mn} = pd.merge_asof({ln}, {rn}, on='t', direction='forward')", f"{mn} = pd.merge_asof({ln}, {rn}, on='t', direction='backward')")
-        head_l, head_r = f"{ln} = pd.DataFrame({{'t': {bar} + {off}}})", f"{rn} = pd.DataFrame({{'t': {bar} + {lag}, 'v': x}})"
+        head_l, head_r = f"{ln} = pd.DataFrame({{'t': {bar} + {off}}})", f"{rn} = pd.DataFrame({{'t': {bar}, 'v': x}})"
         body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n@D@\n    {head_l}\n    {head_r}\n    @P@\n    return {mn}[['v']]")
-        return T._two(T._indent_decoy(body), lk_line, cl_line, {"rescued": False}, rng, _DECOYS, 0.3)
+        return T._two(T._indent_decoy(body), lk_line, cl_line, {"rescued": False}, rng)
     if mode == "nearest":                        # rescued: `nearest` stays, the decision times sit nearer the earlier right key
         far, near = rng.choice(("0.6", "0.7", "0.8")), rng.choice(("0.2", "0.3", "0.4"))
         body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n@D@\n    @P@\n    {rn} = pd.DataFrame({{'t': {bar}, 'v': x}})\n"
                 f"    {mn} = pd.merge_asof({ln}, {rn}, on='t', direction='nearest')\n    return {mn}[['v']]")
-        return T._two(T._indent_decoy(body), f"{ln} = pd.DataFrame({{'t': {bar} + {far}}})", f"{ln} = pd.DataFrame({{'t': {bar} + {near}}})", {"rescued": True}, rng, _DECOYS, 0.3)
+        return T._two(T._indent_decoy(body), f"{ln} = pd.DataFrame({{'t': {bar} + {far}}})", f"{ln} = pd.DataFrame({{'t': {bar} + {near}}})", {"rescued": True}, rng)
     ll, gl, lc, gc = _lead_gap(rng, 6, strict=True)  # rescued: `forward` stays; the right keys are published `gap` bars after the bar they describe, the decision times sit `lead` + 0.5 bars ahead
     if ll != lc:
         pre, lp, cp = f"    {rn} = pd.DataFrame({{'t': {bar} + {gl}, 'v': x}})\n", f"{ln} = pd.DataFrame({{'t': {bar} + {ll} + 0.5}})", f"{ln} = pd.DataFrame({{'t': {bar} + {lc} + 0.5}})"
@@ -664,7 +666,7 @@ def _as_draw(rng, mode: str) -> Draw:
         order = f"@D@\n{pre}    @P@\n"
     body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {bar} = df['ts'].astype(float)\n{order}"
             f"    {mn} = pd.merge_asof({ln}, {rn}, on='t', direction='forward')\n    return {mn}[['v']]")
-    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
 
 
 def _as_structural(rng, _unused=None) -> Draw:
@@ -694,7 +696,7 @@ def _pipe_structural(rng, _unused=None) -> Draw:
     pre, post = rng.choice(_PIPE_PRE).replace("{W}", w), rng.choice(_PIPE_POST).replace("{W}", w)
     lk, cl = rng.choice(_PIPE_STEP)
     body = _feature_body(rng, "", col)
-    return T._two(T._indent_decoy(body), f"out = {pre}.pipe(lambda s: {lk}){post}", f"out = {pre}.pipe(lambda s: {cl}){post}", {"rescued": False}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), f"out = {pre}.pipe(lambda s: {lk}){post}", f"out = {pre}.pipe(lambda s: {cl}){post}", {"rescued": False}, rng)
 
 
 def _pipe_rescued(rng, _unused=None) -> Draw:
@@ -704,7 +706,7 @@ def _pipe_rescued(rng, _unused=None) -> Draw:
     inner = {"mean": "(s.iloc[-1] - {S}.mean()) / (s.std() + 1e-9)", "std": "(s.iloc[-1] - s.mean()) / ({S}.std() + 1e-9)", "max": "s.iloc[-1] / ({S}.abs().max() + 1e-9)"}[form]
     fmt = f"{pre}.expanding().apply(lambda w: pd.Series(w).pipe(lambda s: {inner}), raw=True)"
     body = _feature_body(rng, "", col)
-    return T._two(T._indent_decoy(body), "out = " + fmt.replace("{S}", pre), "out = " + fmt.replace("{S}", "s"), {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), "out = " + fmt.replace("{S}", pre), "out = " + fmt.replace("{S}", "s"), {"rescued": True}, rng)
 
 
 # --- index_expr_slice: slice bounds from index arithmetic over named offsets ---------------------------------------------------------------------------------
@@ -729,7 +731,7 @@ def _ix_rescued_loop(rng, _unused=None) -> Draw:
     body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n    {shared}\n@D@\n    @P@\n    out = np.full(len(x), np.nan)\n"
             f"    for i in range(len(x)):\n        hi = max(1, min(len(x), i + {ah} - {lg} + 1))\n        out[i] = x[max(0, hi - {sp}):hi].{stat}()\n"
             f"    return pd.Series(out, index=df.index).to_frame('out')")
-    return T._two(body.replace("@D@", "    @D@"), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(body.replace("@D@", "    @D@"), lp, cp, {"rescued": True}, rng)
 
 
 def _ix_rescued_comp(rng, _unused=None) -> Draw:
@@ -740,7 +742,7 @@ def _ix_rescued_comp(rng, _unused=None) -> Draw:
     body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}'].to_numpy()\n    {shared}\n@D@\n    @P@\n"
             f"    end = lambda i: max(1, min(len(x), i + {ah} - {lg} + 1))\n    out = np.array([x[max(0, end(i) - {sp}):end(i)].{stat}() for i in range(len(x))])\n"
             f"    return pd.Series(out, index=df.index).to_frame('out')")
-    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
 
 
 # ------------------------------------------------------------------------------------------------------ new dev families
@@ -761,7 +763,7 @@ def _sj_make(shape: str):
             tail = f"    {j} = {b}.set_index('ts').join({o}.set_index('ts'), how='left', rsuffix='_r')\n    return {j}[['x_k']].reset_index(drop=True)"
         body = (f"{T._note(rng)}\ndef feature(df):\n    {b} = pd.DataFrame({{'ts': df['ts'], 'x': df['{col}']}})\n@D@\n    @P@\n{tail}")
         pivot = f"{o} = {b}.assign(ts={b}['ts'] OP {k}).rename(columns={{'x': 'x_k'}})"
-        return T._two(T._indent_decoy(body), pivot.replace("OP", "-"), pivot.replace("OP", "+"), {"rescued": False}, rng, _DECOYS, 0.3)
+        return T._two(T._indent_decoy(body), pivot.replace("OP", "-"), pivot.replace("OP", "+"), {"rescued": False}, rng)
     return make
 
 
@@ -789,7 +791,7 @@ def _lhn_balanced(rng, k=None) -> Draw:
         lk, cl = (re.sub(rf"-{ll}(?!\d)", f"-{nm}", x) for x in (lk, cl))
         head = f"{nm} = {ll}\n\n\n"
     body = f"{head}{T._note(rng)}\ndef lag(s, k):\n    {impl}\n\n\ndef feature(df):\n    x = df['{col}']\n@D@\n    @P@\n    return out.to_frame('out')"
-    return T._two(T._indent_decoy(body), "out = " + lk, "out = " + cl, {}, rng, T._F_DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), "out = " + lk, "out = " + cl, {}, rng)
 
 
 # --- resample_closed_label: the `closed` / `label` pair of a resample stamps a bucket before its last bar (a leak) or at it or after it (clean) --------------------
@@ -805,7 +807,7 @@ def _rs_make(rng, _unused=None) -> Draw:
     body = (f"{T._note(rng)}\ndef feature(df):\n    {s} = pd.Series(df['{col}'].to_numpy(), index=pd.date_range('2024-01-01', periods=len(df), freq='h'))\n@D@\n    @P@\n"
             f"    out = {bk}.reindex({s}.index, method='ffill')\n    return out.to_frame('out')")
     pivot = f"{bk} = {s}.resample('{nb}h', closed='{closed}', label='LBL').{agg}()"
-    return T._two(T._indent_decoy(body), pivot.replace("LBL", "left"), pivot.replace("LBL", "right"), {"rescued": False}, rng, _DECOYS, 0.3)
+    return T._two(T._indent_decoy(body), pivot.replace("LBL", "left"), pivot.replace("LBL", "right"), {"rescued": False}, rng)
 
 
 # ------------------------------------------------------------------------------------------------------ the UNCLEAR kinds
@@ -818,8 +820,9 @@ _FLAG_KEYS = ("ROLL_CENTER", "SMOOTH_SYMMETRIC", "CAUSAL_ONLY")
 _PKEYS = ("lag", "shift", "offset")
 
 
-def _u_code(rng, body: str, decoy_ok: bool = True) -> str:
-    return T._fill(T._indent_decoy(body), "", rng.choice(T._F_DECOYS) if decoy_ok and rng.random() < 0.3 else "")
+def _u_code(rng, body: str) -> str:
+    """The UNCLEAR snippet: the body with no line added (no decoy: a run-5 template writes no line its output does not read)."""
+    return T._fill(T._indent_decoy(body), "")
 
 
 def _u_env_setting(rng, k=0) -> UDraw:
@@ -916,7 +919,7 @@ def _u_sort_key(rng, k=0) -> UDraw:
     w = rng.choice(("3", "5", "8"))
     agg = rng.choice(("expanding().sum()", "expanding().median()", f"rolling({w}, min_periods=1).mean()", "expanding().mean()"))
     key_col = "close" if col == "volume" else "volume"
-    body = f"{T._note(rng)}\ndef feature(df):\n@D@\n    ordered = df.sort_values({name})['{col}']\n    out = ordered.{agg}.sort_index()\n    return out.to_frame('out')"
+    body = f"{T._note(rng)}\ndef feature(df):\n    x = df.sort_values({name})['{col}']\n    out = x.{agg}.sort_index()\n    return out.to_frame('out')"          # (the names of the decidable sort_then_cumulate items)
     return UDraw(_u_code(rng, body), [{"consts": {name: "ts"}}, {"consts": {name: key_col}}], f"what {name} holds is not given", (name,))
 
 
@@ -1019,7 +1022,7 @@ def _rescued_templates(fam: str) -> list:
         "shift_align": [_tpl(fam, "rescued_series", _sa_rescued_series, "strat"), _tpl(fam, "rescued_inline", _sa_rescued_inline, "strat")],
         "bfill": [mk("rescued_limit", _bf_rescued_limit), mk("rescued_assign", _bf_rescued_assign)],
         "event_knowledge": [_tpl(fam, "rescued_search", _ev_rescued_search, "events"), _tpl(fam, "rescued_loop", _ev_rescued_loop, "events")],
-        "fill_close_open": [_tpl(fam, f"rescued_{s}", _fc_rescued(s), "fill") for s in ("series", "where", "numpy")],
+        "fill_close_open": [_tpl(fam, f"rescued_{s}", _fc_rescued(s), "fill") for s in ("where", "mask", "numpy")],
         "index_gather": [mk("rescued", _ig_rescued)],
         "dataflow_shift": [mk("rescued", _df_rescued)],
         "lagged_helper_net": [mk("balanced", _lhn_balanced)],
@@ -1031,10 +1034,9 @@ def _rescued_templates(fam: str) -> list:
 
 def _own_structural(fam: str) -> list:
     return {"asof_merge_direction": [_tpl(fam, "backward", _as_structural)],
-            "fill_close_open": _structural("fill_close_open") + [_tpl("fill_close_open", f"balanced_{s}", _fc_structural(s), "fill") for s in ("series", "where", "numpy")] * 3,
             "full_sample_rank": _structural("full_sample_rank")[:1] * 8 + _structural("full_sample_rank")[1:],
-            "reversed_pass": _structural("reversed_pass") + [_tpl("reversed_pass", "reversed_only", _rp_reversed_only)] * 8,
-            "visible_partial": _structural("visible_partial") * 2 + [_tpl("visible_partial", "inverted", _vpa_inverted)],
+            "reversed_pass": _structural("reversed_pass") + [_tpl("reversed_pass", "unnumbered", _rp_unnumbered)] * 8,
+            "visible_partial": _structural("visible_partial") + [_tpl("visible_partial", "plain", _vpa_plain)] * 2,
             "expanding_vs_full_pipe": [_tpl(fam, "structural", _pipe_structural)],
             "index_expr_slice": []}.get(fam, None)
 
@@ -1048,8 +1050,6 @@ def train_templates() -> dict:
             out[fam] = structural
         else:
             out[fam] = _spread(structural, _rescued_templates(fam), RESCUE_SHARE[fam])
-        if fam in FAMILY_TOKEN_DECOY_SPECS:
-            out[fam] = [_with_token_decoys(t, FAMILY_TOKEN_DECOY_SPECS[fam]) for t in out[fam]]
         out[fam] = [_with_project_decoy(t) for t in out[fam]]
     return out
 
@@ -1104,79 +1104,15 @@ SUSPICIOUS_TOKENS = (r"shift\(\s*-", r"(diff|pct_change)\(\s*-", r"center\s*=\s*
                      r"transform\('(mean|max|last|sum|min|median)'\)", r"direction='(forward|nearest)'", r"np\.gradient", r"sort_values\(", r"np\.argsort",
                      r"\b(i|idx|j) \+ ", r"np\.arange\([^)]*\)\) \+ ", r"searchsorted\(", r"(?<![\w)\]])x\.(mean|std|max|min|median|sum|quantile)\(")
 _SUSPICIOUS = re.compile("|".join(SUSPICIOUS_TOKENS))
-TOKEN_BAND = (0.3, 0.7)                                      # P(LEAK | the code holds a suspicious token) in every train family, for every token held by TOKEN_MIN_ITEMS items or more
-TOKEN_MIN_ITEMS = 20
-
-
-def token_table(items: list) -> dict:
-    """{family: {token: (items holding it, P(LEAK | holds it))}} over the LEAK / CLEAN items (the code as written, comments included), for the tokens held by TOKEN_MIN_ITEMS or more."""
-    cnt: dict = {}
-    for it in items:
-        if it["truth"] not in ("LEAK", "CLEAN"):
-            continue
-        row = cnt.setdefault(it.get("family", ""), {})
-        for tk in SUSPICIOUS_TOKENS:
-            if re.search(tk, it["code"]):
-                n, lk = row.get(tk, (0, 0))
-                row[tk] = (n + 1, lk + (it["truth"] == "LEAK"))
-    return {f: {tk: (n, round(lk / n, 3)) for tk, (n, lk) in sorted(row.items()) if n >= TOKEN_MIN_ITEMS} for f, row in sorted(cnt.items())}
-
-
-def token_offenders(items: list) -> list:
-    """(family, token, items, P(LEAK)) for every family and token outside TOKEN_BAND."""
-    lo, hi = TOKEN_BAND
-    return [(f, tk, n, p) for f, row in token_table(items).items() for tk, (n, p) in row.items() if not lo <= p <= hi]
-
-
-# --- token decoys: a line no output depends on, in BOTH twins of a draw, that holds a suspicious token the family's twins would otherwise hold on one side only
-_NEGSHIFT_DECOYS = ("fwd_label = df['close'].shift(-1)  # evaluation label, not used here", "next_close = df['close'].shift(-2)  # kept for the report")
-_REVERSED_DECOYS = ("order_check = df['close'].to_numpy()[::-1]  # reversed copy for the run log", "tail_view = df['close'].iloc[::-1]  # printed in the run log")
-_DIRECTION_DECOYS = ("join_log = pd.merge_asof(df[['ts']], df[['ts']], on='ts', direction='forward')  # run log only",
-                     "join_view = pd.merge_asof(df[['ts']], df[['ts']], on='ts', direction='nearest')  # printed in the run log")
-_TRANSFORM_DECOYS = ("block_mean = df['close'].groupby(df['ts'] // 8).transform('mean')  # printed in the run log",
-                     "block_max = df['close'].groupby(df['ts'] // 5).transform('max')  # kept for the report")
-_XSTAT_DECOYS = ("describe = lambda x: x.mean()  # run log helper, never called", "peak = lambda x: x.max()  # kept for the report, never called")
-_CENTER_DECOYS = ("smooth_log = df['close'].rolling(5, center=True).mean()  # plotted only",)
-TOKEN_DECOY_LINES = {"negshift": _NEGSHIFT_DECOYS, "reversed": _REVERSED_DECOYS, "direction": _DIRECTION_DECOYS, "transform": _TRANSFORM_DECOYS, "xstat": _XSTAT_DECOYS, "center": _CENTER_DECOYS}
-# the share of a family's draws that carry the decoy (both twins), set so that P(LEAK | token) of the family lies inside TOKEN_BAND (`token_offenders` checks it on the built data)
-FAMILY_TOKEN_DECOY_SPECS: dict = {"full_sample_scale": (("xstat", 0.5),), "fill_close_open": (("negshift", 0.9),), "reversed_pass": (("reversed", 0.7),), "group_aggregate": (("transform", 0.7),),
-                             "reverse_in_function": (("negshift", 0.4),), "asof_merge_direction": (("direction", 0.7),),
-                             "visible_helper": (("center", 0.7), ("xstat", 0.7))}
-
-
-def _insert_before_return(code: str, line: str) -> str:
-    lines = code.split("\n")
-    start = next((k for k, ln in enumerate(lines) if re.match(r"def \w+\(df\b", ln)), None)
-    if start is None:
-        return code
-    for k in range(start + 1, len(lines)):
-        if lines[k].startswith("    return "):
-            return "\n".join(lines[:k] + ["    " + line] + lines[k:])
-    return code
-
-
-def _with_token_decoys(tpl: Template, specs: tuple) -> Template:
-    """The template `tpl`, with, in each of its draws, each decoy of `specs` ((key of TOKEN_DECOY_LINES, probability)) added to both twins."""
-    inner = tpl.make
-
-    def make(rng, k=None):
-        d = inner(rng, k) if getattr(inner, "indexed", False) else inner(rng)
-        for key, q in specs:
-            if rng.random() < q:
-                line = rng.choice(TOKEN_DECOY_LINES[key])
-                d.leaky, d.clean = _insert_before_return(d.leaky, line), _insert_before_return(d.clean, line)
-        return d
-    make.indexed = getattr(inner, "indexed", False)
-    return Template(tpl.id, tpl.family, tpl.kind, make, tpl.unclear)
 
 
 def _decoy_heads() -> set:
+    """The decoy lines of the stock `c2_tasks` pools (a line no output depends on, drawn into both twins by `_two`), without their comments."""
     heads = set()
-    for mod in (T, sys.modules[__name__]):
-        for nm in dir(mod):
-            if nm.endswith("_DECOYS"):
-                for d in getattr(mod, nm):
-                    heads.add(d.split("  #")[0].strip())
+    for nm in dir(T):
+        if nm.endswith("_DECOYS"):
+            for d in getattr(T, nm):
+                heads.add(d.split("  #")[0].strip())
     return heads
 
 
@@ -1184,7 +1120,7 @@ _DECOYS_ALL = _decoy_heads()
 
 
 def _logic_text(code: str) -> str:
-    """The code a reader weighs: no comments, no imports, no decoy lines."""
+    """The code a reader weighs: no comments, no imports, no stock decoy lines (read by `scope_of`)."""
     out = []
     for line in code.splitlines():
         s = line.split("  #")[0].strip()
@@ -1194,9 +1130,266 @@ def _logic_text(code: str) -> str:
     return "\n".join(out)
 
 
+# ------------------------------------------------------------------------------------------------------ live code: def-use over the syntax tree
+# A statement is live when what it binds or writes into reaches the value the entry function returns (`feature`, `backtest`, `decide`, `split`), through the
+# statements after it (a loop's body also through its next pass). A def or a class is live when its name is read by live code; a live class is live as a whole.
+# `dead_bindings` names every assignment, def and class that is not live; `live_text` is the text of the live statements (a compound statement by its header).
+
+ENTRIES = ("feature", "backtest", "decide", "split")
+
+
+def _bound_in(node) -> set:
+    """The names a lambda or a comprehension inside `node` binds for itself (they are no reads of the code around them)."""
+    out = set()
+    for n in ast.walk(node):
+        if isinstance(n, ast.Lambda):
+            a = n.args
+            out |= {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs} | {x.arg for x in (a.vararg, a.kwarg) if x}
+        elif isinstance(n, ast.comprehension):
+            out |= {t.id for t in ast.walk(n.target) if isinstance(t, ast.Name)}
+    return out
+
+
+def _uses(node) -> set:
+    """The names `node` reads."""
+    if node is None:
+        return set()
+    loads = {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    return loads - _bound_in(node)
+
+
+def _target(t) -> tuple:
+    """(names bound, names read, names written into) by an assignment target: `a` binds a; `a[i] = v` and `a.b = v` write into a (and read a, i)."""
+    if isinstance(t, ast.Name):
+        return {t.id}, set(), set()
+    if isinstance(t, ast.Starred):
+        return _target(t.value)
+    if isinstance(t, (ast.Tuple, ast.List)):
+        b, r, w = set(), set(), set()
+        for e in t.elts:
+            eb, er, ew = _target(e)
+            b, r, w = b | eb, r | er, w | ew
+        return b, r, w
+    base = t
+    while isinstance(base, (ast.Subscript, ast.Attribute)):
+        base = base.value
+    return set(), _uses(t), ({base.id} if isinstance(base, ast.Name) else set())
+
+
+def _free(fn) -> set:
+    """The names a def or a class reads from outside it."""
+    if isinstance(fn, ast.ClassDef):
+        return _uses(fn)
+    a = fn.args
+    params = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs} | {x.arg for x in (a.vararg, a.kwarg) if x}
+    local = params | {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+    local |= {n.name for n in ast.walk(fn) if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n is not fn}
+    reads = set()
+    for d in a.defaults + [x for x in a.kw_defaults if x is not None] + fn.decorator_list:
+        reads |= _uses(d)
+    for s in fn.body:
+        reads |= _uses(s) - local
+    return reads
+
+
+def _receiver(call) -> str | None:
+    f = call.func
+    if not isinstance(f, ast.Attribute):
+        return None
+    base = f.value
+    while isinstance(base, (ast.Subscript, ast.Attribute)):
+        base = base.value
+    return base.id if isinstance(base, ast.Name) else None
+
+
+def _live_block(stmts: list, live: set, marks: set, defs: list) -> set:
+    """Backward over a block: `live` holds the names read after it; marks (by id) the statements whose effect reaches them, puts every live def on `defs`, and returns
+    the names read before the block."""
+    live = set(live)
+    for s in reversed(stmts):
+        if isinstance(s, ast.Return):
+            marks.add(id(s))
+            live = _uses(s.value)                                     # (nothing after a return is reached)
+        elif isinstance(s, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            b, r, w = set(), set(), set()
+            for t in (s.targets if isinstance(s, ast.Assign) else [s.target]):
+                tb, tr, tw = _target(t)
+                b, r, w = b | tb, r | tr, w | tw
+            if (b | w) & live:
+                marks.add(id(s))
+                aug = isinstance(s, ast.AugAssign)
+                live = (live - (set() if aug else b)) | r | w | _uses(s.value) | (b if aug else set())
+        elif isinstance(s, ast.Expr):
+            if isinstance(s.value, ast.Call) and _receiver(s.value) in live:      # (a call that writes into a live name: `out.append(v)`)
+                marks.add(id(s))
+                live |= _uses(s.value)
+        elif isinstance(s, (ast.For, ast.AsyncFor, ast.While)):
+            head = _uses(s.iter) if isinstance(s, (ast.For, ast.AsyncFor)) else _uses(s.test)
+            carry = set(live)
+            for _ in range(len(s.body) + 3):                            # (the body's next pass reads what this pass writes: to the fixed point)
+                inner = _live_block(s.body, carry, marks, defs)
+                if inner <= carry:
+                    break
+                carry |= inner
+            after = _live_block(s.orelse, live, marks, defs)
+            if any(id(x) in marks for b_ in s.body for x in ast.walk(b_)):
+                marks.add(id(s))
+                carry = (carry - (_target(s.target)[0] if isinstance(s, (ast.For, ast.AsyncFor)) else set())) | head
+            live = carry | after
+        elif isinstance(s, (ast.If, ast.With, ast.AsyncWith, ast.Try)):
+            parts = [s.body] + ([s.orelse] if hasattr(s, "orelse") else []) + ([h.body for h in s.handlers] if isinstance(s, ast.Try) else []) \
+                + ([s.finalbody] if isinstance(s, ast.Try) else [])
+            ins = [_live_block(p, live, marks, defs) for p in parts]
+            if any(id(x) in marks for p in parts for b_ in p for x in ast.walk(b_)):
+                marks.add(id(s))
+                head = _uses(s.test) if isinstance(s, ast.If) else set().union(*(_uses(i) for i in s.items)) if isinstance(s, (ast.With, ast.AsyncWith)) else set()
+                live = set().union(*ins) | head
+        elif isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if s.name in live:
+                marks.add(id(s))
+                defs.append(s)
+                live = (live - {s.name}) | _free(s)
+        elif isinstance(s, (ast.Import, ast.ImportFrom)):
+            names = {(a.asname or a.name).split(".")[0] for a in s.names}
+            if names & live:
+                marks.add(id(s))
+                live -= names
+        elif isinstance(s, (ast.Raise, ast.Assert)):
+            marks.add(id(s))
+            live |= _uses(s)
+    return live
+
+
+def _liveness(code: str):
+    """(module tree, ids of the live statements); None when the code does not parse."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    marks: set = set()
+    defs: list = []
+    entries = {s.name for s in tree.body if isinstance(s, ast.FunctionDef) and s.name in ENTRIES}
+    _live_block(tree.body, entries, marks, defs)
+    done: set = set()
+    while defs:
+        d = defs.pop()
+        if id(d) in done:
+            continue
+        done.add(id(d))
+        if isinstance(d, ast.ClassDef):
+            marks |= {id(x) for x in ast.walk(d)}                     # (a live class is live as a whole: its attributes are its value)
+        else:
+            _live_block(d.body, set(), marks, defs)
+    return tree, marks
+
+
+_BINDING = (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _dead_walk(stmts: list, marks: set, module: bool, out: list) -> None:
+    for s in stmts:
+        if isinstance(s, _BINDING) and id(s) not in marks:
+            out.append((s.lineno, module, s))
+            continue                                                  # (the inside of a dead def is not named again)
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _dead_walk(s.body, marks, False, out)
+        elif isinstance(s, (ast.For, ast.AsyncFor, ast.While, ast.If, ast.With, ast.AsyncWith, ast.Try)):
+            for p in (getattr(s, "body", []), getattr(s, "orelse", []), getattr(s, "finalbody", [])):
+                _dead_walk(p, marks, False, out)
+
+
+def dead_bindings(code: str) -> list:
+    """(line, at module level, statement text) of every assignment, def and class whose value never reaches the entry function's output; None when the code does not parse."""
+    lv = _liveness(code)
+    if lv is None:
+        return None
+    tree, marks = lv
+    out: list = []
+    _dead_walk(tree.body, marks, True, out)
+    return [(ln, mod, ast.unparse(s).split("\n")[0]) for ln, mod, s in sorted(out, key=lambda t: t[0])]
+
+
+def _head_text(s) -> str:
+    if isinstance(s, (ast.For, ast.AsyncFor)):
+        return f"for {ast.unparse(s.target)} in {ast.unparse(s.iter)}:"
+    if isinstance(s, (ast.If, ast.While)):
+        return ast.unparse(s.test)
+    if isinstance(s, (ast.With, ast.AsyncWith)):
+        return ", ".join(ast.unparse(i) for i in s.items)
+    if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return f"def {s.name}({ast.unparse(s.args)}):"
+    if isinstance(s, ast.Try):
+        return "try:"
+    return ast.unparse(s)
+
+
+def live_text(code: str) -> str:
+    """The text of the live statements of `code` (a compound statement by its header, a live class whole), in reading order; "" when it does not parse."""
+    lv = _liveness(code)
+    if lv is None:
+        return ""
+    tree, marks = lv
+    rows = []
+    for n in ast.walk(tree):
+        if isinstance(n, ast.stmt) and id(n) in marks:
+            rows.append((n.lineno, n.col_offset, _head_text(n)))
+    return "\n".join(t for _l, _c, t in sorted(rows))
+
+
+# ------------------------------------------------------------------------------------------------------ no-op spellings
+# An operation that returns its operand unchanged: `x * 1`, `x / 1`, `x // 1`, `x ** 1`, `1 * x`, `x + 0`, `0 + x`, `x - 0`, `--x`, `+x`, an identity slice (`[::1]`, `[:]`,
+# `[0:]`, `[0::1]`), `.shift(0)`, `np.roll(x, 0)`.
+
+def _const(n, v) -> bool:
+    return isinstance(n, ast.Constant) and not isinstance(n.value, bool) and isinstance(n.value, (int, float)) and n.value == v
+
+
+def _noop(n) -> bool:
+    if isinstance(n, ast.BinOp):
+        op = type(n.op).__name__
+        if op in ("Mult", "Div", "FloorDiv", "Pow") and _const(n.right, 1):
+            return True
+        if op == "Mult" and _const(n.left, 1):
+            return True
+        if op in ("Add", "Sub") and _const(n.right, 0):
+            return True
+        return op == "Add" and _const(n.left, 0)
+    if isinstance(n, ast.UnaryOp):
+        return isinstance(n.op, ast.UAdd) or (isinstance(n.op, ast.USub) and isinstance(n.operand, ast.UnaryOp) and isinstance(n.operand.op, ast.USub))
+    if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Slice):
+        sl = n.slice
+        return (sl.lower is None or _const(sl.lower, 0)) and sl.upper is None and (sl.step is None or _const(sl.step, 1))
+    if isinstance(n, ast.Call):
+        name = n.func.attr if isinstance(n.func, ast.Attribute) else n.func.id if isinstance(n.func, ast.Name) else ""
+        args = list(n.args) + [k.value for k in n.keywords if k.arg in ("periods", "shift")]
+        if name == "shift" and len(args) == 1 and _const(args[0], 0):
+            return True
+        return name == "roll" and len(n.args) >= 2 and _const(n.args[1], 0)
+    return False
+
+
+def noop_sites(code: str) -> list:
+    """The text of every no-op operation in `code`; None when it does not parse."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    return [ast.unparse(n) for n in ast.walk(tree) if _noop(n)]
+
+
+# ------------------------------------------------------------------------------------------------------ rescued pairs
+
+def suspicious_ops(code: str) -> set:
+    """The suspicious primitives (`SUSPICIOUS_TOKENS`) that the LIVE code of `code` holds."""
+    text = live_text(code)
+    return {tk for tk in SUSPICIOUS_TOKENS if re.search(tk, text)}
+
+
 def is_rescued(leak_code: str, clean_code: str) -> bool:
-    """A rescued pair: the twins differ at one place of the syntax tree, and the CLEAN twin holds a primitive that looks like a leak when read alone."""
-    return pair_sites(leak_code, clean_code) == 1 and bool(_SUSPICIOUS.search(_logic_text(clean_code)))
+    """A rescued pair: the twins differ at one place of the syntax tree, the live code of the CLEAN twin holds a suspicious primitive (made causal by the code around it), and
+    every suspicious primitive of the CLEAN twin's live code is in the LEAK twin's live code too (the same primitive, with its context corrupted): it flows into what both return."""
+    clean_ops = suspicious_ops(clean_code)
+    return pair_sites(leak_code, clean_code) == 1 and bool(clean_ops) and clean_ops <= suspicious_ops(leak_code)
 
 
 _FAMILY_SCOPE = {"shift_align": "row", "full_sample_scale": "glob", "bfill": "row", "event_knowledge": "row", "fill_close_open": "row", "centered_window": "win",
@@ -2253,19 +2446,22 @@ def calibration(n: int = 6) -> dict:
 
 # ------------------------------------------------------------------------------------------------------ what a model could read off the data instead of the code
 # R2: a constant on the pivot line must not tell the truth (the lead and the gap are drawn so that a given integer is as likely on a LEAK pivot as on a CLEAN one), in EVERY train family.
-# R3: naming a project module, or a word of a new UNCLEAR kind, must not tell UNCLEAR from decidable, under both of the vectorizers below.
+# R3: no dead code and no no-op spelling in the items of the run-5 templates (a), (b); the seal's pooled leave-one-family-out token / length AUC of Train, comments stripped, no
+#     higher than run 4's (c). A project import does not tell UNCLEAR from decidable (the import balance).
+# R4 (R4' ruling): a logistic model on the lowercased `CountVectorizer(min_df=2)` vocabulary, fitted on Train, tells UNCLEAR from decidable in Dev with an AUC no higher than
+#     the same number for run 4's data (same code). No token that ORIGINATES in run-5 code (a run-5 template, a run-5 UNCLEAR kind, the run-5 project decoration), held by
+#     R4_MIN_ITEMS items or more of a split, has P(UNCLEAR | token) above R4_TOKEN_CAP; every other token over the cap is reported with its source, not gated.
 
 AUC_BAND = (0.35, 0.65)
 NO_INTEGER = -1                                            # (a pivot line with no integer is the value below every integer: the missing integer is a cue like any other)
 BALANCE_TOL = 0.05
-TOKEN_CAP = 0.35                                           # P(UNCLEAR | the code holds a stand-in word or a word of a new kind) at most this, among the words held by `min_df` items or more
-GIVEAWAY_P_VALUE = 0.01                                    # (a word of the small-document-frequency vectorizer is a giveaway only when its P(UNCLEAR) is also not a chance of 20% base-rate draws)
 _UINT = re.compile(r"(?<![\w.])\d+(?![\w.])")
 _IMPORT_LINE = re.compile(r"^\s*(?:from|import)\s+(?:" + "|".join(PROJECT_ROOTS) + r")\b", re.M)
-STAND_IN_WORDS = (*PROJECT_ROOTS, "params", "runtime", "helpers")
-# the two token sets R3 is checked under: the identifiers of the code, as written, held by 30 items or more; and sklearn's `CountVectorizer(min_df=2)` default tokens (lowercased words of two
-# characters or more), held by 2 items or more
-VECTORIZERS = {"identifiers": (re.compile(r"[A-Za-z_]\w*"), False, 30), "countvectorizer": (re.compile(r"(?u)\b\w\w+\b"), True, 2)}
+R4_MIN_ITEMS = 30
+R4_TOKEN_CAP = 0.35                                        # (the base rate of UNCLEAR is 0.20 in each split)
+R4_DESIGN_KINDS = {"unclear_partial": "visible_partial"}    # (RUN5_BLOCKLIST 3b, 14: its decidable twin is a train family, so in Dev no decidable item writes its call form)
+R4_ORIGIN_DRAWS = 60                                        # (raw draws per template / kind that make up the vocabulary each source can write)
+DATA4_DIR = Path("/Users/burtonchatelain/valedia-bigrun/tinker-c2r35/data4")        # run 4's data: read-only references of R3c and R4
 
 
 def pivot_text(code: str, other: str) -> list:
@@ -2330,46 +2526,271 @@ def balance_offenders(items: list) -> list:
     return [] if n_i == 0 or abs(p_i - p_p) <= BALANCE_TOL else [("import", round(p_i, 3), "plain", round(p_p, 3))]
 
 
-def _words(code: str, vectorizer: str = "identifiers") -> set:
-    pat, lower, _min_df = VECTORIZERS[vectorizer]
-    return set(pat.findall(code.lower() if lower else code))
+# --- R3a / R3b: the items of the run-5 templates hold no dead code and no no-op spelling
+# The decoration of an item is not template code: the block of definitions of other names that `c2_tasks` draws alike for decidable and UNCLEAR items (`_decorate`: a helper namespace,
+# settings, a config object, a function), and the project-module decoration of this file (`_project_block`: the reads that the UNCLEAR kinds of a project module make, on module-level
+# lines no output depends on, in a share of the decidable items, so that a project import does not tell UNCLEAR). A module-level statement is decoration when it is of one of those
+# forms and binds one of their names; any other dead statement is template code. The project decorations are counted (`project_decoration`), not passed over in silence.
+
+C2_DECORATION = {"assign": frozenset(T._SETTINGS + T._CONFIGS + ("MAX_BARS", "LIMIT", "CAP")), "class": frozenset(T._NAMESPACES), "def": frozenset(T._FUNCS)}
+PROJECT_DECORATION = {"assign": frozenset(_ENV_VARS + ("centered",) + _BASE_NAMES + _DICT_NAMES + _OVERRIDE_NAMES), "class": frozenset(_CLS_POOL), "def": frozenset(_SIBLINGS)}
 
 
-def new_kind_words(items: list, vectorizer: str = "identifiers") -> set:
-    """The words of the four new UNCLEAR kinds' code that no other UNCLEAR kind's code has."""
-    new, old = set(), set()
-    for i in items:
-        if i["truth"] == "UNCLEAR":
-            (new if i.get("family") in OMITTED else old).update(_words(i["code"], vectorizer))
-    return new - old
+def _stock_ids() -> frozenset:
+    return frozenset({t.id for ts in T.TEMPLATES.values() for t in ts} | {t.id for t in T.UNCLEAR_TEMPLATES.values()})
 
 
-def _chance(k: int, n: int, p: float) -> float:
-    """P(at least k of n draws are UNCLEAR when each is, with probability p)."""
-    from math import comb
-    return sum(comb(n, j) * p ** j * (1 - p) ** (n - j) for j in range(k, n + 1))
+def is_run5_template(tid: str) -> bool:
+    """True for a template of this file (leak or UNCLEAR, Train or Dev), False for a template of `c2_tasks`."""
+    return tid not in _stock_ids()
 
 
-def giveaway_words(items: list, vectorizer: str = "identifiers", min_df: int | None = None) -> list:
-    """(word, df, P(UNCLEAR | the code holds the word)) for the stand-in words and the words of the new kinds (under `vectorizer`) with P above TOKEN_CAP, among the words held by `min_df` items
-    or more (the vectorizer's own); under the small-df vectorizer a word counts only when its P is no chance of a 20% base rate either (GIVEAWAY_P_VALUE)."""
-    _pat, lower, vdf = VECTORIZERS[vectorizer]
-    min_df = vdf if min_df is None else min_df
-    watch = {w.lower() if lower else w for w in STAND_IN_WORDS} | new_kind_words(items, vectorizer)
-    df: Counter = Counter()
-    un: Counter = Counter()
-    for i in items:
-        for w in _words(i["code"], vectorizer) & watch:
-            df[w] += 1
-            un[w] += i["truth"] == "UNCLEAR"
-    base = sum(i["truth"] == "UNCLEAR" for i in items) / max(len(items), 1)
-    return sorted((w, df[w], round(un[w] / df[w], 3)) for w in df if df[w] >= min_df and un[w] / df[w] > TOKEN_CAP and (vdf >= 30 or _chance(un[w], df[w], base) < GIVEAWAY_P_VALUE))
+def _decoration_of(node) -> str | None:
+    """"c2" or "project" when the module-level statement `node` is of a decoration's form and binds one of its names, else None."""
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+        names = set()
+        for t in (node.targets if isinstance(node, ast.Assign) else [node.target]):
+            names |= _target(t)[0]
+        kind = "assign"
+    elif isinstance(node, ast.ClassDef):
+        names, kind = {node.name}, "class"
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        names, kind = {node.name}, "def"
+    else:
+        return None
+    for label, table in (("c2", C2_DECORATION), ("project", PROJECT_DECORATION)):
+        if names and names <= table[kind]:
+            return label
+    return None
 
 
-def pooled_shortcut_auc(items: list):
-    """The seal's pooled leave-one-family-out token / length AUC (hashed unigrams + length, logistic: `c2_seal.shortcut_auc`) of the LEAK / CLEAN items; report only."""
-    v = _load_sibling("c2_seal").shortcut_auc(items)
+def _dead_nodes(code: str) -> list | None:
+    lv = _liveness(code)
+    if lv is None:
+        return None
+    tree, marks = lv
+    out: list = []
+    _dead_walk(tree.body, marks, True, out)
+    return out
+
+
+def template_dead_code(code: str) -> tuple:
+    """(the dead assignments / defs / classes of `code` that are template code, the dead project-decoration statements): texts. Code that does not parse is one dead entry."""
+    nodes = _dead_nodes(code)
+    if nodes is None:
+        return ["<does not parse>"], []
+    own, proj = [], []
+    for _ln, module, n in nodes:
+        kind = _decoration_of(n) if module else None
+        if kind is None:
+            own.append(ast.unparse(n).split("\n")[0])
+        elif kind == "project":
+            proj.append(ast.unparse(n).split("\n")[0])
+    return own, proj
+
+
+def honesty_offenders(items: list) -> dict:
+    """{"dead_code": [(id, template, text)], "no_op": [(id, template, text)], "project_decoration": items of the run-5 templates with a dead project-decoration statement,
+    "run5_items": how many items are checked}: R3a and R3b over the items of the run-5 templates."""
+    dead, noop, proj, n = [], [], 0, 0
+    for it in items:
+        if it.get("template") is None or not is_run5_template(it["template"]):
+            continue
+        n += 1
+        own, pd_ = template_dead_code(it["code"])
+        dead += [(it["id"], it["template"], t) for t in own]
+        proj += bool(pd_)
+        noop += [(it["id"], it["template"], t) for t in (noop_sites(it["code"]) or [])]
+    return {"dead_code": dead, "no_op": noop, "project_decoration": proj, "run5_items": n}
+
+
+# --- R3c: the seal's pooled leave-one-family-out token / length AUC, comments stripped
+
+def strip_comments(code: str) -> str:
+    """`code` without its comments: a comment line goes, a comment after code is cut off (Python's tokenizer finds them; code it cannot read is left as it is)."""
+    import io
+    import tokenize
+    try:
+        cuts = {t.start[0] - 1: t.start[1] for t in tokenize.generate_tokens(io.StringIO(code).readline) if t.type == tokenize.COMMENT}
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        return code
+    out = []
+    for k, line in enumerate(code.split("\n")):
+        if k in cuts:
+            line = line[:cuts[k]].rstrip()
+            if not line.strip():
+                continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def pooled_shortcut_auc(items: list, strip: bool = True):
+    """The seal's pooled leave-one-family-out token / length AUC (hashed unigrams + length, logistic: `c2_seal.shortcut_auc`) of the LEAK / CLEAN items, their comments stripped."""
+    rows = [dict(i, family=i.get("family", ""), code=strip_comments(i["code"]) if strip else i["code"]) for i in items if i["truth"] in ("LEAK", "CLEAN")]
+    v = _load_sibling("c2_seal").shortcut_auc(rows)
     return None if v is None else round(v, 4)
+
+
+def _read_jsonl(path: Path) -> list:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+# --- R4: no token of the code tells UNCLEAR
+
+def unclear_token_table(items: list, min_items: int = R4_MIN_ITEMS) -> list:
+    """(token, items holding it, P(UNCLEAR | it holds the token)) for every token of the split's `CountVectorizer(min_df=2)` vocabulary (lowercased) held by `min_items` items or more,
+    the highest P first."""
+    from sklearn.feature_extraction.text import CountVectorizer
+    codes = [i["code"] for i in items]
+    cv = CountVectorizer(min_df=2, binary=True)
+    try:
+        X = cv.fit_transform(codes).tocsc()
+    except ValueError:                                                # (no token held by two items: nothing to read)
+        return []
+    y = [i["truth"] == "UNCLEAR" for i in items]
+    rows = []
+    for k, tok in enumerate(cv.get_feature_names_out()):
+        docs = X.indices[X.indptr[k]:X.indptr[k + 1]]
+        if len(docs) >= min_items:
+            rows.append((str(tok), len(docs), round(sum(y[d] for d in docs) / len(docs), 4)))
+    return sorted(rows, key=lambda r: (-r[2], r[0]))
+
+
+def unclear_token_offenders(items: list) -> list:
+    """Every token over the cap, whatever its origin (the table R4's origin split starts from)."""
+    return [r for r in unclear_token_table(items) if r[2] > R4_TOKEN_CAP]
+
+
+def _project_import(node) -> bool:
+    if isinstance(node, ast.ImportFrom):
+        return (node.module or "").split(".")[0] in PROJECT_ROOTS
+    return isinstance(node, ast.Import) and any(a.name.split(".")[0] in PROJECT_ROOTS for a in node.names)
+
+
+def without_project_decoration(code: str) -> str:
+    """`code` without the run-5 project-module decoration: its module-level statements (`_decoration_of` == "project"), the project imports, and the comment lines just above
+    them. Code that does not parse is left as it is."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+    lines = code.split("\n")
+    drop = set()
+    for n in tree.body:
+        if _project_import(n) or _decoration_of(n) == "project":
+            first = min([n.lineno] + [d.lineno for d in getattr(n, "decorator_list", [])]) - 1
+            drop |= set(range(first, n.end_lineno))
+            k = first - 1
+            while k >= 0 and lines[k].lstrip().startswith("#"):
+                drop.add(k)
+                k -= 1
+    return "\n".join(line for k, line in enumerate(lines) if k not in drop)
+
+
+def without_run5(items: list) -> list:
+    """The split as the stock generator alone would write it: the items of `c2_tasks` templates and kinds only, without the run-5 project decoration."""
+    return [dict(i, code=without_project_decoration(i["code"])) for i in items if not is_run5_template(i.get("template") or "")]
+
+
+def _vocab(codes) -> frozenset:
+    from sklearn.feature_extraction.text import CountVectorizer
+    an = CountVectorizer().build_analyzer()
+    return frozenset(t for c in codes for t in an(c))
+
+
+def _raw_codes(tpl: Template, n: int, label: str) -> list:
+    out = []
+    for k in range(n):
+        rng = random.Random(f"origin/{label}/{tpl.id}/{k}")
+        try:
+            d = tpl.make(rng, k) if getattr(tpl.make, "indexed", False) else tpl.make(rng)
+        except Exception:                                                               # noqa: BLE001 - a draw the template refuses writes nothing
+            continue
+        out += [d.code] if isinstance(d, UDraw) else [d.leaky, d.clean]
+    return out
+
+
+_VOCAB_CACHE: dict = {}
+
+
+def origin_vocabularies(split: str) -> dict:
+    """{"run5": the tokens run-5 code writes into the split (raw draws of its run-5 templates and kinds, and of the project decoration), "kind": the tokens the stock UNCLEAR
+    kinds of the split write, "template": the tokens the stock decidable templates of the split write}; drawn once per process, before `c2_tasks` decorates anything."""
+    if split not in _VOCAB_CACHE:
+        n = R4_ORIGIN_DRAWS
+        leak = {t.id: t for ts in (train_templates() if split == "train" else dev_templates()).values() for t in ts}
+        unc = train_unclear_templates() if split == "train" else dev_unclear_templates()
+        stock_tpl = {s.id: s for ts in T.TEMPLATES.values() for s in ts}
+        run5, kind, tpl = [], [], []
+        for t in leak.values():
+            if is_run5_template(t.id):
+                run5 += _raw_codes(t, n, split)
+            else:
+                tpl += _raw_codes(stock_tpl[t.id], n, split)                            # (the stock template itself, without the run-5 decoration)
+        for u in unc.values():
+            (run5 if is_run5_template(u.id) else kind).extend(_raw_codes(u, n, split))
+        if split == "train":
+            run5 += [_project_block(random.Random(f"origin/project/{k}"), PROJECT_ROOTS[k % len(PROJECT_ROOTS)]) for k in range(n * 20)]
+        _VOCAB_CACHE[split] = {"run5": _vocab(run5), "kind": _vocab(kind), "template": _vocab(tpl)}
+    return _VOCAB_CACHE[split]
+
+
+def unclear_token_origins(items: list, split: str) -> list:
+    """Every token over the cap in the split, with its origin: (token, items, P, origin, source, P without run 5, UNCLEAR holders by kind). The origin is "run-5" when run-5
+    code writes the token and the split as the stock generator alone would write it (`without_run5`) does not hold it over the cap; else "stock", from a stock UNCLEAR kind,
+    a stock template, `c2_tasks` decoration, or blocklist 3b's design (every UNCLEAR holder of a kind whose decidable twin is in another split, and no decidable holder)."""
+    from sklearn.feature_extraction.text import CountVectorizer
+    over = unclear_token_offenders(items)
+    if not over:
+        return []
+    voc = origin_vocabularies(split)
+    stock = {t: (n, p) for t, n, p in unclear_token_table(without_run5(items), min_items=1)}       # (any count: a token run 5 dilutes is still the stock code's)
+    an = CountVectorizer().build_analyzer()
+    toks = [set(an(i["code"])) for i in items]
+    rows = []
+    for t, n, p in over:
+        held = [i for i, ts in zip(items, toks) if t in ts]
+        kinds = Counter(i["family"] for i in held if i["truth"] == "UNCLEAR")
+        p0 = stock.get(t, (0, None))[1]
+        if t in voc["run5"] and not (t in stock and p0 > R4_TOKEN_CAP):
+            origin, source = "run-5", "run-5 code"
+        elif set(kinds) <= set(R4_DESIGN_KINDS) and not any(i["truth"] != "UNCLEAR" for i in held):
+            origin, source = "stock", "blocklist 3b design"
+        else:
+            origin = "stock"
+            source = "stock UNCLEAR kind" if t in voc["kind"] else "stock template" if t in voc["template"] else "c2_tasks decoration"
+        rows.append((t, n, p, origin, source, p0, dict(kinds.most_common(3))))
+    return rows
+
+
+def run5_token_offenders(items: list, split: str) -> list:
+    """R4's gate: the tokens over the cap whose origin is run-5 code."""
+    return [r for r in unclear_token_origins(items, split) if r[3] == "run-5"]
+
+
+def unclear_bow_auc(train: list, dev: list):
+    """The Dev AUC (UNCLEAR = 1) of a logistic model on Train's `CountVectorizer(min_df=2)` vocabulary (lowercased counts), fitted on Train; None when a side lacks a class."""
+    from sklearn.feature_extraction.text import CountVectorizer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import roc_auc_score
+    yt, yd = [i["truth"] == "UNCLEAR" for i in train], [i["truth"] == "UNCLEAR" for i in dev]
+    if len(set(yt)) < 2 or len(set(yd)) < 2:
+        return None
+    cv = CountVectorizer(min_df=2)
+    clf = LogisticRegression(max_iter=5000, random_state=0).fit(cv.fit_transform([i["code"] for i in train]), yt)
+    return round(float(roc_auc_score(yd, clf.decision_function(cv.transform([i["code"] for i in dev])))), 4)
+
+
+_REF4: dict = {}
+
+
+def data4_reference() -> dict:
+    """Run 4's numbers under the same code (read-only): R3c's pooled AUC of its Train (comments stripped) and R4's Dev AUC; once per process."""
+    if not _REF4:
+        tr, dv = _read_jsonl(DATA4_DIR / "train.jsonl"), _read_jsonl(DATA4_DIR / "dev.jsonl")
+        _REF4.update(pooled_shortcut_auc=pooled_shortcut_auc(tr), unclear_dev_auc=unclear_bow_auc(tr, dv), unclear_offenders={"train": len(unclear_token_offenders(tr)),
+                     "dev": len(unclear_token_offenders(dv))})
+    return dict(_REF4)
 
 
 _COUSIN_CACHE: dict = {}
@@ -2384,11 +2805,13 @@ def cousin_numbers() -> dict:
     return _COUSIN_CACHE
 
 
-def check_properties(builds: dict) -> dict:
+def check_properties(builds: dict, reference: dict | None = None) -> dict:
     """Raises BuildError unless the built data hold R1 (no new train template is a cousin of a Dev-Hard5 template, and the cousin test's controls are all seen and its negatives none), R2 (no
-    constant on the pivot lines of any train family tells the truth), R3 (a project import does not tell UNCLEAR from decidable; no stand-in or new-kind word is a giveaway, under either
-    vectorizer); returns the numbers."""
+    constant on the pivot lines of any train family tells the truth), R3 (no dead code and no no-op spelling in the run-5 templates' items; the pooled token / length AUC of Train no higher
+    than run 4's; a project import does not tell UNCLEAR), R4 (no token of run-5 code tells UNCLEAR in either split; Train's bag of words tells Dev's UNCLEAR no better than run 4's); returns the numbers.
+    `reference` = run 4's numbers (`data4_reference()` when None)."""
     tr, dv = builds["train"].items, builds["dev"].items
+    ref = data4_reference() if reference is None else reference
     problems = []
     num = cousin_numbers()
     bad = cousins_of(num["report"])
@@ -2410,20 +2833,34 @@ def check_properties(builds: dict) -> dict:
     for name, items in (("train", tr), ("dev", dv)):
         if balance_offenders(items):
             problems.append(f"{name}: P(UNCLEAR) differs between the items that import a project module and those that do not: {balance_offenders(items)}")
-    tok = token_offenders(tr)
-    if tok:
-        problems.append(f"a suspicious token tells the truth inside a train family (family, token, items, P(LEAK)): {tok}")
-    words = {v: giveaway_words(tr, v) for v in VECTORIZERS}
-    if any(words.values()):
-        problems.append(f"stand-in or new-kind words that give UNCLEAR away: {words}")
+    honest = {name: honesty_offenders(items) for name, items in (("train", tr), ("dev", dv))}
+    for name, h in honest.items():
+        if h["dead_code"]:
+            problems.append(f"{name}: dead code in the items of the run-5 templates (R3a; id, template, statement): {h['dead_code'][:20]} ({len(h['dead_code'])} in all)")
+        if h["no_op"]:
+            problems.append(f"{name}: no-op spellings in the items of the run-5 templates (R3b; id, template, operation): {h['no_op'][:20]} ({len(h['no_op'])} in all)")
+    pooled = pooled_shortcut_auc(tr)
+    if any(i["truth"] in ("LEAK", "CLEAN") for i in tr) and (pooled is None or ref["pooled_shortcut_auc"] is None or pooled > ref["pooled_shortcut_auc"]):
+        problems.append(f"train: the pooled leave-one-family-out token / length AUC (comments stripped) is {pooled}, above run 4's {ref['pooled_shortcut_auc']} (R3c)")
+    origins = {name: unclear_token_origins(items, name) for name, items in (("train", tr), ("dev", dv))}
+    for name, rows in origins.items():
+        gated = [r[:3] for r in rows if r[3] == "run-5"]
+        if gated:
+            problems.append(f"{name}: tokens of run-5 code held by {R4_MIN_ITEMS}+ items with P(UNCLEAR) above {R4_TOKEN_CAP} (R4; token, items, P): {gated}")
+    bow = unclear_bow_auc(tr, dv)
+    if (bow is None and tr and dv) or (bow is not None and (ref["unclear_dev_auc"] is None or bow > ref["unclear_dev_auc"])):
+        problems.append(f"a bag-of-words model fitted on Train tells Dev's UNCLEAR with AUC {bow}, above run 4's {ref['unclear_dev_auc']} (R4)")
     if problems:
         raise BuildError("; ".join(problems))
     return {"cousin_tau": COUSIN_TAU, "dev_hard5_neighbour": dict(sorted(num["report"].items())), "cousin_controls": num["controls"],
             "cousin_calibration": {k: v for k, v in cal.items() if k != "stock_cousins"}, "stock_cousins_reported": cal["stock_cousins"],
             "constant_auc": {"train": a_tr, "dev": a_dv}, "import_balance": {"train": import_balance(tr), "dev": import_balance(dv)},
-            "giveaway_words": {v: len(w) for v, w in words.items()}, "token_gate": token_table(tr),
             "construct_controls": {k: v["flagged"] for k, v in num["construct_controls"].items()}, "construct_negatives": num["construct_negatives"],
-            "pooled_shortcut_auc": {"train": pooled_shortcut_auc(tr)}}
+            "honesty": {k: {"dead_code": len(h["dead_code"]), "no_op": len(h["no_op"]), "run5_items": h["run5_items"], "project_decoration_items": h["project_decoration"]}
+                        for k, h in honest.items()},
+            "pooled_shortcut_auc": {"train_comments_stripped": pooled, "data4_train_comments_stripped": ref["pooled_shortcut_auc"]},
+            "unclear_tokens": {name: {"top10": unclear_token_table(items)[:10], "over_cap": [list(r) for r in origins[name]]} for name, items in (("train", tr), ("dev", dv))},
+            "unclear_dev_auc": {"data5": bow, "data4": ref["unclear_dev_auc"]}}
 
 
 LAG_WINDOW_ANCHOR = ("future_shift_feature", "shift_chain_cancel", "dataflow_shift", "centered_window", "window_then_shift", "convolution_same", "anchor_last", "index_gather",
@@ -2593,7 +3030,7 @@ def build_data5(out_dir, cfg: dict | None = None, seed: int = RUN5_SEED, force: 
                 "detect_lookahead_sha256": T.detect_lookahead.source_sha256,
                 "files": {n: {"items": t.count("\n"), "sha256": _sha_text(t)} for n, t in texts.items()},
                 "train_families": list(TRAIN_FAMILIES5), "train_unclear": list(TRAIN_UNCLEAR5), "dev_families": list(DEV_FAMILIES5), "dev_unclear": list(DEV_UNCLEAR5),
-                "dev_hard6": list(DEV_HARD5), "composition": stats,
+                "dev_hard6": list(DEV_HARD5), "composition": stats, "dev_unclear_quota_change": DEV_QUOTA_NOTE,
                 "dropped_by_executed_truth": {s: dict(b.dropped) for s, b in builds.items()},
                 "duplicates_skipped": {s: b.duplicates_skipped for s, b in builds.items()},
                 "replay": {"source": "decisions.build('kalshi_traps', 'train', 0): call1 + call2", "eval_split_used": False},

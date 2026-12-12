@@ -488,29 +488,38 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   reported in the manifest (`properties.stock_cousins_reported`), never gated. Every rescue now comes from its own family's spec (RUN5_BLOCKLIST.md): `anchor_last/rescued_loop` anchors on
   `x.iloc[:N][-1]` (`N = len(x)` against `k + 1`), `bfill/rescued_limit` and `/rescued_assign` keep `bfill` in both twins and differ in the shift that reads it back. The nearest Dev-Hard5
   neighbour of every new template is in `properties.dev_hard5_neighbour`.
-- **No suspicious token gives the truth away (token gate):** for every train family and every token of the suspicious set (`SUSPICIOUS_TOKENS`: a negative shift, `center=True`, a
-  reversal, `bfill`, `[-1]`, `.tail(`, `np.roll`, `direction='forward'`, `transform('mean')`, `x.mean(` ...) held by 20 or more items, P(LEAK | token) is in [0.3, 0.7]
-  (`token_offenders`; the 32 gated cells are in `properties.token_gate`). A rescued pair keeps the suspicious operation in both twins; where a family's twins would still hold a token on
-  one side only (`fill_close_open`, `full_sample_scale`, `reversed_pass`, `group_aggregate`, `reverse_in_function`, `asof_merge_direction`, `visible_helper`), a line no output depends on
-  holds it in both twins of a share of the draws (`FAMILY_TOKEN_DECOY_SPECS`). The seal-style pooled leave-one-family-out token / length AUC (`c2_seal.shortcut_auc`) is reported, not
-  gated: 0.533 for this Train (`properties.pooled_shortcut_auc`), 0.579 for run 4's.
+- **No dead code and no no-op in the run-5 templates' items (R3a, R3b):** the per-family token gate and its decoy lines (`FAMILY_TOKEN_DECOY_SPECS`, the `_two` decoys of the
+  run-5 templates) are gone. `dead_bindings` is an AST def-use pass from the entry functions (`feature`, `backtest`, `decide`, `split`) back through every binding: a statement whose
+  value never reaches an output is dead. `noop_sites` finds identity arithmetic and slices (`x*1`, `x/1`, `x**1`, `x+0`, `x-0`, `[::1]`, `[:]`, `.shift(0)`, `np.roll(x, 0)`, ...).
+  `check_properties` refuses a build with either in an item of a run-5 template (stock `c2_tasks` templates and the module-level decoration blocks are outside the check; the items whose
+  project-module decoration is dead are counted in `properties.honesty`). A rescued pair (`is_rescued`) holds the suspicious operation (`SUSPICIOUS_TOKENS`) in the LIVE code of both
+  twins, the CLEAN twin's operations a subset of the LEAK twin's.
+- **The pooled token / length AUC is no higher than run 4's (R3c):** the seal-style pooled leave-one-family-out AUC (`c2_seal.shortcut_auc`) on Train with comments stripped
+  (`strip_comments`) must not exceed the same number on run 4's Train (`DATA4_DIR/train.jsonl`, recomputed under the same code); both are in `properties.pooled_shortcut_auc`.
+- **No token of run-5 code tells UNCLEAR, and Dev's UNCLEAR is no easier to read than run 4's (R4):** a logistic model on the lowercased `CountVectorizer(min_df=2)`
+  vocabulary, fitted on Train, scores Dev's UNCLEAR with an AUC no higher than run 4's data under the same code (`unclear_bow_auc`; both in `properties.unclear_dev_auc`). Every
+  token held by 30 items or more with P(UNCLEAR | token) above 0.35 gets an origin (`unclear_token_origins`): "run-5" when run-5 code writes it (raw draws of the run-5
+  templates, kinds and project decoration, `origin_vocabularies`) and the split as the stock generator alone would write it (`without_run5`) does not hold it over the cap;
+  only those are gated. The rest are reported in `properties.unclear_tokens.*.over_cap` with their source: a stock UNCLEAR kind, a stock template, `c2_tasks` decoration, or
+  blocklist 3b's design (`R4_DESIGN_KINDS`: `unclear_partial`, whose decidable twin is a train family).
+  Dev's UNCLEAR quotas were re-balanced for this: `unclear_sort_key` drops from 63 to 24 items (config_object 75, callable_argument 75, partial 76; still 250, 20%), because
+  every one of its items writes `sort_values` and `sort_index` and only the 45 decidable `sort_then_cumulate` items of Dev do, which put those run-5 words at P(UNCLEAR) 0.58;
+  a quota, not a new spelling (manifest `dev_unclear_quota_change`).
 - **No constant gives the truth away (R2), in every train family, none exempt:** the lead and the gap of a lag shape are drawn so that either one differs between the
   twins (a coin), so the last, the first and the largest unsigned integer on the pivot lines (a pivot line with no integer counts as the value below every integer) have an
   AUC in [0.35, 0.65]. Stock families whose own draws are out of band (`fill_close_open`, `full_sample_rank`, `reversed_pass`, `lagged_helper_net`, `visible_partial`) get
   run-5 templates and weights that put the family in band. Dev is reported (`properties.constant_auc.dev`), not gated.
 - **Project imports do not tell UNCLEAR from decidable:** P(UNCLEAR | the code imports a stand-in project module) equals P(UNCLEAR | no import) within 0.05 in Train
-  (about 0.20 each; Dev has no project import). No stand-in word (`labkit`, `alphalab`, `quantkit`, `params`, `runtime`, `helpers`) or word of the four new kinds has
-  P(UNCLEAR) above 0.35 among the words held by 30 items or more, and none under a second vectorizer (lowercased, `CountVectorizer(min_df=2)`, a word counts when its
-  P is above 0.35 and no chance of the 20% base rate). The sibling helper names of `omitted_helper_source` (`to_float`, `fill_gaps`, ...) also stand in decidable items.
+  (about 0.20 each; Dev has no project import). The sibling helper names of `omitted_helper_source` (`to_float`, `fill_gaps`, ...) also stand in decidable items.
 - `full_sample_rank` is a structural rewrite (not rescued); rescued pairs are 62-68% of the train pairs (66.45%). `zero_phase_filter` rescues contrast filtfilt with causal
   lfilter (taps reversed), with no prefix slice.
 - The UNCLEAR kinds that read a value from a project module (`omitted_env_setting`, `omitted_classattr_base`, `omitted_helper_source`) are run against stand-in
   `labkit` / `alphalab` / `quantkit` packages the module registers in `sys.modules`; a share of the decidable items shows the same imports on a line no output depends on,
-  so the import alone does not give an UNCLEAR item away.
+  so the import alone does not give an UNCLEAR item away (module-level decoration; reported, see R3a).
 - `replay.jsonl` is `c2_tasks.replay_items(600)` (as run 4); `c1_dev.jsonl` is C1's in-distribution Call-1 eval slice (a), built as the trainer builds C1's slices.
   `run5.heldout` (`file`, `sha256`) is the seal ticket's pin; the held-out file is never read here.
 - **Per-step loss:** every `run5_step` line of `metrics.jsonl` now carries `loss` (the step's returned `loss`, else its first `loss...` metric, any finite real number
   that is not a bool, numpy floats included, as a float; `null` when none; it never raises: `10**400`, `Decimal`, a 0-d array, `inf` and `nan` give `null`).
-- **Tests:** `tests/tools/test_tinker_gym_c2_run5_data.py` (composition, rescued measure, scope, twins, dual witnesses, disjointness, cousins (the normaliser, the positive controls, the calibration, the construct detectors and their controls and negatives, the token gate), determinism, the files and
-  manifest, the trainer's own `load_data5`, the cousin / constant / import-balance / giveaway-word properties and a bag-of-words check under both vectorizers, a mutant table
+- **Tests:** `tests/tools/test_tinker_gym_c2_run5_data.py` (composition, rescued measure, scope, twins, dual witnesses, disjointness, cousins (the normaliser, the positive controls, the calibration, the construct detectors and their controls and negatives), determinism, the files and
+  manifest, the trainer's own `load_data5`, the cousin / constant / import-balance properties, the R3a dead-code and R3b no-op checks with their positive controls (a dead line and a `*1` written into a run-5 item are caught), R3c and R4, a mutant table
   that includes mutants that drop one spelling from the normaliser and must be caught by a positive control). Run through `test-slot`; the module builds the real data once (about 90 s).

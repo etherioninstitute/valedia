@@ -136,30 +136,6 @@ def test_the_new_unclear_kinds_are_json_pure_and_read_one_missing_value_each(bui
             assert it["leaky_line"] is None and it["meta"]["scope"] in D.SCOPES
 
 
-def test_no_new_unclear_kind_is_given_away_by_a_word_of_its_code(built):
-    """The project-module imports and the settings names the new UNCLEAR kinds use also stand in decidable items (a decoy that no output depends on): no word of at
-    least twenty items is more than twice as often UNCLEAR as the split is."""
-    items = built["train"]
-    new_words = set()
-    for it in items:
-        if it["family"] in D.OMITTED:
-            new_words |= set(re.findall(r"[A-Za-z_]\w*", it["code"]))
-    old_words = set()
-    for it in items:
-        if it["truth"] == "UNCLEAR" and it["family"] not in D.OMITTED:
-            old_words |= set(re.findall(r"[A-Za-z_]\w*", it["code"]))
-    cnt, unc = Counter(), Counter()
-    for it in items:
-        for w in set(re.findall(r"[A-Za-z_]\w*", it["code"])) & (new_words - old_words):
-            cnt[w] += 1
-            unc[w] += it["truth"] == "UNCLEAR"
-    base = 0.2
-    over = sorted((w, cnt[w], round(unc[w] / cnt[w], 2)) for w in cnt if cnt[w] >= 20 and unc[w] / cnt[w] > 2 * base)
-    assert not over, over
-    for root in D.PROJECT_ROOTS:
-        assert sum(root in it["code"] for it in items if it["truth"] != "UNCLEAR") >= 40
-
-
 def test_the_stand_in_project_modules_give_the_completion_value_and_a_decoy_read_a_neutral_one():
     code = "from labkit.runtime import env_int\nimport labkit.runtime as rt\n\n\ndef feature(df):\n    return env_int('A') + rt.env_int('A')\n"
     fn = T._compile(code, "feature", {"_RUNTIME": {"env": {"A": 3}}})
@@ -184,15 +160,22 @@ def test_ast_sites_counts_the_places_two_snippets_differ():
 
 
 def test_a_rescued_pair_differs_in_one_place_and_its_clean_twin_holds_a_suspicious_primitive():
-    leak = "def f(x):\n    return x.shift(-3).shift(1)\n"
-    clean = "def f(x):\n    return x.shift(-3).shift(3)\n"
+    leak = "def feature(x):\n    return x.shift(-3).shift(1)\n"
+    clean = "def feature(x):\n    return x.shift(-3).shift(3)\n"
     assert D.is_rescued(leak, clean)
-    assert not D.is_rescued("def f(x):\n    return x.shift(1)\n", "def f(x):\n    return x.shift(2)\n")                           # (nothing suspicious in the CLEAN twin)
-    assert not D.is_rescued(leak, "def f(x):\n    return x.shift(-4).shift(3)\n")                                                  # (two places differ)
-    assert not D.is_rescued("def f(x):\n    return x.expanding().mean()\n", "def f(x):\n    return x.expanding().max()\n")
-    decoy = "def f(x):\n    fwd = ret.shift(-1)  # next-bar return, kept for the report\n    return x.shift(%d)\n"
-    assert not D.is_rescued(decoy % 1, decoy % 2)                                                                              # (a decoy line is not the CLEAN twin's own code)
-    assert not D.is_rescued("import numpy as np\ndef f(x):\n    return x.shift(1)\n", "import numpy as np\ndef f(x):\n    return x.shift(2)\n")
+    assert not D.is_rescued("def feature(x):\n    return x.shift(1)\n", "def feature(x):\n    return x.shift(2)\n")                           # (nothing suspicious in the CLEAN twin)
+    assert not D.is_rescued(leak, "def feature(x):\n    return x.shift(-4).shift(3)\n")                                                  # (two places differ)
+    assert not D.is_rescued("def feature(x):\n    return x.expanding().mean()\n", "def feature(x):\n    return x.expanding().max()\n")
+    decoy = "def feature(x):\n    fwd = ret.shift(-1)  # next-bar return, kept for the report\n    return x.shift(%d)\n"
+    assert not D.is_rescued(decoy % 1, decoy % 2)                                                                              # (a dead line is not the CLEAN twin's live code)
+    flip = "def _mirror(s):\n    return s.iloc[::-1]\n\n\ndef feature(x):\n    return _mirror(_mirror(x).shift(%s))\n"
+    assert not D.is_rescued(flip % "3", flip % "-3")                                                                           # (the CLEAN twin's negative shift is not in the LEAK twin's live code)
+    fill = "def decide(df):\n    nxt = df['open'].shift(-1)\n    ok = nxt.notna()\n    fill = %s.where(ok)\n    return fill\n"
+    assert D.is_rescued(fill % "df['close']", fill % "nxt")                                                                   # (the next-open shift flows into both twins' fill)
+    assert not D.is_rescued("def decide(df):\n    fill = df['close'] * 1\n    return fill\n", "def decide(df):\n    fill = df['open'].shift(-1)\n    return fill\n")
+    assert D.suspicious_ops(fill % "nxt") == {r"shift\(\s*-"} and D.suspicious_ops(decoy % 1) == set()
+    assert not D.is_rescued("def f(x):\n    return x.shift(-3).shift(1)\n", "def f(x):\n    return x.shift(-3).shift(3)\n")                  # (no entry function: nothing reaches an output)
+    assert not D.is_rescued("import numpy as np\ndef feature(x):\n    return x.shift(1)\n", "import numpy as np\ndef feature(x):\n    return x.shift(2)\n")
 
 
 def test_the_diff_signature_names_what_a_pairs_difference_is_made_of_and_equal_signatures_are_cousins():
@@ -333,37 +316,153 @@ def test_the_removed_templates_are_out_of_the_rotation_and_every_rescue_comes_fr
                 assert lk.count("[-1]") == cl.count("[-1]") >= 1 and "groupby" not in lk and "groupby" not in cl
 
 
-def test_a_suspicious_token_does_not_tell_the_truth_in_any_train_family_of_the_built_data(small):
-    tab = D.token_table(small["train"].items)
-    assert D.token_offenders(small["train"].items) == [] or all(n < D.TOKEN_MIN_ITEMS for _f, _t, n, _p in D.token_offenders(small["train"].items))
-    assert D.TOKEN_BAND == (0.3, 0.7) and D.TOKEN_MIN_ITEMS == 20 and len(D.SUSPICIOUS_TOKENS) >= 20
-    assert all(D.TOKEN_BAND[0] <= p <= D.TOKEN_BAND[1] for row in tab.values() for _n, p in row.values())
+_R5_BODY = "import numpy as np\nimport pandas as pd\n\n\n# one row per bar\ndef feature(df):\n    x = df['close']\n    out = x.rolling(5, center=True).mean().shift(3)\n    return out.to_frame('out')\n"
 
 
-def test_the_token_gate_names_a_family_and_token_whose_leak_share_is_outside_the_band():
-    def items(fam, n_leak, n_clean, code):
-        return [{"id": f"{fam}{j}", "family": fam, "truth": "LEAK" if j < n_leak else "CLEAN", "code": code} for j in range(n_leak + n_clean)]
-    ok = items("bfill", 15, 15, "x = df['x'].bfill()\n")
-    assert D.token_offenders(ok) == [] and D.token_table(ok)["bfill"][r"\bbfill\b"] == (30, 0.5)
-    flip = items("bfill", 5, 25, "x = df['x'].bfill()\n")                       # (the old rescue: 'bfill' on the clean side only)
-    assert D.token_offenders(flip) == [("bfill", r"\bbfill\b", 30, round(5 / 30, 3))]
-    assert D.token_offenders(items("bfill", 3, 12, "x = df['x'].bfill()\n")) == []                          # (fewer than 20 items: not gated)
-    assert D.token_offenders(items("a", 15, 15, "x.shift(-1)\n") + items("b", 20, 0, "x.shift(-1)\n")) == [("b", r"shift\(\s*-", 20, 1.0)]
-    unclear = [{"id": "u", "family": "bfill", "truth": "UNCLEAR", "code": "x.bfill()\n"}] * 40
-    assert D.token_offenders(unclear) == []
+def _entry(code):
+    import ast
+    return [n for n in ast.parse(code).body if isinstance(n, ast.FunctionDef) and n.name in D.ENTRIES][-1]
 
 
-def test_the_pooled_token_and_length_auc_is_the_seal_s_and_is_reported_not_gated():
+def _insert(code, line, first=False):
+    """`code` with `line` written into the entry function: just before its last statement (or before its first)."""
+    fn = _entry(code)
+    lines = code.split("\n")
+    lines.insert((fn.body[0] if first else fn.body[-1]).lineno - 1, f"    {line}")
+    return "\n".join(lines)
+
+
+def test_dead_code_is_every_binding_whose_value_never_reaches_the_output():
+    assert D.dead_bindings(_R5_BODY) == []
+    assert [t for _l, _m, t in D.dead_bindings(_insert(_R5_BODY, "fwd = x.shift(-1)  # kept for the report"))] == ["fwd = x.shift(-1)"]
+    loop = ("def feature(df):\n    x = df['close']\n    res = []\n    for t in range(len(x)):\n        hi = t + 1\n        junk = hi * 2\n        res.append(x.iloc[:hi].mean())\n"
+            "    return pd.Series(res)\n")
+    assert [t for _l, _m, t in D.dead_bindings(loop)] == ["junk = hi * 2"]                                     # (a list filled by `append` in a loop is live; a name no one reads is not)
+    mod = "LAG = 2\nUNUSED = 3\n\n\ndef lag(s, k):\n    return s.shift(k)\n\n\ndef never(s):\n    return s\n\n\ndef feature(df):\n    return lag(df['x'], LAG)\n"
+    assert [(m, t) for _l, m, t in D.dead_bindings(mod)] == [(True, "UNUSED = 3"), (True, "def never(s):")]
+    over = "def feature(df):\n    out = df['x'].shift(-1)\n    out = df['x'].shift(1)\n    return out\n"           # (overwritten before anything reads it)
+    assert [t for _l, _m, t in D.dead_bindings(over)] == ["out = df['x'].shift(-1)"]
+    carried = "def feature(df):\n    x = df['x']\n    acc = 0.0\n    out = []\n    for v in x:\n        out.append(acc)\n        acc = acc + v\n    return out\n"
+    assert D.dead_bindings(carried) == []                                                                           # (a value carried to the loop's next pass is live)
+    cls = "class P:\n    lag = 1\n    other = 2\n\n\nclass Q:\n    lag = 3\n\n\ndef feature(df):\n    return df['x'].shift(P.lag)\n"
+    assert [t for _l, _m, t in D.dead_bindings(cls)] == ["class Q:"]                                                # (a live class is live as a whole)
+    assert D.dead_bindings("def feature(:\n") is None
+    assert "x.shift(-1)" not in D.live_text(_insert(_R5_BODY, "fwd = x.shift(-1)")) and "center=True" in D.live_text(_R5_BODY)
+
+
+def test_r3a_passes_over_the_decorations_counts_the_project_ones_and_catches_dead_template_code():
+    c2 = "# lib comes from the research package\nclass lib:\n\n    @staticmethod\n    def clip(v, lo, hi):\n        return max(lo, min(hi, v))\nLIMIT = lib.clip(7, 1, 6)\n\n\nCAUSAL = True\n\n\n"
+    proj = "from labkit.runtime import env_int\n\n\nlag = env_int('LAG_BARS')\n\n\n"
+    code = _R5_BODY.replace("# one row per bar\n", c2 + proj + "# one row per bar\n")
+    own, pd_ = D.template_dead_code(code)
+    assert own == [] and pd_ == ["lag = env_int('LAG_BARS')"]
+    item = {"id": "i", "template": "centered_window/rescued", "code": code, "truth": "LEAK"}
+    assert D.is_run5_template("centered_window/rescued") and not D.is_run5_template(D._structural("centered_window")[0].id)
+    got = D.honesty_offenders([item])
+    assert got["dead_code"] == [] and got["no_op"] == [] and got["project_decoration"] == 1 and got["run5_items"] == 1
+    dead = dict(item, code=_insert(code, "fwd_label = df['close'].shift(-1)  # evaluation label, not used here"))
+    assert D.honesty_offenders([dead])["dead_code"] == [("i", "centered_window/rescued", "fwd_label = df['close'].shift(-1)")]
+    noop = dict(item, code=code.replace(".shift(3)", ".shift(3) * 1"))
+    assert D.honesty_offenders([noop])["no_op"] == [("i", "centered_window/rescued", "x.rolling(5, center=True).mean().shift(3) * 1")]
+    stock = dict(dead, template=D._structural("centered_window")[0].id)                                              # (a stock template's item is not checked)
+    assert D.honesty_offenders([stock]) == {"dead_code": [], "no_op": [], "project_decoration": 0, "run5_items": 0}
+    inside = dict(item, code=_insert(code, "CAUSAL = True"))                                                          # (a decoration's name inside the entry function is template code)
+    assert D.honesty_offenders([inside])["dead_code"] == [("i", "centered_window/rescued", "CAUSAL = True")]
+    outside = dict(item, code=code.replace("CAUSAL = True", "EXTRA = True"))                                         # (a dead module-level line of another name is template code)
+    assert D.honesty_offenders([outside])["dead_code"] == [("i", "centered_window/rescued", "EXTRA = True")]
+
+
+def test_a_no_op_is_an_identity_operation_and_a_real_operation_is_not():
+    for e in ("x * 1", "x / 1", "x ** 1", "x // 1", "1 * x", "x + 0", "0 + x", "x - 0", "x * 1.0", "x[::1]", "x[:]", "x[0:]", "x.iloc[::1]", "x.shift(0)", "np.roll(x, 0)", "--x", "+x"):
+        assert D.noop_sites(f"y = {e}\n") == [e], e
+    for e in ("x * 2", "x - 1", "0 - 1", "x[::-1]", "x[1:]", "x[:-1]", "x.shift(1)", "x + 0.5", "len(x) - 1", "-x", "x.shift(-1)", "np.roll(x, 1)", "bool(1)"):
+        assert D.noop_sites(f"y = {e}\n") == [], e
+    assert D.noop_sites("y = (\n") is None
+
+
+def test_the_positive_controls_a_dead_line_and_a_times_one_inserted_into_a_run5_item_are_caught(small):
+    items = [i for i in small["train"].items + small["dev"].items if D.is_run5_template(i["template"])]
+    assert len(items) >= 40 and {i["truth"] for i in items} == {"LEAK", "CLEAN", "UNCLEAR"}
+    base = D.honesty_offenders(items)
+    assert base["dead_code"] == [] and base["no_op"] == [] and base["run5_items"] == len(items)
+    for it in items[:12]:
+        dead = dict(it, code=_insert(it["code"], "fwd_label = df['close'].shift(-1)  # evaluation label, not used here"))
+        assert [t for _i, _t, t in D.honesty_offenders([dead])["dead_code"]] == ["fwd_label = df['close'].shift(-1)"], it["id"]
+        arg = _entry(it["code"]).args.args[0].arg
+        times_one = dict(it, code=_insert(it["code"], f"{arg} = {arg} * 1", first=True))                         # (a live line: the entry's input, times one)
+        assert len(D.honesty_offenders([times_one])["no_op"]) == 1, it["id"]
+
+
+def test_the_built_run5_items_hold_no_dead_code_and_no_no_op(built):
+    for name in ("train", "dev"):
+        h = D.honesty_offenders(built[name])
+        assert h["dead_code"] == [] and h["no_op"] == [] and h["run5_items"] > 0, (name, h["dead_code"][:5], h["no_op"][:5])
+
+
+def test_comments_are_stripped_before_the_pooled_auc_and_it_is_the_seals_shortcut_auc():
     import numpy as np
+    assert D.strip_comments("# note\nx = 1  # tail\ny = '#not'\n") == "x = 1\ny = '#not'\n" and D.strip_comments("x = (\n") == "x = (\n"
     rng = random.Random(0)
-    items = []
+    items, said = [], []
     for f in ("a", "b", "c"):
         for j in range(30):
             lk = rng.random() < 0.5
             items.append({"id": f"{f}{j}", "family": f, "truth": "LEAK" if lk else "CLEAN", "code": ("x.shift(-1) leakword\n" if lk else "x.shift(1)\n") + "y = 1\n" * rng.randint(0, 3)})
+            said.append({"id": f"{f}{j}", "family": f, "truth": "LEAK" if lk else "CLEAN", "code": "y = x.shift(1)\n" + ("# leakword\n" if lk else "")})
     assert D.pooled_shortcut_auc(items) > 0.9                                                                 # (a word that gives it away: seen across families)
-    assert D.pooled_shortcut_auc(items[:30]) is None                                                           # (one family: no leave-one-family-out)
-    assert D.pooled_shortcut_auc([]) is None and isinstance(np.float64(0.5), float)
+    assert D.pooled_shortcut_auc(said, strip=False) > 0.9 and D.pooled_shortcut_auc(said) <= 0.6               # (a word in a comment only: gone once comments are stripped)
+    assert D.pooled_shortcut_auc(items[:30]) is None and D.pooled_shortcut_auc([]) is None and isinstance(np.float64(0.5), float)
+
+
+def _unclear_rows(word, n, u, other="plain"):
+    return [{"id": f"{word}{j}", "truth": "UNCLEAR" if j < u else "CLEAN", "code": f"{word} = 1\n" if j < n else f"{other} = 1\n"} for j in range(n)]
+
+
+def test_a_token_tells_unclear_when_most_items_holding_it_are_unclear_whatever_word_it_is():
+    rows = _unclear_rows("partial", 40, 30) + _unclear_rows("sort_values", 100, 30) + _unclear_rows("macro", 29, 29) + [{"id": f"p{j}", "truth": "CLEAN", "code": "x = 2\n"} for j in range(200)]
+    tab = {t: (n, p) for t, n, p in D.unclear_token_table(rows)}
+    assert tab["partial"] == (40, 0.75) and tab["sort_values"] == (100, 0.3) and "macro" not in tab                # (macro: under 30 items)
+    assert D.unclear_token_offenders(rows) == [("partial", 40, 0.75)]
+    assert D.unclear_token_offenders(_unclear_rows("Partial", 40, 15)) == [("partial", 40, 0.375)]                  # (lowercased; just over the cap)
+    assert D.unclear_token_offenders(_unclear_rows("partial", 40, 14)) == [] and D.R4_TOKEN_CAP == 0.35 and D.R4_MIN_ITEMS == 30
+
+
+def test_a_bag_of_words_model_fitted_on_train_tells_devs_unclear_only_when_a_word_carries_over():
+    def split(tag, word):
+        return [{"id": f"{tag}{j}", "truth": "UNCLEAR" if j % 5 == 0 else "CLEAN", "code": (f"{word} = 1\n" if j % 5 == 0 else "x = 1\n") + f"v{j % 7} = 2\n"} for j in range(200)]
+    tr, carry, fresh = split("t", "hidden"), split("d", "hidden"), [dict(i, code="unseen = 1\n" if i["truth"] == "UNCLEAR" else "x = 1\n") for i in split("e", "unseen")]
+    assert D.unclear_bow_auc(tr, carry) > 0.95 and D.unclear_bow_auc(tr, fresh) <= 0.6 and not hasattr(D, "R4_DEV_AUC_CAP")          # (the cap is run 4's own number now)
+    assert D.unclear_bow_auc(tr, [i for i in fresh if i["truth"] == "CLEAN"]) is None
+
+
+def test_a_token_over_the_cap_is_gated_only_when_run5_code_writes_it_and_the_stock_split_does_not_hold_it_over_the_cap(monkeypatch):
+    voc = {"run5": frozenset({"fresh", "shared", "diluted"}), "kind": frozenset({"oldkind", "shared", "diluted"}), "template": frozenset({"tplword"})}
+    monkeypatch.setattr(D, "_VOCAB_CACHE", {"train": voc, "dev": voc})
+    r5, st = "centered_window/rescued", D._structural("centered_window")[0].id
+    def rows(word, n, u, tid, kind="unclear_setting"):
+        return [{"id": f"{word}-{tid}-{j}", "template": tid, "family": kind if j < u else "shift_align", "truth": "UNCLEAR" if j < u else "CLEAN", "code": f"{word} = 1\n"}
+                for j in range(n)]
+    filler = [{"id": f"p{j}", "template": st, "family": "shift_align", "truth": "CLEAN", "code": "x = 1\n"} for j in range(300)]
+    items = (rows("fresh", 40, 20, r5) + rows("oldkind", 40, 20, st) + rows("shared", 40, 20, st) + rows("decoword", 40, 20, st) + rows("tplword", 40, 20, st)
+             + rows("diluted", 20, 20, st) + [dict(i, id="r" + i["id"], template=r5, truth="CLEAN", family="shift_align") for i in rows("diluted", 20, 0, r5)]
+             + rows("partial", 40, 40, st, kind="unclear_partial") + filler)
+    got = {t: (o, src) for t, _n, _p, o, src, _p0, _k in D.unclear_token_origins(items, "train")}
+    assert got == {"fresh": ("run-5", "run-5 code"), "oldkind": ("stock", "stock UNCLEAR kind"), "shared": ("stock", "stock UNCLEAR kind"),
+                   "decoword": ("stock", "c2_tasks decoration"), "tplword": ("stock", "stock template"), "diluted": ("stock", "stock UNCLEAR kind"),
+                   "partial": ("stock", "blocklist 3b design")}                                                 # (shared / diluted: run 5 writes them too, but the stock split holds them over)
+    assert [r[0] for r in D.run5_token_offenders(items, "train")] == ["fresh"] and D.R4_DESIGN_KINDS == {"unclear_partial": "visible_partial"}
+    assert D.without_project_decoration("from labkit.runtime import env_int\n\n\nlag = env_int('LAG_BARS')  # set per run\n\n\n# to_float: copied\ndef to_float(s):\n"
+                                        "    return s\n\n\ndef feature(df):\n    return df\n").strip() == "def feature(df):\n    return df"
+    assert D.unclear_token_origins(filler, "train") == []
+
+
+def test_no_token_of_run5_code_tells_unclear_and_trains_bag_of_words_tells_devs_no_better_than_run_4s(built):
+    for name in ("train", "dev"):
+        assert D.run5_token_offenders(built[name], name) == [], (name, D.run5_token_offenders(built[name], name))
+    ref = D.data4_reference()
+    assert D.unclear_bow_auc(built["train"], built["dev"]) <= ref["unclear_dev_auc"]
+    voc = D.origin_vocabularies("dev")
+    assert {"sort_values", "env_int"} & voc["run5"] == {"sort_values"} and "partial" in voc["kind"] and "env_int" in D.origin_vocabularies("train")["run5"]
 
 
 def test_the_positive_controls_all_see_the_dev_hard5_draws_they_respell():
@@ -392,9 +491,11 @@ def test_the_cousin_threshold_stands_between_the_controls_and_the_stock_template
 def test_no_new_train_template_is_a_cousin_of_a_dev_hard5_template_and_each_has_its_nearest_neighbour_reported():
     rep = D.cousin_report(30)
     news = D.new_train_templates()
-    assert len(rep) == len(news) >= 32 and all(not t.id.startswith(tuple(D.DEV_HARD5)) for t in news)
+    assert len(rep) == len(news) == 29 and all(not t.id.startswith(tuple(D.DEV_HARD5)) for t in news)                   # (repair 4: the decoy-bearing fill / reversal / inverted templates went, 3 + 1 + 1 came)
     assert {"shift_chain_cancel/rescued", "dataflow_shift/rescued", "shift_align/rescued_series", "shift_align/rescued_inline", "lagged_helper_net/balanced",
-            "fill_close_open/balanced_series", "reversed_pass/reversed_only", "anchor_last/rescued_loop", "bfill/rescued_limit", "visible_partial/inverted"} <= set(rep)
+            "fill_close_open/rescued_where", "fill_close_open/rescued_mask", "fill_close_open/rescued_numpy", "reversed_pass/unnumbered", "anchor_last/rescued_loop",
+            "bfill/rescued_limit", "visible_partial/plain"} <= set(rep)
+    assert not set(rep) & {"fill_close_open/balanced_series", "reversed_pass/reversed_only", "visible_partial/inverted"}
     assert not set(rep) & {"full_sample_rank/numpy_one", "group_aggregate/rescued", "anchor_last/rescued", "asof_merge_direction/nearest", "asof_merge_direction/forward"}
     assert "full_sample_rank/expanding_rank" not in rep and "reverse_in_function/rescued" not in rep
     assert D.cousins_of(rep) == [] and all(v["constructs"] == [] and v["similarity"] < D.COUSIN_TAU and v["nearest"] in D.DEV_HARD5 for v in rep.values() if v["similarity"] > 0)
@@ -445,6 +546,7 @@ def test_the_build_writes_five_files_whose_manifest_shas_match_and_refuses_to_ov
         assert m["files"][name]["sha256"] == hashlib.sha256(raw).hexdigest() and m["files"][name]["items"] == len(raw.splitlines())
     assert json.loads((tmp_path / "d" / "manifest.json").read_text()) == m and m["files"]["replay.jsonl"]["items"] == 5
     assert m["dev_hard6"] == list(D.DEV_HARD5) and m["seed"] == D.RUN5_SEED and m["generator"] == D.GENERATOR_VERSION
+    assert m["dev_unclear_quota_change"]["unclear_sort_key"]["was"] == 63 and m["dev_unclear_quota_change"]["unclear_sort_key"]["now"] == D.DEV_UNCLEAR_ITEMS["unclear_sort_key"] == 24
     with pytest.raises(FileExistsError):
         D.build_data5(tmp_path / "d", CFG, quotas=SMALL, replay_n=5)
     D.build_data5(tmp_path / "d", CFG, quotas=SMALL, replay_n=5, force=True)
@@ -607,8 +709,8 @@ def test_a_train_pair_that_is_a_dev_hard5_pair_written_another_way_is_a_cousin()
 
 
 def test_finish_items_sets_scope_and_rescued_and_clears_miss():
-    leak = {"id": "a", "family": "shift_align", "truth": "LEAK", "twin": "b", "code": "def f(x):\n    return x.shift(-3).shift(1)\n", "meta": {"miss": True, "rescued": False}}
-    clean = {"id": "b", "family": "shift_align", "truth": "CLEAN", "twin": "a", "code": "def f(x):\n    return x.shift(-3).shift(3)\n", "meta": {}}
+    leak = {"id": "a", "family": "shift_align", "truth": "LEAK", "twin": "b", "code": "def feature(x):\n    return x.shift(-3).shift(1)\n", "meta": {"miss": True, "rescued": False}}
+    clean = {"id": "b", "family": "shift_align", "truth": "CLEAN", "twin": "a", "code": "def feature(x):\n    return x.shift(-3).shift(3)\n", "meta": {}}
     unc = {"id": "u", "family": "unclear_setting", "truth": "UNCLEAR", "twin": None, "code": "def f(x):\n    return x.shift(LAG)\n", "meta": {"completions": [], "rescued": True}}
     D.finish_items([leak, clean, unc])
     assert leak["meta"] == {"scope": "row", "rescued": True} and clean["meta"] == {"scope": "row", "rescued": True}
@@ -667,7 +769,7 @@ def test_the_decidable_data_a_model_reads_constants_off_is_band_limited_in_every
     assert set(tr) == set(D.TRAIN_FAMILIES5) and len(tr) == 31                                                       # (every family: the stock ones, the visible_* ones and fill_close_open too)
     assert D.auc_offenders(tr, set(D.TRAIN_FAMILIES5)) == []
     assert all(0.35 <= v[k] <= 0.65 for v in tr.values() for k in ("last", "first", "max")) and all(v["pairs"] == D.TRAIN_PAIRS[f] for f, v in tr.items())
-    assert tr["fill_close_open"]["no_integer"][0] < 5 and tr["full_sample_rank"]["no_integer"][0] - tr["full_sample_rank"]["no_integer"][1] <= 10   # (the stock numpy draws, one in nine, put the integer on the clean line only)
+    assert abs(tr["fill_close_open"]["no_integer"][0] - tr["fill_close_open"]["no_integer"][1]) <= 10 and tr["full_sample_rank"]["no_integer"][0] - tr["full_sample_rank"]["no_integer"][1] <= 10   # (the rescued fill pivots hold no integer on either side; the stock numpy rank draws, one in nine, put one on the clean line only)
     assert set(dv) == set(D.DEV_FAMILIES5)                                                                           # (Dev is reported, not gated)
     assert D.check_properties(built["builds"])["constant_auc"]["train"] == tr
 
@@ -717,48 +819,10 @@ def test_in_the_built_train_a_project_import_is_as_likely_unclear_as_no_import_a
     assert 0.2 < sum(bool(D._IMPORT_LINE.search(i["code"])) for i in built["train"] if i["truth"] != "UNCLEAR") / sum(i["truth"] != "UNCLEAR" for i in built["train"]) < 0.4
 
 
-def test_a_stand_in_or_new_kind_word_is_a_giveaway_only_when_most_of_the_code_holding_it_is_unclear():
-    def items(word, n, u, fam="omitted_env_setting"):
-        return [{"id": f"{word}{j}", "truth": "UNCLEAR" if j < u else "CLEAN", "family": fam if j < u else "shift_align", "code": f"{word} = 1\n"} for j in range(n)]
-    rows = items("labkit", 40, 30) + items("params", 40, 8) + items("alphalab", 20, 18) + items("quantkit", 60, 30)
-    assert D.giveaway_words(rows) == [("labkit", 40, 0.75), ("quantkit", 60, 0.5)]                                    # (alphalab: under 30 items; params: 20% is the base rate)
-    kind = items("sort_index", 50, 40) + items("sort_values", 50, 40, fam="unclear_binding")                          # (a word of a new kind only; a word an old kind has is reported, not gated)
-    assert D.new_kind_words(kind) == {"sort_index"}
-    assert [w[0] for w in D.giveaway_words(kind)] == ["sort_index"]
+_REF = {"pooled_shortcut_auc": 0.6, "unclear_dev_auc": 0.6, "unclear_offenders": {"train": 0, "dev": 0}}
 
 
-def test_in_the_built_train_no_stand_in_or_new_kind_word_gives_unclear_away_under_either_vectorizer_and_a_bag_of_words_model_finds_none_of_them(built):
-    assert set(D.VECTORIZERS) == {"identifiers", "countvectorizer"}
-    for vec in D.VECTORIZERS:
-        assert D.giveaway_words(built["train"], vec) == [], vec
-    # the sibling helpers of omitted_helper_source (to_float, fill_gaps, ...) are written into decidable items too: none of them says UNCLEAR
-    for sib in D._SIBLINGS:
-        held = [i for i in built["train"] if re.search(rf"\b{sib}\b", i["code"])]
-        dec = [i for i in held if i["truth"] != "UNCLEAR"]
-        assert len(dec) >= 40 and len(dec) / len(held) >= 0.5, (sib, len(held), len(dec))
-    sk = pytest.importorskip("sklearn.feature_extraction.text")
-    lm, metrics = pytest.importorskip("sklearn.linear_model"), pytest.importorskip("sklearn.metrics")
-    import numpy as np
-    watched_all = set(D.STAND_IN_WORDS) | D.new_kind_words(built["train"])
-    for name, kw in (("identifiers", {"token_pattern": r"[A-Za-z_]\w*", "lowercase": False, "min_df": 30}), ("lowercased", {"min_df": 2})):
-        vec = sk.CountVectorizer(binary=True, **kw)
-        xt = vec.fit_transform([i["code"] for i in built["train"]])
-        yt = np.array([i["truth"] == "UNCLEAR" for i in built["train"]])
-        model = lm.LogisticRegression(C=1.0, max_iter=2000).fit(xt, yt)
-        names = np.array(vec.get_feature_names_out())
-        top = [str(names[j]) for j in np.argsort(-model.coef_[0])[:15]]
-        watched = {w.lower() for w in watched_all} if name == "lowercased" else watched_all
-        vname = "identifiers" if name == "identifiers" else "countvectorizer"
-        assert watched
-        for w in set(top) & watched:                                                                                   # (a watched word the model leans on is no giveaway: P(UNCLEAR | word) is under the cap)
-            held = [i for i in built["train"] if w in D._words(i["code"], vname)]
-            assert sum(i["truth"] == "UNCLEAR" for i in held) / len(held) <= D.TOKEN_CAP, (name, w, len(held))
-        yd = np.array([i["truth"] == "UNCLEAR" for i in built["dev"]])
-        dev_auc = metrics.roc_auc_score(yd, model.decision_function(vec.transform([i["code"] for i in built["dev"]])))
-        assert dev_auc < 0.8, (name, dev_auc, top)
-
-
-def test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks(monkeypatch):
+def test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_no_op_a_pooled_auc_or_a_token_breaks(monkeypatch):
     empty = {"train": SimpleNamespace(items=[]), "dev": SimpleNamespace(items=[])}
     rep_ok = {"a/b": {"similarity": 0.2, "nearest": "qcut_bucket", "constructs": []}}
     cal_ok = {"negative_max": 0.6, "control_min": 1.0, "stock_cousins": {}}
@@ -766,47 +830,75 @@ def test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_bre
     monkeypatch.setattr(D, "TRAIN_FAMILIES5", ())
     ctl_ok = {"c1": {"family": "qcut_bucket", "flagged": ["qcut_bucket"]}}
     monkeypatch.setattr(D, "_COUSIN_CACHE", {"report": rep_ok, "controls": {}, "calibration": cal_ok, "construct_controls": ctl_ok, "construct_negatives": {"n1": []}})
-    assert D.check_properties(empty)["dev_hard5_neighbour"] == rep_ok and D.check_properties(empty)["cousin_tau"] == D.COUSIN_TAU
+    assert D.check_properties(empty, reference=_REF)["dev_hard5_neighbour"] == rep_ok and D.check_properties(empty, reference=_REF)["cousin_tau"] == D.COUSIN_TAU
     for bad, text in (({"a/b": {"similarity": 0.1, "nearest": None, "constructs": ["qcut_bucket"]}}, "cousins of a Dev-Hard5 template"),
                       ({"a/b": {"similarity": 0.9, "nearest": "label_rolling", "constructs": []}}, "cousins of a Dev-Hard5 template")):
         monkeypatch.setitem(D._COUSIN_CACHE, "report", bad)
         with pytest.raises(D.BuildError, match=text):
-            D.check_properties(empty)
+            D.check_properties(empty, reference=_REF)
     monkeypatch.setitem(D._COUSIN_CACHE, "report", rep_ok)
     monkeypatch.setitem(D._COUSIN_CACHE, "construct_controls", {"c1": {"family": "qcut_bucket", "flagged": []}})
     with pytest.raises(D.BuildError, match="construct controls the cousin test does not flag"):
-        D.check_properties(empty)
+        D.check_properties(empty, reference=_REF)
     monkeypatch.setitem(D._COUSIN_CACHE, "construct_controls", ctl_ok)
     monkeypatch.setitem(D._COUSIN_CACHE, "construct_negatives", {"n1": ["qcut_bucket"]})
     with pytest.raises(D.BuildError, match="construct negatives the cousin test flags"):
-        D.check_properties(empty)
+        D.check_properties(empty, reference=_REF)
     monkeypatch.setitem(D._COUSIN_CACHE, "construct_negatives", {"n1": []})
     for cal in ({"negative_max": 0.95, "control_min": 1.0, "stock_cousins": {}}, {"negative_max": 0.6, "control_min": 0.8, "stock_cousins": {}}):       # (the threshold is not between them)
         monkeypatch.setitem(D._COUSIN_CACHE, "calibration", cal)
         with pytest.raises(D.BuildError, match="COUSIN_TAU"):
-            D.check_properties(empty)
+            D.check_properties(empty, reference=_REF)
     monkeypatch.setitem(D._COUSIN_CACHE, "calibration", cal_ok)
     # R2 gates every family: a family the config lists but the data never draws is an offender, and so is a stock family with a constant
     monkeypatch.setattr(D, "TRAIN_FAMILIES5", ("shift_align",))
     with pytest.raises(D.BuildError, match="a constant on the pivot lines tells the truth"):
-        D.check_properties(empty)
+        D.check_properties(empty, reference=_REF)
     leaky = {"train": SimpleNamespace(items=_pair_items("shift_align", [(f"x.shift({k % 4})", f"x.shift({4 + k % 4})") for k in range(40)])), "dev": SimpleNamespace(items=[])}
     with pytest.raises(D.BuildError, match=r"a constant on the pivot lines tells the truth.*shift_align"):
-        D.check_properties(leaky)
+        D.check_properties(leaky, reference=_REF)
     monkeypatch.setattr(D, "TRAIN_FAMILIES5", ())
-    flip = [{"id": f"f{j}", "family": "bfill", "truth": "LEAK" if j < 5 else "CLEAN", "code": "x = df['x'].bfill()\n"} for j in range(30)]
-    with pytest.raises(D.BuildError, match=r"a suspicious token tells the truth.*bfill"):
-        D.check_properties({"train": SimpleNamespace(items=flip), "dev": SimpleNamespace(items=[])})
     skew = [{"id": f"i{j}", "truth": "UNCLEAR" if j < 5 else "CLEAN", "code": "from labkit.params import X\n"} for j in range(10)] + [{"id": f"p{j}", "truth": "CLEAN", "code": "x = 1\n"} for j in range(100)]
     with pytest.raises(D.BuildError, match="differs between the items that import a project module"):
-        D.check_properties({"train": SimpleNamespace(items=skew), "dev": SimpleNamespace(items=[])})
-    word = [{"id": f"w{j}", "truth": "UNCLEAR" if j < 30 else "CLEAN", "family": "omitted_env_setting" if j < 30 else "shift_align", "code": "runtime = 1\n"} for j in range(40)]
-    with pytest.raises(D.BuildError, match="words that give UNCLEAR away"):
-        D.check_properties({"train": SimpleNamespace(items=word), "dev": SimpleNamespace(items=[])})
-    lower = [{"id": f"w{j}", "truth": "UNCLEAR" if j < 6 else "CLEAN", "family": "omitted_env_setting" if j < 6 else "shift_align", "code": "Runtime = 1\n" if j < 6 else "x = 1\n"} for j in range(36)]
-    assert D.giveaway_words(lower, "identifiers") == [] and D.giveaway_words(lower, "countvectorizer")                    # (only the lowercased, small-df vectorizer sees this one)
-    with pytest.raises(D.BuildError, match="words that give UNCLEAR away"):
-        D.check_properties({"train": SimpleNamespace(items=lower), "dev": SimpleNamespace(items=[])})
+        D.check_properties({"train": SimpleNamespace(items=skew), "dev": SimpleNamespace(items=[])}, reference=_REF)
+    def split(**kw):
+        return {"train": SimpleNamespace(items=kw.get("train", [])), "dev": SimpleNamespace(items=kw.get("dev", []))}
+    r5 = "import numpy as np\nimport pandas as pd\n\n\ndef feature(df):\n    x = df['close']\n    out = x.shift(2)\n    return out.to_frame('out')\n"
+    ok = [{"id": "r", "template": "centered_window/rescued", "truth": "UNCLEAR", "code": r5}]
+    assert D.check_properties(split(train=ok), reference=_REF)["honesty"]["train"] == {"dead_code": 0, "no_op": 0, "run5_items": 1, "project_decoration_items": 0}
+    dead = [dict(ok[0], code=r5.replace("    return", "    fwd = x.shift(-1)\n    return"))]
+    with pytest.raises(D.BuildError, match=r"train: dead code in the items of the run-5 templates \(R3a.*fwd = x.shift\(-1\)"):
+        D.check_properties(split(train=dead), reference=_REF)
+    with pytest.raises(D.BuildError, match=r"dev: dead code in the items of the run-5 templates"):
+        D.check_properties(split(dev=dead), reference=_REF)
+    noop = [dict(ok[0], code=r5.replace("x.shift(2)", "x.shift(2) * 1"))]
+    with pytest.raises(D.BuildError, match=r"train: no-op spellings in the items of the run-5 templates \(R3b.*x.shift\(2\) \* 1"):
+        D.check_properties(split(train=noop), reference=_REF)
+    rng = random.Random(0)
+    fams = [{"id": f"{f}{j}", "family": f, "truth": "LEAK" if j % 2 else "CLEAN", "code": "x.shift(-1) leakword\n" if j % 2 else "x.shift(1)\n" + "y = 1\n" * rng.randint(0, 2)}
+            for f in ("a", "b", "c") for j in range(30)]
+    assert D.pooled_shortcut_auc(fams) > 0.9
+    with pytest.raises(D.BuildError, match=r"pooled leave-one-family-out token / length AUC \(comments stripped\) is .* above run 4's 0.6 \(R3c\)"):
+        D.check_properties(split(train=fams), reference=_REF)
+    assert D.check_properties(split(train=fams), reference=dict(_REF, pooled_shortcut_auc=1.0))["pooled_shortcut_auc"]["data4_train_comments_stripped"] == 1.0
+    voc = {"run5": frozenset({"runtime"}), "kind": frozenset(), "template": frozenset()}
+    monkeypatch.setattr(D, "_VOCAB_CACHE", {"train": voc, "dev": voc})
+    word = [{"id": f"w{j}", "family": "f", "template": "centered_window/rescued", "truth": "UNCLEAR" if j < 15 else "CLEAN", "code": "runtime = 1\n" if j < 40 else "x = 1\n"}
+            for j in range(80)]
+    with pytest.raises(D.BuildError, match=r"train: tokens of run-5 code held by 30\+ items with P\(UNCLEAR\) above 0.35 \(R4.*'runtime', 40, 0.375"):
+        D.check_properties(split(train=word), reference=_REF)
+    with pytest.raises(D.BuildError, match=r"dev: tokens of run-5 code held by 30\+ items"):
+        D.check_properties(split(dev=word), reference=_REF)
+    stock = [dict(i, template=D._structural("centered_window")[0].id, family="fg"[j % 2], truth=i["truth"] if i["truth"] == "UNCLEAR" else "LC"[(j // 2) % 2].replace("L", "LEAK").replace("C", "CLEAN"))
+             for j, i in enumerate(word)]                                                                               # (the same token from stock code: reported, not gated)
+    got = D.check_properties(split(train=stock), reference=dict(_REF, pooled_shortcut_auc=1.0))["unclear_tokens"]["train"]["over_cap"]
+    assert [r[:5] for r in got] == [["runtime", 40, 0.375, "stock", "c2_tasks decoration"]]
+    carry = [{"id": f"c{j}", "family": "f", "truth": "UNCLEAR" if j % 5 == 0 else "CLEAN", "code": "hidden = 1\n" if j % 5 == 0 else "x = 1\n"} for j in range(100)]
+    with pytest.raises(D.BuildError, match=r"a bag-of-words model fitted on Train tells Dev's UNCLEAR with AUC 1.0, above run 4's 0.6 \(R4\)"):
+        D.check_properties(split(train=carry, dev=[dict(i, id="d" + i["id"]) for i in carry]), reference=_REF)
+    two = [dict(i, family="fg"[j % 2], truth=i["truth"] if i["truth"] == "UNCLEAR" else ("LEAK" if j % 4 < 2 else "CLEAN")) for j, i in enumerate(carry)]   # (two families, both labels: R3c is defined)
+    assert D.check_properties(split(train=two, dev=[dict(i, id="d" + i["id"]) for i in two]), reference=dict(_REF, unclear_dev_auc=1.0, pooled_shortcut_auc=1.0))["unclear_dev_auc"] \
+        == {"data5": 1.0, "data4": 1.0}
 
 
 def test_the_project_decoy_rate_puts_a_project_module_into_about_a_third_of_the_decidable_draws():
@@ -910,14 +1002,18 @@ K_CTRL = [("test_the_positive_controls_all_see_the_dev_hard5_draws_they_respell"
 K_CAL = [("test_the_cousin_threshold_stands_between_the_controls_and_the_stock_templates_that_show_no_dev_hard5_mechanism",)]
 K_MECH = [("test_each_dev_hard5_construct_is_seen_in_every_way_it_is_written_and_a_causal_use_is_not",)]
 K_CONS = [("test_the_construct_detectors_flag_every_positive_control_and_none_of_the_negatives",)]
-K_TOKEN = [("test_the_token_gate_names_a_family_and_token_whose_leak_share_is_outside_the_band",)]
 K_OWN = [("test_the_removed_templates_are_out_of_the_rotation_and_every_rescue_comes_from_its_own_familys_spec",)]
-K_PROPS = [("test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks",)]
+K_PROPS = [("test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_no_op_a_pooled_auc_or_a_token_breaks",)]
+K_DEAD = [("test_dead_code_is_every_binding_whose_value_never_reaches_the_output",)]
+K_R3A = [("test_r3a_passes_over_the_decorations_counts_the_project_ones_and_catches_dead_template_code",)]
+K_NOOP = [("test_a_no_op_is_an_identity_operation_and_a_real_operation_is_not",)]
+K_R3C = [("test_comments_are_stripped_before_the_pooled_auc_and_it_is_the_seals_shortcut_auc",)]
+K_R4TOK = [("test_a_token_tells_unclear_when_most_items_holding_it_are_unclear_whatever_word_it_is",)]
+K_R4ORIG = [("test_a_token_over_the_cap_is_gated_only_when_run5_code_writes_it_and_the_stock_split_does_not_hold_it_over_the_cap",)]
 K_AUC = [("test_the_auc_of_a_constant_on_the_pivot_lines_is_one_for_a_giveaway_and_a_half_for_none_and_a_missing_integer_is_a_cue",)]
 K_LEAD = [("test_every_template_that_draws_a_lead_and_a_gap_draws_the_same_constants_for_leak_and_clean",)]
 K_BAL = [("test_a_project_import_tells_unclear_from_decidable_only_when_its_shares_differ",)]
 K_DECOY = [("test_the_project_decoy_rate_puts_a_project_module_into_about_a_third_of_the_decidable_draws",)]
-K_WORDS = [("test_a_stand_in_or_new_kind_word_is_a_giveaway_only_when_most_of_the_code_holding_it_is_unclear",), ("test_check_properties_names_what_a_cousin_a_constant_a_balance_or_a_word_breaks",)]
 K_SIB = [("test_every_sibling_helper_of_omitted_helper_source_is_also_written_into_decidable_draws",)]
 K_RANK = [("test_a_rank_rewrite_is_structural_and_is_not_counted_as_rescued",)]
 K_SPREAD = [("test_a_rescue_share_spreads_the_rescued_templates_evenly_into_the_rotation",)]
@@ -925,8 +1021,9 @@ K_SPREAD = [("test_a_rescue_share_spreads_the_rescued_templates_evenly_into_the_
 MUT = {
     "M1_scope_by_family": ('    if fam in _FAMILY_SCOPE:\n        return _FAMILY_SCOPE[fam]', '    if False:\n        return _FAMILY_SCOPE[fam]', K_SCOPE),
     "M2_rescued_needs_one_place": ("    return pair_sites(leak_code, clean_code) == 1 and", "    return pair_sites(leak_code, clean_code) >= 1 and", K_MEASURE),
-    "M3_rescued_needs_a_suspicious_primitive": ("and bool(_SUSPICIOUS.search(_logic_text(clean_code)))", "and True", K_MEASURE),
-    "M4_decoy_lines_do_not_count": ("or s in _DECOYS_ALL", "or False", K_MEASURE),
+    "M3_rescued_needs_a_suspicious_primitive": ("pair_sites(leak_code, clean_code) == 1 and bool(clean_ops) and", "pair_sites(leak_code, clean_code) == 1 and True and", K_MEASURE),
+    "M3b_rescued_needs_the_op_in_both_twins": ("and clean_ops <= suspicious_ops(leak_code)", "and True", K_MEASURE),
+    "M3c_rescued_reads_live_code_only": ("    text = live_text(code)\n", "    text = code\n", K_MEASURE),
     "M5_ast_type_mismatch_is_a_place": ("    if type(a) is not type(b):\n        return 1\n    if isinstance(a, ast.AST):\n        return sum(",
                                         "    if type(a) is not type(b):\n        return 0\n    if isinstance(a, ast.AST):\n        return sum(", K_MEASURE),
     "M6_visible_cap": ('need(t["visible_share"] <= VISIBLE_CAP', 'need(True or t["visible_share"] <= VISIBLE_CAP', K_CHECK),
@@ -973,10 +1070,6 @@ MUT = {
     "N13_direction_is_dropped": ('return ("SH" if neg is None else "SHF" if neg else "SHB", series)', 'return ("SH", series)', K_PIVOT),
     "N14_threshold_above_the_controls": ("COUSIN_TAU = 0.875", "COUSIN_TAU = 1.01", K_CAL),
     "N15_threshold_at_the_negatives": ("COUSIN_TAU = 0.875", "COUSIN_TAU = 0.5", K_CAL),
-    "T1_token_band_open": ("TOKEN_BAND = (0.3, 0.7) ", "TOKEN_BAND = (0.0, 1.0) ", K_TOKEN),
-    "T2_token_min_items_huge": ("TOKEN_MIN_ITEMS = 20\n", "TOKEN_MIN_ITEMS = 2000\n", K_TOKEN),
-    "T3_token_gate_not_in_check_properties": ("    tok = token_offenders(tr)\n    if tok:", "    tok = token_offenders(tr)\n    if False:", K_PROPS),
-    "T4_token_counts_leak_only": ('if re.search(tk, it["code"]):', 'if re.search(tk, it["code"]) and it["truth"] == "LEAK":', K_TOKEN),
     # the construct detectors, each blinded in turn: a positive control must catch it
     "C1_label_rolling_blind": ("        if _stat_of_moved_code(code):\n            found.add(\"label_rolling\")", "        if False:\n            found.add(\"label_rolling\")", K_CONS),
     "C2_qcut_bucket_blind": ("        if _rank_construct(tree):\n            found.add(\"qcut_bucket\")", "        if False:\n            found.add(\"qcut_bucket\")", K_CONS),
@@ -993,12 +1086,33 @@ MUT = {
     "C12_a_variable_shift_unseen": ("                self.params[tg.id] = st.value ", "                pass ", K_CONS),
     # round 2: the sibling helper names are written into decidable draws; R3 reads two vectorizers
     "S1_sibling_fixed": ('    sib = rng.choice(_SIBLINGS)\n    return imp + f"', '    sib = _SIBLINGS[0]\n    return imp + f"', K_SIB),
-    "S2_one_vectorizer": ("    words = {v: giveaway_words(tr, v) for v in VECTORIZERS}", '    words = {v: giveaway_words(tr, v) for v in ("identifiers",)}', K_WORDS),
     "M29_lead_never_differs": ("    if allow_lead and rng.random() < 0.5:\n        return b + m,", "    if False:\n        return b + m,", K_LEAD),
     "M30_import_balance_off": ("n_i == 0 or abs(p_i - p_p) <= BALANCE_TOL", "n_i == 0 or True", K_BAL),
     "M31_decoy_rate_zero": ("PROJECT_DECOY_P = 0.364 ", "PROJECT_DECOY_P = 0.0 ", K_DECOY),
-    "M32_giveaway_words_off": ("un[w] / df[w] > TOKEN_CAP and", "un[w] / df[w] > 2.0 and", K_WORDS),
     "M33_rank_counted_rescued": ('r"searchsorted\\(", ', 'r"searchsorted\\(", r"\\.rank\\(", ', K_RANK),
+    # repair 4: R3a (dead code), R3b (no-op), R3c (pooled AUC, comments stripped), R4 (no token tells UNCLEAR; Train's bag of words does not tell Dev's): one mutant per property
+    "R3a_gate_off": ('        if h["dead_code"]:\n', "        if False:\n", K_PROPS),
+    "R3a_everything_live": ("            if (b | w) & live:\n                marks.add(id(s))\n                aug", "            if True:\n                marks.add(id(s))\n                aug", K_DEAD),
+    "R3a_loop_carry_dropped": ("                carry |= inner\n", "                pass\n", K_DEAD),
+    "R3a_any_name_is_decoration": ("        if names and names <= table[kind]:", "        if names:", K_R3A),
+    "R3a_decoration_inside_functions": ("        kind = _decoration_of(n) if module else None", "        kind = _decoration_of(n)", K_R3A),
+    "R3a_stock_templates_only": ("    return tid not in _stock_ids()", "    return tid in _stock_ids()", K_R3A),
+    "R3b_gate_off": ('        if h["no_op"]:\n', "        if False:\n", K_PROPS),
+    "R3b_times_one_unseen": ('if op in ("Mult", "Div", "FloorDiv", "Pow") and _const(n.right, 1):', 'if op in ("Div", "FloorDiv", "Pow") and _const(n.right, 1):', K_NOOP),
+    "R3b_identity_slice_unseen": ("        return (sl.lower is None or _const(sl.lower, 0)) and sl.upper is None", "        return False and sl.upper is None", K_NOOP),
+    "R3b_plus_zero_unseen": ('        if op in ("Add", "Sub") and _const(n.right, 0):', '        if op in ("Sub",) and _const(n.right, 0):', K_NOOP),
+    "R3c_gate_off": ('or ref["pooled_shortcut_auc"] is None or pooled > ref["pooled_shortcut_auc"]):', 'or ref["pooled_shortcut_auc"] is None or False):', K_PROPS),
+    "R3c_comments_kept": ("def pooled_shortcut_auc(items: list, strip: bool = True):", "def pooled_shortcut_auc(items: list, strip: bool = False):", K_R3C),
+    "R3c_comment_cut_off": ("            line = line[:cuts[k]].rstrip()\n", "            line = line.rstrip()\n", K_R3C),
+    "R4_token_gate_off": ("        if gated:\n", "        if False:\n", K_PROPS),
+    "R4_ignores_run5_tokens": ('        if t in voc["run5"] and not (', '        if False and t in voc["run5"] and not (', K_R4ORIG),
+    "R4_gates_stock_tokens": ('        gated = [r[:3] for r in rows if r[3] == "run-5"]', "        gated = [r[:3] for r in rows]", K_PROPS),
+    "R4_stock_split_keeps_run5_items": ('if not is_run5_template(i.get("template") or "")]', "]", K_R4ORIG),
+    "R4_token_cap_open": ("R4_TOKEN_CAP = 0.35 ", "R4_TOKEN_CAP = 1.0 ", K_R4TOK),
+    "R4_min_items_huge": ("R4_MIN_ITEMS = 30\n", "R4_MIN_ITEMS = 3000\n", K_R4TOK),
+    "R4_tokens_case_sensitive": ("    cv = CountVectorizer(min_df=2, binary=True)\n", "    cv = CountVectorizer(min_df=2, binary=True, lowercase=False)\n", K_R4TOK),
+    "R4_dev_auc_gate_off": ('    if (bow is None and tr and dv) or (bow is not None and (ref["unclear_dev_auc"] is None or bow > ref["unclear_dev_auc"])):', "    if False:", K_PROPS),
+    "R4_dev_auc_not_relative": ('or bow > ref["unclear_dev_auc"])):', "or bow > 1.0)):", K_PROPS),
 }
 
 
