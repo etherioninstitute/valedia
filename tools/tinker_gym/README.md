@@ -573,7 +573,13 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   elementwise methods and numpy functions, arithmetic and comparisons); a whole-series statistic reads the last bar, and anything else makes the item unreadable, which
   fails. Beside it, an execution check (`pnl_exec_violation`) runs each run-5 P&L CLEAN item on the strat detector's frame: the operand of the returned product
   that equals the close's t - 1 -> t return is the return (if neither does, it fails), and the other, the size, may not move up to bar t when every price from bar t
-  on is changed (8 bars t). A test holds the verifier's probes: each fails at least one check, and the causal forms (`closed='left'` too) pass both. The audit of every run-5 template whose output is a P&L or a fill: `shift_align/rescued_series` (now removed) and `shift_align/rescued_inline` (the
+  on is changed (8 bars t). A test holds the verifier's probes: each fails at least one check, and the causal forms (`closed='left'` too) pass both.
+- **Callables and NaN-only leaks (repair 11):** repair 10's reader read a lambda as reading nothing, so `pos.where(lambda s: s.shift(-1) > 0, 0.0)` passed it. A
+  callable is now unreadable (it fails) unless it is a one-argument lambda passed to `where`, `mask`, `pipe`, `apply`, `transform` or `agg`: its body is then read with
+  its argument bound to the receiver (a causal lambda may still be refused: false positives are accepted). The execution check also cuts the data after bar t
+  (32 bars t) and requires the size and the return up to bar t to be the same, NaN-ness included (NaN against a value is a change), so a leak that only moves
+  which rows are NaN fails it. The static side takes as the return only the close column's `pct_change()`, and reads a module constant that `backtest` rebinds as
+  unknown (unreadable) unless both bindings are the same integer literal. The audit of every run-5 template whose output is a P&L or a fill: `shift_align/rescued_series` (now removed) and `shift_align/rescued_inline` (the
   scale, fixed); `fill_close_open/rescued_{where,mask,numpy}` (the position reads the bar's open and close and is filled at the next open: the P&L the fill
   detector computes is over the next bar; no sizing); no other run-5 template returns a P&L. Every trailing-volatility scale (`_vol`, also repair 7's in
   `future_shift_feature` and `dataflow_shift`) turns a zero std into NaN (`.replace(0.0, np.nan)`), so a flat stretch gives NaN, not inf.

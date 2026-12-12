@@ -461,8 +461,21 @@ PNL_PROBES = {"bfill": _pnl("    pos = pos.bfill()\n"), "interpolate": _pnl("   
               "sort_cumsum_sort_index": _pnl("    pos = pos.sort_values().cumsum().sort_index()\n"),
               "helper_shifts_back": _pnl("    pos = ahead(pos)\n", head="def ahead(s):\n    return s.shift(-1)\n\n\n"),
               "future_return": _pnl("", ret="df['close'].shift(-1).pct_change()"), "scale_reads_bar_t": _pnl("    pos = pos / ret.rolling(5).std()\n")}
+# (repair 11: callables, and leaks that change only which rows are NaN)
+PNL_PROBES_R11 = {"where_lambda_cond": _pnl("    pos = pos.where(lambda s: s.shift(-1) > 0, 0.0)\n"),
+                  "where_lambda_other": _pnl("    pos = pos.where(pos.abs() > 2, lambda s: s.shift(-1))\n"),
+                  "mask_lambda_close": _pnl("    close = df['close']\n    pos = pos.mask(lambda s: close.shift(-1) > close, 0.0)\n"),
+                  "where_lambda_bfill": _pnl("    pos = pos.where(pos.notna(), lambda s: s.bfill())\n"),
+                  "mask_lambda_bfill": _pnl("    pos = pos.mask(pos.isna(), lambda s: s.bfill())\n"),
+                  "where_lambda_interpolate": _pnl("    pos = pos.where(pos.notna(), lambda s: s.interpolate())\n"),
+                  "mask_lambda_interpolate": _pnl("    pos = pos.mask(pos.isna(), lambda s: s.interpolate())\n"),
+                  "where_lambda_next_notna": _pnl("    pos = pos.where(lambda s: s.shift(-1).notna(), 0.0)\n"),
+                  "where_lambda_next_notna_nan": _pnl("    pos = pos.where(lambda s: s.shift(-1).notna())\n"),
+                  "open_return": _pnl("", ret="df['open'].pct_change()"),
+                  "shadowed_constant": _pnl("    H = 0 - 1\n    pos = pos.shift(H)\n", head="H = 1\n\n\n")}       # (a local value the reader can read, shadowing H)
 PNL_CAUSAL = {"plain": _pnl(""), "closed_left": _pnl("    pos = pos / ret.rolling(5, closed='left').std()\n"),
-              "lagged_scale": _pnl("    pos = pos / ret.shift(1).rolling(5).std().replace(0.0, np.nan)\n"), "return_written_out": _pnl("", ret="df['close'].pct_change()")}
+              "lagged_scale": _pnl("    pos = pos / ret.shift(1).rolling(5).std().replace(0.0, np.nan)\n"), "return_written_out": _pnl("", ret="df['close'].pct_change()"),
+              "causal_lambda": _pnl("    pos = pos.where(lambda s: s.shift(1) > 0, 0.0)\n")}
 
 
 def test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_nan_not_inf():
@@ -478,7 +491,15 @@ def test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_na
     assert all(flags[k] == (False, None) for k in PNL_CAUSAL), flags                                              # (and passes the causal ones, closed='left' too)
     for k in ("full_std_after_shift", "full_rank_after_shift", "convolve_same", "roll_minus_3", "sort_cumsum_sort_index", "helper_shifts_back", "scale_reads_bar_t"):
         assert flags[k][1] and "moves when the prices" in flags[k][1], (k, flags[k])                               # (the execution check sees the size move)
-    assert "is not the close's t - 1 -> t return" in flags["future_return"][1]                                     # (and a later return on the return side)
+    assert "is not the close's t - 1 -> t return" in flags["future_return"][1]
+    r11 = {k: D.pnl_flags(c, cfg) for k, c in PNL_PROBES_R11.items()}
+    assert all(f[0] or f[1] for f in r11.values()), r11                                                           # (repair 11: each fails at least one check)
+    assert [D.pnl_size_latest(PNL_PROBES_R11[k]) for k in ("where_lambda_cond", "where_lambda_other", "mask_lambda_close", "where_lambda_next_notna")] == [0, 0, 1, 0]
+    for k in ("where_lambda_bfill", "mask_lambda_bfill", "where_lambda_interpolate", "mask_lambda_interpolate", "open_return", "shadowed_constant"):
+        assert D.pnl_size_latest(PNL_PROBES_R11[k]) is None, k                                                   # (a lambda is read with its argument bound; else unreadable)
+    assert D.pnl_size_latest(_pnl("    pos = pos.where(pos > 0, lambda: 0.0)\n")) is None and D.pnl_size_latest(_pnl("    pos = pos.where(cond=lambda s: s > 0)\n")) is None
+    for k in ("where_lambda_next_notna", "where_lambda_next_notna_nan"):
+        assert r11[k][1] and "when the data ends at bar" in r11[k][1], (k, r11[k])                                 # (the cut data: NaN against a value is a change)                                     # (and a later return on the return side)
     bad = {"id": "b", "template": "shift_align/rescued_inline", "detector": "strat", "truth": "CLEAN", "code": PNL_PROBES["bfill"]}
     stock = dict(bad, id="s", template="shift_align/series")
     assert D.pnl_offenders([bad, stock, dict(bad, id="l", truth="LEAK"), dict(bad, id="g", code=_pnl(""))], cfg) == [("b", "shift_align/rescued_inline", None, None)]
@@ -1493,6 +1514,12 @@ MUT = {
     "R10_lag_chain_order_blind": ("    return -ks[neg[0]], sum(k for k in ks[neg[0] + 1:] if k > 0)\n", "    return -ks[neg[0]], sum(k for k in ks if k > 0)\n", K_ORDER + K_OFFS),
     "R10_pnl_gate_fails_open": ("    static = r is None or r >= 0\n", "    static = r is not None and r >= 0\n", K_PNL),
     "R10_pnl_exec_check_off": ("    ex = pnl_exec_violation(code, cfg)\n", "    ex = None\n", K_PNL),
+    # repair 11: callables fail closed; the execution check cuts the data and compares NaN-ness; the return is the close's; a rebound constant is not used
+    "R11_lambda_reads_nothing": ("    return _rd(lam.body, {**env, name: recv}, {k: v for k, v in ints.items() if k != name})\n", "    return _NEG, \"s\"\n", K_PNL),
+    "R11_nan_mask_ignored": ("    both = np.isnan(a) & np.isnan(b)\n", "    both = np.isnan(a) | np.isnan(b)\n", K_PNL),
+    "R11_cut_check_off": ("        for t in np.linspace(n // 4, n - 2, PNL_CUT_POINTS).astype(int):\n", "        for t in []:\n", K_PNL),
+    "R11_any_price_return": ("not n.keywords and _is_close(n.func.value, defs)\n", "not n.keywords and _rd(n.func.value, env, ints) == (0, \"s\")\n", K_PNL),
+    "R11_shadowed_constant_used": ("    return {k: v for k, v in ints.items() if k not in bound or lit.get(k, False)}\n", "    return ints\n", K_PNL),
     "R10_closed_left_read_as_bar_t": ('            return (r - 1 if closed in ("left", "neither") else r), "w"\n', '            return r, "w"\n', K_PNL),
     "R9_mismatch_unchecked": ("        if o is not None and tuple(o) != written_offsets(i):\n", "        if False:\n", K_OFFS),
     "R9_offsets_gate_off": ("    if mism:\n", "    if False:\n", K_PROPS),

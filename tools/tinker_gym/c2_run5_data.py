@@ -3469,7 +3469,10 @@ def offset_mismatches(items: list) -> list:
 # (`closed='left'` or `'neither'`: the bar before; `center=True`: unreadable) and only a window statistic of it is a value; a whole-series statistic (`.std()`, `.rank()`, ...)
 # reads the last bar (inf); an elementwise operation reads the latest of what it is made of.
 # The execution check runs the item on the strat detector's frame: the operand of the returned product that equals the close's t - 1 -> t return is the return (if neither
-# does, it fails), the other is the size, and the size up to bar t may not move when every price from bar t on is changed (PNL_EXEC_POINTS bars t).
+# does, it fails), the other is the size, and the size up to bar t may not move when every price from bar t on is changed (PNL_EXEC_POINTS bars t), nor may the size or the
+# return up to bar t change, NaN-ness included, when the data ends at bar t (PNL_CUT_POINTS bars t; repair 11).
+# Repair 11: a callable is unreadable unless it is a one-argument lambda passed to a method that calls it with the receiver (`where`, `mask`, `pipe`, `apply`, `transform`,
+# `agg`): its body is then read with its argument bound to the receiver; the return must be the close column's; a module constant `backtest` rebinds is not used.
 
 _NEG = float("-inf")
 _INF = float("inf")
@@ -3477,15 +3480,19 @@ _PNL_WINDOWS = ("rolling", "expanding", "ewm")
 _PNL_WINDOW_STATS = ("mean", "std", "var", "sum", "min", "max", "median", "count", "quantile", "apply", "skew", "kurt", "sem")
 _PNL_WHOLE_STATS = ("mean", "std", "var", "sum", "min", "max", "median", "count", "quantile", "rank", "skew", "kurt", "sem", "nunique", "idxmax", "idxmin", "prod")
 _PNL_ELEMENTWISE = ("abs", "astype", "clip", "round", "ffill", "cumsum", "cumprod", "cummax", "cummin", "where", "mask", "replace", "copy", "notna", "isna")
+_PNL_CALLS_RECEIVER = ("where", "mask", "pipe", "apply", "transform", "agg")         # (methods that call a callable argument with the receiver)
 _PNL_NP = ("sign", "abs", "where", "maximum", "minimum", "clip", "log", "log1p", "exp", "sqrt", "tanh", "isnan")
 _PNL_WINDOW_KW = ("min_periods", "span", "alpha", "halflife", "com", "adjust", "closed", "center")
 PNL_EXEC_POINTS = 8
+PNL_CUT_POINTS = 32
 
 
 def _rd(n, env: dict, ints: dict):
     """(latest bar read, "s" a series or a scalar | "w" a window) of `n`, or None: unreadable."""
-    if isinstance(n, (ast.Constant, ast.Lambda)) or (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "np" and n.attr in ("nan", "inf", "pi")):
+    if isinstance(n, ast.Constant) or (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "np" and n.attr in ("nan", "inf", "pi")):
         return _NEG, "s"
+    if isinstance(n, ast.Lambda):
+        return None                                                                        # (a callable is read only as an argument its method calls with the receiver)
     if isinstance(n, ast.Name):
         return (_NEG, "s") if n.id in ("float", "int", "bool") and n.id not in env else env.get(n.id)
     if isinstance(n, ast.Subscript):
@@ -3501,6 +3508,10 @@ def _rd(n, env: dict, ints: dict):
                 return max((a[0] for a in args), default=_NEG), "s"
             return None
         recv = _rd(f.value, env, ints)
+        if recv is not None and f.attr in _PNL_CALLS_RECEIVER:
+            args = [_rd_callable(a, recv, env, ints) if isinstance(a, ast.Lambda) else x for a, x in zip(n.args, args)]
+            if any(isinstance(k.value, ast.Lambda) for k in n.keywords):
+                return None
         if recv is None or None in args:
             return None
         r, kind, m = recv[0], recv[1], f.attr
@@ -3536,13 +3547,33 @@ def _rd(n, env: dict, ints: dict):
     return None if None in got or any(g[1] != "s" for g in got) else (max(g[0] for g in got), "s")
 
 
+def _rd_callable(lam, recv: tuple, env: dict, ints: dict):
+    """The reading of a one-argument lambda's body, its argument bound to the receiver's reading (and no longer a module constant); None for any other callable."""
+    a = lam.args
+    if a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg or a.defaults or len(a.args) != 1:
+        return None
+    name = a.args[0].arg
+    return _rd(lam.body, {**env, name: recv}, {k: v for k, v in ints.items() if k != name})
+
+
+def _is_close(n, defs: dict) -> bool:
+    """`n` is the close column: `df['close']`, or a name bound to it."""
+    seen = set()
+    while isinstance(n, ast.Name) and n.id in defs and n.id not in seen:
+        seen.add(n.id)
+        n = defs[n.id]
+    return isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == "df" and isinstance(n.slice, ast.Constant) and n.slice.value == "close"
+
+
 def _bar_return(n, env: dict, defs: dict, ints: dict) -> bool:
-    """`n` is the close's t - 1 -> t return: `<price read at bar t>.pct_change()` (with a `fillna` of a constant), or a name bound to one."""
-    while isinstance(n, ast.Name) and n.id in defs:
+    """`n` is the close's t - 1 -> t return: `<the close>.pct_change()` (with a `fillna` of a constant), or a name bound to one (repair 11: the close column only)."""
+    seen = set()
+    while isinstance(n, ast.Name) and n.id in defs and n.id not in seen:
+        seen.add(n.id)
         n = defs[n.id]
     while _meth(n, "fillna") and len(n.args) == 1 and isinstance(n.args[0], ast.Constant) and not n.keywords:
         n = n.func.value
-    return _meth(n, "pct_change") and not n.args and not n.keywords and _rd(n.func.value, env, ints) == (0, "s")
+    return _meth(n, "pct_change") and not n.args and not n.keywords and _is_close(n.func.value, defs)
 
 
 def _backtest_fn(code: str):
@@ -3553,6 +3584,19 @@ def _backtest_fn(code: str):
     return tree, next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "backtest"), None)
 
 
+def _pnl_ints(tree, fn) -> dict:
+    """The integer constants the reader may use in `backtest`: `_int_env`'s, less any name `backtest` binds to anything but an integer literal (a local binding shadows a
+    module constant: its value is then the local one, which `_int_env` holds when it is a literal, or unknown; repair 11)."""
+    ints = _int_env(tree)
+    lit = {}
+    for s in fn.body:
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+            ok = isinstance(s.value, ast.Constant) and type(s.value.value) is int
+            lit[s.targets[0].id] = lit.get(s.targets[0].id, True) and ok
+    bound = {x.id for x in ast.walk(fn) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)} | {a.arg for a in ast.walk(fn) if isinstance(a, ast.arg)}
+    return {k: v for k, v in ints.items() if k not in bound or lit.get(k, False)}
+
+
 def pnl_size_latest(code: str):
     """The latest bar, relative to t, that the size of the position held over bar t reads, in a `backtest` that returns `<size> * <the bar's return>`; None when unreadable."""
     tree, fn = _backtest_fn(code)
@@ -3560,7 +3604,7 @@ def pnl_size_latest(code: str):
         return None
     env: dict = {}
     defs: dict = {}
-    ints = _int_env(tree)
+    ints = _pnl_ints(tree, fn)
     for s in fn.body:
         if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
             env[s.targets[0].id] = _rd(s.value, env, ints)
@@ -3618,6 +3662,13 @@ def pnl_exec_violation(code: str, cfg: dict | None = None):
             df2.loc[t:, cols] = df.loc[t:, cols].to_numpy() * (1.0 + noise)
             if not _same(size[: t + 1], _run_side(tree, fn, side, df2)[: t + 1]):
                 return f"the size at bar {t} moves when the prices from bar {t} on change"
+        for t in np.linspace(n // 4, n - 2, PNL_CUT_POINTS).astype(int):
+            cut = df.iloc[: t + 1].copy()                                                  # (repair 11: the data cut after bar t; NaN against a value is a change)
+            got = [_run_side(tree, fn, x, cut) for x in (side, (v.left, v.right)[1 - j])]
+            if len(got[0]) != t + 1 or not _same(size[: t + 1], got[0]):
+                return f"the size up to bar {t} changes when the data ends at bar {t}"
+            if len(got[1]) != t + 1 or not _same(vals[1 - j][: t + 1], got[1]):
+                return f"the return up to bar {t} changes when the data ends at bar {t}"
     except Exception as exc:                                                               # noqa: BLE001 - an item the check cannot run fails it
         return f"the check could not run: {type(exc).__name__}"
     return None
