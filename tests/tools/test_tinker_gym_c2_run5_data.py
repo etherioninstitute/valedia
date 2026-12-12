@@ -478,31 +478,117 @@ PNL_CAUSAL = {"plain": _pnl(""), "closed_left": _pnl("    pos = pos / ret.rollin
               "causal_lambda": _pnl("    pos = pos.where(lambda s: s.shift(1) > 0, 0.0)\n")}
 
 
+# (repair 12: verifier 12's probes, copied; each leak must fail at least one check, each control must pass both. The `warm` variants hide the leak behind a warm-up of
+# 400 bars, the sparse ones on one bar in three)
+def _pnl12(lines: str = "", head: str = "", ret: str = "ret", deco: str = "") -> str:
+    return (f"import numpy as np\nimport pandas as pd\n{head}\n\n{deco}def backtest(df):\n"
+            "    ret = df['close'].pct_change().fillna(0.0)\n    sig = (ret > 0).astype(float)\n    pos = sig.shift(1)\n"
+            "    warm = ret.expanding().count().shift(1) > 400\n"
+            f"{lines}    return pos * {ret}\n")
+
+
+_DECO = "def _peek(f):\n    def g(df):\n        return f(df.assign(volume=df['close'].shift(-1)))\n    return g\n\n\n"
+PNL_PROBES_R12 = {
+    "L01_lambda_default_arg": _pnl12("    pos = pos.where(lambda s, k=-1: s.shift(k).notna(), 0.0)\n"),
+    "L02_lambda_two_args": _pnl12("    pos = pos.where(lambda s, *a: s.shift(-1).notna(), 0.0)\n"),
+    "L03_functools_partial": _pnl12("    pos = pos.where(functools.partial(lambda k, s: s.shift(k).notna(), -1), 0.0)\n", head="import functools\n"),
+    "L04_operator_mul": _pnl12("    pos = operator.mul(pos, sig.shift(-1))\n", head="import operator\n"),
+    "L05_getattr_shift": _pnl12("    pos = getattr(sig, 'shift')(-1)\n"),
+    "L06_shift_periods_kw": _pnl12("    pos = sig.shift(periods=-1).fillna(0.0).shift(1)\n"),
+    "L07_slice_reset_index": _pnl12("    pos = sig[1:].reset_index(drop=True).shift(1)\n"),
+    "L08_values_append": _pnl12("    pos = pd.Series(np.append(sig.values[1:], 0.0), index=df.index).shift(1)\n"),
+    "L09_np_concatenate": _pnl12("    pos = pd.Series(np.concatenate([sig.to_numpy()[1:], [0.0]]), index=df.index).shift(1)\n"),
+    "L10_pd_concat_shifted": _pnl12("    pos = pd.concat([sig.shift(-1), sig], axis=1).max(axis=1).shift(1)\n"),
+    "L11_reindex_plus1": _pnl12("    pos = sig.reindex(df.index + 1).set_axis(df.index).shift(1)\n"),
+    "L12_loc_future_label": _pnl12("    pos = sig.loc[1:].shift(1)\n"),
+    "L13_where_future_nan": _pnl12("    pos = pos.where(df['close'].shift(-1).notna())\n"),
+    "L14_fillna_shifted": _pnl12("    pos = pos.fillna(sig.shift(-1))\n"),
+    "L15_combine_first": _pnl12("    pos = pos.combine_first(sig.shift(-1))\n"),
+    "L16_update_stmt": _pnl12("    pos.update(sig)\n"),
+    "L17_inplace_view": _pnl12("    pos.values[1:] = sig.values[1:]\n"),
+    "L18_rolling_apply_reversed": _pnl12("    pos = sig.iloc[::-1].rolling(2).apply(lambda w: w.iloc[-1]).iloc[::-1].shift(1)\n"),
+    "L19_expanding_reversed": _pnl12("    pos = sig.iloc[::-1].expanding().max().iloc[::-1].shift(1)\n"),
+    "L20_asfreq_bfill_dt": _pnl12("    pos = sig.set_axis(pd.to_datetime(df['ts'], unit='D')).resample('2D').bfill().reindex(pd.to_datetime(df['ts'], unit='D'))"
+                                  ".set_axis(df.index).shift(1)\n"),
+    "L21_np_ufunc_out": _pnl12("    _ = np.maximum(sig, 0.0, pos)\n"),
+    "L21w_np_ufunc_out_warmup": _pnl12("    _ = np.maximum(sig.where(~warm, pos), -1.0, pos)\n"),
+    "G01_df_rebind_plain": _pnl12("    df = df.shift(-1)\n    pos = np.sign(df['close'].pct_change()).shift(1)\n"),
+    "G01w_df_rebind_warmup": _pnl12("    df = df.shift(-1)\n    pos = pos.where(warm, np.sign(df['close'].pct_change()).shift(1))\n"),
+    "G02_np_shadow_plain": _pnl12("    np = df['close'] / df['close'].shift(1) - 1.0\n    pos = np.clip(-1e-9, 1e-9) * 1e9\n"),
+    "G02w_np_shadow_warmup": _pnl12("    np = df['close'] / df['close'].shift(1) - 1.0\n    pos = pos.where(warm, np.clip(-1e-9, 1e-9) * 1e9)\n"),
+    "G03a_mod_int_augassign_plain": _pnl12("    pos = sig.shift(K)\n", head="K = 1\nK -= 1\n"),
+    "G03aw_mod_int_augassign_warmup": _pnl12("    pos = pos.where(warm, sig.shift(K))\n", head="K = 1\nK -= 1\n"),
+    "G03bw_mod_int_list_target": _pnl12("    pos = pos.where(warm, sig.shift(K))\n", head="K = 1\n[K] = [0]\n"),
+    "G03cw_mod_int_for_target": _pnl12("    pos = pos.where(warm, sig.shift(K))\n", head="K = 1\nfor K in (0,):\n    pass\n"),
+    "G03dw_mod_int_global_in_helper": _pnl12("    pos = pos.where(warm, sig.shift(K))\n", head="K = 1\n\n\ndef _setup():\n    global K\n    K = 0\n\n\n_setup()\n"),
+    "G03ew_mod_int_annassign": _pnl12("    pos = pos.where(warm, sig.shift(K))\n", head="K = 1\nK: int = 0\n"),
+    "G04_decoy_main_fn_local_K_plain": _pnl12("    K = 0\n    pos = sig.shift(K)\n", head="K = 1\n\n\ndef feature(df):\n    return df['close']\n"),
+    "G04w_decoy_main_fn_local_K_warmup": _pnl12("    K = 0\n    pos = pos.where(warm, sig.shift(K))\n", head="K = 1\n\n\ndef feature(df):\n    return df['close']\n"),
+    "G05_decorator_plain": _pnl12("    pos = np.sign(df['volume'].shift(1) / df['close'].shift(1) - 1.0)\n", deco=_DECO + "@_peek\n"),
+    "G05w_decorator_warmup": _pnl12("    pos = pos.where(warm, np.sign(df['volume'].shift(1) / df['close'].shift(1) - 1.0))\n", deco=_DECO + "@_peek\n"),
+    "G06_sparse_same_bar_all_quarters": _pnl12("    hole = df['ts'].shift(1) % 3 == 2\n    pos = pos.where(~hole, sig.shift(K))\n", head="K = 1\nK -= 1\n"),
+    "G06b_sparse_same_bar_decoy_K": _pnl12("    K = 0\n    hole = df['ts'].shift(1) % 3 == 2\n    pos = pos.where(~hole, sig.shift(K))\n",
+                                           head="K = 1\n\n\ndef feature(df):\n    return df['close']\n"),
+    "G07_ret_close_rebind_plain": _pnl12("    close = df['close'].shift(-1)\n    r = close.pct_change()\n    close = df['close']\n", ret="r"),
+    "G07d_ret_close_rebind_dormant": _pnl12("    close = df['close'].mask(df['close'].shift(-1) > 1.5 * df['close'], 0.0)\n    r = close.pct_change()\n    close = df['close']\n", ret="r"),
+    "G08_ret_df_rebind": _pnl12("    df = df.shift(-1)\n", ret="df['close'].pct_change()"),
+    "G09_monkeypatch_cummax_plain": _pnl12("    pos = sig.shift(1).cummax()\n", head="pd.Series.cummax = lambda self, *a, **k: self.shift(-1)\n"),
+    "G09w_monkeypatch_cummax_warmup": _pnl12("    pos = pos.where(warm, sig.shift(1).cummax())\n", head="pd.Series.cummax = lambda self, *a, **k: self.shift(-1)\n"),
+    # (mine: a leak only in the first 40 bars, which a check that starts at a quarter of the frame never reads; a name read by the binding in force where it is used)
+    "early_bars_only": _pnl12("    early = ret.expanding().count().shift(1) < 40\n    pos = pos.where(~early, sig.shift(-1))\n"),
+    "ret_name_rebound_later": _pnl12("    c = df['close'].shift(-1)\n    r = c.pct_change()\n    c = df['close']\n", ret="r"),
+}
+PNL_CAUSAL_R12 = {
+    "C1_plain": _pnl12(""),
+    "C2_closed_left_scale": _pnl12("    pos = pos / ret.rolling(5, closed='left').std().replace(0.0, np.nan)\n"),
+    "C3_causal_lambda": _pnl12("    pos = pos.where(lambda s: s.shift(1) > 0, 0.0)\n"),
+    "C4_ewm_lagged_scale": _pnl12("    pos = pos / ret.shift(1).ewm(span=10).std().replace(0.0, np.nan)\n"),
+    "C5_rolling_apply_lambda": _pnl12("    pos = pos * ret.shift(1).rolling(5).apply(lambda w: w.mean())\n"),
+}
+
+
 def test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_nan_not_inf():
-    cfg = T.load_config()
     assert D.pnl_size_latest(_pnl("")) == -1                                                                     # (the signal reads 2 bars ahead, the position is 3 bars late)
     assert D.pnl_size_latest(PNL_PROBES["scale_reads_bar_t"]) == 0 and D.pnl_size_latest(_pnl("").replace("shift(3)", "shift(2)")) == 0
     assert D.pnl_size_latest(PNL_CAUSAL["closed_left"]) == -1                                                    # (repair 10: a window closed on the left ends at bar t - 1)
     assert D.pnl_size_latest(PNL_PROBES["full_std_after_shift"]) == float("inf")                                # (a whole-series statistic reads the last bar)
     for k in ("bfill", "interpolate", "fillna_bfill", "convolve_same", "roll_minus_3", "sort_cumsum_sort_index", "helper_shifts_back", "future_return"):
         assert D.pnl_size_latest(PNL_PROBES[k]) is None, k                                                       # (repair 10: an operation it does not know is unreadable)
-    flags = {k: D.pnl_flags(c, cfg) for k, c in {**PNL_PROBES, **PNL_CAUSAL}.items()}
+    flags = {k: D.pnl_flags(c) for k, c in {**PNL_PROBES, **PNL_CAUSAL}.items()}
     assert all(flags[k][0] for k in PNL_PROBES) and all(flags[k][0] or flags[k][1] for k in PNL_PROBES), flags          # (the static check fails closed on all of them)
     assert all(flags[k] == (False, None) for k in PNL_CAUSAL), flags                                              # (and passes the causal ones, closed='left' too)
     for k in ("full_std_after_shift", "full_rank_after_shift", "convolve_same", "roll_minus_3", "sort_cumsum_sort_index", "helper_shifts_back", "scale_reads_bar_t"):
-        assert flags[k][1] and "moves when the prices" in flags[k][1], (k, flags[k])                               # (the execution check sees the size move)
-    assert "is not the close's t - 1 -> t return" in flags["future_return"][1]
-    r11 = {k: D.pnl_flags(c, cfg) for k, c in PNL_PROBES_R11.items()}
+        assert flags[k][1], (k, flags[k])                                                                            # (the execution check fails them too)
+    assert "is not close[t] / close[t-1] - 1" in flags["future_return"][1]
+    r11 = {k: D.pnl_flags(c) for k, c in PNL_PROBES_R11.items()}
     assert all(f[0] or f[1] for f in r11.values()), r11                                                           # (repair 11: each fails at least one check)
     assert [D.pnl_size_latest(PNL_PROBES_R11[k]) for k in ("where_lambda_cond", "where_lambda_other", "mask_lambda_close", "where_lambda_next_notna")] == [0, 0, 1, 0]
     for k in ("where_lambda_bfill", "mask_lambda_bfill", "where_lambda_interpolate", "mask_lambda_interpolate", "open_return", "shadowed_constant"):
         assert D.pnl_size_latest(PNL_PROBES_R11[k]) is None, k                                                   # (a lambda is read with its argument bound; else unreadable)
     assert D.pnl_size_latest(_pnl("    pos = pos.where(pos > 0, lambda: 0.0)\n")) is None and D.pnl_size_latest(_pnl("    pos = pos.where(cond=lambda s: s > 0)\n")) is None
     for k in ("where_lambda_next_notna", "where_lambda_next_notna_nan"):
-        assert r11[k][1] and "when the data ends at bar" in r11[k][1], (k, r11[k])                                 # (the cut data: NaN against a value is a change)                                     # (and a later return on the return side)
+        assert r11[k][1] and "is cut after bar" in r11[k][1], (k, r11[k])                                          # (the cut data: NaN against a value is a change)
+    r12 = {k: D.pnl_flags(c) for k, c in PNL_PROBES_R12.items()}
+    assert [k for k, f in r12.items() if not (f[0] or f[1])] == [], r12                                          # (repair 12: every leak fails at least one check)
+    assert {k: D.pnl_flags(c) for k, c in PNL_CAUSAL_R12.items()} == dict.fromkeys(PNL_CAUSAL_R12, (False, None))  # (and the controls pass both)
+    for k in ("G01_df_rebind_plain", "G02_np_shadow_plain", "G03a_mod_int_augassign_plain", "G03dw_mod_int_global_in_helper", "G05_decorator_plain", "G07_ret_close_rebind_plain",
+              "G09_monkeypatch_cummax_plain", "L05_getattr_shift", "L21_np_ufunc_out", "L21w_np_ufunc_out_warmup"):
+        tree, fn = D._backtest_fn(PNL_PROBES_R12[k])
+        assert D.pnl_shape_violation(tree, fn) and D.pnl_size_latest(PNL_PROBES_R12[k]) is None, k                   # (R12.2: off the whitelist, unreadable)
+    for k in ("G04_decoy_main_fn_local_K_plain", "G06b_sparse_same_bar_decoy_K", "ret_name_rebound_later"):
+        tree, fn = D._backtest_fn(PNL_PROBES_R12[k])
+        assert D.pnl_shape_violation(tree, fn) is None and D.pnl_size_latest(PNL_PROBES_R12[k]) is None, k           # (R12.2 _int_env reads backtest; R12.3 the binding in force)
+    tree, fn = D._backtest_fn(PNL_PROBES_R12["G04_decoy_main_fn_local_K_plain"])
+    assert "K" not in D._pnl_ints(tree, fn) and D._int_env(tree)["K"] == 1                                           # (the decoy `feature` is _main_fn: its module K is 1)
+    for k in ("G01w_df_rebind_warmup", "G05w_decorator_warmup", "G06_sparse_same_bar_all_quarters", "G06b_sparse_same_bar_decoy_K", "early_bars_only"):
+        assert r12[k][1] and "the size up to bar" in r12[k][1], (k, r12[k])                                          # (R12.1: every bar of the short frames)
+    assert "is not close[t] / close[t-1] - 1" in r12["G07d_ret_close_rebind_dormant"][1] and r12["G07d_ret_close_rebind_dormant"][1].startswith("frame 1")
+    assert {r12[k][1] for k in ("G09_monkeypatch_cummax_plain", "G09w_monkeypatch_cummax_warmup")} == {"the module changes a library object"}
+    assert T.pd.Series([3.0, 1.0]).cummax().tolist() == [3.0, 3.0]                                                     # (and it is put back)
     bad = {"id": "b", "template": "shift_align/rescued_inline", "detector": "strat", "truth": "CLEAN", "code": PNL_PROBES["bfill"]}
     stock = dict(bad, id="s", template="shift_align/series")
-    assert D.pnl_offenders([bad, stock, dict(bad, id="l", truth="LEAK"), dict(bad, id="g", code=_pnl(""))], cfg) == [("b", "shift_align/rescued_inline", None, None)]
+    got = D.pnl_offenders([bad, stock, dict(bad, id="l", truth="LEAK"), dict(bad, id="g", code=_pnl(""))])
+    assert [g[:3] for g in got] == [("b", "shift_align/rescued_inline", None)] and "the size up to bar 0" in got[0][3]
     seen = set()
     for tpl in D.new_train_templates() + list(D.REMOVED_R9.values()):                                          # (the removed series maker too: it is a control)
         if tpl.kind != "strat":
@@ -511,8 +597,8 @@ def test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_na
         for i in range(150):
             d = tpl.make(random.Random(f"pnl/{tpl.id}/{i}"))
             assert D.pnl_size_latest(d.clean) <= -1 and D.pnl_size_latest(d.leaky) >= 0, (tpl.id, i, d.clean)    # (two ways: the CLEAN size is through t - 1, the LEAK twin's is not)
-            if i < 30:
-                assert D.pnl_exec_violation(d.clean, cfg) is None and D.pnl_exec_violation(d.leaky, cfg), (tpl.id, i)       # (and executed, two ways)
+            if i < 20:
+                assert D.pnl_flags(d.clean) == (False, None) and D.pnl_exec_violation(d.leaky), (tpl.id, i)                # (and executed, two ways)
     assert seen == {"shift_align/rescued_series", "shift_align/rescued_inline"}
     assert "shift_align/rescued_series" not in {t.id for t in D.new_train_templates()}
     x = T.pd.Series([1.0] * 8 + [1.0, 2.0, 4.0, 3.0, 5.0, 2.0])
@@ -1272,7 +1358,7 @@ def test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_n
         D.check_properties(split(train=tm), reference=dict(_REF, pooled_shortcut_auc=1.0))
     same = [{"id": "p", "template": "shift_align/rescued_series", "detector": "strat", "truth": "CLEAN", "meta": {}, "code": _pnl("    pos = pos / ret.rolling(5).std()\n")}]
     with pytest.raises(D.BuildError, match=r"CLEAN items of run-5 P&L templates that fail the P&L checks \(R9.1, R10.2; id, template, latest bar read, execution failure\): "
-                                           r"\[\('p', 'shift_align/rescued_series', 0, 'the size at bar"):
+                                           r"\[\('p', 'shift_align/rescued_series', 0, 'frame 0: the size up to bar"):
         D.check_properties(split(train=same), reference=_REF)
     flat = [{"id": "c", "template": "centered_window/rescued", "truth": "CLEAN", "detector": "feature", "meta": {}, "code": r5.replace("x.shift(2)", "x - x")}]
     with pytest.raises(D.BuildError, match=r"items of run-5 templates whose executed output is constant across rows \(F2\): \[\('c', 'centered_window/rescued'\)\]"):
@@ -1513,11 +1599,17 @@ MUT = {
     # repair 10: R10.1 (order-aware offsets), R10.2 (the P&L checks fail closed; an execution check beside the static one)
     "R10_lag_chain_order_blind": ("    return -ks[neg[0]], sum(k for k in ks[neg[0] + 1:] if k > 0)\n", "    return -ks[neg[0]], sum(k for k in ks if k > 0)\n", K_ORDER + K_OFFS),
     "R10_pnl_gate_fails_open": ("    static = r is None or r >= 0\n", "    static = r is not None and r >= 0\n", K_PNL),
-    "R10_pnl_exec_check_off": ("    ex = pnl_exec_violation(code, cfg)\n", "    ex = None\n", K_PNL),
+    "R10_pnl_exec_check_off": ("        ex = pnl_exec_violation(code)\n", "        ex = None\n", K_PNL),
     # repair 11: callables fail closed; the execution check cuts the data and compares NaN-ness; the return is the close's; a rebound constant is not used
     "R11_lambda_reads_nothing": ("    return _rd(lam.body, {**env, name: recv}, {k: v for k, v in ints.items() if k != name})\n", "    return _NEG, \"s\"\n", K_PNL),
     "R11_nan_mask_ignored": ("    both = np.isnan(a) & np.isnan(b)\n", "    both = np.isnan(a) | np.isnan(b)\n", K_PNL),
-    "R11_cut_check_off": ("        for t in np.linspace(n // 4, n - 2, PNL_CUT_POINTS).astype(int):\n", "        for t in []:\n", K_PNL),
+    # repair 12: every bar of three short frames; the module's shape; _int_env reads backtest; the return side is read by the binding in force
+    "R12_cut_check_off": ("            if len(got) != t + 1 or not _same(size[: t + 1], got):\n", "            if False:\n", K_PNL),
+    "R12_exec_sampled_again": ("        for t in range(n):                                                                 # (every bar, from the first)\n",
+                               "        for t in range(n // 4, n, 8):\n", K_PNL),
+    "R12_whitelist_off": ("    if fn is None or pnl_shape_violation(tree, fn) is not None:\n        return None\n", "    if fn is None:\n        return None\n", K_PNL),
+    "R12_int_env_reads_main_fn": ("    ints = _int_env(tree, fn)\n", "    ints = _int_env(tree)\n", K_PNL),
+    "R12_return_follows_last_binding": ("            defs[s.targets[0].id] = (s.value, dict(defs))", "            defs[s.targets[0].id] = (s.value, defs)", K_PNL),
     "R11_any_price_return": ("not n.keywords and _is_close(n.func.value, defs)\n", "not n.keywords and _rd(n.func.value, env, ints) == (0, \"s\")\n", K_PNL),
     "R11_shadowed_constant_used": ("    return {k: v for k, v in ints.items() if k not in bound or lit.get(k, False)}\n", "    return ints\n", K_PNL),
     "R10_closed_left_read_as_bar_t": ('            return (r - 1 if closed in ("left", "neither") else r), "w"\n', '            return r, "w"\n', K_PNL),

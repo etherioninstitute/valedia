@@ -3316,11 +3316,11 @@ def surplus_offenders(items: list) -> list:
 STRICT_FAMILIES = ("shift_align", "bfill", "asof_merge_direction")    # (`gap > lead` is clean there: see each template)
 
 
-def _int_env(tree) -> dict:
-    """{name: int} of the simple integer bindings of the module's top level and of its main function's body (`a = 3`, `a, b = 3, 4`; not a class attribute of a project decoy);
-    a name bound to two values is left out."""
+def _int_env(tree, fn=None) -> dict:
+    """{name: int} of the simple integer bindings of the module's top level and of the body of `fn` (by default the main function; the P&L checks pass `backtest`, the
+    function that runs; repair 12) (`a = 3`, `a, b = 3, 4`; not a class attribute of a project decoy); a name bound to two values is left out."""
     env: dict = {}
-    fn = _main_fn(tree)
+    fn = fn if fn is not None else _main_fn(tree)
     for n in list(tree.body) + (list(fn.body) if fn is not None else []):
         if not isinstance(n, ast.Assign) or len(n.targets) != 1:
             continue
@@ -3468,9 +3468,7 @@ def offset_mismatches(items: list) -> list:
 # helper, a loop) makes the item unreadable, and an unreadable item fails. A column is 0; `.shift(k)` takes k off; a `rolling` / `expanding` / `ewm` window ends at the bar
 # (`closed='left'` or `'neither'`: the bar before; `center=True`: unreadable) and only a window statistic of it is a value; a whole-series statistic (`.std()`, `.rank()`, ...)
 # reads the last bar (inf); an elementwise operation reads the latest of what it is made of.
-# The execution check runs the item on the strat detector's frame: the operand of the returned product that equals the close's t - 1 -> t return is the return (if neither
-# does, it fails), the other is the size, and the size up to bar t may not move when every price from bar t on is changed (PNL_EXEC_POINTS bars t), nor may the size or the
-# return up to bar t change, NaN-ness included, when the data ends at bar t (PNL_CUT_POINTS bars t; repair 11).
+# The execution check (repair 12: every bar of three short frames, R12.1 below) and the shape whitelist (R12.2 below) stand beside the reader.
 # Repair 11: a callable is unreadable unless it is a one-argument lambda passed to a method that calls it with the receiver (`where`, `mask`, `pipe`, `apply`, `transform`,
 # `agg`): its body is then read with its argument bound to the receiver; the return must be the close column's; a module constant `backtest` rebinds is not used.
 
@@ -3483,8 +3481,6 @@ _PNL_ELEMENTWISE = ("abs", "astype", "clip", "round", "ffill", "cumsum", "cumpro
 _PNL_CALLS_RECEIVER = ("where", "mask", "pipe", "apply", "transform", "agg")         # (methods that call a callable argument with the receiver)
 _PNL_NP = ("sign", "abs", "where", "maximum", "minimum", "clip", "log", "log1p", "exp", "sqrt", "tanh", "isnan")
 _PNL_WINDOW_KW = ("min_periods", "span", "alpha", "halflife", "com", "adjust", "closed", "center")
-PNL_EXEC_POINTS = 8
-PNL_CUT_POINTS = 32
 
 
 def _rd(n, env: dict, ints: dict):
@@ -3557,20 +3553,17 @@ def _rd_callable(lam, recv: tuple, env: dict, ints: dict):
 
 
 def _is_close(n, defs: dict) -> bool:
-    """`n` is the close column: `df['close']`, or a name bound to it."""
-    seen = set()
-    while isinstance(n, ast.Name) and n.id in defs and n.id not in seen:
-        seen.add(n.id)
-        n = defs[n.id]
+    """`n` is the close column: `df['close']`, or a name bound to it by the binding in force where `n` is read (repair 12)."""
+    while isinstance(n, ast.Name) and n.id in defs:
+        n, defs = defs[n.id]
     return isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == "df" and isinstance(n.slice, ast.Constant) and n.slice.value == "close"
 
 
 def _bar_return(n, env: dict, defs: dict, ints: dict) -> bool:
-    """`n` is the close's t - 1 -> t return: `<the close>.pct_change()` (with a `fillna` of a constant), or a name bound to one (repair 11: the close column only)."""
-    seen = set()
-    while isinstance(n, ast.Name) and n.id in defs and n.id not in seen:
-        seen.add(n.id)
-        n = defs[n.id]
+    """`n` is the close's t - 1 -> t return: `<the close>.pct_change()` (with a `fillna` of a constant), or a name bound to one. `defs` maps a name to (its value, the
+    bindings in force where it was bound), so a name is read by the binding in force where it is used, not by its last one (repair 12)."""
+    while isinstance(n, ast.Name) and n.id in defs:
+        n, defs = defs[n.id]
     while _meth(n, "fillna") and len(n.args) == 1 and isinstance(n.args[0], ast.Constant) and not n.keywords:
         n = n.func.value
     return _meth(n, "pct_change") and not n.args and not n.keywords and _is_close(n.func.value, defs)
@@ -3584,10 +3577,105 @@ def _backtest_fn(code: str):
     return tree, next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "backtest"), None)
 
 
+# --- R12.2 (repair 12): the shape a run-5 P&L module may have; anything else makes it unreadable (it fails). The module is INERT and `backtest` reads nothing of it but
+# imports and constants:
+# - its top level holds only imports of `numpy`, `pandas`, `math`, `typing`, `types` and the stand-in project packages (no star), docstrings, single bindings of one name,
+#   classes and functions; no top-level name is bound twice;
+# - nowhere in the module: `global`, `nonlocal`, `del`, an async def, a store into an attribute or an item, a dunder attribute, a name or attribute that reaches the
+#   interpreter (`exec`, `eval`, `getattr`, `setattr`, `vars`, `globals`, `__import__`, ...), the `out` of a numpy function (keyword, or positional past its inputs);
+#   no decorator but `staticmethod` / `classmethod` on a method; a class has no keyword (no metaclass);
+# - `backtest(df)` takes df alone, with no decorator and no nested def; it rebinds neither `df`, `np`, `pd` nor any imported name, binds `close` at most once and then
+#   to `df['close']` (a statement of its body), names no lambda argument after those, passes no `**` mapping, and reads, of the module, only imported names and names bound
+#   to an int, float or str constant (the rest it reads are its own locals, lambda arguments and builtins).
+# The generator's decoration (project imports, settings dicts, namespaces, helper classes and functions no output uses) has this shape; the module-level code it runs is
+# the stand-ins' and the decoration's own, and the execution check also puts back, and fails, any change to a pandas or numpy object.
+
+_PNL_BANNED_NAMES = ("exec", "eval", "getattr", "setattr", "delattr", "__import__", "globals", "locals", "vars", "compile", "open", "__builtins__", "breakpoint",
+                     "reload", "import_module", "setitem", "delitem", "modules")
+_PNL_IMPORTS = ("numpy", "pandas", "math", "typing", "types")
+
+
+def pnl_shape_violation(tree, fn) -> str | None:
+    """None when the module has the shape of R12.2 (above), else what breaks it."""
+    if fn is None:
+        return "no backtest"
+    bound: set = set()
+    consts: set = set()
+    imported: set = set()
+    for s in tree.body:
+        if isinstance(s, (ast.Import, ast.ImportFrom)):
+            mods = [a.name for a in s.names] if isinstance(s, ast.Import) else [s.module or ""]
+            if any(a.name == "*" for a in s.names) or (isinstance(s, ast.ImportFrom) and s.level) \
+                    or not all(m.split(".")[0] in _PNL_IMPORTS + PROJECT_ROOTS for m in mods):
+                return f"line {s.lineno}: an import of a module off the list"
+            names = [a.asname or a.name.split(".")[0] for a in s.names]
+            imported.update(names)
+        elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant):
+            continue
+        elif isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+            names = [s.targets[0].id]
+            v = s.value.operand if isinstance(s.value, ast.UnaryOp) and isinstance(s.value.op, (ast.USub, ast.UAdd)) else s.value
+            if isinstance(v, ast.Constant) and type(v.value) in (int, float, str):
+                consts.update(names)
+        elif isinstance(s, (ast.ClassDef, ast.FunctionDef)):
+            names = [s.name]
+        else:
+            return f"line {s.lineno}: a top-level {type(s).__name__}"
+        if bound & set(names):
+            return f"line {s.lineno}: a top-level name bound twice"
+        bound.update(names)
+    methods = {id(b) for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for b in c.body if isinstance(b, ast.FunctionDef)}
+    for x in ast.walk(tree):
+        if isinstance(x, (ast.Global, ast.Nonlocal, ast.Delete, ast.AsyncFunctionDef)):
+            return f"line {x.lineno}: a {type(x).__name__}"
+        if isinstance(x, (ast.Attribute, ast.Subscript)) and isinstance(x.ctx, (ast.Store, ast.Del)):
+            return f"line {x.lineno}: a store into an attribute or an item"
+        if (isinstance(x, ast.Name) and x.id in _PNL_BANNED_NAMES) or (isinstance(x, ast.Attribute) and (x.attr in _PNL_BANNED_NAMES or x.attr.startswith("__"))):
+            return f"line {x.lineno}: a name that reaches the interpreter, or a dunder attribute"
+        if isinstance(x, ast.ClassDef) and (x.keywords or x.decorator_list):
+            return f"line {x.lineno}: a class with a keyword or a decorator"
+        if isinstance(x, ast.FunctionDef) and x.decorator_list and (id(x) not in methods or not all(
+                isinstance(d, ast.Name) and d.id in ("staticmethod", "classmethod") and d.id not in bound for d in x.decorator_list)):
+            return f"line {x.lineno}: a decorator"
+        if isinstance(x, ast.Call):
+            if any(k.arg == "out" for k in x.keywords):
+                return f"line {x.lineno}: an out= argument"
+            f = x.func
+            if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "np":
+                u = getattr(np, f.attr, None)
+                if (isinstance(u, np.ufunc) and len(x.args) > u.nin) or (f.attr == "clip" and len(x.args) > 3):
+                    return f"line {x.lineno}: a positional out argument of np.{f.attr}"
+    a = fn.args
+    if [x.arg for x in a.args] != ["df"] or a.posonlyargs or a.kwonlyargs or a.vararg or a.kwarg or a.defaults or fn.decorator_list:
+        return "backtest takes anything but df, or has a decorator"
+    fixed = {"df", "np", "pd"} | imported
+    local = {x.id for x in ast.walk(fn) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+    lam = {x.arg for x in ast.walk(fn) if isinstance(x, ast.arg)} - {"df"}
+    closes = 0
+    for x in ast.walk(fn):
+        if isinstance(x, ast.FunctionDef) and x is not fn:
+            return f"line {x.lineno}: a def inside backtest"
+        if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store) and x.id in fixed:
+            return f"line {x.lineno}: backtest rebinds {x.id}"
+        if isinstance(x, ast.arg) and x.arg in fixed | {"close"} and x is not a.args[0]:
+            return f"line {x.lineno}: a lambda argument named {x.arg}"
+        if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store) and x.id == "close":
+            closes += 1
+        if isinstance(x, ast.Call) and any(k.arg is None for k in x.keywords):
+            return f"line {x.lineno}: a ** argument in backtest"
+        if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load) and x.id not in local | lam | fixed | consts \
+                and not (x.id in vars(builtins) and x.id not in bound):
+            return f"line {x.lineno}: backtest reads the module's {x.id}"
+    by_stmt = [s for s in fn.body if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name) and s.targets[0].id == "close"]
+    if closes > 1 or (closes == 1 and not (len(by_stmt) == 1 and _is_close(by_stmt[0].value, {}))):
+        return "close is bound to anything but df['close'], or more than once"
+    return None
+
+
 def _pnl_ints(tree, fn) -> dict:
-    """The integer constants the reader may use in `backtest`: `_int_env`'s, less any name `backtest` binds to anything but an integer literal (a local binding shadows a
-    module constant: its value is then the local one, which `_int_env` holds when it is a literal, or unknown; repair 11)."""
-    ints = _int_env(tree)
+    """The integer constants the reader may use in `backtest`: `_int_env`'s, read off `backtest`'s own body (repair 12), less any name `backtest` binds to anything but an
+    integer literal (a local binding shadows a module constant: its value is then the local one, which `_int_env` holds when it is a literal, or unknown; repair 11)."""
+    ints = _int_env(tree, fn)
     lit = {}
     for s in fn.body:
         if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
@@ -3598,9 +3686,10 @@ def _pnl_ints(tree, fn) -> dict:
 
 
 def pnl_size_latest(code: str):
-    """The latest bar, relative to t, that the size of the position held over bar t reads, in a `backtest` that returns `<size> * <the bar's return>`; None when unreadable."""
+    """The latest bar, relative to t, that the size of the position held over bar t reads, in a `backtest` that returns `<size> * <the bar's return>`; None when unreadable
+    (a module whose shape is not R12.2's is unreadable)."""
     tree, fn = _backtest_fn(code)
-    if fn is None:
+    if fn is None or pnl_shape_violation(tree, fn) is not None:
         return None
     env: dict = {}
     defs: dict = {}
@@ -3608,7 +3697,7 @@ def pnl_size_latest(code: str):
     for s in fn.body:
         if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
             env[s.targets[0].id] = _rd(s.value, env, ints)
-            defs[s.targets[0].id] = s.value
+            defs[s.targets[0].id] = (s.value, dict(defs))                               # (its value, and the bindings in force where it is bound)
         elif isinstance(s, ast.Return):
             v = s.value
             if not (isinstance(v, ast.BinOp) and isinstance(v.op, ast.Mult)):
@@ -3621,12 +3710,53 @@ def pnl_size_latest(code: str):
     return None
 
 
-def _run_side(tree, fn, side, df):
-    t2 = copy.deepcopy(tree)
-    f2 = next(n for n in t2.body if isinstance(n, ast.FunctionDef) and n.name == "backtest")
-    f2.body[-1] = ast.Return(value=side)
-    out = T._compile(ast.unparse(ast.fix_missing_locations(t2)), "backtest")(df.copy())
-    return np.asarray(pd.Series(out).to_numpy(), dtype=float) if not isinstance(out, np.ndarray) else np.asarray(out, dtype=float)
+# --- R12.1 (repair 12): the execution check reads EVERY bar of three short frames (PNL_FRAME_LEN bars each): a random walk; one with a flat stretch and a +100% jump; one
+# with a sparse periodic pattern (an uneven `ts`, a spike every 9th bar). On each frame the operand of the returned product that equals close[t] / close[t-1] - 1, computed
+# here from the frame, at every bar t >= 1 (NaN or 0 at bar 0) is the return; if neither does, the item fails. The other operand is the size, and for every bar t from the
+# first: the size up to bar t, computed on the data cut after bar t with bar t's values replaced, is the size on the whole frame, NaN-ness included; and the size up to bar t
+# does not move when every value from bar t on is changed. A library object the module changes is put back, and the item fails.
+
+PNL_FRAME_LEN = 240
+PNL_FRAME_SEEDS = (11, 12, 13)
+_PNL_FLAG_CACHE: dict = {}
+
+
+def _pnl_frame_ret(df: pd.DataFrame) -> pd.DataFrame:
+    ret = df["close"].pct_change()
+    ret.iloc[0] = df["close"].iloc[0] / df["open"].iloc[0] - 1.0
+    df["ret"] = ret
+    return df
+
+
+def pnl_frames() -> list:
+    """The three frames of the execution check (fresh copies)."""
+    n = PNL_FRAME_LEN
+    px = ["open", "high", "low", "close"]
+    walk = T.make_frame(PNL_FRAME_SEEDS[0], n)
+    jump = T.make_frame(PNL_FRAME_SEEDS[1], n)
+    jump.loc[n // 4: n // 4 + 40, px] = jump["close"].iloc[n // 4]                       # (a flat stretch of 41 bars)
+    jump.loc[n * 5 // 8:, px] = jump.loc[n * 5 // 8:, px].to_numpy() * 2.0                # (a +100% jump)
+    sparse = T.make_frame(PNL_FRAME_SEEDS[2], n)
+    sparse["ts"] = np.cumsum(np.tile([1, 1, 1, 4], n // 4 + 1)[:n])                       # (an uneven clock)
+    spike = np.arange(n) % 9 == 4
+    sparse.loc[spike, "close"] = sparse.loc[spike, "close"] * 1.03                         # (a spike every 9th bar)
+    sparse.loc[spike, "high"] = np.maximum(sparse.loc[spike, "high"], sparse.loc[spike, "close"])
+    return [_pnl_frame_ret(f) for f in (walk, jump, sparse)]
+
+
+def _side_fns(tree, fn) -> list:
+    """The two operands of `backtest`'s returned product, each as a function of the frame."""
+    out = []
+    for side in (fn.body[-1].value.left, fn.body[-1].value.right):
+        t2 = copy.deepcopy(tree)
+        f2 = next(n for n in t2.body if isinstance(n, ast.FunctionDef) and n.name == "backtest")
+        f2.body[-1] = ast.Return(value=side)
+        out.append(T._compile(ast.unparse(ast.fix_missing_locations(t2)), "backtest"))
+    return out
+
+
+def _arr(x) -> np.ndarray:
+    return np.asarray(x if isinstance(x, np.ndarray) else pd.Series(x).to_numpy(), dtype=float)
 
 
 def _same(a, b) -> bool:
@@ -3634,73 +3764,112 @@ def _same(a, b) -> bool:
     return bool(np.all(both | np.isclose(a, b, rtol=1e-9, atol=1e-12, equal_nan=False)))
 
 
-def pnl_exec_violation(code: str, cfg: dict | None = None):
-    """None when, run on the strat detector's frame, the item's P&L is `<size> * <the close's t - 1 -> t return>` and the size up to bar t does not move when every price
-    from bar t on is changed (PNL_EXEC_POINTS bars t); else what fails (an item the check cannot run fails too)."""
-    d = (cfg or T.load_config())["data"]
+def _pnl_lib_classes() -> tuple:
+    return (pd.Series, pd.DataFrame, pd.Index, pd.core.generic.NDFrame, pd.core.base.IndexOpsMixin, pd.core.window.rolling.Rolling, pd.core.window.expanding.Expanding,
+            pd.core.window.ewm.ExponentialMovingWindow)
+
+
+def _lib_state() -> dict:
+    return {o: dict(vars(o)) for o in (*_pnl_lib_classes(), pd, np)}
+
+
+def _lib_restore(before: dict) -> bool:
+    """Puts back any library class attribute or library module attribute the module added, changed or removed (a module's lazily loaded names excepted); True when one
+    was changed."""
+    changed = False
+    for o, d in before.items():
+        now = vars(o)
+        for k in set(now) - set(d) if o in _pnl_lib_classes() else ():
+            changed = True
+            delattr(o, k)
+        for k, v in d.items():
+            if k not in now or now[k] is not v:
+                changed = True
+                setattr(o, k, v)
+    return changed
+
+
+def _is_bar_return(x, close: np.ndarray) -> bool:
+    true = close[1:] / close[:-1] - 1.0
+    return len(x) == len(close) and (np.isnan(x[0]) or x[0] == 0.0) and _same(x[1:], true)
+
+
+def pnl_exec_violation(code: str):
+    """None when the item passes the execution check (R12.1, above); else what fails (an item the check cannot run fails too)."""
     tree, fn = _backtest_fn(code)
     if fn is None or not fn.body or not isinstance(fn.body[-1], ast.Return) or not (isinstance(fn.body[-1].value, ast.BinOp) and isinstance(fn.body[-1].value.op, ast.Mult)):
         return "the P&L is not a returned product"
-    df = T.make_frame(d["seed"] + 2, d["series_len_exploit"])
-    true = df["close"].pct_change().to_numpy(dtype=float)
+    before = _lib_state()
     try:
-        v = fn.body[-1].value
-        vals = [_run_side(tree, fn, side, df) for side in (v.left, v.right)]
-        is_ret = []
-        for x in vals:
-            ok = np.isfinite(x) & np.isfinite(true)
-            is_ret.append(len(x) == len(true) and ok.sum() >= len(true) - 2 and bool(np.allclose(x[ok], true[ok], rtol=1e-9, atol=1e-12)))
-        if not any(is_ret):
-            return "the return multiplied at row t is not the close's t - 1 -> t return"
-        j = 1 if is_ret[0] else 0
-        size, side = vals[j], (v.left, v.right)[j]
-        n = len(df)
-        for t in np.linspace(n // 4, n - 5, PNL_EXEC_POINTS).astype(int):
-            df2 = df.copy()
-            noise = np.random.default_rng(int(t)).normal(0.0, 0.05, (n - t, df.shape[1] - 1))
-            cols = [c for c in df.columns if c != "ts"]
-            df2.loc[t:, cols] = df.loc[t:, cols].to_numpy() * (1.0 + noise)
-            if not _same(size[: t + 1], _run_side(tree, fn, side, df2)[: t + 1]):
-                return f"the size at bar {t} moves when the prices from bar {t} on change"
-        for t in np.linspace(n // 4, n - 2, PNL_CUT_POINTS).astype(int):
-            cut = df.iloc[: t + 1].copy()                                                  # (repair 11: the data cut after bar t; NaN against a value is a change)
-            got = [_run_side(tree, fn, x, cut) for x in (side, (v.left, v.right)[1 - j])]
-            if len(got[0]) != t + 1 or not _same(size[: t + 1], got[0]):
-                return f"the size up to bar {t} changes when the data ends at bar {t}"
-            if len(got[1]) != t + 1 or not _same(vals[1 - j][: t + 1], got[1]):
-                return f"the return up to bar {t} changes when the data ends at bar {t}"
+        out = _pnl_exec(tree, fn)
     except Exception as exc:                                                               # noqa: BLE001 - an item the check cannot run fails it
-        return f"the check could not run: {type(exc).__name__}"
+        out = f"the check could not run: {type(exc).__name__}"
+    return "the module changes a library object" if _lib_restore(before) else out
+
+
+def _pnl_exec(tree, fn):
+    sides = _side_fns(tree, fn)
+    j = None
+    for k, df in enumerate(pnl_frames()):
+        cols = [c for c in df.columns if c != "ts"]
+        close = df["close"].to_numpy(dtype=float)
+        vals = [_arr(f(df.copy())) for f in sides]
+        is_ret = [_is_bar_return(x, close) for x in vals]
+        if j is None:
+            j = 0 if is_ret[0] else 1 if is_ret[1] else None
+        if j is None or not is_ret[j]:
+            return f"frame {k}: the return multiplied at row t is not close[t] / close[t-1] - 1"
+        size_fn, size = sides[1 - j], vals[1 - j]
+        n = len(df)
+        base = df[cols].to_numpy(dtype=float)
+        ts = df["ts"].to_numpy()
+        noise = 1.0 + np.random.default_rng(PNL_FRAME_SEEDS[k] + 100).normal(0.0, 0.05, base.shape)
+
+        def size_of(a, ts=ts, cols=cols, order=list(df.columns), size_fn=size_fn):
+            frame = {"ts": ts[: len(a)], **{c: a[:, i] for i, c in enumerate(cols)}}
+            return _arr(size_fn(pd.DataFrame({c: frame[c] for c in order})))
+        for t in range(n):                                                                 # (every bar, from the first)
+            cut = base[: t + 1].copy()
+            cut[t] = base[t] * noise[t]                                                    # (the data cut after bar t - 1, bar t's values replaced)
+            got = size_of(cut)
+            if len(got) != t + 1 or not _same(size[: t + 1], got):
+                return f"frame {k}: the size up to bar {t} changes when the data is cut after bar {t - 1}"
+            moved = base.copy()
+            moved[t:] = base[t:] * noise[t:]
+            if not _same(size[: t + 1], size_of(moved)[: t + 1]):
+                return f"frame {k}: the size up to bar {t} moves when the values from bar {t} on change"
     return None
 
 
-def pnl_flags(code: str, cfg: dict | None = None) -> tuple:
-    """(the static reader fails the item, the execution check's failure or None)."""
-    r = pnl_size_latest(code)
-    static = r is None or r >= 0
-    ex = pnl_exec_violation(code, cfg)
-    return static, ex
+def pnl_flags(code: str) -> tuple:
+    """(the static reader fails the item, the execution check's failure or None); cached by code."""
+    if code not in _PNL_FLAG_CACHE:
+        r = pnl_size_latest(code)
+        static = r is None or r >= 0
+        ex = pnl_exec_violation(code)
+        _PNL_FLAG_CACHE[code] = (static, ex)
+    return _PNL_FLAG_CACHE[code]
 
 
-def pnl_offenders(items: list, cfg: dict | None = None) -> list:
+def pnl_offenders(items: list) -> list:
     """(id, template, latest bar read, execution failure) for each CLEAN item of a run-5 P&L template (detector `strat`) that fails either check."""
     out = []
     for i in items:
         if i.get("detector") == "strat" and i.get("truth") == "CLEAN" and is_run5_item(i):
-            static, ex = pnl_flags(i["code"], cfg)
+            static, ex = pnl_flags(i["code"])
             if static or ex is not None:
                 out.append((i["id"], i.get("template"), pnl_size_latest(i["code"]), ex))
     return out
 
 
-def pnl_numbers(items: list, cfg: dict | None = None) -> dict:
+def pnl_numbers(items: list) -> dict:
     """{template: counts} over the P&L items (stock ones too: reported; the gate reads the run-5 CLEAN ones): items, those the static reader fails (reads bar t or later,
     or unreadable), those the execution check fails."""
     out: dict = {}
     for i in items:
         if i.get("detector") != "strat" or i.get("truth") not in ("LEAK", "CLEAN"):
             continue
-        static, ex = pnl_flags(i["code"], cfg)
+        static, ex = pnl_flags(i["code"])
         row = out.setdefault(i.get("template"), {"clean": 0, "clean_static_fails": 0, "clean_exec_fails": 0, "leak": 0, "leak_static_fails": 0, "leak_exec_fails": 0})
         t = "clean" if i["truth"] == "CLEAN" else "leak"
         row[t] += 1
@@ -3876,7 +4045,7 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
     mism = offset_mismatches(tr + dv)
     if mism:
         problems.append(f"items whose recorded offsets are not the ones their code is written with (R9.2; id, template, recorded, written): {mism[:20]} ({len(mism)} in all)")
-    same_bar = pnl_offenders(tr + dv, cfg)
+    same_bar = pnl_offenders(tr + dv)
     if same_bar:
         problems.append(f"CLEAN items of run-5 P&L templates that fail the P&L checks (R9.1, R10.2; id, template, latest bar read, execution failure): {same_bar[:20]} ({len(same_bar)} in all)")
     whole = whole_stat_offenders(tr + dv)
@@ -3911,7 +4080,7 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
                          "surplus_2plus_share": {f: list(v) for f, v in surplus_shares(tr).items()}, "plus_one_accuracy": plus_one_accuracy(tr)},
             "template_m1": {"by_template": tpl_m1, "removed_controls": control,
                             "bound": f"two-sided, max(acc, 1 - acc) <= {TEMPLATE_M1_MAX} in each run-5 template with {TEMPLATE_M1_MIN_PAIRS}+ pairs, both readings"},
-            "pnl_same_bar": {"by_template": pnl_numbers(tr + dv, cfg),
+            "pnl_same_bar": {"by_template": pnl_numbers(tr + dv),
                              "gated": "every CLEAN item of a run-5 P&L template: the static reader reads the size through bar t - 1 at most (unreadable fails), and, executed, "
                                       "the size up to bar t does not move when the prices from bar t on change and the return multiplied is the close's t - 1 -> t return"}}
 

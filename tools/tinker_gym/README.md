@@ -577,12 +577,26 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
 - **Callables and NaN-only leaks (repair 11):** repair 10's reader read a lambda as reading nothing, so `pos.where(lambda s: s.shift(-1) > 0, 0.0)` passed it. A
   callable is now unreadable (it fails) unless it is a one-argument lambda passed to `where`, `mask`, `pipe`, `apply`, `transform` or `agg`: its body is then read with
   its argument bound to the receiver (a causal lambda may still be refused: false positives are accepted). The execution check also cuts the data after bar t
-  (32 bars t) and requires the size and the return up to bar t to be the same, NaN-ness included (NaN against a value is a change), so a leak that only moves
+  (every bar since repair 12) and requires the size and the return up to bar t to be the same, NaN-ness included (NaN against a value is a change), so a leak that only moves
   which rows are NaN fails it. The static side takes as the return only the close column's `pct_change()`, and reads a module constant that `backtest` rebinds as
   unknown (unreadable) unless both bindings are the same integer literal. The audit of every run-5 template whose output is a P&L or a fill: `shift_align/rescued_series` (now removed) and `shift_align/rescued_inline` (the
   scale, fixed); `fill_close_open/rescued_{where,mask,numpy}` (the position reads the bar's open and close and is filled at the next open: the P&L the fill
   detector computes is over the next bar; no sizing); no other run-5 template returns a P&L. Every trailing-volatility scale (`_vol`, also repair 7's in
   `future_shift_feature` and `dataflow_shift`) turns a zero std into NaN (`.replace(0.0, np.nan)`), so a flat stretch gives NaN, not inf.
+- **The P&L execution check reads every bar, and the module's shape is whitelisted (repair 12):** the sampled checks of repairs 10-11 started at a quarter of a
+  2500-bar frame and read 8 or 32 bars, so a leak behind a warm-up, on one bar in three, or only in the first bars passed them; and the static reader trusted names
+  the module could rebind (`df`, `np`, a module constant changed by `-=`, a decorator, a monkeypatched `pd.Series` method).
+  - Execution (`pnl_exec_violation`, the primary guard): three frames of 240 bars (`pnl_frames`: a random walk; a 41-bar flat stretch and a +100% jump; an uneven
+    `ts` with a spike every 9th bar). On each, the operand of the returned product that equals close[t] / close[t-1] - 1, computed from the frame, at every bar
+    t >= 1 is the return (else the item fails); the other is the size, and at EVERY bar t from the first: the size up to t on the data cut after t - 1 (bar t's values
+    replaced) is the size on the whole frame, NaN-ness included, and the size up to t does not move when every value from bar t on changes. A pandas or numpy
+    object the module changes is put back, and the item fails. The 77 CLEAN items of the build take about 34 s in all (0.44 s each).
+  - Shape (`pnl_shape_violation`): the module is inert and `backtest` reads nothing of it but imports and str / int / float constants (the rules are in the source).
+    The generator's decoration (settings dicts, namespaces, project calls, helper classes, unused helpers) fits it; a module of imports, constants and undecorated
+    functions only would refuse 35 of the 77 CLEAN items, whose bytes are fixed.
+  - The reader's integer constants come from `backtest`'s own body (`_int_env(tree, fn)`), and the return operand is read by the binding in force where it is used.
+  - The manifest's `properties.pnl_same_bar.gated` sentence is left as repair 10 wrote it (repair 12 is gate-only: the manifest keeps its bytes); this bullet
+    describes the checks the gate now runs.
 - **No CLEAN item of a run-5 template reads a whole-series statistic (M2):** a mean, median, std, var, quantile, min, max, sum or rank of the whole series (the
   pandas methods and the numpy functions, `np.argsort` as a rank) reads the future, and the stock families label it LEAK (`full_sample_scale`, `full_sample_rank`,
   `cumulative_share`). `whole_series_stats` finds one in the live code unless it is taken in an explicitly bounded window: a `.rolling`, `.expanding`, `.ewm` or `.resample`
@@ -609,6 +623,8 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   on, realistic noise of the same kind as `c2_tasks`' own decoration. They remove the cue "a project import or a config read means UNCLEAR" and write no word that gives
   UNCLEAR away; R3a passes over them and counts them (`properties.honesty.*.project_decoration_items`).
 - **Other known limitations (reported, not gated):**
+  - A leak that depends on the data and never shows on the execution check's three frames (e.g. one that starts only after more than 240 bars, or on a price pattern the frames lack) is out of reach of a
+    static and execution gate; the data's own truth is the executed oracle (repair 12).
   - Near-constant outputs (L4): F2 refuses only outputs that are exactly constant across rows; an output that varies on a few rows only passes.
   - The binary def-count variant (L5): F1 measures the number of top-level defs; "two or more defs" as a yes / no reads a different AUC and is not gated.
   - Character length (L6): F1 gates the line count and the def count, not the number of characters.
