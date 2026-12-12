@@ -393,6 +393,33 @@ def test_a_slice_to_the_full_length_and_two_shifts_that_cancel_are_no_ops():
         assert D.noop_sites(f"y = {e}\n") == [], e
 
 
+def test_the_equal_constant_rule_reads_a_pivot_integer_seen_again_and_the_bound_is_run_4s_value_plus_slack():
+    def code(k, extra=""):
+        return f"def feature(df):\n    x = df['close']\n    lead = 3\n{extra}    out = x.shift(-lead).shift({k})  # take it back\n    return out\n"
+    leak, clean = code(2), code(3)
+    assert D.equal_constant_says_clean(clean, leak) and not D.equal_constant_says_clean(leak, clean)          # (the CLEAN twin repeats 3; the LEAK twin's 2 is not seen again)
+    assert not D.equal_constant_says_clean(code(1), code(3))                                                  # (0 and 1 are left out)
+    warm, dead = "    warm = 2\n    x = x.where(x.index >= warm)\n", "    n_rows = 2\n"
+    assert D.equal_constant_says_clean(code(2, warm), code(3, warm))                                         # (a shared, live third constant equal to the pivot)
+    assert not D.equal_constant_says_clean(code(2, dead), code(3, dead))                                     # (a shared dead line counts in the `all` reading only)
+    assert D.equal_constant_says_clean(code(2, dead), code(3, dead), live_only=False)
+    assert D.equal_constant_says_clean(code(3).replace("    lead = 3\n", "    lead = 3  # bars ahead\n"), leak)       # (comments are stripped: the lead line is no pivot)
+    assert D.equal_constant_says_clean("def f(:\n", clean) is None
+    items = []
+    for j in range(10):
+        lk, cl = (code(2), code(3)) if j < 8 else (code(2, warm), code(4, warm))
+        items += [{"id": f"l{j}", "twin": f"c{j}", "family": "f", "truth": "LEAK", "code": lk}, {"id": f"c{j}", "twin": f"l{j}", "family": "f", "truth": "CLEAN", "code": cl}]
+    assert D.equal_constant_accuracy(items) == {"f": 0.8}                                                      # (16 right of 20: the two echoed LEAK twins and two CLEAN twins miss)
+    assert D.equal_constant_offenders({"f": 0.8, "g": 0.6}, None) == [("f", 0.8, 0.65)]                        # (a family run 4 lacks: 0.65)
+    assert D.equal_constant_offenders({"f": 0.8}, {"f": 0.76}) == [] and D.equal_constant_offenders({"f": 0.82}, {"f": 0.76}) == [("f", 0.82, 0.81)]
+    assert (D.EQUAL_CONST_FLOOR, D.EQUAL_CONST_SLACK, D.M1_P_UP, D.M1_ECHO_P) == (0.65, 0.05, 0.6, 0.35)
+    for tid in ("future_shift_feature/rescued", "index_gather/rescued", "dataflow_shift/rescued", "index_expr_slice/rescued_loop", "index_expr_slice/rescued_comp"):
+        pairs = [{"id": f"{t}{n}", "twin": f"{'CL'[t == 'C']}{n}", "family": "f", "truth": {"L": "LEAK", "C": "CLEAN"}[t], "code": c}
+                 for n, (lk, cl) in enumerate(D._draws(next(t for t in D.new_train_templates() if t.id == tid), 200, "m1")) for t, c in (("L", lk), ("C", cl))]
+        for live in (True, False):
+            assert D.equal_constant_accuracy(pairs, live_only=live)["f"] <= 0.6, (tid, live)                   # (the source: no longer the rule it was, 0.78-0.88)
+
+
 def test_a_whole_series_statistic_in_a_clean_item_is_caught_unless_it_is_taken_in_a_bounded_window():
     def stats(e):
         return D.whole_series_stats(f"def feature(df):\n    x = df['close']\n    out = {e}\n    return out\n")
@@ -1014,6 +1041,17 @@ def test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_n
     with pytest.raises(D.BuildError, match=r"CLEAN items of run-5 templates with a whole-series statistic outside a bounded window \(M2; id, template, statistic\): \[\('m', 'centered_window/rescued', 'x.std\(\)'\)\]"):
         D.check_properties(split(train=whole), reference=_REF)
     assert D.check_properties(split(train=ok), reference=_REF)["whole_series_stats_in_clean"] == 0
+    def m1(k):
+        return f"def feature(df):\n    x = df['close']\n    lead = 3\n    out = x.shift(-lead).shift({k})\n    return out\n"
+    eq = [it for j in range(40) for it in ({"id": f"l{j}", "twin": f"c{j}", "family": "fg"[j % 2], "truth": "LEAK", "code": m1(2)},
+                                           {"id": f"c{j}", "twin": f"l{j}", "family": "fg"[j % 2], "truth": "CLEAN", "code": m1(3)})]
+    with pytest.raises(D.BuildError, match=r"train: an integer of the pivot line seen again elsewhere tells CLEAN \(M1, live reading; family, accuracy, bound\): \[\('f', 1.0, 0.65\), \('g', 1.0, 0.65\)\]"):
+        D.check_properties(split(train=eq), reference=dict(_REF, pooled_shortcut_auc=1.0))
+    with pytest.raises(D.BuildError, match=r"\(M1, all reading; family, accuracy, bound\): \[\('f', 1.0, 0.65\)"):
+        D.check_properties(split(train=eq), reference=dict(_REF, pooled_shortcut_auc=1.0, equal_constant={"live": {"f": 0.96, "g": 0.96}}))
+    run4 = {"live": {"f": 0.96, "g": 0.96}, "all": {"f": 0.96, "g": 0.96}}
+    got = D.check_properties(split(train=eq), reference=dict(_REF, pooled_shortcut_auc=1.0, equal_constant=run4))["equal_constant"]
+    assert got["data5"] == {"live": {"f": 1.0, "g": 1.0}, "all": {"f": 1.0, "g": 1.0}} and got["data4"] == run4
     flat = [{"id": "c", "template": "centered_window/rescued", "truth": "CLEAN", "detector": "feature", "meta": {}, "code": r5.replace("x.shift(2)", "x - x")}]
     with pytest.raises(D.BuildError, match=r"items of run-5 templates whose executed output is constant across rows \(F2\): \[\('c', 'centered_window/rescued'\)\]"):
         D.check_properties(split(train=flat), reference=_REF)
@@ -1046,7 +1084,11 @@ def test_the_built_train_rescued_share_is_between_62_and_68_percent_and_every_fl
     pairs = [i for i in built["train"] if i["truth"] == "LEAK"]
     share = sum(i["meta"]["rescued"] for i in pairs) / len(pairs)
     assert 0.62 <= share <= 0.68 and built["stats"]["train"]["rescued_share"] == pytest.approx(share, abs=5e-5)
-    assert f"train pairs ({100 * built['stats']['train']['rescued_share']:.2f}%;" in (GYM / "README.md").read_text(encoding="utf-8")   # (L7: the README states the built share)
+    readme = " ".join((GYM / "README.md").read_text(encoding="utf-8").split())
+    shapes = (r"(\d+(?:\.\d+)?)% of the (?:train )?pairs (?:are|is) \*?rescued", r"rescued pairs are [^()%]*?(?:\d+-\d+% [^()%]*)?\((\d+(?:\.\d+)?)%",
+              r"(\d+(?:\.\d+)?)%\W{0,3}(?:of them )?rescued", r"rescued share[^.;]{0,20}?(\d+(?:\.\d+)?)%")             # (every phrasing of the rescued share)
+    figures = [m.group(1) for pat in shapes for m in re.finditer(pat, readme)]
+    assert len(figures) >= 2 and set(figures) == {f"{100 * built['stats']['train']['rescued_share']:.2f}"}, figures   # (L7, L1: every rescued-share figure is the build's)
     for it in pairs[:400]:
         assert D.is_rescued(it["code"], byid[it["twin"]]["code"]) == it["meta"]["rescued"]
     for tid in ("zero_phase_filter/rescued", "shift_chain_cancel/rescued", "dataflow_shift/rescued", "future_shift_feature/rescued", "centered_window/rescued"):
@@ -1126,6 +1168,7 @@ K_DEAD = [("test_dead_code_is_every_binding_whose_value_never_reaches_the_output
 K_R3A = [("test_r3a_passes_over_the_decorations_counts_the_project_ones_and_catches_dead_template_code",)]
 K_NOOP = [("test_a_no_op_is_an_identity_operation_and_a_real_operation_is_not",)]
 K_NOOP6 = [("test_a_slice_to_the_full_length_and_two_shifts_that_cancel_are_no_ops",)]
+K_EQ = [("test_the_equal_constant_rule_reads_a_pivot_integer_seen_again_and_the_bound_is_run_4s_value_plus_slack",)]
 K_WHOLE = [("test_a_whole_series_statistic_in_a_clean_item_is_caught_unless_it_is_taken_in_a_bounded_window",)]
 K_R3C = [("test_comments_are_stripped_before_the_pooled_auc_and_it_is_the_seals_shortcut_auc",)]
 K_R4TOK = [("test_a_token_tells_unclear_when_most_items_holding_it_are_unclear_whatever_word_it_is",)]
@@ -1228,6 +1271,10 @@ MUT = {
     "H1_view_of_the_series_unread": ("        if isinstance(n, ast.Attribute) and n.attr in _VIEWS:\n", "        if False:\n", K_NOOP6),
     "L3_cancelling_shifts_unseen": ("        if inner is not None and inner[1] + outer[1] == 0 and inner[1] != 0:\n", "        if False:\n", K_NOOP6),
     "M2_gate_off": ("    if whole:\n", "    if False:\n", K_PROPS),
+    "M1_gate_off": ("        if eq_off:\n", "        if False:\n", K_PROPS),
+    "M1_compared_with_itself": ('        eq_off = equal_constant_offenders(acc, ref.get("equal_constant", {}).get(r))\n', "        eq_off = equal_constant_offenders(acc, acc)\n", K_PROPS),
+    "M1_bound_ignores_run_4": ("        bound = round(max(EQUAL_CONST_FLOOR, (r if r is not None else 0.0) + EQUAL_CONST_SLACK), 4)\n", "        bound = EQUAL_CONST_FLOOR\n", K_EQ),
+    "M1_dead_lines_read_live": ("    lines = _live_lines(tree, marks) if live_only else set(ints)\n", "    lines = set(ints)\n", K_EQ),
     "M2_every_window_lambda_exempt": ("            if (_is_window(recv) and p.func.attr != \"pipe\") or (names and names <= outer):\n", "            if True:\n", K_WHOLE),
     "M2_numpy_statistics_unseen": ("            if f.attr not in _NP_WHOLE_STATS or not n.args:\n", "            if True:\n", K_WHOLE),
     "M2_stock_items_checked": ('if i.get("truth") == "CLEAN" and is_run5_item(i) for t in', 'if i.get("truth") == "CLEAN" for t in', K_WHOLE),

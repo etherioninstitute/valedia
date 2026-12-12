@@ -460,7 +460,7 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
 ```
 
 - **Train:** 31 leak families (the 20 original, the 7 moved from run 4's held-out set, `lagged_helper_net` with its stock template, `asof_merge_direction`,
-  `expanding_vs_full_pipe`, `index_expr_slice`), 2200 pairs, 50/50; the `visible_*` families are under 12% of the pairs (11.7%); 66% of the pairs are *rescued* (the
+  `expanding_vs_full_pipe`, `index_expr_slice`), 2200 pairs, 50/50; the `visible_*` families are under 12% of the pairs (11.7%); 65.27% of the pairs are *rescued* (the
   twins differ in one place of the syntax tree and the CLEAN twin holds a primitive that looks like a leak when read alone: a negative shift, `center=True`, a reversal,
   `[-1]`, `np.roll`, `filtfilt` ...), weighted to the lag / window / anchor shapes. 11 UNCLEAR kinds, 1100 items (20.0% of the C2 items).
 - **Dev:** 10 leak families (the 8 original at 45 pairs, `self_join_key_offset` and `resample_closed_label` at 70), 500 pairs; 4 UNCLEAR kinds, 250 items (20.0%).
@@ -521,6 +521,14 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   higher than the whole one, so run 5 does not add to it. The model learns from Train only, where length tells nothing, so this Dev correlation cannot become a
   learned shortcut; a Dev score on UNCLEAR may still partly reward a length rule. Changing the Dev composition was rejected because it would gut the per-family
   Dev counts. Recorded in the manifest as `properties.length_auc.dev_known_limitation`.
+- **An integer of the pivot line seen again elsewhere does not tell CLEAN (M1):** the rule "the pivot line (the line that differs from the twin, comments
+  stripped) holds an integer other than 0 and 1 that appears again in the rest of the code: CLEAN; else LEAK" may score, in each train family, an accuracy of at
+  most max(0.65, run 4's accuracy for the family + 0.05), and 0.65 for a family run 4 lacks (`equal_constant_accuracy`, `equal_constant_offenders`). It is read
+  twice, over the live lines and over every line, and both readings are gated (`properties.equal_constant`, with run 4's). In repair 6's data it scored 0.88
+  (dataflow_shift), 0.86 (index_gather), 0.87 (index_expr_slice) and 0.78 (future_shift_feature), against about 0.50 in run 4: a CLEAN twin took the value back by
+  exactly the constant that brought it ahead in 80% of the draws. In those four families the CLEAN twin now takes it back by more than the lead in 60% of the
+  draws (`M1_P_UP`), and a shared, live third constant (the slice width, a warm-up, the window of a trailing-volatility scale) is the LEAK twin's pivot integer
+  by a coin (`M1_ECHO_P`, `_echo`), so a repeated integer carries no label. A lag equal to the lead still teaches that the boundary is CLEAN.
 - **No CLEAN item of a run-5 template reads a whole-series statistic (M2):** a mean, median, std, var, quantile, min, max, sum or rank of the whole series (the
   pandas methods and the numpy functions, `np.argsort` as a rank) reads the future, and the stock families label it LEAK (`full_sample_scale`, `full_sample_rank`,
   `cumulative_share`). `whole_series_stats` finds one in the live code unless it is taken in an explicitly bounded window: a `.rolling`, `.expanding`, `.ewm` or `.resample`
@@ -551,6 +559,9 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   - The binary def-count variant (L5): F1 measures the number of top-level defs; "two or more defs" as a yes / no reads a different AUC and is not gated.
   - Character length (L6): F1 gates the line count and the def count, not the number of characters.
   - The as-of cousin (R1): the as-of merge construct's likeness to a Dev-Hard5 template is reported, not gated (the lead's ruling).
+  - The `lagged_helper_net` nesting (LOW-2): its helper nesting follows the `c2_tasks` convention of the stock family, left as it is.
+  - The static gates read syntax: the whole-series statistic gate (M2) does not follow a statistic into a named helper function; no drawn item has one.
+  - The no-op gate (R3b) knows the spellings it lists; another spelling of an identity (e.g. `x.shift(2).shift(-1).shift(-1)`) is not caught; no drawn item has one.
 - `replay.jsonl` is `c2_tasks.replay_items(600)` (as run 4); `c1_dev.jsonl` is C1's in-distribution Call-1 eval slice (a), built as the trainer builds C1's slices.
   `run5.heldout` (`file`, `sha256`) is the seal ticket's pin; the held-out file is never read here.
 - **Per-step loss:** every `run5_step` line of `metrics.jsonl` now carries `loss` (the step's returned `loss`, else its first `loss...` metric, any finite real number
