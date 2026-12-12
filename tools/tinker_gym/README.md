@@ -533,19 +533,25 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   than it, when strict). The twin on that boundary (lag == lead) is true semantics, so "lead and gap equal: CLEAN" is a correct rule, but it must not be the usual
   CLEAN twin. Every run-5 template that draws a lead and a gap (`_lead_gap`, also where they are written as `2*h+1`, `(W-1)/2` or `rolling(k+1)`) puts its CLEAN
   twin past the boundary in about 70% of the draws (`M1_P_UP`; it was 20%), and, where a strict rule makes the LEAK twin the boundary one, that twin a bar further
-  off in 70% (`M1_P_FAR`). Measured from the code, per form (400 draws each), the CLEAN twin is past the boundary in 67-73% of the draws of every form but one:
-  `lagged_helper_net`'s `triple` form, 100% (its inner `lag(x, 1)` is a bar of gap, so the gap as written is one more than the drawn one). The drawn offsets and
+  off in 70% (`M1_P_FAR`). Measured from the code, per form (400 draws each), the CLEAN twin is past the boundary in 67-73% of the draws of every form
+  (`lagged_helper_net`'s `triple` form read in order, repair 10: its inner `lag(x, 1)` comes before the lead and is no bar of gap). The drawn offsets and
   the echo constant go into the draw's meta (`_recorded`); the gates read them, and the writer drops both keys (`GEN_META`): a data file never holds them. Per train family, gated in `check_properties` (`boundary_offenders`;
   `properties.boundary`): the share of CLEAN twins on the boundary is at most 0.45 (`boundary_shares`); "lead and gap equal: CLEAN" scores at most 0.75
   two-sided (`role_equal_accuracy`; its semantic ceiling is 0.5 + 0.5 x the boundary share); and "the shared constant equals the twin's lead or gap: LEAK",
   where it fires on 20 items or more, scores in [0.35, 0.65] (`echo_rule`). Stock templates' items carry no drawn offsets and are not counted.
 - **The recorded offsets are the written ones (R9.2):** `written_offsets` reads each item's lead and gap off its AST by role (the bar count that moves a value ahead, the
   one that takes it back: a negative shift, the half of a centred window or kernel, `rolling(k + 1)`, `np.full(k, ...)`, the `+ a - b` of an index, the arguments of
-  the `lag` helper summed by sign, the publication lag of the events and the `+ k` the code waits). `check_properties` refuses a build in which any item's recorded
+  the `lag` helper read in the order applied (R10.1), the publication lag of the events and the `+ k` the code waits). `check_properties` refuses a build in which any item's recorded
   offsets differ from them (`offset_mismatches`; `properties.boundary.recorded_equals_written`), and a test proves it over 150 draws of every run-5 template that
   records offsets; the manifest also gives the boundary shares computed from the code (`written_clean_share_on_boundary`). Repair 8's `lagged_helper_net`
   `nest_r` form wrote its CLEAN twin on the boundary whatever was drawn (0.603 of the family's CLEAN twins on the boundary, measured from the code, against 0.444
-  recorded): it now writes the drawn gap (`lag(lag(x, -lead), gap)` against the LEAK twin's `lag(lag(x, gap), -lead)`), and the `triple` form records its gap as written.
+  recorded): it now writes the drawn gap (`lag(lag(x, -lead), gap)` against the LEAK twin's `lag(lag(x, gap), -lead)`).
+- **The offsets are read in the order applied (R10.1):** repair 9 added up every positive `lag` of a `lagged_helper_net` chain wherever it sat, but only a lag applied
+  AFTER the lead takes the value back: `lag(lag(x, 4), -4)` reads its last 4 rows past the end of the data (its NaN tail), a LEAK with gap 0, not a twin on the
+  boundary (39 of 63 such LEAK twins read "gap >= lead" summed blind). The reader (`_lag_chain_lead_gap`) walks the chain from the inside out and counts as gap only the
+  lags after the one negative lag; the `nest_r` LEAK twin records gap 0 and the `triple` form its drawn offsets. A test runs every twin of 40 draws of every run-5
+  template that records offsets: "gap - lead >= need: CLEAN", read in order, is the item's label and its executed truth (truncation for feature and events items; for
+  the strat items, every twin of a kept pair).
 - **The M1 rule is also read inside each run-5 template (repair 9):** two-sided, in each run-5 template with 20 pairs or more, both readings, at most 0.75
   (`template_m1`, `template_m1_offenders`; `properties.template_m1`), so a template cannot hide an equal-constant shortcut in its family's average. The removed
   `shift_align/rescued_series` is its control: drawn 240 times and kept as a build keeps its pairs, it must be flagged (`removed_m1_control`).
@@ -560,7 +566,14 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   every item and met the small pivot integers of `shift_align/rescued_inline` (2 is not a bar count of the pair). A static gate reads every run-5
   P&L item (`pnl_size_latest`: it follows the bindings of `backtest` and gives each value the latest bar it reads, a `.shift(k)` taking k off and a window ending at
   its bar) and refuses a build in which a CLEAN item's position size reads bar t or cannot be read (`pnl_offenders`; `properties.pnl_same_bar`, the stock P&L
-  templates reported). The audit of every run-5 template whose output is a P&L or a fill: `shift_align/rescued_series` (now removed) and `shift_align/rescued_inline` (the
+  templates reported).
+- **The P&L checks fail closed (R10.2):** repair 9's reader passed any operation it did not know (a backward fill, an interpolation, a sort, `np.roll`, a helper, a
+  later return on the return side) and read `rolling(k, closed='left')`, which ends at t - 1, as reading bar t. It now knows a short list of operations (a column,
+  `shift`, a window statistic of `rolling` / `expanding` / `ewm`, with `closed='left'` ending a bar earlier, `pct_change` / `diff`, `fillna` of a constant, listed
+  elementwise methods and numpy functions, arithmetic and comparisons); a whole-series statistic reads the last bar, and anything else makes the item unreadable, which
+  fails. Beside it, an execution check (`pnl_exec_violation`) runs each run-5 P&L CLEAN item on the strat detector's frame: the operand of the returned product
+  that equals the close's t - 1 -> t return is the return (if neither does, it fails), and the other, the size, may not move up to bar t when every price from bar t
+  on is changed (8 bars t). A test holds the verifier's probes: each fails at least one check, and the causal forms (`closed='left'` too) pass both. The audit of every run-5 template whose output is a P&L or a fill: `shift_align/rescued_series` (now removed) and `shift_align/rescued_inline` (the
   scale, fixed); `fill_close_open/rescued_{where,mask,numpy}` (the position reads the bar's open and close and is filled at the next open: the P&L the fill
   detector computes is over the next bar; no sizing); no other run-5 template returns a P&L. Every trailing-volatility scale (`_vol`, also repair 7's in
   `future_shift_feature` and `dataflow_shift`) turns a zero std into NaN (`.replace(0.0, np.nan)`), so a flat stretch gives NaN, not inf.
@@ -594,6 +607,9 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   - The binary def-count variant (L5): F1 measures the number of top-level defs; "two or more defs" as a yes / no reads a different AUC and is not gated.
   - Character length (L6): F1 gates the line count and the def count, not the number of characters.
   - The as-of cousin (R1): the as-of merge construct's likeness to a Dev-Hard5 template is reported, not gated (the lead's ruling).
+  - `lagged_helper_net`'s nested LEAK twins whose lag comes before the lead (`nest_r`, and `triple` with a gap one bar short of the lead: 39 of the 63 Train LEAK
+    twins) leak only through their NaN tail (R10.1, the lead's ruling): their values never read a later bar, so the order of the lags is the cue; truncation
+    (executed truth) labels them LEAK, as a lead applied after a lag cannot be computed at bar t in real time.
   - The `lagged_helper_net` nesting (LOW-2): its helper nesting follows the `c2_tasks` convention of the stock family, left as it is.
   - The static gates read syntax: the whole-series statistic gate (M2) does not follow a statistic into a named helper function; no drawn item has one.
   - The no-op gate (R3b) knows the spellings it lists; another spelling of an identity (e.g. `x.shift(2).shift(-1).shift(-1)`) is not caught; no drawn item has one.

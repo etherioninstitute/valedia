@@ -448,20 +448,40 @@ def test_the_boundary_twin_is_read_from_the_drawn_offsets_and_each_r8_rule_is_me
     assert '"offsets"' not in text and '"echo"' not in text and '"scope": "row"' in text and set(D.GEN_META) == {"offsets", "echo"}
 
 
-def _pnl(size_line: str, ret: str = "ret") -> str:
-    return (f"def backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n    nxt = ret.shift(-2)\n    sig = (nxt > 0).astype(float)\n    pos = sig.shift(3)\n"
-            f"{size_line}    return pos * {ret}\n")
+def _pnl(size_line: str, ret: str = "ret", head: str = "") -> str:
+    return (f"import numpy as np\nimport pandas as pd\n\n\n{head}def backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n    nxt = ret.shift(-2)\n"
+            f"    sig = (nxt > 0).astype(float)\n    pos = sig.shift(3)\n{size_line}    return pos * {ret}\n")
+
+
+# (the verifier's probes of repair 10: each must fail at least one of the two P&L checks; the causal ones must pass both)
+PNL_PROBES = {"bfill": _pnl("    pos = pos.bfill()\n"), "interpolate": _pnl("    pos = pos.interpolate()\n"), "fillna_bfill": _pnl("    pos = pos.fillna(method='bfill')\n"),
+              "full_std_after_shift": _pnl("    pos = pos / ret.shift(1).std()\n"), "full_rank_after_shift": _pnl("    pos = pos * ret.shift(1).rank()\n"),
+              "convolve_same": _pnl("    pos = pd.Series(np.convolve(pos.fillna(0.0).to_numpy(), np.ones(5) / 5, mode='same'), index=df.index)\n"),
+              "roll_minus_3": _pnl("    pos = pd.Series(np.roll(pos.to_numpy(), -3), index=df.index)\n"),
+              "sort_cumsum_sort_index": _pnl("    pos = pos.sort_values().cumsum().sort_index()\n"),
+              "helper_shifts_back": _pnl("    pos = ahead(pos)\n", head="def ahead(s):\n    return s.shift(-1)\n\n\n"),
+              "future_return": _pnl("", ret="df['close'].shift(-1).pct_change()"), "scale_reads_bar_t": _pnl("    pos = pos / ret.rolling(5).std()\n")}
+PNL_CAUSAL = {"plain": _pnl(""), "closed_left": _pnl("    pos = pos / ret.rolling(5, closed='left').std()\n"),
+              "lagged_scale": _pnl("    pos = pos / ret.shift(1).rolling(5).std().replace(0.0, np.nan)\n"), "return_written_out": _pnl("", ret="df['close'].pct_change()")}
 
 
 def test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_nan_not_inf():
+    cfg = T.load_config()
     assert D.pnl_size_latest(_pnl("")) == -1                                                                     # (the signal reads 2 bars ahead, the position is 3 bars late)
-    assert D.pnl_size_latest(_pnl("    pos = pos / ret.rolling(5, min_periods=2).std()\n")) == 0                 # (R9.1: a window ending at bar t sizes the position held over bar t)
-    assert D.pnl_size_latest(_pnl("    pos = pos / ret.shift(1).rolling(5).std().replace(0.0, np.nan)\n")) == -1
-    assert D.pnl_size_latest(_pnl("", ret="df['close'].pct_change()")) == -1 and D.pnl_size_latest(_pnl("").replace("shift(3)", "shift(2)")) == 0
-    assert D.pnl_size_latest(_pnl("").replace("return pos * ret", "return pd.Series(pos * ret)")) is None                   # (a form the reader cannot tell)
-    bad = {"id": "b", "template": "shift_align/rescued_series", "detector": "strat", "truth": "CLEAN", "code": _pnl("    pos = pos / ret.rolling(5).std()\n")}
+    assert D.pnl_size_latest(PNL_PROBES["scale_reads_bar_t"]) == 0 and D.pnl_size_latest(_pnl("").replace("shift(3)", "shift(2)")) == 0
+    assert D.pnl_size_latest(PNL_CAUSAL["closed_left"]) == -1                                                    # (repair 10: a window closed on the left ends at bar t - 1)
+    assert D.pnl_size_latest(PNL_PROBES["full_std_after_shift"]) == float("inf")                                # (a whole-series statistic reads the last bar)
+    for k in ("bfill", "interpolate", "fillna_bfill", "convolve_same", "roll_minus_3", "sort_cumsum_sort_index", "helper_shifts_back", "future_return"):
+        assert D.pnl_size_latest(PNL_PROBES[k]) is None, k                                                       # (repair 10: an operation it does not know is unreadable)
+    flags = {k: D.pnl_flags(c, cfg) for k, c in {**PNL_PROBES, **PNL_CAUSAL}.items()}
+    assert all(flags[k][0] for k in PNL_PROBES) and all(flags[k][0] or flags[k][1] for k in PNL_PROBES), flags          # (the static check fails closed on all of them)
+    assert all(flags[k] == (False, None) for k in PNL_CAUSAL), flags                                              # (and passes the causal ones, closed='left' too)
+    for k in ("full_std_after_shift", "full_rank_after_shift", "convolve_same", "roll_minus_3", "sort_cumsum_sort_index", "helper_shifts_back", "scale_reads_bar_t"):
+        assert flags[k][1] and "moves when the prices" in flags[k][1], (k, flags[k])                               # (the execution check sees the size move)
+    assert "is not the close's t - 1 -> t return" in flags["future_return"][1]                                     # (and a later return on the return side)
+    bad = {"id": "b", "template": "shift_align/rescued_inline", "detector": "strat", "truth": "CLEAN", "code": PNL_PROBES["bfill"]}
     stock = dict(bad, id="s", template="shift_align/series")
-    assert D.pnl_offenders([bad, stock, dict(bad, id="l", truth="LEAK"), dict(bad, id="g", code=_pnl(""))]) == [("b", "shift_align/rescued_series", 0)]
+    assert D.pnl_offenders([bad, stock, dict(bad, id="l", truth="LEAK"), dict(bad, id="g", code=_pnl(""))], cfg) == [("b", "shift_align/rescued_inline", None, None)]
     seen = set()
     for tpl in D.new_train_templates() + list(D.REMOVED_R9.values()):                                          # (the removed series maker too: it is a control)
         if tpl.kind != "strat":
@@ -470,6 +490,8 @@ def test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_na
         for i in range(150):
             d = tpl.make(random.Random(f"pnl/{tpl.id}/{i}"))
             assert D.pnl_size_latest(d.clean) <= -1 and D.pnl_size_latest(d.leaky) >= 0, (tpl.id, i, d.clean)    # (two ways: the CLEAN size is through t - 1, the LEAK twin's is not)
+            if i < 30:
+                assert D.pnl_exec_violation(d.clean, cfg) is None and D.pnl_exec_violation(d.leaky, cfg), (tpl.id, i)       # (and executed, two ways)
     assert seen == {"shift_align/rescued_series", "shift_align/rescued_inline"}
     assert "shift_align/rescued_series" not in {t.id for t in D.new_train_templates()}
     x = T.pd.Series([1.0] * 8 + [1.0, 2.0, 4.0, 3.0, 5.0, 2.0])
@@ -481,6 +503,32 @@ def test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_na
     df.loc[100:140, "close"] = df["close"].iloc[100]                                                             # (a flat stretch of 40 bars)
     out = T._compile(tpl.make(random.Random("flat")).clean, "backtest")(df.copy())
     assert not T.np.isinf(T.np.asarray(out, dtype=float)).any()
+
+
+def test_the_order_aware_offsets_predict_the_executed_truth_of_every_run5_template_that_records_them():
+    """R10.1: the gap counts only the lags applied after the lead; read so, "gap - lead >= need: CLEAN" is the executed truth of every twin of every template whose detector
+    truncates the data (feature, events), and of every twin of a kept strat pair (the strat detector's t-statistic misses a LEAK twin that reads further ahead than bar t:
+    those pairs are dropped, and only their LEAK twins may disagree)."""
+    cfg = T.load_config()
+    fams = set()
+    for tpl in D.new_train_templates() + list(D.REMOVED_R9.values()):
+        for i in range(40):
+            d = tpl.make(random.Random(f"order/{tpl.id}/{i}"))
+            if "offsets" not in d.meta:
+                break
+            fams.add(tpl.family)
+            got = {}
+            for truth, code in (("LEAK", d.leaky), ("CLEAN", d.clean)):
+                need, lead, gap = D.written_offsets({"family": tpl.family, "code": code, "truth": truth, "meta": d.meta})
+                got[truth] = ("CLEAN" if gap - lead >= need else "LEAK", T.executed_truth(tpl.kind, code, d.meta, cfg)[0])
+            kept = all(got[t][1] == t for t in got)
+            for truth, (pred, exe) in got.items():
+                assert pred == truth, (tpl.id, i, truth, pred)                                                    # (the reading gives the label)
+                assert pred == exe or (tpl.kind == "strat" and not kept and truth == "LEAK" and exe == "CLEAN"), (tpl.id, i, truth, pred, exe)
+    assert len(fams) == 13
+    lhn = "def lag(s, k):\n    return s.shift(k)\n\n\nHORIZON = 4\n\n\ndef feature(df):\n    x = df['close']\n    out = lag(lag(x, 4), -HORIZON)\n    return out.to_frame('out')\n"
+    assert D.written_offsets({"family": "lagged_helper_net", "code": lhn, "truth": "LEAK"}) == (0, 4, 0)               # (c2-train5-01156: the lag before the lead takes nothing back)
+    assert T.executed_truth("feature", lhn, {}, cfg)[0] == "LEAK"                                                      # (its NaN tail)
 
 
 def test_the_recorded_offsets_of_every_run5_template_are_the_ones_its_code_is_written_with():
@@ -508,7 +556,8 @@ def test_the_recorded_offsets_of_every_run5_template_are_the_ones_its_code_is_wr
     assert D.written_offsets(item) == (1, 3, 5) and D.offset_mismatches([item]) == [("w", "bfill/rescued_limit", (1, 3, 4), (1, 3, 5))]
     assert D.offset_mismatches([dict(item, meta={"offsets": {"need": 1, "leak": (5, 4), "clean": (3, 5)}})]) == []
     lhn = "def lag(s, k):\n    return s.shift(k)\n\n\ndef feature(df):\n    x = df['close']\n    out = lag(lag(lag(x, 1), -4), 4)\n    return out.to_frame('out')\n"
-    assert D.written_offsets({"family": "lagged_helper_net", "code": lhn, "truth": "CLEAN"}) == (0, 4, 5)                  # (the inner `lag(x, 1)` is a bar of gap)
+    assert D.written_offsets({"family": "lagged_helper_net", "code": lhn, "truth": "CLEAN"}) == (0, 4, 4)                  # (repair 10: the inner `lag(x, 1)` comes before the lead)
+    assert D.written_offsets({"family": "lagged_helper_net", "code": lhn.replace("lag(lag(lag(x, 1), -4), 4)", "lag(lag(x, 4), -4)"), "truth": "LEAK"}) == (0, 4, 0)
     assert D.boundary_shares(D.written_view([item])) == {"bfill": 0.0}
 
 
@@ -1201,7 +1250,8 @@ def test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_n
                                            r"template, reading, two-sided accuracy, bound\): \[\('centered_window/rescued', 'live', 1.0, 0.75\)"):
         D.check_properties(split(train=tm), reference=dict(_REF, pooled_shortcut_auc=1.0))
     same = [{"id": "p", "template": "shift_align/rescued_series", "detector": "strat", "truth": "CLEAN", "meta": {}, "code": _pnl("    pos = pos / ret.rolling(5).std()\n")}]
-    with pytest.raises(D.BuildError, match=r"CLEAN items of run-5 P&L templates whose position size reads bar t \(R9.1; id, template, latest bar read\): \[\('p', 'shift_align/rescued_series', 0\)\]"):
+    with pytest.raises(D.BuildError, match=r"CLEAN items of run-5 P&L templates that fail the P&L checks \(R9.1, R10.2; id, template, latest bar read, execution failure\): "
+                                           r"\[\('p', 'shift_align/rescued_series', 0, 'the size at bar"):
         D.check_properties(split(train=same), reference=_REF)
     flat = [{"id": "c", "template": "centered_window/rescued", "truth": "CLEAN", "detector": "feature", "meta": {}, "code": r5.replace("x.shift(2)", "x - x")}]
     with pytest.raises(D.BuildError, match=r"items of run-5 templates whose executed output is constant across rows \(F2\): \[\('c', 'centered_window/rescued'\)\]"):
@@ -1322,6 +1372,7 @@ K_NOOP6 = [("test_a_slice_to_the_full_length_and_two_shifts_that_cancel_are_no_o
 K_EQ = [("test_the_equal_constant_rule_reads_a_pivot_integer_seen_again_and_the_bound_is_run_4s_value_plus_slack",)]
 K_R8 = [("test_the_boundary_twin_is_read_from_the_drawn_offsets_and_each_r8_rule_is_measured",)]
 K_PNL = [("test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_nan_not_inf",)]
+K_ORDER = [("test_the_order_aware_offsets_predict_the_executed_truth_of_every_run5_template_that_records_them",)]
 K_OFFS = [("test_the_recorded_offsets_of_every_run5_template_are_the_ones_its_code_is_written_with",)]
 K_TPLM1 = [("test_the_per_template_m1_guard_reads_each_run5_template_alone_and_flags_the_removed_series_control",)]
 K_SURPLUS = [("test_a_clean_twin_past_the_boundary_is_one_to_three_bars_past_it_and_the_surplus_gate_reads_the_share",)]
@@ -1435,10 +1486,14 @@ MUT = {
     # repair 9: R9.1 (no P&L size reads bar t; a flat stretch is NaN), R9.2 (the recorded offsets are the written ones), R9.3 (the surplus is spread): one mutant per gate and test
     "R9_scale_reads_bar_t": ('    s = f"{series}.shift(1)" if lag else series\n', "    s = series\n", K_PNL),
     "R9_zero_std_unguarded": ('    return f"{s}.rolling({k}).std().replace(0.0, np.nan)"', '    return f"{s}.rolling({k}).std()"', K_PNL),
-    "R9_pnl_reader_lets_bar_t_pass": ("            if r is None or r >= 0:\n", "            if r is None:\n", K_PNL),
+    "R9_pnl_reader_lets_bar_t_pass": ("    static = r is None or r >= 0\n", "    static = r is None\n", K_PNL),
     "R9_pnl_gate_off": ("    if same_bar:\n", "    if False:\n", K_PROPS),
     "R9_nest_r_always_on_boundary": ('        lk, cl = f"lag(lag(x, {gc}), -{lc})", f"lag(lag(x, -{lc}), {gc})"', '        lk, cl = f"lag(lag(x, {lc}), -{lc})", f"lag(lag(x, -{lc}), {lc})"', K_OFFS),
-    "R9_triple_gap_unrecorded": ("            _relog((ll, gl + 1), (lc, gc + 1))\n", "            pass\n", K_OFFS),
+    # repair 10: R10.1 (order-aware offsets), R10.2 (the P&L checks fail closed; an execution check beside the static one)
+    "R10_lag_chain_order_blind": ("    return -ks[neg[0]], sum(k for k in ks[neg[0] + 1:] if k > 0)\n", "    return -ks[neg[0]], sum(k for k in ks if k > 0)\n", K_ORDER + K_OFFS),
+    "R10_pnl_gate_fails_open": ("    static = r is None or r >= 0\n", "    static = r is not None and r >= 0\n", K_PNL),
+    "R10_pnl_exec_check_off": ("    ex = pnl_exec_violation(code, cfg)\n", "    ex = None\n", K_PNL),
+    "R10_closed_left_read_as_bar_t": ('            return (r - 1 if closed in ("left", "neither") else r), "w"\n', '            return r, "w"\n', K_PNL),
     "R9_mismatch_unchecked": ("        if o is not None and tuple(o) != written_offsets(i):\n", "        if False:\n", K_OFFS),
     "R9_offsets_gate_off": ("    if mism:\n", "    if False:\n", K_PROPS),
     "R9_surplus_one_bar": ("M1_SURPLUS = (1, 2, 3) ", "M1_SURPLUS = (1,)      ", K_SURPLUS),

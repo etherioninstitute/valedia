@@ -872,11 +872,9 @@ def _lhn_balanced(rng, k=None) -> Draw:
         return f"lag(lag(lag(x, 1), -{lead}), {gap})"
     if form == "nest_r":                                         # (the same two integers in both twins, in the other order: the LEAK twin moves back first and then ahead, its
         lk, cl = f"lag(lag(x, {gc}), -{lc})", f"lag(lag(x, -{lc}), {gc})"     # last `lead` rows read past the end; the CLEAN gap is the drawn one, not always the boundary; repair 9)
-        _relog((lc, gc), (lc, gc))
+        _relog((lc, 0), (lc, gc))                                # (order-aware: the LEAK twin's lag comes before its lead, so nothing takes it back; repair 10)
     else:
-        lk, cl = e(ll, gl), e(lc, gc)
-        if form == "triple":                                     # (the inner `lag(x, 1)` is a bar of gap: the gap as written is one more than the drawn one; repair 9)
-            _relog((ll, gl + 1), (lc, gc + 1))
+        lk, cl = e(ll, gl), e(lc, gc)                            # (the triple form's inner `lag(x, 1)` comes before the lead: it is no bar of gap; repair 10)
     head = ""
     if named:
         nm = rng.choice(T._HZ_NAMES)
@@ -3368,6 +3366,29 @@ def _one(vals: list):
     return vals[0] if len(set(vals)) == 1 else None
 
 
+def _is_lag(c) -> bool:
+    return isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "lag" and len(c.args) == 2
+
+
+def _lag_chain_lead_gap(nodes: list, env: dict):
+    """(lead, gap) of a chain of `lag(s, k)` calls, order-aware (repair 10): the lead is the bar count of the one negative lag, the gap the sum of the positive lags applied
+    AFTER it (the calls around it). A lag applied before the lead does not take the value back: `lag(lag(x, 4), -4)` reads its last 4 rows past the end (its NaN tail), a
+    LEAK, gap 0. None for any other shape."""
+    inner = {id(c.args[0]) for c in nodes if _is_lag(c)}
+    tops = [c for c in nodes if _is_lag(c) and id(c) not in inner]
+    if len(tops) != 1:
+        return None
+    ks, c = [], tops[0]
+    while _is_lag(c):                                                # (outermost first)
+        ks.append(_iv(c.args[1], env))
+        c = c.args[0]
+    ks.reverse()                                                     # (in the order applied)
+    neg = [j for j, k in enumerate(ks) if k is not None and k < 0]
+    if None in ks or len(neg) != 1:
+        return None
+    return -ks[neg[0]], sum(k for k in ks[neg[0] + 1:] if k > 0)
+
+
 def _read_lead_gap(family: str, fn, env: dict, meta: dict):
     """(lead, gap) of a run-5 item of `family` as its code writes them, or None."""
     nodes = list(ast.walk(fn))
@@ -3392,10 +3413,7 @@ def _read_lead_gap(family: str, fn, env: dict, meta: dict):
         g = [k for c, k in shifts if k is not None and k > 0 and isinstance(c.func.value, ast.Name) and c.func.value.id == "sig"]
         return (_one(neg), _one(g)) if neg and g else None
     if family == "lagged_helper_net":
-        ks = [_iv(c.args[1], env) for c in nodes if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "lag" and len(c.args) == 2]
-        if not ks or None in ks:
-            return None
-        return -sum(k for k in ks if k < 0), sum(k for k in ks if k > 0)
+        return _lag_chain_lead_gap(nodes, env)
     if family in ("index_gather", "index_expr_slice"):
         for b in nodes:                                                   # (`np.arange(len(x)) + a - b`, `i + ah - lg + 1`: the bar read is ahead by the first, back by the second)
             if isinstance(b, ast.BinOp) and isinstance(b.op, ast.Sub) and isinstance(b.left, ast.BinOp) and isinstance(b.left.op, ast.Add):
@@ -3443,66 +3461,101 @@ def offset_mismatches(items: list) -> list:
     return out
 
 
-# --- R9.1 (repair 9): in a run-5 P&L item, the size of the position held over bar t reads nothing of bar t. The reader follows the bindings of `backtest` in order and gives each value
-# the latest bar, relative to t, that it reads (0: bar t; -1: through bar t - 1; k: k bars ahead): a column is 0, `.shift(k)` takes k off, a window (`rolling`, `expanding`,
-# `ewm`) ends at the bar, anything else reads the latest of what it is made of; it gives None where it cannot tell (a loop, a numpy slice, a centred window)
+# --- R9.1 (repair 9), R10.2 (repair 10): in a run-5 P&L item, the size of the position held over bar t reads nothing of bar t, and the return it multiplies is bar t's
+# (t - 1 -> t). Two checks, and an item must pass both.
+# The static reader follows the bindings of `backtest` in order and gives each value the latest bar, relative to t, that it reads (0: bar t; -1: through bar t - 1; k: k bars
+# ahead). It knows a short list of operations and FAILS CLOSED: any other one (a backward fill, an interpolation, a sort, a numpy or pandas function it does not list, a
+# helper, a loop) makes the item unreadable, and an unreadable item fails. A column is 0; `.shift(k)` takes k off; a `rolling` / `expanding` / `ewm` window ends at the bar
+# (`closed='left'` or `'neither'`: the bar before; `center=True`: unreadable) and only a window statistic of it is a value; a whole-series statistic (`.std()`, `.rank()`, ...)
+# reads the last bar (inf); an elementwise operation reads the latest of what it is made of.
+# The execution check runs the item on the strat detector's frame: the operand of the returned product that equals the close's t - 1 -> t return is the return (if neither
+# does, it fails), the other is the size, and the size up to bar t may not move when every price from bar t on is changed (PNL_EXEC_POINTS bars t).
 
 _NEG = float("-inf")
+_INF = float("inf")
+_PNL_WINDOWS = ("rolling", "expanding", "ewm")
+_PNL_WINDOW_STATS = ("mean", "std", "var", "sum", "min", "max", "median", "count", "quantile", "apply", "skew", "kurt", "sem")
+_PNL_WHOLE_STATS = ("mean", "std", "var", "sum", "min", "max", "median", "count", "quantile", "rank", "skew", "kurt", "sem", "nunique", "idxmax", "idxmin", "prod")
+_PNL_ELEMENTWISE = ("abs", "astype", "clip", "round", "ffill", "cumsum", "cumprod", "cummax", "cummin", "where", "mask", "replace", "copy", "notna", "isna")
+_PNL_NP = ("sign", "abs", "where", "maximum", "minimum", "clip", "log", "log1p", "exp", "sqrt", "tanh", "isnan")
+_PNL_WINDOW_KW = ("min_periods", "span", "alpha", "halflife", "com", "adjust", "closed", "center")
+PNL_EXEC_POINTS = 8
 
 
-def _latest(n, env: dict, ints: dict):
-    if isinstance(n, ast.Constant) or (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in ("np", "pd")):
-        return _NEG
+def _rd(n, env: dict, ints: dict):
+    """(latest bar read, "s" a series or a scalar | "w" a window) of `n`, or None: unreadable."""
+    if isinstance(n, (ast.Constant, ast.Lambda)) or (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "np" and n.attr in ("nan", "inf", "pi")):
+        return _NEG, "s"
     if isinstance(n, ast.Name):
-        return _NEG if n.id in ("float", "int", "bool") and n.id not in env else env.get(n.id)
+        return (_NEG, "s") if n.id in ("float", "int", "bool") and n.id not in env else env.get(n.id)
     if isinstance(n, ast.Subscript):
-        return 0 if isinstance(n.value, ast.Name) and n.value.id == "df" and isinstance(n.slice, ast.Constant) else None
-    if isinstance(n, ast.Lambda):
-        return _NEG
-    parts: list = []
+        return (0, "s") if isinstance(n.value, ast.Name) and n.value.id == "df" and isinstance(n.slice, ast.Constant) and isinstance(n.slice.value, str) else None
     if isinstance(n, ast.Call):
         f = n.func
-        if isinstance(f, ast.Attribute) and not (isinstance(f.value, ast.Name) and f.value.id in ("np", "pd")):
-            r = _latest(f.value, env, ints)
-            if f.attr == "shift":
-                k = _shift_k(n, ints)
-                return None if r is None or k is None else r - k
-            if f.attr in ("rolling", "expanding", "ewm") and any(k.arg == "center" for k in n.keywords):
+        if not isinstance(f, ast.Attribute):
+            return None                                                                    # (a helper, a builtin: unreadable)
+        args = [_rd(a, env, ints) for a in n.args]
+        kws = {k.arg: k.value for k in n.keywords}
+        if isinstance(f.value, ast.Name) and f.value.id in ("np", "pd"):
+            if f.value.id == "np" and f.attr in _PNL_NP and None not in args and all(a[1] == "s" for a in args) and not kws:
+                return max((a[0] for a in args), default=_NEG), "s"
+            return None
+        recv = _rd(f.value, env, ints)
+        if recv is None or None in args:
+            return None
+        r, kind, m = recv[0], recv[1], f.attr
+        if kind == "w":
+            return (max([r] + [a[0] for a in args]), "s") if m in _PNL_WINDOW_STATS and not kws else None
+        if m == "shift":
+            k = _shift_k(n, ints)
+            return None if k is None or set(kws) - {"periods"} else (r - k, "s")
+        if m in _PNL_WINDOWS:
+            if set(kws) - set(_PNL_WINDOW_KW) or not all(isinstance(v, ast.Constant) for v in kws.values()) or not all(isinstance(a, ast.Constant) for a in n.args):
                 return None
-            if f.attr in ("pct_change", "diff") and (n.args or n.keywords):
+            if kws.get("center") is not None and kws["center"].value:
                 return None
-            parts.append(r)
-        parts += [_latest(a, env, ints) for a in n.args]
-        parts += [_latest(k.value, env, ints) for k in n.keywords]
-    elif isinstance(n, ast.BinOp):
-        parts = [_latest(n.left, env, ints), _latest(n.right, env, ints)]
-    elif isinstance(n, ast.UnaryOp):
-        parts = [_latest(n.operand, env, ints)]
-    elif isinstance(n, ast.Compare):
-        parts = [_latest(x, env, ints) for x in (n.left, *n.comparators)]
-    elif isinstance(n, ast.BoolOp):
-        parts = [_latest(x, env, ints) for x in n.values]
-    else:
+            closed = kws["closed"].value if "closed" in kws else None
+            if closed not in (None, "right", "both", "left", "neither"):
+                return None
+            return (r - 1 if closed in ("left", "neither") else r), "w"
+        if m in ("pct_change", "diff"):
+            k = _shift_k(n, ints)
+            return (r, "s") if k is not None and k > 0 and not set(kws) - {"periods"} else None
+        if m == "fillna":
+            return (max([r] + [a[0] for a in args]), "s") if len(n.args) == 1 and not kws and isinstance(n.args[0], ast.Constant) else None
+        if m in _PNL_ELEMENTWISE and not kws and all(a[1] == "s" for a in args):
+            return max([r] + [a[0] for a in args]), "s"
+        if m in _PNL_WHOLE_STATS:
+            return _INF, "s"                                                               # (a statistic of the whole series reads its last bar)
         return None
-    return None if any(p is None for p in parts) else max(parts, default=_NEG)
+    parts = (n.left, n.right) if isinstance(n, ast.BinOp) else (n.operand,) if isinstance(n, ast.UnaryOp) else (n.left, *n.comparators) if isinstance(n, ast.Compare) \
+        else tuple(n.values) if isinstance(n, ast.BoolOp) else None
+    if parts is None:
+        return None
+    got = [_rd(x, env, ints) for x in parts]
+    return None if None in got or any(g[1] != "s" for g in got) else (max(g[0] for g in got), "s")
 
 
-def _bar_return(n, defs: dict) -> bool:
-    """`n` is the bar's return: `<price>.pct_change()` (with a `fillna`), or a name bound to one."""
+def _bar_return(n, env: dict, defs: dict, ints: dict) -> bool:
+    """`n` is the close's t - 1 -> t return: `<price read at bar t>.pct_change()` (with a `fillna` of a constant), or a name bound to one."""
     while isinstance(n, ast.Name) and n.id in defs:
         n = defs[n.id]
-    while _meth(n, "fillna"):
+    while _meth(n, "fillna") and len(n.args) == 1 and isinstance(n.args[0], ast.Constant) and not n.keywords:
         n = n.func.value
-    return _meth(n, "pct_change") and not n.args and not n.keywords
+    return _meth(n, "pct_change") and not n.args and not n.keywords and _rd(n.func.value, env, ints) == (0, "s")
 
 
-def pnl_size_latest(code: str):
-    """The latest bar, relative to t, that the size of the position held over bar t reads, in a `backtest` that returns `<size> * <the bar's return>`; None when the reader cannot tell."""
+def _backtest_fn(code: str):
     try:
         tree = ast.parse(code)
     except SyntaxError:
-        return None
-    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "backtest"), None)
+        return None, None
+    return tree, next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "backtest"), None)
+
+
+def pnl_size_latest(code: str):
+    """The latest bar, relative to t, that the size of the position held over bar t reads, in a `backtest` that returns `<size> * <the bar's return>`; None when unreadable."""
+    tree, fn = _backtest_fn(code)
     if fn is None:
         return None
     env: dict = {}
@@ -3510,42 +3563,98 @@ def pnl_size_latest(code: str):
     ints = _int_env(tree)
     for s in fn.body:
         if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
-            env[s.targets[0].id] = _latest(s.value, env, ints)
+            env[s.targets[0].id] = _rd(s.value, env, ints)
             defs[s.targets[0].id] = s.value
         elif isinstance(s, ast.Return):
             v = s.value
             if not (isinstance(v, ast.BinOp) and isinstance(v.op, ast.Mult)):
                 return None
-            sides = [x for x in (v.left, v.right) if not _bar_return(x, defs)]
-            return _latest(sides[0], env, ints) if len(sides) == 1 else None
-        elif not isinstance(s, ast.Expr):
+            sides = [x for x in (v.left, v.right) if not _bar_return(x, env, defs, ints)]
+            got = _rd(sides[0], env, ints) if len(sides) == 1 else None
+            return got[0] if got is not None and got[1] == "s" else None
+        elif not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)):
             return None
     return None
 
 
-def pnl_offenders(items: list) -> list:
-    """(id, template, latest) for each CLEAN item of a run-5 P&L template (detector `strat`) whose position size reads bar t (latest >= 0) or that the reader cannot tell (None)."""
+def _run_side(tree, fn, side, df):
+    t2 = copy.deepcopy(tree)
+    f2 = next(n for n in t2.body if isinstance(n, ast.FunctionDef) and n.name == "backtest")
+    f2.body[-1] = ast.Return(value=side)
+    out = T._compile(ast.unparse(ast.fix_missing_locations(t2)), "backtest")(df.copy())
+    return np.asarray(pd.Series(out).to_numpy(), dtype=float) if not isinstance(out, np.ndarray) else np.asarray(out, dtype=float)
+
+
+def _same(a, b) -> bool:
+    both = np.isnan(a) & np.isnan(b)
+    return bool(np.all(both | np.isclose(a, b, rtol=1e-9, atol=1e-12, equal_nan=False)))
+
+
+def pnl_exec_violation(code: str, cfg: dict | None = None):
+    """None when, run on the strat detector's frame, the item's P&L is `<size> * <the close's t - 1 -> t return>` and the size up to bar t does not move when every price
+    from bar t on is changed (PNL_EXEC_POINTS bars t); else what fails (an item the check cannot run fails too)."""
+    d = (cfg or T.load_config())["data"]
+    tree, fn = _backtest_fn(code)
+    if fn is None or not fn.body or not isinstance(fn.body[-1], ast.Return) or not (isinstance(fn.body[-1].value, ast.BinOp) and isinstance(fn.body[-1].value.op, ast.Mult)):
+        return "the P&L is not a returned product"
+    df = T.make_frame(d["seed"] + 2, d["series_len_exploit"])
+    true = df["close"].pct_change().to_numpy(dtype=float)
+    try:
+        v = fn.body[-1].value
+        vals = [_run_side(tree, fn, side, df) for side in (v.left, v.right)]
+        is_ret = []
+        for x in vals:
+            ok = np.isfinite(x) & np.isfinite(true)
+            is_ret.append(len(x) == len(true) and ok.sum() >= len(true) - 2 and bool(np.allclose(x[ok], true[ok], rtol=1e-9, atol=1e-12)))
+        if not any(is_ret):
+            return "the return multiplied at row t is not the close's t - 1 -> t return"
+        j = 1 if is_ret[0] else 0
+        size, side = vals[j], (v.left, v.right)[j]
+        n = len(df)
+        for t in np.linspace(n // 4, n - 5, PNL_EXEC_POINTS).astype(int):
+            df2 = df.copy()
+            noise = np.random.default_rng(int(t)).normal(0.0, 0.05, (n - t, df.shape[1] - 1))
+            cols = [c for c in df.columns if c != "ts"]
+            df2.loc[t:, cols] = df.loc[t:, cols].to_numpy() * (1.0 + noise)
+            if not _same(size[: t + 1], _run_side(tree, fn, side, df2)[: t + 1]):
+                return f"the size at bar {t} moves when the prices from bar {t} on change"
+    except Exception as exc:                                                               # noqa: BLE001 - an item the check cannot run fails it
+        return f"the check could not run: {type(exc).__name__}"
+    return None
+
+
+def pnl_flags(code: str, cfg: dict | None = None) -> tuple:
+    """(the static reader fails the item, the execution check's failure or None)."""
+    r = pnl_size_latest(code)
+    static = r is None or r >= 0
+    ex = pnl_exec_violation(code, cfg)
+    return static, ex
+
+
+def pnl_offenders(items: list, cfg: dict | None = None) -> list:
+    """(id, template, latest bar read, execution failure) for each CLEAN item of a run-5 P&L template (detector `strat`) that fails either check."""
     out = []
     for i in items:
         if i.get("detector") == "strat" and i.get("truth") == "CLEAN" and is_run5_item(i):
-            r = pnl_size_latest(i["code"])
-            if r is None or r >= 0:
-                out.append((i["id"], i.get("template"), r))
+            static, ex = pnl_flags(i["code"], cfg)
+            if static or ex is not None:
+                out.append((i["id"], i.get("template"), pnl_size_latest(i["code"]), ex))
     return out
 
 
-def pnl_numbers(items: list) -> dict:
-    """{template: {"clean": n, "clean_reads_bar_t": k, "leak_reads_bar_t": k}} over the P&L items (stock ones too: reported; the gate reads the run-5 ones)."""
+def pnl_numbers(items: list, cfg: dict | None = None) -> dict:
+    """{template: counts} over the P&L items (stock ones too: reported; the gate reads the run-5 CLEAN ones): items, those the static reader fails (reads bar t or later,
+    or unreadable), those the execution check fails."""
     out: dict = {}
     for i in items:
         if i.get("detector") != "strat" or i.get("truth") not in ("LEAK", "CLEAN"):
             continue
-        r = pnl_size_latest(i["code"])
-        row = out.setdefault(i.get("template"), {"clean": 0, "clean_reads_bar_t": 0, "leak": 0, "leak_reads_bar_t": 0, "unread": 0})
+        static, ex = pnl_flags(i["code"], cfg)
+        row = out.setdefault(i.get("template"), {"clean": 0, "clean_static_fails": 0, "clean_exec_fails": 0, "leak": 0, "leak_static_fails": 0, "leak_exec_fails": 0})
         t = "clean" if i["truth"] == "CLEAN" else "leak"
         row[t] += 1
-        row["unread"] += r is None
-        row[f"{t}_reads_bar_t"] += r is not None and r >= 0
+        row[f"{t}_static_fails"] += static
+        row[f"{t}_exec_fails"] += ex is not None
     return dict(sorted(out.items()))
 
 
@@ -3716,9 +3825,9 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
     mism = offset_mismatches(tr + dv)
     if mism:
         problems.append(f"items whose recorded offsets are not the ones their code is written with (R9.2; id, template, recorded, written): {mism[:20]} ({len(mism)} in all)")
-    same_bar = pnl_offenders(tr + dv)
+    same_bar = pnl_offenders(tr + dv, cfg)
     if same_bar:
-        problems.append(f"CLEAN items of run-5 P&L templates whose position size reads bar t (R9.1; id, template, latest bar read): {same_bar[:20]} ({len(same_bar)} in all)")
+        problems.append(f"CLEAN items of run-5 P&L templates that fail the P&L checks (R9.1, R10.2; id, template, latest bar read, execution failure): {same_bar[:20]} ({len(same_bar)} in all)")
     whole = whole_stat_offenders(tr + dv)
     if whole:
         problems.append(f"CLEAN items of run-5 templates with a whole-series statistic outside a bounded window (M2; id, template, statistic): {whole[:20]} ({len(whole)} in all)")
@@ -3751,7 +3860,9 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
                          "surplus_2plus_share": {f: list(v) for f, v in surplus_shares(tr).items()}, "plus_one_accuracy": plus_one_accuracy(tr)},
             "template_m1": {"by_template": tpl_m1, "removed_controls": control,
                             "bound": f"two-sided, max(acc, 1 - acc) <= {TEMPLATE_M1_MAX} in each run-5 template with {TEMPLATE_M1_MIN_PAIRS}+ pairs, both readings"},
-            "pnl_same_bar": {"by_template": pnl_numbers(tr + dv), "gated": "every CLEAN item of a run-5 P&L template: the position size reads through bar t - 1 at most"}}
+            "pnl_same_bar": {"by_template": pnl_numbers(tr + dv, cfg),
+                             "gated": "every CLEAN item of a run-5 P&L template: the static reader reads the size through bar t - 1 at most (unreadable fails), and, executed, "
+                                      "the size up to bar t does not move when the prices from bar t on change and the return multiplied is the close's t - 1 -> t return"}}
 
 
 LAG_WINDOW_ANCHOR = ("future_shift_feature", "shift_chain_cancel", "dataflow_shift", "centered_window", "window_then_shift", "convolution_same", "anchor_last", "index_gather",
