@@ -448,6 +448,107 @@ def test_the_boundary_twin_is_read_from_the_drawn_offsets_and_each_r8_rule_is_me
     assert '"offsets"' not in text and '"echo"' not in text and '"scope": "row"' in text and set(D.GEN_META) == {"offsets", "echo"}
 
 
+def _pnl(size_line: str, ret: str = "ret") -> str:
+    return (f"def backtest(df):\n    ret = df['close'].pct_change().fillna(0.0)\n    nxt = ret.shift(-2)\n    sig = (nxt > 0).astype(float)\n    pos = sig.shift(3)\n"
+            f"{size_line}    return pos * {ret}\n")
+
+
+def test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_nan_not_inf():
+    assert D.pnl_size_latest(_pnl("")) == -1                                                                     # (the signal reads 2 bars ahead, the position is 3 bars late)
+    assert D.pnl_size_latest(_pnl("    pos = pos / ret.rolling(5, min_periods=2).std()\n")) == 0                 # (R9.1: a window ending at bar t sizes the position held over bar t)
+    assert D.pnl_size_latest(_pnl("    pos = pos / ret.shift(1).rolling(5).std().replace(0.0, np.nan)\n")) == -1
+    assert D.pnl_size_latest(_pnl("", ret="df['close'].pct_change()")) == -1 and D.pnl_size_latest(_pnl("").replace("shift(3)", "shift(2)")) == 0
+    assert D.pnl_size_latest(_pnl("").replace("return pos * ret", "return pd.Series(pos * ret)")) is None                   # (a form the reader cannot tell)
+    bad = {"id": "b", "template": "shift_align/rescued_series", "detector": "strat", "truth": "CLEAN", "code": _pnl("    pos = pos / ret.rolling(5).std()\n")}
+    stock = dict(bad, id="s", template="shift_align/series")
+    assert D.pnl_offenders([bad, stock, dict(bad, id="l", truth="LEAK"), dict(bad, id="g", code=_pnl(""))]) == [("b", "shift_align/rescued_series", 0)]
+    seen = set()
+    for tpl in D.new_train_templates() + list(D.REMOVED_R9.values()):                                          # (the removed series maker too: it is a control)
+        if tpl.kind != "strat":
+            continue
+        seen.add(tpl.id)
+        for i in range(150):
+            d = tpl.make(random.Random(f"pnl/{tpl.id}/{i}"))
+            assert D.pnl_size_latest(d.clean) <= -1 and D.pnl_size_latest(d.leaky) >= 0, (tpl.id, i, d.clean)    # (two ways: the CLEAN size is through t - 1, the LEAK twin's is not)
+    assert seen == {"shift_align/rescued_series", "shift_align/rescued_inline"}
+    assert "shift_align/rescued_series" not in {t.id for t in D.new_train_templates()}
+    x = T.pd.Series([1.0] * 8 + [1.0, 2.0, 4.0, 3.0, 5.0, 2.0])
+    for lag in (False, True):
+        v = eval(D._vol("x", 3, lag=lag), {"x": x, "np": T.np})                                                    # noqa: S307 - the expression the templates write
+        assert not T.np.isinf(1.0 / v).any() and v.iloc[2:8].isna().all() and v.iloc[-1] > 0
+    tpl = D.REMOVED_R9["shift_align/rescued_series"]
+    df = T.make_frame(7, 300)
+    df.loc[100:140, "close"] = df["close"].iloc[100]                                                             # (a flat stretch of 40 bars)
+    out = T._compile(tpl.make(random.Random("flat")).clean, "backtest")(df.copy())
+    assert not T.np.isinf(T.np.asarray(out, dtype=float)).any()
+
+
+def test_the_recorded_offsets_of_every_run5_template_are_the_ones_its_code_is_written_with():
+    fams, nest_r_past = set(), 0
+    for tpl in D.new_train_templates():
+        items = []
+        for i in range(150):
+            d = tpl.make(random.Random(f"offs/{tpl.id}/{i}"))
+            if "offsets" not in d.meta:
+                break
+            items += [{"id": f"{i}{t}", "family": tpl.family, "template": tpl.id, "truth": truth, "code": code, "meta": d.meta}
+                      for t, truth, code in (("L", "LEAK", d.leaky), ("C", "CLEAN", d.clean))]
+            if tpl.family == "lagged_helper_net" and re.search(r"out = lag\(lag\(x, \d+\), -", d.leaky):
+                o = D.written_offsets(items[-1])
+                nest_r_past += o[2] > o[1]                                                                        # (the reversed form's CLEAN twin past the boundary)
+        if items:
+            fams.add(tpl.family)
+            assert D.offset_mismatches(items) == [], (tpl.id, D.offset_mismatches(items)[:3])
+            assert all(D.written_offsets(i) is not None for i in items)
+    assert fams == {"shift_align", "bfill", "event_knowledge", "centered_window", "future_shift_feature", "index_gather", "convolution_same", "shift_chain_cancel",
+                    "dataflow_shift", "window_then_shift", "mask_then_agg", "lagged_helper_net", "index_expr_slice"}
+    assert nest_r_past >= 10
+    code = "def feature(df):\n@D@\n    x = df['x'].bfill(limit=1).shift(-3).shift(5)\n    return x.to_frame('feat')\n".replace("@D@\n", "")
+    item = {"id": "w", "family": "bfill", "template": "bfill/rescued_limit", "truth": "CLEAN", "code": code, "meta": {"offsets": {"need": 1, "leak": (5, 4), "clean": (3, 4)}}}
+    assert D.written_offsets(item) == (1, 3, 5) and D.offset_mismatches([item]) == [("w", "bfill/rescued_limit", (1, 3, 4), (1, 3, 5))]
+    assert D.offset_mismatches([dict(item, meta={"offsets": {"need": 1, "leak": (5, 4), "clean": (3, 5)}})]) == []
+    lhn = "def lag(s, k):\n    return s.shift(k)\n\n\ndef feature(df):\n    x = df['close']\n    out = lag(lag(lag(x, 1), -4), 4)\n    return out.to_frame('out')\n"
+    assert D.written_offsets({"family": "lagged_helper_net", "code": lhn, "truth": "CLEAN"}) == (0, 4, 5)                  # (the inner `lag(x, 1)` is a bar of gap)
+    assert D.boundary_shares(D.written_view([item])) == {"bfill": 0.0}
+
+
+def test_the_per_template_m1_guard_reads_each_run5_template_alone_and_flags_the_removed_series_control():
+    def code(k):
+        return f"def feature(df):\n    x = df['close']\n    lead = 3\n    out = x.shift(-lead).shift({k})\n    return out\n"
+    def pairs(tid, n, lk=2, cl=3):
+        return [it for j in range(n) for it in ({"id": f"{tid}l{j}", "twin": f"{tid}c{j}", "family": "f", "template": tid, "truth": "LEAK", "code": code(lk)},
+                                                {"id": f"{tid}c{j}", "twin": f"{tid}l{j}", "family": "f", "template": tid, "truth": "CLEAN", "code": code(cl)})]
+    items = pairs("centered_window/rescued", 20) + pairs("dataflow_shift/rescued", 19) + pairs("shift_align/series", 30) + pairs("index_gather/rescued", 20, 3, 2)
+    rows = D.template_m1(items)
+    assert rows["centered_window/rescued"] == {"pairs": 20, "live": 1.0, "all": 1.0} and rows["index_gather/rescued"]["live"] == 0.0
+    assert "shift_align/series" not in rows                                                                        # (a stock template: not read)
+    assert D.template_m1_offenders(rows) == [("centered_window/rescued", "live", 1.0, 0.75), ("centered_window/rescued", "all", 1.0, 0.75),
+                                             ("index_gather/rescued", "live", 1.0, 0.75), ("index_gather/rescued", "all", 1.0, 0.75)]   # (two-sided; 19 pairs: not gated)
+    assert (D.TEMPLATE_M1_MAX, D.TEMPLATE_M1_MIN_PAIRS) == (0.75, 20)
+    assert set(D.REMOVED_R9) == {"shift_align/rescued_series"} and not set(D.REMOVED_R9) & {t.id for ts in D.train_templates().values() for t in ts}
+    ctrl = D.removed_m1_control(T.load_config())["shift_align/rescued_series"]
+    assert ctrl["flagged"] and ctrl["pairs"] >= 20 and max(D._two_sided(ctrl["live"]), D._two_sided(ctrl["all"])) > 0.75, ctrl
+
+
+def test_a_clean_twin_past_the_boundary_is_one_to_three_bars_past_it_and_the_surplus_gate_reads_the_share():
+    def item(i, truth, fam, lead, gap, need=0):
+        return {"id": i, "truth": truth, "family": fam, "code": "", "meta": {"offsets": {"need": need, "leak": (lead, gap), "clean": (lead, gap)}}}
+    one = [item(f"a{j}", "CLEAN", "f", 4, 5) for j in range(15)] + [item(f"b{j}", "CLEAN", "f", 4, 7) for j in range(5)] + [item("z", "CLEAN", "f", 4, 4)]
+    assert D.surplus_shares(one) == {"f": (20, 0.25)}                                                           # (the boundary twin is not counted; 5 of 20 are 2+ bars past it)
+    assert D.surplus_shares([item("s", "CLEAN", "g", 3, 5, need=1), item("t", "CLEAN", "g", 3, 6, need=1)]) == {"g": (2, 0.5)}   # (strict: the surplus is gap - lead - 1)
+    assert D.surplus_offenders(one) == [("surplus", "f", 0.25, 0.3)] and D.surplus_offenders(one[5:]) == []      # (fewer than 20 past it: not gated)
+    assert D.surplus_offenders(one[:13] + one[15:] + [item(f"c{j}", "CLEAN", "f", 4, 6) for j in range(3)]) == []
+    lk = [item(f"l{j}", "LEAK", "f", 5, 4) for j in range(21)]
+    assert D.plus_one_accuracy(one + lk) == {"f": round((15 + 21) / 42, 4)}                                  # (fires on the 15 one bar past; misses the other 6 CLEAN twins)
+    assert (D.M1_SURPLUS, D.SURPLUS_MIN_SHARE, D.SURPLUS_MIN_ITEMS) == ((1, 2, 3), 0.3, 20)
+    tpl = next(t for t in D.new_train_templates() if t.id == "future_shift_feature/rescued")
+    got = Counter()
+    for i in range(300):
+        o = tpl.make(random.Random(f"sur/{i}")).meta["offsets"]
+        got[o["clean"][1] - o["clean"][0] - o["need"]] += 1
+    assert set(got) == {0, 1, 2, 3} and got[2] + got[3] >= 0.3 * (got[1] + got[2] + got[3]), got
+
+
 def test_a_whole_series_statistic_in_a_clean_item_is_caught_unless_it_is_taken_in_a_bounded_window():
     def stats(e):
         return D.whole_series_stats(f"def feature(df):\n    x = df['close']\n    out = {e}\n    return out\n")
@@ -467,7 +568,7 @@ def test_a_whole_series_statistic_in_a_clean_item_is_caught_unless_it_is_taken_i
     items = [{"id": "c", "template": r5, "truth": "CLEAN", "code": code}, {"id": "l", "template": r5, "truth": "LEAK", "code": code},
              {"id": "s", "template": st, "truth": "CLEAN", "code": code}, {"id": "n", "truth": "CLEAN", "code": code}]
     assert D.whole_stat_offenders(items) == [("c", r5, "x.std()")]                       # (CLEAN items of run-5 templates only)
-    tpl = next(t for t in D.new_train_templates() if t.id == "shift_align/rescued_series")   # (M2: its threshold was the full-sample median of the signal)
+    tpl = D.REMOVED_R9["shift_align/rescued_series"]                                     # (M2: its threshold was the full-sample median of the signal; now a removed control)
     pairs = D._draws(tpl, 60, "m2")
     assert all(D.whole_series_stats(cl) == [] for _lk, cl in pairs) and any("np.sign(nxt - 0.0005)" in cl for _lk, cl in pairs) and not any("median" in lk + cl for lk, cl in pairs)
 
@@ -644,8 +745,9 @@ def test_the_cousin_threshold_stands_between_the_controls_and_the_stock_template
 def test_no_new_train_template_is_a_cousin_of_a_dev_hard5_template_and_each_has_its_nearest_neighbour_reported():
     rep = D.cousin_report(30)
     news = D.new_train_templates()
-    assert len(rep) == len(news) == 29 and all(not t.id.startswith(tuple(D.DEV_HARD5)) for t in news)                   # (repair 4: the decoy-bearing fill / reversal / inverted templates went, 3 + 1 + 1 came)
-    assert {"shift_chain_cancel/rescued", "dataflow_shift/rescued", "shift_align/rescued_series", "shift_align/rescued_inline", "lagged_helper_net/balanced",
+    assert len(rep) == len(news) == 28 and all(not t.id.startswith(tuple(D.DEV_HARD5)) for t in news)                   # (repair 4: the decoy-bearing fill / reversal / inverted templates went, 3 + 1 + 1 came)
+    assert "shift_align/rescued_series" not in rep                                                                   # (repair 9: out of the rotation)
+    assert {"shift_chain_cancel/rescued", "dataflow_shift/rescued", "shift_align/rescued_inline", "lagged_helper_net/balanced",
             "fill_close_open/rescued_where", "fill_close_open/rescued_mask", "fill_close_open/rescued_numpy", "reversed_pass/unnumbered", "anchor_last/rescued_loop",
             "bfill/rescued_limit", "visible_partial/plain"} <= set(rep)
     assert not set(rep) & {"fill_close_open/balanced_series", "reversed_pass/reversed_only", "visible_partial/inverted"}
@@ -1084,6 +1186,23 @@ def test_check_properties_names_what_a_cousin_a_constant_a_balance_dead_code_a_n
              "meta": {"offsets": {"need": 0, "leak": (5, 4), "clean": (4, 4)}}} for j in range(20) for t in "LC"]
     with pytest.raises(D.BuildError, match=r"train: the boundary twin is over-taught \(R8; rule, family, value, bound\): \[\('boundary', 'e', 1.0, 0.45\), \('role_equal', 'e', 1.0, 0.75\)\]"):
         D.check_properties(split(train=edge), reference=dict(_REF, pooled_shortcut_auc=1.0))
+    sur = [{"id": f"{t}{j}", "twin": f"{'LC'[t == 'L']}{j}", "family": "s", "truth": {"L": "LEAK", "C": "CLEAN"}[t], "code": f"y = {j}\n",
+            "meta": {"offsets": {"need": 0, "leak": (5, 4), "clean": (4, 5)}}} for j in range(20) for t in "LC"]
+    with pytest.raises(D.BuildError, match=r"train: too few CLEAN twins past the boundary are 2\+ bars past it \(R9.3; rule, family, share, bound\): \[\('surplus', 's', 0.0, 0.3\)\]"):
+        D.check_properties(split(train=sur), reference=dict(_REF, pooled_shortcut_auc=1.0))
+    bf = "def feature(df):\n    x = df['x'].bfill(limit=1).shift(-3).shift(5)\n    return x.to_frame('feat')\n"
+    wrong = [{"id": "w", "family": "bfill", "template": "bfill/rescued_limit", "truth": "CLEAN", "detector": "feature", "code": bf,
+              "meta": {"offsets": {"need": 1, "leak": (5, 4), "clean": (3, 4)}}}]
+    with pytest.raises(D.BuildError, match=r"items whose recorded offsets are not the ones their code is written with \(R9.2; id, template, recorded, written\): "
+                                           r"\[\('w', 'bfill/rescued_limit', \(1, 3, 4\), \(1, 3, 5\)\)\]"):
+        D.check_properties(split(train=wrong), reference=_REF)
+    tm = [dict(i, template="centered_window/rescued") for i in eq]
+    with pytest.raises(D.BuildError, match=r"inside a run-5 template, an integer of the pivot line seen again elsewhere tells the truth or its inverse \(per-template M1; "
+                                           r"template, reading, two-sided accuracy, bound\): \[\('centered_window/rescued', 'live', 1.0, 0.75\)"):
+        D.check_properties(split(train=tm), reference=dict(_REF, pooled_shortcut_auc=1.0))
+    same = [{"id": "p", "template": "shift_align/rescued_series", "detector": "strat", "truth": "CLEAN", "meta": {}, "code": _pnl("    pos = pos / ret.rolling(5).std()\n")}]
+    with pytest.raises(D.BuildError, match=r"CLEAN items of run-5 P&L templates whose position size reads bar t \(R9.1; id, template, latest bar read\): \[\('p', 'shift_align/rescued_series', 0\)\]"):
+        D.check_properties(split(train=same), reference=_REF)
     flat = [{"id": "c", "template": "centered_window/rescued", "truth": "CLEAN", "detector": "feature", "meta": {}, "code": r5.replace("x.shift(2)", "x - x")}]
     with pytest.raises(D.BuildError, match=r"items of run-5 templates whose executed output is constant across rows \(F2\): \[\('c', 'centered_window/rescued'\)\]"):
         D.check_properties(split(train=flat), reference=_REF)
@@ -1202,6 +1321,10 @@ K_NOOP = [("test_a_no_op_is_an_identity_operation_and_a_real_operation_is_not",)
 K_NOOP6 = [("test_a_slice_to_the_full_length_and_two_shifts_that_cancel_are_no_ops",)]
 K_EQ = [("test_the_equal_constant_rule_reads_a_pivot_integer_seen_again_and_the_bound_is_run_4s_value_plus_slack",)]
 K_R8 = [("test_the_boundary_twin_is_read_from_the_drawn_offsets_and_each_r8_rule_is_measured",)]
+K_PNL = [("test_no_pnl_position_size_reads_the_bar_it_earns_and_a_flat_stretch_gives_nan_not_inf",)]
+K_OFFS = [("test_the_recorded_offsets_of_every_run5_template_are_the_ones_its_code_is_written_with",)]
+K_TPLM1 = [("test_the_per_template_m1_guard_reads_each_run5_template_alone_and_flags_the_removed_series_control",)]
+K_SURPLUS = [("test_a_clean_twin_past_the_boundary_is_one_to_three_bars_past_it_and_the_surplus_gate_reads_the_share",)]
 K_WHOLE = [("test_a_whole_series_statistic_in_a_clean_item_is_caught_unless_it_is_taken_in_a_bounded_window",)]
 K_R3C = [("test_comments_are_stripped_before_the_pooled_auc_and_it_is_the_seals_shortcut_auc",)]
 K_R4TOK = [("test_a_token_tells_unclear_when_most_items_holding_it_are_unclear_whatever_word_it_is",)]
@@ -1309,6 +1432,20 @@ MUT = {
     "M1_bound_ignores_run_4": ("        bound = round(max(EQUAL_CONST_FLOOR, (_two_sided(r) if r is not None else 0.0) + EQUAL_CONST_SLACK), 4)\n", "        bound = EQUAL_CONST_FLOOR\n", K_EQ),
     "R8_m1_one_sided": ("        if _two_sided(v) > bound:\n", "        if v > bound:\n", K_EQ),
     "R8_gate_off": ("    if edge:\n", "    if False:\n", K_PROPS),
+    # repair 9: R9.1 (no P&L size reads bar t; a flat stretch is NaN), R9.2 (the recorded offsets are the written ones), R9.3 (the surplus is spread): one mutant per gate and test
+    "R9_scale_reads_bar_t": ('    s = f"{series}.shift(1)" if lag else series\n', "    s = series\n", K_PNL),
+    "R9_zero_std_unguarded": ('    return f"{s}.rolling({k}).std().replace(0.0, np.nan)"', '    return f"{s}.rolling({k}).std()"', K_PNL),
+    "R9_pnl_reader_lets_bar_t_pass": ("            if r is None or r >= 0:\n", "            if r is None:\n", K_PNL),
+    "R9_pnl_gate_off": ("    if same_bar:\n", "    if False:\n", K_PROPS),
+    "R9_nest_r_always_on_boundary": ('        lk, cl = f"lag(lag(x, {gc}), -{lc})", f"lag(lag(x, -{lc}), {gc})"', '        lk, cl = f"lag(lag(x, {lc}), -{lc})", f"lag(lag(x, -{lc}), {lc})"', K_OFFS),
+    "R9_triple_gap_unrecorded": ("            _relog((ll, gl + 1), (lc, gc + 1))\n", "            pass\n", K_OFFS),
+    "R9_mismatch_unchecked": ("        if o is not None and tuple(o) != written_offsets(i):\n", "        if False:\n", K_OFFS),
+    "R9_offsets_gate_off": ("    if mism:\n", "    if False:\n", K_PROPS),
+    "R9_surplus_one_bar": ("M1_SURPLUS = (1, 2, 3) ", "M1_SURPLUS = (1,)      ", K_SURPLUS),
+    "R9_surplus_unchecked": ("if n >= SURPLUS_MIN_ITEMS and v < SURPLUS_MIN_SHARE]", "if False]", K_SURPLUS),
+    "R9_surplus_gate_off": ("    if spread:\n", "    if False:\n", K_PROPS),
+    "R9_template_m1_guard_off": ("    if tpl_off:\n", "    if False:\n", K_PROPS),
+    "R9_template_m1_blind": ("if v[\"pairs\"] >= TEMPLATE_M1_MIN_PAIRS and v[r] is not None and _two_sided(v[r]) > TEMPLATE_M1_MAX]", "if False]", K_TPLM1),
     "R8_boundary_unchecked": ('    out = [("boundary", f, v, BOUNDARY_MAX) for f, v in boundary_shares(items).items() if v > BOUNDARY_MAX]\n', "    out = []\n", K_R8),
     "R8_role_equal_unchecked": ('    out += [("role_equal", f, _two_sided(v), ROLE_EQUAL_MAX) for f, v in role_equal_accuracy(items).items() if _two_sided(v) > ROLE_EQUAL_MAX]\n',
                                 "    out += []\n", K_R8),

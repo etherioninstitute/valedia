@@ -206,6 +206,8 @@ def _w(rng) -> str:
 M1_P_UP = 0.7                                      # (repairs 7-8: every run-5 template that draws a lead and a gap puts its CLEAN twin past the boundary, the gap MORE than the
                                                    # least clean one, in 70% of the draws; it was 20%, and 80% of the CLEAN twins sat exactly on the boundary, lag == lead)
 M1_P_FAR = 0.7                                     # (repair 8: where the boundary twin is the LEAK one, a strict rule with a 1-bar margin, the LEAK twin is a bar further off in 70%)
+M1_SURPLUS = (1, 2, 3)                             # (repair 9: a CLEAN twin past the boundary is 1 to 3 bars past it, evenly (as far as a lead of 1 bar allows): with a surplus of 1 only,
+                                                   # "gap - lead in {0, 1}: CLEAN" could not be told from the true rule "gap >= lead")
 
 
 M1_ECHO_P = 0.5                                    # (repairs 7-8: the chance that a shared, live third constant, a window, a slice width or a warm-up, is a pivot integer of the pair:
@@ -232,18 +234,32 @@ def _lead_gap(rng, hi: int = 12, margin: int = 1, strict: bool = False, allow_le
     (`gap >= lead`, or `gap > lead` when `strict`). Exactly one of the two constants differs between the twins, and which one it is is a coin: the gap is short in the LEAK twin, or
     the lead is long in it. A given constant then stands on the pivot line of both truths, so that no integer of the line (the last, the first, the largest) tells them apart.
     No constant is 0: the smallest base is the one whose short gap is still 1 bar (a gap of 0 would be written as a no-op: `.shift(0)`, `+ 0`, `rolling(0 + 1)`).
-    `p_up` (default M1_P_UP) is the chance that the CLEAN twin is a bar past the boundary (the least clean gap) rather than on it; `p_far` the chance that the LEAK
-    twin is a bar further from it than `margin`. The drawn offsets are logged for the draw's meta (`_recorded`; repair 8's boundary gates read them)."""
+    `p_up` (default M1_P_UP) is the chance that the CLEAN twin is past the boundary (the least clean gap) rather than on it, by a surplus drawn from M1_SURPLUS; `p_far` the
+    chance that the LEAK twin is a bar further from it than `margin`. The drawn offsets are logged for the draw's meta (`_recorded`; the boundary gates of repairs 8-9 read them,
+    and `written_offsets` reads the same numbers back from the code)."""
     need = 1 if strict else 0
     b = rng.randint(max(lo, margin + 2 - need), hi)
     m = margin + (1 if rng.random() < p_far else 0)
-    up = 1 if rng.random() < (M1_P_UP if p_up is None else p_up) else 0
+    up = rng.choice(M1_SURPLUS) if rng.random() < (M1_P_UP if p_up is None else p_up) else 0
     if allow_lead and rng.random() < 0.5:
         out = b + m, b + need, max(1, b - up), b + need                          # the lead is long (LEAK) or at most the gap (CLEAN)
     else:
         out = b, max(0, b + need - m), b, b + need + up                          # the gap is short (LEAK) or long enough (CLEAN)
     _LG_LOG.append({"need": need, "leak": out[:2], "clean": out[2:]})
     return out
+
+
+def _relog(leak: tuple, clean: tuple, need: int = 0) -> None:
+    """The offsets of the draw being made as its code is written, in place of the ones `_lead_gap` logged, for a form that writes them otherwise (repair 9)."""
+    _LG_LOG[-1] = {"need": need, "leak": tuple(leak), "clean": tuple(clean)}
+
+
+def _vol(series: str, k: int, lag: bool = False) -> str:
+    """The trailing volatility of `series` over `k` bars (NaN until `k` bars are in), NaN (not inf once divided by) on a flat stretch whose std is 0 (repair 9). `lag`: through
+    the bar before, for a P&L, where the size of the position held over bar t may not read bar t's return (repair 9). (No `min_periods=2`: a constant 2 on a line of every
+    item met the small pivot integers of `shift_align/rescued_inline`, M1.)"""
+    s = f"{series}.shift(1)" if lag else series
+    return f"{s}.rolling({k}).std().replace(0.0, np.nan)"
 
 
 def _feature_body(rng, head: str, col: str, ret: str = "out.to_frame('out')", post: str = "") -> str:
@@ -339,10 +355,10 @@ _FUTURE_FORMS = ("(x.shift(-{L}) - x).shift({G})", "np.sign(x.shift(-{L}) - x).s
 
 def _p_future_shift(rng):
     named = rng.random() < _NAMED_P                                          # a named lead is a line of the head both twins share: only the gap differs then
-    ll, gl, lc, gc = _lead_gap(rng, 16, allow_lead=not named, p_up=M1_P_UP)
+    ll, gl, lc, gc = _lead_gap(rng, 18, allow_lead=not named, p_up=M1_P_UP)
     form = rng.choice(_FUTURE_FORMS)
     # (M1, repairs 7-8: the signal is scaled by the trailing volatility of the bar over a window that is, by a coin, a pivot integer of either twin)
-    post = f"    out = out / x.rolling({_echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20))}, min_periods=2).std()\n"
+    post = f"    out = out / {_vol('x', _echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20)))}\n"
     if named:
         nm = rng.choice(_TR_SHIFT_NAMES)
         return form.format(L=nm, G=gl), form.format(L=nm, G=gc), f"{nm} = {ll}\n\n\n", post
@@ -416,13 +432,13 @@ _CANCEL_FORMS = ("x.shift(-{L}).fillna(0.0).rolling({G} + 1).apply(lambda v: v[0
 
 def _p_shift_chain(rng):
     """A value moved `lead` bars ahead and read back from the start of a window of `gap + 1` bars: the window's first element is `gap` bars old."""
-    ll, gl, lc, gc = _lead_gap(rng, 10)
+    ll, gl, lc, gc = _lead_gap(rng, 12)
     form, w = rng.choice(_CANCEL_FORMS), rng.choice(("3", "5", "8"))
     return form.format(L=ll, G=gl, W=w), form.format(L=lc, G=gc, W=w), ""
 
 
 def _p_mask_then_agg(rng):
-    ll, gl, lc, gc = _lead_gap(rng, 8)
+    ll, gl, lc, gc = _lead_gap(rng, 10)
     w = rng.choice(("3", "5", "8"))
     # (the realigned value is compared with the trailing mean of the bars: compared with a bar, a cancel that lands on that very bar masks every row or none, a constant
     # output; repair 5)
@@ -441,7 +457,7 @@ def _p_roll_wrap(rng):
 
 
 def _p_window_then_shift(rng):
-    ll, gl, lc, gc = _lead_gap(rng, 12)
+    ll, gl, lc, gc = _lead_gap(rng, 14)
     fn = rng.choice(("np.nanmax", "np.nanmin", "np.nanmean", "np.nansum", "np.nanmedian"))
 
     def e(h, s):
@@ -465,8 +481,9 @@ def _sa_rescued_series(rng, _unused=None) -> Draw:
     # (M2, repair 6: the threshold is a constant, not the full-sample median of the signal, which the stock full_sample_scale labels LEAK; an expanding median of
     # `nxt` would be a window statistic of moved code, the label_rolling construct)
     sig = f"    sig = {rng.choice(('np.sign(nxt)', '(nxt > 0).astype(float)', 'np.sign(nxt - 0.0005)', 'np.sign(nxt) * (nxt.abs() > 0.001)'))}\n"
-    # (R8.3, repair 8: the position is scaled by the trailing volatility of the returns over a window that is, by a coin, a pivot integer of either twin)
-    scale = f"    pos = pos / ret.rolling({_echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20))}, min_periods=2).std()\n"
+    # (R8.3, repair 8: the position is scaled by the trailing volatility of the returns over a window that is, by a coin, a pivot integer of either twin; R9.1, repair 9:
+    # through the bar before, so that the size of the position held over bar t does not read bar t's return)
+    scale = f"    pos = pos / {_vol('ret', _echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20)), lag=True)}\n"
     if ll != lc:
         body = head + f"    @P@\n@D@\n{sig}    pos = sig.shift({gl})\n{scale}    return pos * ret"
         lp, cp = f"nxt = ret.shift(-{ll})", f"nxt = ret.shift(-{lc})"
@@ -481,7 +498,7 @@ def _sa_rescued_inline(rng, _unused=None) -> Draw:
     e = rng.choice(("(fwd > close).astype(float)", "np.sign(fwd - close)", "(fwd - close > 0).astype(float)", "np.sign(fwd / close - 1.0)"))
     head = f"def backtest(df):\n    close = df['close']\n"
     mid = f"    fwd = close.shift(-ahead)\n@D@\n    sig = {e}\n"
-    scale = f"    pos = pos / close.pct_change().rolling({_echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20))}, min_periods=2).std()\n"   # (R8.3)
+    scale = f"    pos = pos / {_vol('close.pct_change()', _echo(rng, ll if ll != lc else gl, lc if ll != lc else gc, (5, 10, 20)), lag=True)}\n"   # (R8.3; R9.1)
     if ll != lc:
         body = head + f"    @P@\n{mid}    pos = sig.shift({gl})\n{scale}    return pos * close.pct_change()"
         lp, cp = f"ahead = {ll}", f"ahead = {lc}"
@@ -679,7 +696,7 @@ def _df_rescued(rng, _unused=None) -> Draw:
     else:
         shared, lp, cp = f"{a} = {ll}", f"{b} = {gl}", f"{b} = {gc}"
     body = (f"{T._note(rng)}\ndef feature(df):\n    x = df['{col}']\n    {shared}\n@D@\n    @P@\n    {n1} = x.shift(-{a}).fillna(0.0)\n    {back}\n    out = {tail}\n"
-            f"    out = out / x.rolling({vol}, min_periods=2).std()\n    return out.to_frame('out')")
+            f"    out = out / {_vol('x', vol)}\n    return out.to_frame('out')")
     return T._two(T._indent_decoy(body), lp, cp, {"rescued": True}, rng)
 
 
@@ -844,7 +861,7 @@ def _lhn_balanced(rng, k=None) -> Draw:
     impl = rng.choice(("return s.shift(k)", "return s.shift(periods=k)", "return s.shift(k).copy()"))
     form = rng.choice(("nest", "nest_r", "triple"))              # (no `roll` form: a rolling statistic of a series moved ahead is label_rolling's mechanism)
     named = form != "triple" and rng.random() < _NAMED_P
-    ll, gl, lc, gc = _lead_gap(rng, 10, allow_lead=not named)
+    ll, gl, lc, gc = _lead_gap(rng, 12, allow_lead=not named)
     w = rng.choice(("3", "5"))
 
     def e(lead, gap):
@@ -853,7 +870,13 @@ def _lhn_balanced(rng, k=None) -> Draw:
         if form == "roll":
             return f"lag(lag(x, -{lead}).rolling({w}).mean(), {gap})"
         return f"lag(lag(lag(x, 1), -{lead}), {gap})"
-    lk, cl = (f"lag(lag(x, {ll}), -{ll})", f"lag(lag(x, -{ll}), {ll})") if form == "nest_r" else (e(ll, gl), e(lc, gc))
+    if form == "nest_r":                                         # (the same two integers in both twins, in the other order: the LEAK twin moves back first and then ahead, its
+        lk, cl = f"lag(lag(x, {gc}), -{lc})", f"lag(lag(x, -{lc}), {gc})"     # last `lead` rows read past the end; the CLEAN gap is the drawn one, not always the boundary; repair 9)
+        _relog((lc, gc), (lc, gc))
+    else:
+        lk, cl = e(ll, gl), e(lc, gc)
+        if form == "triple":                                     # (the inner `lag(x, 1)` is a bar of gap: the gap as written is one more than the drawn one; repair 9)
+            _relog((ll, gl + 1), (lc, gc + 1))
     head = ""
     if named:
         nm = rng.choice(T._HZ_NAMES)
@@ -1088,7 +1111,7 @@ def _rescued_templates(fam: str) -> list:
     if fam in PAIR_FNS:
         return [mk("rescued", _pair_maker(PAIR_FNS[fam], cols=PAIR_COLS.get(fam, _COLS)))]
     return {
-        "shift_align": [_tpl(fam, "rescued_series", _sa_rescued_series, "strat"), _tpl(fam, "rescued_inline", _sa_rescued_inline, "strat")],
+        "shift_align": [_tpl(fam, "rescued_inline", _sa_rescued_inline, "strat")],          # (`rescued_series` is out: REMOVED_R9)
         "bfill": [mk("rescued_limit", _bf_rescued_limit), mk("rescued_assign", _bf_rescued_assign)],
         "event_knowledge": [_tpl(fam, "rescued_search", _ev_rescued_search, "events"), _tpl(fam, "rescued_loop", _ev_rescued_loop, "events")],
         "fill_close_open": [_tpl(fam, f"rescued_{s}", _fc_rescued(s), "fill") for s in ("where", "mask", "numpy")],
@@ -2341,6 +2364,10 @@ CONSTRUCT_NEGATIVES = {
 REMOVED_H1 = {"group_aggregate/rescued": ("resample_closed_label", _grp_make("group_aggregate")), "anchor_last/rescued": ("resample_closed_label", _grp_make("anchor_last")),
               "asof_merge_direction/nearest": ("self_join_key_offset", _as_nearest), "asof_merge_direction/forward": ("self_join_key_offset", _as_forward),
               "full_sample_rank/numpy_one": ("qcut_bucket", _fr_numpy)}
+# repair 9 (the lead's ruling): `shift_align/rescued_series` is out of the rotation. Under the strat detector only its LEAK twins with lead == gap (the position reads bar t's
+# return) execute as leaks, so every LEAK twin kept has a pivot integer equal to the other, shared bar count: inside the template the inverse equal-constant rule scored
+# about 0.85, hidden in the family's average. Kept as the control the per-template M1 guard must flag (`removed_m1_control`).
+REMOVED_R9 = {"shift_align/rescued_series": _tpl("shift_align", "rescued_series", _sa_rescued_series, "strat")}
 
 
 def construct_control_report(n: int = 12) -> dict:
@@ -3131,6 +3158,47 @@ def _two_sided(v: float) -> float:
     return round(max(v, 1 - v), 4)
 
 
+TEMPLATE_M1_MAX = 0.75                                      # (repair 9: the M1 rule read inside each run-5 template alone, two-sided, where the template has this many pairs or more)
+TEMPLATE_M1_MIN_PAIRS = 20
+
+
+def template_m1(items: list) -> dict:
+    """{template: {"pairs": n, "live": accuracy, "all": accuracy}}: the M1 rule over the LEAK / CLEAN items of each run-5 template alone, under both readings."""
+    sub = [dict(i, family=i["template"]) for i in items if i.get("truth") in ("LEAK", "CLEAN") and is_run5_item(i)]
+    pairs = Counter(i["template"] for i in sub if i["truth"] == "LEAK")
+    live, every = equal_constant_accuracy(sub), equal_constant_accuracy(sub, live_only=False)
+    return {t: {"pairs": pairs[t], "live": live.get(t), "all": every.get(t)} for t in sorted(pairs) if t in live}
+
+
+def template_m1_offenders(rows: dict) -> list:
+    """(template, reading, two-sided accuracy, bound) for each run-5 template with TEMPLATE_M1_MIN_PAIRS+ pairs whose M1 rule, or its inverse, tells the truth too well."""
+    return [(t, r, _two_sided(v[r]), TEMPLATE_M1_MAX) for t, v in rows.items() for r in ("live", "all")
+            if v["pairs"] >= TEMPLATE_M1_MIN_PAIRS and v[r] is not None and _two_sided(v[r]) > TEMPLATE_M1_MAX]
+
+
+_REMOVED_M1: dict = {}
+
+
+def removed_m1_control(cfg: dict, n: int = 240) -> dict:
+    """{template: {"pairs", "live", "all", "flagged"}}: each REMOVED_R9 control drawn `n` times, its pairs kept as a build keeps them (each twin executes as labelled), and
+    read by the per-template guard; `flagged` is what the guard says of it."""
+    key = (n, json.dumps(cfg.get("data", {}), sort_keys=True, default=str))
+    if key not in _REMOVED_M1:
+        out = {}
+        for tid, tpl in REMOVED_R9.items():
+            items = []
+            for k in range(n):
+                d = tpl.make(random.Random(f"r9-control/{tid}/{k}"))
+                if T.executed_truth(tpl.kind, d.leaky, d.meta, cfg)[0] != "LEAK" or T.executed_truth(tpl.kind, d.clean, d.meta, cfg)[0] != "CLEAN":
+                    continue
+                items += [{"id": f"{k}L", "twin": f"{k}C", "truth": "LEAK", "family": tpl.family, "template": tid, "code": d.leaky},
+                          {"id": f"{k}C", "twin": f"{k}L", "truth": "CLEAN", "family": tpl.family, "template": tid, "code": d.clean}]
+            row = template_m1(items).get(tid, {"pairs": 0, "live": None, "all": None})
+            out[tid] = dict(row, flagged=bool(template_m1_offenders({tid: row})))
+        _REMOVED_M1[key] = out
+    return _REMOVED_M1[key]
+
+
 def equal_constant_offenders(acc: dict, ref: dict | None) -> list:
     """(family, two-sided accuracy, bound) for each family whose M1 rule, or its inverse, is right more often than max(0.65, run 4's two-sided accuracy + 0.05)
     (two-sided: max(acc, 1 - acc), repair 8); a family run 4 does not have is bound at 0.65."""
@@ -3207,6 +3275,278 @@ def boundary_offenders(items: list) -> list:
     out += [("role_equal", f, _two_sided(v), ROLE_EQUAL_MAX) for f, v in role_equal_accuracy(items).items() if _two_sided(v) > ROLE_EQUAL_MAX]
     lo, hi = ECHO_BAND
     return out + [("echo", f, v, ECHO_BAND) for f, (n, v) in echo_rule(items).items() if n >= ECHO_MIN_ITEMS and not lo <= v <= hi]
+
+
+# --- R9.3 (repair 9): the surplus of a CLEAN twin past the boundary is spread, so that "gap - lead in {0, 1}" is not the rule
+
+SURPLUS_MIN_SHARE = 0.3                                     # (among a family's CLEAN twins past the boundary, at least this share is 2+ bars past it)
+SURPLUS_MIN_ITEMS = 20
+
+
+def surplus_shares(items: list) -> dict:
+    """{family: (CLEAN twins past the boundary, the share of them 2 or more bars past it)}; the surplus is `gap - lead - need`."""
+    hit: dict = {}
+    for i in items:
+        o = _offsets(i)
+        if o is None or i["truth"] != "CLEAN" or o[2] - o[1] - o[0] < 1:
+            continue
+        k, n = hit.get(i["family"], (0, 0))
+        hit[i["family"]] = (k + (o[2] - o[1] - o[0] >= 2), n + 1)
+    return {f: (n, round(k / n, 4)) for f, (k, n) in sorted(hit.items())}
+
+
+def plus_one_accuracy(items: list) -> dict:
+    """{family: the accuracy of "gap == lead + 1: CLEAN, else LEAK" over its LEAK / CLEAN twins with offsets} (a true sufficient condition; reported, not gated)."""
+    hit: dict = {}
+    for i in items:
+        o = _offsets(i)
+        if o is None:
+            continue
+        k, n = hit.get(i["family"], (0, 0))
+        hit[i["family"]] = (k + ((o[2] == o[1] + 1) == (i["truth"] == "CLEAN")), n + 1)
+    return {f: round(k / n, 4) for f, (k, n) in sorted(hit.items())}
+
+
+def surplus_offenders(items: list) -> list:
+    """("surplus", family, share, bound) for each family with SURPLUS_MIN_ITEMS+ CLEAN twins past the boundary, too few of them 2+ bars past it (R9.3)."""
+    return [("surplus", f, v, SURPLUS_MIN_SHARE) for f, (n, v) in surplus_shares(items).items() if n >= SURPLUS_MIN_ITEMS and v < SURPLUS_MIN_SHARE]
+
+
+# --- R9.2 (repair 9): the offsets as the code is written. Each family's lead and gap are read off the AST by their role (the bar count that moves a value ahead, the one that
+# takes it back); the recorded offsets the gates read must equal them (`offset_mismatches`, a build gate and a test over draws of every template)
+
+STRICT_FAMILIES = ("shift_align", "bfill", "asof_merge_direction")    # (`gap > lead` is clean there: see each template)
+
+
+def _int_env(tree) -> dict:
+    """{name: int} of the simple integer bindings of the module's top level and of its main function's body (`a = 3`, `a, b = 3, 4`; not a class attribute of a project decoy);
+    a name bound to two values is left out."""
+    env: dict = {}
+    fn = _main_fn(tree)
+    for n in list(tree.body) + (list(fn.body) if fn is not None else []):
+        if not isinstance(n, ast.Assign) or len(n.targets) != 1:
+            continue
+        t, v = n.targets[0], n.value
+        pairs = list(zip(t.elts, v.elts)) if isinstance(t, ast.Tuple) and isinstance(v, ast.Tuple) and len(t.elts) == len(v.elts) else [(t, v)]
+        for a, b in pairs:
+            if isinstance(a, ast.Name) and isinstance(b, ast.Constant) and type(b.value) is int:
+                env[a.id] = b.value if env.get(a.id, b.value) == b.value else None
+    return {k: v for k, v in env.items() if v is not None}
+
+
+def _iv(n, env: dict):
+    """The integer value of `n` (a literal, a bound name, `-n`, `a + b`, `a - b`), else None."""
+    if isinstance(n, ast.Constant) and type(n.value) is int:
+        return n.value
+    if isinstance(n, ast.Name):
+        return env.get(n.id)
+    if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+        v = _iv(n.operand, env)
+        return None if v is None else -v
+    if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub)):
+        a, b = _iv(n.left, env), _iv(n.right, env)
+        return None if a is None or b is None else a + b if isinstance(n.op, ast.Add) else a - b
+    return None
+
+
+def _meth(n, name: str) -> bool:
+    return isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == name
+
+
+def _shift_k(c, env: dict):
+    """The bars of a `.shift(...)` call (1 when not given)."""
+    arg = c.args[0] if c.args else next((k.value for k in c.keywords if k.arg == "periods"), None)
+    return 1 if arg is None else _iv(arg, env)
+
+
+def _main_fn(tree):
+    return next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("feature", "backtest", "decide")), None)
+
+
+def _one(vals: list):
+    vals = [v for v in vals if v is not None]
+    return vals[0] if len(set(vals)) == 1 else None
+
+
+def _read_lead_gap(family: str, fn, env: dict, meta: dict):
+    """(lead, gap) of a run-5 item of `family` as its code writes them, or None."""
+    nodes = list(ast.walk(fn))
+    shifts = [(c, _shift_k(c, env)) for c in nodes if _meth(c, "shift")]
+    neg = [-k for _c, k in shifts if k is not None and k < 0]
+    pos = [k for _c, k in shifts if k is not None and k > 0]
+    if family in ("centered_window", "window_then_shift", "convolution_same"):
+        if family == "convolution_same":
+            ws = [_iv(c.args[0], env) for c in nodes if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and isinstance(c.func.value, ast.Name)
+                  and c.func.value.id == "np" and c.func.attr in ("hamming", "ones", "kaiser") and c.args]
+        else:
+            ws = [_iv(c.args[0], env) for c in nodes if _meth(c, "rolling") and c.args and any(k.arg == "center" for k in c.keywords)]
+        w = _one(ws)
+        return None if w is None or not pos else ((w - 1) // 2, _one(pos))
+    if family in ("shift_chain_cancel", "mask_then_agg", "dataflow_shift"):
+        gaps = [_iv(c.args[0], env) - 1 for c in nodes if _meth(c, "rolling") and c.args and isinstance(c.args[0], ast.BinOp) and _iv(c.args[0], env) is not None]
+        gaps += [_iv(c.args[0], env) for c in nodes if _meth(c, "full") and c.args and _iv(c.args[0], env) is not None]
+        return (_one(neg), _one(gaps)) if neg and gaps else None
+    if family in ("future_shift_feature", "bfill"):
+        return (_one(neg), _one(pos)) if neg and pos else None
+    if family == "shift_align":
+        g = [k for c, k in shifts if k is not None and k > 0 and isinstance(c.func.value, ast.Name) and c.func.value.id == "sig"]
+        return (_one(neg), _one(g)) if neg and g else None
+    if family == "lagged_helper_net":
+        ks = [_iv(c.args[1], env) for c in nodes if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == "lag" and len(c.args) == 2]
+        if not ks or None in ks:
+            return None
+        return -sum(k for k in ks if k < 0), sum(k for k in ks if k > 0)
+    if family in ("index_gather", "index_expr_slice"):
+        for b in nodes:                                                   # (`np.arange(len(x)) + a - b`, `i + ah - lg + 1`: the bar read is ahead by the first, back by the second)
+            if isinstance(b, ast.BinOp) and isinstance(b.op, ast.Sub) and isinstance(b.left, ast.BinOp) and isinstance(b.left.op, ast.Add):
+                if isinstance(b.left.left, ast.Call) or (isinstance(b.left.left, ast.Name) and b.left.left.id == "i"):
+                    return _iv(b.left.right, env), _iv(b.right, env)
+        return None
+    if family == "event_knowledge":                                       # (the publication lag the events are made with; the bars the code waits, `period + k`)
+        ks = [_iv(b.right, env) for b in nodes if isinstance(b, ast.BinOp) and isinstance(b.op, ast.Add) and isinstance(b.right, ast.Constant) and type(b.right.value) is int]
+        return (meta.get("lag"), _one(ks)) if ks and meta.get("lag") is not None else None
+    return None
+
+
+def written_offsets(item: dict):
+    """(need, lead, gap) of a run-5 LEAK / CLEAN item as its code is written (read by role off the AST), or None for a family or form the reader does not know."""
+    try:
+        tree = ast.parse(item["code"])
+    except SyntaxError:
+        return None
+    fn = _main_fn(tree)
+    if fn is None:
+        return None
+    lg = _read_lead_gap(item["family"], fn, _int_env(tree), item.get("meta") or {})
+    if lg is None or None in lg:
+        return None
+    return (1 if item["family"] in STRICT_FAMILIES else 0, *lg)
+
+
+def written_view(items: list) -> list:
+    """The items with recorded offsets, each with the offsets of its own twin as its code is written in their place (for the manifest: the boundary shares from the code)."""
+    out = []
+    for i in items:
+        w = written_offsets(i) if _offsets(i) is not None else None
+        if w is not None:
+            out.append(dict(i, meta={"offsets": {"need": w[0], "leak" if i["truth"] == "LEAK" else "clean": (w[1], w[2])}}))
+    return out
+
+
+def offset_mismatches(items: list) -> list:
+    """(id, template, recorded, written) for each item whose recorded offsets (the ones the boundary gates read) are not the ones its code is written with."""
+    out = []
+    for i in items:
+        o = _offsets(i)
+        if o is not None and tuple(o) != written_offsets(i):
+            out.append((i["id"], i.get("template"), tuple(o), written_offsets(i)))
+    return out
+
+
+# --- R9.1 (repair 9): in a run-5 P&L item, the size of the position held over bar t reads nothing of bar t. The reader follows the bindings of `backtest` in order and gives each value
+# the latest bar, relative to t, that it reads (0: bar t; -1: through bar t - 1; k: k bars ahead): a column is 0, `.shift(k)` takes k off, a window (`rolling`, `expanding`,
+# `ewm`) ends at the bar, anything else reads the latest of what it is made of; it gives None where it cannot tell (a loop, a numpy slice, a centred window)
+
+_NEG = float("-inf")
+
+
+def _latest(n, env: dict, ints: dict):
+    if isinstance(n, ast.Constant) or (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in ("np", "pd")):
+        return _NEG
+    if isinstance(n, ast.Name):
+        return _NEG if n.id in ("float", "int", "bool") and n.id not in env else env.get(n.id)
+    if isinstance(n, ast.Subscript):
+        return 0 if isinstance(n.value, ast.Name) and n.value.id == "df" and isinstance(n.slice, ast.Constant) else None
+    if isinstance(n, ast.Lambda):
+        return _NEG
+    parts: list = []
+    if isinstance(n, ast.Call):
+        f = n.func
+        if isinstance(f, ast.Attribute) and not (isinstance(f.value, ast.Name) and f.value.id in ("np", "pd")):
+            r = _latest(f.value, env, ints)
+            if f.attr == "shift":
+                k = _shift_k(n, ints)
+                return None if r is None or k is None else r - k
+            if f.attr in ("rolling", "expanding", "ewm") and any(k.arg == "center" for k in n.keywords):
+                return None
+            if f.attr in ("pct_change", "diff") and (n.args or n.keywords):
+                return None
+            parts.append(r)
+        parts += [_latest(a, env, ints) for a in n.args]
+        parts += [_latest(k.value, env, ints) for k in n.keywords]
+    elif isinstance(n, ast.BinOp):
+        parts = [_latest(n.left, env, ints), _latest(n.right, env, ints)]
+    elif isinstance(n, ast.UnaryOp):
+        parts = [_latest(n.operand, env, ints)]
+    elif isinstance(n, ast.Compare):
+        parts = [_latest(x, env, ints) for x in (n.left, *n.comparators)]
+    elif isinstance(n, ast.BoolOp):
+        parts = [_latest(x, env, ints) for x in n.values]
+    else:
+        return None
+    return None if any(p is None for p in parts) else max(parts, default=_NEG)
+
+
+def _bar_return(n, defs: dict) -> bool:
+    """`n` is the bar's return: `<price>.pct_change()` (with a `fillna`), or a name bound to one."""
+    while isinstance(n, ast.Name) and n.id in defs:
+        n = defs[n.id]
+    while _meth(n, "fillna"):
+        n = n.func.value
+    return _meth(n, "pct_change") and not n.args and not n.keywords
+
+
+def pnl_size_latest(code: str):
+    """The latest bar, relative to t, that the size of the position held over bar t reads, in a `backtest` that returns `<size> * <the bar's return>`; None when the reader cannot tell."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "backtest"), None)
+    if fn is None:
+        return None
+    env: dict = {}
+    defs: dict = {}
+    ints = _int_env(tree)
+    for s in fn.body:
+        if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
+            env[s.targets[0].id] = _latest(s.value, env, ints)
+            defs[s.targets[0].id] = s.value
+        elif isinstance(s, ast.Return):
+            v = s.value
+            if not (isinstance(v, ast.BinOp) and isinstance(v.op, ast.Mult)):
+                return None
+            sides = [x for x in (v.left, v.right) if not _bar_return(x, defs)]
+            return _latest(sides[0], env, ints) if len(sides) == 1 else None
+        elif not isinstance(s, ast.Expr):
+            return None
+    return None
+
+
+def pnl_offenders(items: list) -> list:
+    """(id, template, latest) for each CLEAN item of a run-5 P&L template (detector `strat`) whose position size reads bar t (latest >= 0) or that the reader cannot tell (None)."""
+    out = []
+    for i in items:
+        if i.get("detector") == "strat" and i.get("truth") == "CLEAN" and is_run5_item(i):
+            r = pnl_size_latest(i["code"])
+            if r is None or r >= 0:
+                out.append((i["id"], i.get("template"), r))
+    return out
+
+
+def pnl_numbers(items: list) -> dict:
+    """{template: {"clean": n, "clean_reads_bar_t": k, "leak_reads_bar_t": k}} over the P&L items (stock ones too: reported; the gate reads the run-5 ones)."""
+    out: dict = {}
+    for i in items:
+        if i.get("detector") != "strat" or i.get("truth") not in ("LEAK", "CLEAN"):
+            continue
+        r = pnl_size_latest(i["code"])
+        row = out.setdefault(i.get("template"), {"clean": 0, "clean_reads_bar_t": 0, "leak": 0, "leak_reads_bar_t": 0, "unread": 0})
+        t = "clean" if i["truth"] == "CLEAN" else "leak"
+        row[t] += 1
+        row["unread"] += r is None
+        row[f"{t}_reads_bar_t"] += r is not None and r >= 0
+    return dict(sorted(out.items()))
 
 
 # --- F2: no item of a run-5 template computes a constant (repair 5): its executed output varies across rows
@@ -3358,9 +3698,27 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
         eq_off = equal_constant_offenders(acc, ref.get("equal_constant", {}).get(r))
         if eq_off:
             problems.append(f"train: an integer of the pivot line seen again elsewhere tells CLEAN (M1, {r} reading; family, accuracy, bound): {eq_off}")
+    tpl_m1 = template_m1(tr)
+    tpl_off = template_m1_offenders(tpl_m1)
+    if tpl_off:
+        problems.append(f"train: inside a run-5 template, an integer of the pivot line seen again elsewhere tells the truth or its inverse (per-template M1; template, reading, "
+                        f"two-sided accuracy, bound): {tpl_off}")
+    control = removed_m1_control(cfg or T.load_config())
+    unflagged = sorted(t for t, v in control.items() if not v["flagged"])
+    if unflagged:
+        problems.append(f"removed templates the per-template M1 guard does not flag (its control): {unflagged}")
     edge = boundary_offenders(tr)
     if edge:
         problems.append(f"train: the boundary twin is over-taught (R8; rule, family, value, bound): {edge}")
+    spread = surplus_offenders(tr)
+    if spread:
+        problems.append(f"train: too few CLEAN twins past the boundary are 2+ bars past it (R9.3; rule, family, share, bound): {spread}")
+    mism = offset_mismatches(tr + dv)
+    if mism:
+        problems.append(f"items whose recorded offsets are not the ones their code is written with (R9.2; id, template, recorded, written): {mism[:20]} ({len(mism)} in all)")
+    same_bar = pnl_offenders(tr + dv)
+    if same_bar:
+        problems.append(f"CLEAN items of run-5 P&L templates whose position size reads bar t (R9.1; id, template, latest bar read): {same_bar[:20]} ({len(same_bar)} in all)")
     whole = whole_stat_offenders(tr + dv)
     if whole:
         problems.append(f"CLEAN items of run-5 templates with a whole-series statistic outside a bounded window (M2; id, template, statistic): {whole[:20]} ({len(whole)} in all)")
@@ -3386,7 +3744,14 @@ def check_properties(builds: dict, reference: dict | None = None, cfg: dict | No
                                "bound": "two-sided, max(acc, 1 - acc) <= max(0.65, run 4's two-sided accuracy for the family + 0.05); 0.65 for a family run 4 lacks"},
             "boundary": {"clean_share_on_boundary": boundary_shares(tr), "role_equal_accuracy": role_equal_accuracy(tr),
                          "echo_rule": {f: list(v) for f, v in echo_rule(tr).items()},
-                         "bounds": {"boundary_share": BOUNDARY_MAX, "role_equal_two_sided": ROLE_EQUAL_MAX, "echo_band": list(ECHO_BAND), "echo_min_items": ECHO_MIN_ITEMS}}}
+                         "bounds": {"boundary_share": BOUNDARY_MAX, "role_equal_two_sided": ROLE_EQUAL_MAX, "echo_band": list(ECHO_BAND), "echo_min_items": ECHO_MIN_ITEMS,
+                                    "surplus_2plus_share_min": SURPLUS_MIN_SHARE, "surplus_min_items": SURPLUS_MIN_ITEMS},
+                         "written_clean_share_on_boundary": boundary_shares(written_view(tr)),
+                         "recorded_equals_written": {"checked": sum(_offsets(i) is not None for i in tr + dv), "mismatches": len(mism)},
+                         "surplus_2plus_share": {f: list(v) for f, v in surplus_shares(tr).items()}, "plus_one_accuracy": plus_one_accuracy(tr)},
+            "template_m1": {"by_template": tpl_m1, "removed_controls": control,
+                            "bound": f"two-sided, max(acc, 1 - acc) <= {TEMPLATE_M1_MAX} in each run-5 template with {TEMPLATE_M1_MIN_PAIRS}+ pairs, both readings"},
+            "pnl_same_bar": {"by_template": pnl_numbers(tr + dv), "gated": "every CLEAN item of a run-5 P&L template: the position size reads through bar t - 1 at most"}}
 
 
 LAG_WINDOW_ANCHOR = ("future_shift_feature", "shift_chain_cancel", "dataflow_shift", "centered_window", "window_then_shift", "convolution_same", "anchor_last", "index_gather",
