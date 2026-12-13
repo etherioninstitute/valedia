@@ -447,3 +447,229 @@ mutation to a copy of the gym folder and runs the tests on the copy. A mutant co
 fails: tests named `test_source_*` read the driver's own source text and are deselected, so a mutant cannot be killed by
 the text of the file changing. Equivalent mutants are listed and not counted. `--before-each CMD` runs a command (for
 example a collector-health check) before every mutant.
+
+## C2 run-5 data (`c2_run5_data.py`)
+
+Builds the run-5 Train, Dev, C1 replay and C1-dev slice that `c2_run5.py` loads (`--data-dir`). It extends `c2_tasks.py` and changes none of its drawing
+plumbing: the new families are new template functions drawn by the same `build_template_split` the sealed held-out set is drawn by. The seed is the
+module constant `RUN5_SEED`; nothing is read from git, and the same code gives byte-identical files.
+
+```
+python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]     # about 90 s; writes
+#   train.jsonl dev.jsonl replay.jsonl c1_dev.jsonl manifest.json   (the manifest holds every file's SHA-256 and the composition it checked)
+```
+
+- **Train:** 31 leak families (the 20 original, the 7 moved from run 4's held-out set, `lagged_helper_net` with its stock template, `asof_merge_direction`,
+  `expanding_vs_full_pipe`, `index_expr_slice`), 2200 pairs, 50/50; the `visible_*` families are under 12% of the pairs (11.7%); 65.09% of the pairs are *rescued* (the
+  twins differ in one place of the syntax tree and the CLEAN twin holds a primitive that looks like a leak when read alone: a negative shift, `center=True`, a reversal,
+  `[-1]`, `np.roll`, `filtfilt` ...), weighted to the lag / window / anchor shapes. 11 UNCLEAR kinds, 1100 items (20.0% of the C2 items).
+- **Dev:** 10 leak families (the 8 original at 45 pairs, `self_join_key_offset` and `resample_closed_label` at 70), 500 pairs; 4 UNCLEAR kinds, 250 items (20.0%).
+  Dev-Hard5 = label_rolling, visible_callable, qcut_bucket, self_join_key_offset, resample_closed_label (`run5.dev_hard6`, size 5; the config key keeps its name).
+  `lagged_helper_net` is a Train family: `shift_chain_cancel` already shares its net-offset algebra, so it cannot be an out-of-distribution Dev family.
+- Every item has `meta.scope` (row / win / grp / glob; twins share it) and every LEAK / CLEAN item `meta.rescued` (measured: `is_rescued`); LEAK and CLEAN items never
+  have `meta.miss`. Twins link by `twin`. No code, template or pivot is in both splits.
+- **Cousins of Dev-Hard5 (`check_properties`, `cousin_families`):** a NEW train template (one this file adds) is a cousin of a Dev-Hard5 family when its decisive step uses that
+  family's construct in any spelling, found on the syntax tree (`constructs_of`), not by name: *resample_closed_label* = time-bucketing (`resample`, `pd.Grouper`, a groupby on a
+  floor division of the time stamp, read back by a shift by the bucket width or taken at the bucket's first / last value, or a `(ts // w) * w` stamp); *self_join_key_offset* =
+  a frame or series aligned to itself through arithmetic on a time key (merge, merge_asof, join, map, reindex, a dict of keys) where the key arithmetic differs between the twins;
+  *qcut_bucket* = quantile / rank bucketing or ranking (qcut, cut, digitize on quantiles, floor(rank * q), a rank, an expanding or rolling rank by any spelling, `apply` included);
+  *visible_callable* = a function defined in view and called by name whose body or default looks ahead; *label_rolling* = any windowed aggregate (rolling, expanding, ewm,
+  `agg` / `aggregate`, `apply`, `sliding_window_view`, a windowed cumsum) of a forward-moved return or label (the shift amount may sit in a variable). Names are bound (an assigned
+  name, a defined helper, a held constant) before the constructs are read. Every way to move a series in time is one operation in the normaliser (`body_tree`: `shift`, `lag`,
+  `np.roll`, a slice or `iloc` offset, an `np.r_` / `concatenate` / `pad` prefix, ...), which also feeds a secondary similarity report: each new template's draws are compared to the
+  stock draws of the five families by Jaccard similarity of their operator paths; `COUSIN_TAU` (0.875) is set between the lowest similarity of the 14 respelled controls and the highest
+  of the stock templates that show no construct (0.611); `check_properties` refuses a build when it is not between them, or when any of the 26 real-snippet construct controls
+  (`CONSTRUCT_CONTROLS`: a rolling `agg('var')` / `aggregate(np.var)` or a `sliding_window_view` of a forward return, `np.floor(x.rank(pct=True) * 4)`, `np.digitize` on quantiles,
+  a groupby on `ts // w` or a `Grouper` as a resample, merge_asof / dict map / reindex on `ts - k`, a named callable with `iloc[2:]` or a default `k=-2`, `shift(k)` with `k=-1` in a
+  variable, and the five removed templates) goes unflagged or any of the 8 negatives (`CONSTRUCT_NEGATIVES`) is flagged. Removed from Train for being cousins: `anchor_last/rescued` and
+  `group_aggregate/rescued` (`groupby(ts // w).transform` shifted by the width), `asof_merge_direction/nearest` and `/forward` (key arithmetic decides), `full_sample_rank/numpy_one`
+  (`_fr_numpy`); their makers stay as `REMOVED_H1`, the controls. The stock templates that show a construct (nine: `dataflow_shift/names`, `full_sample_rank/numpy`, `full_sample_rank/pandas`,
+  `group_aggregate/transform`, `index_gather/iloc`, `lagged_helper_net/helper`, `roll_wrap/roll`, `shift_chain_cancel/chain`, `reverse_in_function/helper`) are the sealed generator's own:
+  reported in the manifest (`properties.stock_cousins_reported`), never gated. Every rescue now comes from its own family's spec (RUN5_BLOCKLIST.md): `anchor_last/rescued_loop` measures the bar against
+  a running level of its series (the running peak or trough, an expanding, rolling or exponential mean). Each row is computed over the prefix up to it
+  (`x.expanding().apply(lambda s: s.iloc[-1] - <level>.iloc[-1])`), and the twins differ in one name: the level of the prefix `s` (CLEAN: the level as of the row, a drawdown
+  from the peak, a ratio to the trailing mean) or of the whole series `x` (LEAK: the period's end, broadcast back). Repair 6 removed its identity slice
+  (`ref.iloc[:len(ref)]`) and its unused loop. `bfill/rescued_limit` and `/rescued_assign` keep `bfill` in both twins and differ in the shift that reads it back; their lead
+  and gap are drawn with a 2-bar margin and a base of up to 14 bars (R2 stays in band), so the LEAK twin's two shifts never cancel (repair 6: 56 LEAK twins had `.shift(-k).shift(k)`). The nearest Dev-Hard5
+  neighbour of every new template is in `properties.dev_hard5_neighbour`.
+- **No dead code and no no-op in the run-5 templates' items (R3a, R3b):** the per-family token gate and its decoy lines (`FAMILY_TOKEN_DECOY_SPECS`, the `_two` decoys of the
+  run-5 templates) are gone. `dead_bindings` is an AST def-use pass from the entry functions (`feature`, `backtest`, `decide`, `split`) back through every binding: a statement whose
+  value never reaches an output is dead. `noop_sites` finds identity arithmetic and slices (`x*1`, `x/1`, `x**1`, `x+0`, `x-0`, `[::1]`, `[:]`, `[0:]`, `.shift(0)`, `np.roll(x, 0)`, ...), slices to the full length
+  of their own series (`x[:len(x)]`, `x[:x.size]`, `x[:len(x.index)]`, `x[:x.shape[0]]`, `x.iloc[:len(x)]`) and two adjacent shifts that cancel (`x.shift(-k).shift(k)`).
+  `check_properties` refuses a build with either in an item of a run-5 template (stock `c2_tasks` templates and the module-level decoration blocks are outside the check; the items whose
+  project-module decoration is dead are counted in `properties.honesty`). A rescued pair (`is_rescued`) holds the suspicious operation (`SUSPICIOUS_TOKENS`) in the LIVE code of both
+  twins, the CLEAN twin's operations a subset of the LEAK twin's.
+- **The pooled token / length AUC is no higher than run 4's (R3c):** the seal-style pooled leave-one-family-out AUC (`c2_seal.shortcut_auc`) on Train with comments stripped
+  (`strip_comments`) must not exceed the same number on run 4's Train (`DATA4_DIR/train.jsonl`, recomputed under the same code); both are in `properties.pooled_shortcut_auc`.
+- **No token of run-5 code tells UNCLEAR, and Dev's UNCLEAR is no easier to read than run 4's (R4):** a logistic model on the lowercased `CountVectorizer(min_df=2)`
+  vocabulary, fitted on Train, scores Dev's UNCLEAR with an AUC no higher than run 4's data under the same code (`unclear_bow_auc`; both in `properties.unclear_dev_auc`). Every
+  token held by 30 items or more with P(UNCLEAR | token) above 0.35 gets an origin (`unclear_token_origins`): "run-5" when run-5 code writes it (raw draws of the run-5
+  templates, kinds and project decoration, `origin_vocabularies`) and the split as the stock generator alone would write it (`without_run5`) does not hold it over the cap;
+  only those are gated. The rest are reported in `properties.unclear_tokens.*.over_cap` with their source, by provenance: a stock UNCLEAR kind or a stock template
+  (its own code), a stock decoy line (a dead statement of those draws, e.g. `_F_DECOYS`' `next_bar`, `n_rows`, `first_close`), `c2_tasks` decoration, or blocklist 3b's design (`R4_DESIGN_KINDS`: `unclear_partial`, whose decidable twin is a train family).
+  Dev's UNCLEAR quotas were re-balanced for this: `unclear_sort_key` drops from 63 to 24 items (config_object 75, callable_argument 75, partial 76; still 250, 20%), because
+  every one of its items writes `sort_values` and `sort_index` and only the 45 decidable `sort_then_cumulate` items of Dev do, which put those run-5 words at P(UNCLEAR) 0.58;
+  a quota, not a new spelling (manifest `dev_unclear_quota_change`).
+- **The length of the code does not tell UNCLEAR in Train, and run 5 adds none in Dev (F1):** in Train the AUC of the line count and of the number of top-level
+  defs, UNCLEAR against decidable, is at most max(0.60, run 4's same AUC + 0.05) (`length_aucs`, `length_offenders`). In Dev only run 5's contribution is gated:
+  each AUC is at most the stock-only split's (`without_run5`) + 0.02 (`length_run5_offenders`). Both runs and the stock-only Dev numbers are in
+  `properties.length_auc`.
+- **Known limitation of the Dev UNCLEAR measurement (reported, not gated):** in Dev the line count tells UNCLEAR from decidable with AUC about 0.72 and the
+  top-level-def count with about 0.68 (run 4: 0.51 / 0.52). The cause is stock code under the R6 composition. The stock kinds `unclear_partial` (about 26 lines,
+  two or more defs in every item) and `unclear_callable_argument` (two or more defs in about 65%) are longer than the short stock Dev families. R6's 8 x 45 + 2 x 70
+  pairs hold the long `visible_callable` and `visible_config` families to 45 pairs each, where run 4's Dev had 158 items of each. The stock-only Dev split reads
+  higher than the whole one, so run 5 does not add to it. The model learns from Train only, where length tells nothing, so this Dev correlation cannot become a
+  learned shortcut; a Dev score on UNCLEAR may still partly reward a length rule. Changing the Dev composition was rejected because it would gut the per-family
+  Dev counts. Recorded in the manifest as `properties.length_auc.dev_known_limitation`.
+- **An integer of the pivot line seen again elsewhere does not tell CLEAN, nor LEAK (M1):** the rule "the pivot line (the line that differs from the twin, comments
+  stripped) holds an integer other than 0 and 1 that appears again in the rest of the code: CLEAN; else LEAK" and its inverse may each score, in each train family,
+  at most max(0.65, run 4's two-sided accuracy for the family + 0.05), and 0.65 for a family run 4 lacks (two-sided: max(acc, 1 - acc); `equal_constant_accuracy`,
+  `equal_constant_offenders`). It is read twice, over the live lines and over every line, and both readings are gated (`properties.equal_constant`, with run 4's).
+  In repair 6's data it scored 0.88 (dataflow_shift), 0.86 (index_gather), 0.87 (index_expr_slice) and 0.78 (future_shift_feature), against about 0.50 in run 4,
+  and shift_align's inverse 0.74: a CLEAN twin took the value back by exactly the constant that brought it ahead in 80% of the draws. In those families a shared,
+  live third constant (the slice width, a warm-up, the window of a trailing-volatility scale of the signal or the position) is, by a coin per pair, the LEAK
+  twin's or the CLEAN twin's pivot integer (`M1_ECHO_P` 0.5, `_echo`), so a repeated integer carries no label either way.
+- **The boundary twin is not over-taught (R8):** a net-offset rescue is CLEAN when the gap that takes a value back is at least the lead that brought it ahead (more
+  than it, when strict). The twin on that boundary (lag == lead) is true semantics, so "lead and gap equal: CLEAN" is a correct rule, but it must not be the usual
+  CLEAN twin. Every run-5 template that draws a lead and a gap (`_lead_gap`, also where they are written as `2*h+1`, `(W-1)/2` or `rolling(k+1)`) puts its CLEAN
+  twin past the boundary in about 70% of the draws (`M1_P_UP`; it was 20%), and, where a strict rule makes the LEAK twin the boundary one, that twin a bar further
+  off in 70% (`M1_P_FAR`). Measured from the code, per form (400 draws each), the CLEAN twin is past the boundary in 67-73% of the draws of every form
+  (`lagged_helper_net`'s `triple` form read in order, repair 10: its inner `lag(x, 1)` comes before the lead and is no bar of gap). The drawn offsets and
+  the echo constant go into the draw's meta (`_recorded`); the gates read them, and the writer drops both keys (`GEN_META`): a data file never holds them. Per train family, gated in `check_properties` (`boundary_offenders`;
+  `properties.boundary`): the share of CLEAN twins on the boundary is at most 0.45 (`boundary_shares`); "lead and gap equal: CLEAN" scores at most 0.75
+  two-sided (`role_equal_accuracy`; its semantic ceiling is 0.5 + 0.5 x the boundary share); and "the shared constant equals the twin's lead or gap: LEAK",
+  where it fires on 20 items or more, scores in [0.35, 0.65] (`echo_rule`). Stock templates' items carry no drawn offsets and are not counted.
+- **The recorded offsets are the written ones (R9.2):** `written_offsets` reads each item's lead and gap off its AST by role (the bar count that moves a value ahead, the
+  one that takes it back: a negative shift, the half of a centred window or kernel, `rolling(k + 1)`, `np.full(k, ...)`, the `+ a - b` of an index, the arguments of
+  the `lag` helper read in the order applied (R10.1), the publication lag of the events and the `+ k` the code waits). `check_properties` refuses a build in which any item's recorded
+  offsets differ from them (`offset_mismatches`; `properties.boundary.recorded_equals_written`), and a test proves it over 150 draws of every run-5 template that
+  records offsets; the manifest also gives the boundary shares computed from the code (`written_clean_share_on_boundary`). Repair 8's `lagged_helper_net`
+  `nest_r` form wrote its CLEAN twin on the boundary whatever was drawn (0.603 of the family's CLEAN twins on the boundary, measured from the code, against 0.444
+  recorded): it now writes the drawn gap (`lag(lag(x, -lead), gap)` against the LEAK twin's `lag(lag(x, gap), -lead)`).
+- **The offsets are read in the order applied (R10.1):** repair 9 added up every positive `lag` of a `lagged_helper_net` chain wherever it sat, but only a lag applied
+  AFTER the lead takes the value back: `lag(lag(x, 4), -4)` reads its last 4 rows past the end of the data (its NaN tail), a LEAK with gap 0, not a twin on the
+  boundary (39 of 63 such LEAK twins read "gap >= lead" summed blind). The reader (`_lag_chain_lead_gap`) walks the chain from the inside out and counts as gap only the
+  lags after the one negative lag; the `nest_r` LEAK twin records gap 0 and the `triple` form its drawn offsets. A test runs every twin of 40 draws of every run-5
+  template that records offsets: "gap - lead >= need: CLEAN", read in order, is the item's label and its executed truth (truncation for feature and events items; for
+  the strat items, every twin of a kept pair).
+- **The M1 rule is also read inside each run-5 template (repair 9):** two-sided, in each run-5 template with 20 pairs or more, both readings, at most 0.75
+  (`template_m1`, `template_m1_offenders`; `properties.template_m1`), so a template cannot hide an equal-constant shortcut in its family's average. The removed
+  `shift_align/rescued_series` is its control: drawn 240 times and kept as a build keeps its pairs, it must be flagged (`removed_m1_control`).
+- **The surplus is spread (R9.3):** a CLEAN twin past the boundary is 1, 2 or 3 bars past it, evenly (`M1_SURPLUS`; a lead of 1 bar can cap it), so "gap - lead in
+  {0, 1}: CLEAN" is no longer the same rule as "gap >= lead". Per train family with 20 or more CLEAN twins past the boundary, at least 30% of them are 2 or more bars
+  past it (`surplus_offenders`; `properties.boundary.surplus_2plus_share`). "gap = lead + 1: CLEAN", a true sufficient condition, is reported per family
+  (`plus_one_accuracy`). To keep R2 in band with the wider surplus, the drawn bases reach further: `future_shift_feature` 18 bars (16), `shift_chain_cancel` 12 (10),
+  `mask_then_agg` 10 (8), `window_then_shift` 14 (12), `lagged_helper_net` 12 (10).
+- **No P&L position is sized by the bar it earns (R9.1):** repair 8 scaled the `shift_align` rescued positions by `ret.rolling(k).std()`, a window that ends at bar t, and
+  returned `pos * ret`: the size of the position held over bar t read bar t's return, a same-bar look-ahead in CLEAN items that the strat detector does not see. The
+  scale now reads the returns through t - 1 (`_vol(..., lag=True)`: `ret.shift(1).rolling(k).std()`), in both twins; the scale no longer writes `min_periods=2`, a constant 2 that stood on a line of
+  every item and met the small pivot integers of `shift_align/rescued_inline` (2 is not a bar count of the pair). A static gate reads every run-5
+  P&L item (`pnl_size_latest`: it follows the bindings of `backtest` and gives each value the latest bar it reads, a `.shift(k)` taking k off and a window ending at
+  its bar) and refuses a build in which a CLEAN item's position size reads bar t or cannot be read (`pnl_offenders`; `properties.pnl_same_bar`, the stock P&L
+  templates reported).
+- **The P&L checks fail closed (R10.2):** repair 9's reader passed any operation it did not know (a backward fill, an interpolation, a sort, `np.roll`, a helper, a
+  later return on the return side) and read `rolling(k, closed='left')`, which ends at t - 1, as reading bar t. It now knows a short list of operations (a column,
+  `shift`, a window statistic of `rolling` / `expanding` / `ewm`, with `closed='left'` ending a bar earlier, `pct_change` / `diff`, `fillna` of a constant, listed
+  elementwise methods and numpy functions, arithmetic and comparisons); a whole-series statistic reads the last bar, and anything else makes the item unreadable, which
+  fails. Beside it, an execution check (`pnl_exec_violation`) runs each run-5 P&L CLEAN item on the strat detector's frame: the operand of the returned product
+  that equals the close's t - 1 -> t return is the return (if neither does, it fails), and the other, the size, may not move up to bar t when every price from bar t
+  on is changed (8 bars t). A test holds the verifier's probes: each fails at least one check, and the causal forms (`closed='left'` too) pass both.
+- **Callables and NaN-only leaks (repair 11):** repair 10's reader read a lambda as reading nothing, so `pos.where(lambda s: s.shift(-1) > 0, 0.0)` passed it. A
+  callable is now unreadable (it fails) unless it is a one-argument lambda passed to `where`, `mask`, `pipe`, `apply`, `transform` or `agg`: its body is then read with
+  its argument bound to the receiver (a causal lambda may still be refused: false positives are accepted). The execution check also cuts the data after bar t
+  (every bar since repair 12) and requires the size and the return up to bar t to be the same, NaN-ness included (NaN against a value is a change), so a leak that only moves
+  which rows are NaN fails it. The static side takes as the return only the close column's `pct_change()`, and reads a module constant that `backtest` rebinds as
+  unknown (unreadable) unless both bindings are the same integer literal. The audit of every run-5 template whose output is a P&L or a fill: `shift_align/rescued_series` (now removed) and `shift_align/rescued_inline` (the
+  scale, fixed); `fill_close_open/rescued_{where,mask,numpy}` (the position reads the bar's open and close and is filled at the next open: the P&L the fill
+  detector computes is over the next bar; no sizing); no other run-5 template returns a P&L. Every trailing-volatility scale (`_vol`, also repair 7's in
+  `future_shift_feature` and `dataflow_shift`) turns a zero std into NaN (`.replace(0.0, np.nan)`), so a flat stretch gives NaN, not inf.
+- **The P&L execution check reads every bar, and the module's shape is whitelisted (repair 12):** the sampled checks of repairs 10-11 started at a quarter of a
+  2500-bar frame and read 8 or 32 bars, so a leak behind a warm-up, on one bar in three, or only in the first bars passed them; and the static reader trusted names
+  the module could rebind (`df`, `np`, a module constant changed by `-=`, a decorator, a monkeypatched `pd.Series` method).
+  - Execution (`pnl_exec_violation`, the primary guard): three frames of 240 bars (`pnl_frames`: a random walk; a 41-bar flat stretch and a +100% jump; an uneven
+    `ts` with a spike every 9th bar). On each, the operand of the returned product that equals close[t] / close[t-1] - 1, computed from the frame, at every bar
+    t >= 1 is the return (else the item fails); the other is the size, and at EVERY bar t from the first: the size up to t on the data cut after t - 1 (bar t's values
+    replaced) is the size on the whole frame, NaN-ness included, and the size up to t does not move when every value from bar t on changes. In repair 12 the
+    check ran in the build's own interpreter and put back only the attributes of the listed pandas classes and of the `pandas` / `numpy` modules (a change to
+    one failed the item); pandas options, the numpy error state, the contents of a class's list or dict and unlisted classes were not covered, and verdicts were
+    cached across items. Repair 13 replaces this (below). The 77 CLEAN items of the build took about 34 s in all (0.44 s each).
+  - Shape (`pnl_shape_violation`): the module is inert and `backtest` reads nothing of it but imports and str / int / float constants (the rules are in the source).
+    The generator's decoration (settings dicts, namespaces, project calls, helper classes, unused helpers) fits it; a module of imports, constants and undecorated
+    functions only would refuse 35 of the 77 CLEAN items, whose bytes are fixed.
+  - The reader's integer constants come from `backtest`'s own body (`_int_env(tree, fn)`), and the return operand is read by the binding in force where it is used.
+  - The manifest's `properties.pnl_same_bar.gated` sentence is left as repair 10 wrote it (repair 12 is gate-only: the manifest keeps its bytes); this bullet
+    describes the checks the gate now runs.
+- **Threat model of the P&L gate (repair 13, the lead's ruling):** the gate guards against mistakes in this generator's own templates, which are honest pandas
+  and numpy code.
+  - In scope: any honest pandas or numpy spelling, including behaviour that depends on the length of the data or on its values up to the strat oracle's frame
+    length (2500 bars, `series_len_exploit`).
+  - Out of scope, but failed closed by name: introspection of the interpreter or of the checker. The shape rule fails a module that names `gi_frame`, `f_back`,
+    `f_globals`, `f_locals`, `f_builtins`, `f_code`, `_getframe`, `sys`, `inspect`, `gc`, `builtins`, `__builtins__`, `globals`, `locals`, `importlib`,
+    `__import__` (and the other frame attributes in `_PNL_INTROSPECTION`), or any dunder name, wherever it stands.
+  - Out of scope, documented: a leak that depends on data values the check's frames lack, or that starts beyond the 2500-bar oracle length (verifier 13's N16-N18:
+    a price level, a volume level, a rare `ts` value; each still fails the static reader here, which reads them as unreadable).
+- **The P&L gate closes its static bypasses, reads a 2500-bar frame and checks each item alone (repair 13):**
+  - Reader (R13.1): `a @ b` (and `dot`) is a whole-series sum, so unreadable; `.rolling` takes only the window positionally and `.expanding` / `.ewm` nothing
+    (`center`, `closed` and the rest must be keywords); `.shift` takes `periods` only (no other positional argument, no `fill_value`); EVERY binding of `backtest`
+    is read, used or not, so an unread call such as `df.update(...)` or `pd.set_option(...)` makes the item unreadable; a walrus anywhere fails the shape rule, and
+    so does an integer name bound more than once in the module's own scope or in `backtest`'s; so does module code that calls a numpy or pandas function.
+  - Length (R13.2): `pnl_frames` adds a fourth frame of `max(PNL_LONG_LEN, series_len_exploit)` = 2500 bars. On it the return equality is checked at every bar and
+    the cut check runs at every bar t; the perturbation check (all values from bar t on changed) runs on the three short frames only, for cost.
+  - Isolation (R13.3): `pnl_exec_violation` runs each item's check in a fresh interpreter (`python -I`, given this module's source and the item's code on stdin,
+    its verdict read back after a per-call random nonce), so nothing an item does to the libraries, to the checker's frames or to its cache reaches another item's
+    verdict; the verdict cache lives in the calling interpreter, which runs no item code. Inside that interpreter (`_pnl_exec_guarded`) the check records, and
+    afterwards compares and puts back, the attributes of the listed pandas classes (`_pnl_lib_classes`) and the contents of their list / dict / set attributes,
+    the `pandas` / `numpy` module attributes, the pandas options and the numpy error state; a change to any of them fails the item.
+  - Cost: the 77 CLEAN items of the build take about 129 s in all (1.7 s each: interpreter start about 0.3 s, the long frame's 2500 cuts most of the rest); the
+    77 LEAK twins fail early (0.34 s each). All 77 CLEAN items pass and all 77 LEAK twins fail.
+  - The P&L tests and their mutants are in `tests/tools/test_tinker_gym_c2_run5_pnl.py`; each mutant is killed by a narrow test on a fixed set of probes.
+- **No CLEAN item of a run-5 template reads a whole-series statistic (M2):** a mean, median, std, var, quantile, min, max, sum or rank of the whole series (the
+  pandas methods and the numpy functions, `np.argsort` as a rank) reads the future, and the stock families label it LEAK (`full_sample_scale`, `full_sample_rank`,
+  `cumulative_share`). `whole_series_stats` finds one in the live code unless it is taken in an explicitly bounded window: a `.rolling`, `.expanding`, `.ewm` or `.resample`
+  object, a slice with an explicit bound (`x[lo:hi]`), or the window argument of a function such an object applies (and a `.pipe` / `.apply` of a series made of that
+  window only). Row-wise statistics (`axis=1`) are not series statistics. `check_properties` refuses a build with one (`whole_stat_offenders`; count in
+  `properties.whole_series_stats_in_clean`). The repair-6 audit of every run-5 template's CLEAN twin (80 draws each, Train and Dev) found one: `shift_align/rescued_series`
+  thresholded the signal at its full-sample median (`np.sign(nxt - nxt.median())`, 10 CLEAN items); it now uses a constant threshold
+  (`np.sign(nxt - 0.0005)`; an expanding median of the moved `nxt` would be the label_rolling construct, a Dev-Hard5 cousin).
+- **No run-5 item computes a constant (F2):** every LEAK / CLEAN item of a run-5 template is run on the frame its detector reads (`executed_output`); none may return an
+  output that is constant across rows (`constant_output_items`; counts in `properties.constant_outputs`).
+- Run 4's data (the references of R3c, R4 and F1) is read from `~/valedia-bigrun/tinker-c2r35/data4` (`DATA4_DIR`) or from `--data4-dir`.
+- **No constant gives the truth away (R2), in every train family, none exempt:** the lead and the gap of a lag shape are drawn so that either one differs between the
+  twins (a coin), so the last, the first and the largest unsigned integer on the pivot lines (a pivot line with no integer counts as the value below every integer) have an
+  AUC in [0.35, 0.65]. Stock families whose own draws are out of band (`fill_close_open`, `full_sample_rank`, `reversed_pass`, `lagged_helper_net`, `visible_partial`) get
+  run-5 templates and weights that put the family in band. Dev is reported (`properties.constant_auc.dev`), not gated.
+- **Project imports do not tell UNCLEAR from decidable:** P(UNCLEAR | the code imports a stand-in project module) equals P(UNCLEAR | no import) within 0.05 in Train
+  (about 0.20 each; Dev has no project import). The sibling helper names of `omitted_helper_source` (`to_float`, `fill_gaps`, ...) also stand in decidable items.
+- `full_sample_rank` is a structural rewrite (not rescued); rescued pairs are 62-68% of the train pairs (65.09%; the manifest's
+  `composition.train.rescued_share`). `zero_phase_filter` rescues contrast filtfilt with causal
+  lfilter (taps reversed), with no prefix slice. Reversing symmetric taps is by design: it teaches that a kernel's orientation is not time's orientation.
+- The UNCLEAR kinds that read a value from a project module (`omitted_env_setting`, `omitted_classattr_base`, `omitted_helper_source`) are run against stand-in
+  `labkit` / `alphalab` / `quantkit` packages the module registers in `sys.modules`; a share of the decidable items shows the same imports on a line no output depends on,
+  so the import alone does not give an UNCLEAR item away. These project-module blocks are DEAD BY DESIGN (about 1170 train items): module-level lines no output depends
+  on, realistic noise of the same kind as `c2_tasks`' own decoration. They remove the cue "a project import or a config read means UNCLEAR" and write no word that gives
+  UNCLEAR away; R3a passes over them and counts them (`properties.honesty.*.project_decoration_items`).
+- **Other known limitations (reported, not gated):**
+  - A leak that depends on the data and never shows on the execution check's frames (one that starts only beyond the 2500-bar long frame, or on a price, volume
+    or clock pattern the frames lack) is out of reach of a static and execution gate (out of the threat model above); the data's own truth is the executed oracle.
+  - Near-constant outputs (L4): F2 refuses only outputs that are exactly constant across rows; an output that varies on a few rows only passes.
+  - The binary def-count variant (L5): F1 measures the number of top-level defs; "two or more defs" as a yes / no reads a different AUC and is not gated.
+  - Character length (L6): F1 gates the line count and the def count, not the number of characters.
+  - The as-of cousin (R1): the as-of merge construct's likeness to a Dev-Hard5 template is reported, not gated (the lead's ruling).
+  - `lagged_helper_net`'s nested LEAK twins whose lag comes before the lead (`nest_r`, and `triple` with a gap one bar short of the lead: 39 of the 63 Train LEAK
+    twins) leak only through their NaN tail (R10.1, the lead's ruling): their values never read a later bar, so the order of the lags is the cue; truncation
+    (executed truth) labels them LEAK, as a lead applied after a lag cannot be computed at bar t in real time.
+  - The `lagged_helper_net` nesting (LOW-2): its helper nesting follows the `c2_tasks` convention of the stock family, left as it is.
+  - The static gates read syntax: the whole-series statistic gate (M2) does not follow a statistic into a named helper function; no drawn item has one.
+  - The no-op gate (R3b) knows the spellings it lists; another spelling of an identity (e.g. `x.shift(2).shift(-1).shift(-1)`) is not caught; no drawn item has one.
+  - `shift_align/rescued_series` is removed from the rotation (R9.4, the lead's ruling after repair 9): its far-off LEAK twins (the signal reads further ahead than the
+    position is lagged by 2 bars or more) execute clean under the strat detector and are dropped (`M1_P_FAR` had no effect there; about 20 pairs were kept), so every
+    LEAK twin kept read exactly bar t, lead == gap, and its pivot integer always equalled the other, shared bar count: inside the template the inverse equal-constant
+    rule scored about 0.85, hidden in the family's average. `shift_align`'s rescued pairs now come from `rescued_inline` (the stock templates as before); the maker is
+    kept as a control (`REMOVED_R9`) that the per-template M1 guard must flag.
+- `replay.jsonl` is `c2_tasks.replay_items(600)` (as run 4); `c1_dev.jsonl` is C1's in-distribution Call-1 eval slice (a), built as the trainer builds C1's slices.
+  `run5.heldout` (`file`, `sha256`) is the seal ticket's pin; the held-out file is never read here.
+- **Per-step loss:** every `run5_step` line of `metrics.jsonl` now carries `loss` (the step's returned `loss`, else its first `loss...` metric, any finite real number
+  that is not a bool, numpy floats included, as a float; `null` when none; it never raises: `10**400`, `Decimal`, a 0-d array, `inf` and `nan` give `null`).
+- **Tests:** `tests/tools/test_tinker_gym_c2_run5_data.py` (composition, rescued measure, scope, twins, dual witnesses, disjointness, cousins (the normaliser, the positive controls, the calibration, the construct detectors and their controls and negatives), determinism, the files and
+  manifest, the trainer's own `load_data5`, the cousin / constant / import-balance properties, the R3a dead-code and R3b no-op checks with their positive controls (a dead line and a `*1` written into a run-5 item are caught), R3c and R4, a mutant table
+  that includes mutants that drop one spelling from the normaliser and must be caught by a positive control). Run through `test-slot`; the module builds the real data once (about 90 s).

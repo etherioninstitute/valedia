@@ -499,9 +499,11 @@
     "dev_hard6": [
       "label_rolling",
       "visible_callable",
-      "qcut_bucket"
+      "qcut_bucket",
+      "self_join_key_offset",
+      "resample_closed_label"
     ],
-    "dev_hard6_size": 6,
+    "dev_hard6_size": 5,
     "gates": {
       "valid_json_min": 0.99,
       "call1_margin": 0.01,
@@ -533,8 +535,8 @@
       "lr_mult": 0.1
     },
     "heldout": {
-      "file": "",
-      "sha256": ""
+      "file": "~/valedia-data/tinker_gym/sealed_c2_run5/out/heldout_run5.jsonl",
+      "sha256": "32aa960cd3696e38a3198ce713ece1dcbc6e02e6a4297b22598ed438d3a0d43a"
     },
     "c1_dev_file": "c1_dev.jsonl",
     "caps_usd": {
