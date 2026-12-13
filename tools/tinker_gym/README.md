@@ -589,14 +589,40 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   - Execution (`pnl_exec_violation`, the primary guard): three frames of 240 bars (`pnl_frames`: a random walk; a 41-bar flat stretch and a +100% jump; an uneven
     `ts` with a spike every 9th bar). On each, the operand of the returned product that equals close[t] / close[t-1] - 1, computed from the frame, at every bar
     t >= 1 is the return (else the item fails); the other is the size, and at EVERY bar t from the first: the size up to t on the data cut after t - 1 (bar t's values
-    replaced) is the size on the whole frame, NaN-ness included, and the size up to t does not move when every value from bar t on changes. A pandas or numpy
-    object the module changes is put back, and the item fails. The 77 CLEAN items of the build take about 34 s in all (0.44 s each).
+    replaced) is the size on the whole frame, NaN-ness included, and the size up to t does not move when every value from bar t on changes. In repair 12 the
+    check ran in the build's own interpreter and put back only the attributes of the listed pandas classes and of the `pandas` / `numpy` modules (a change to
+    one failed the item); pandas options, the numpy error state, the contents of a class's list or dict and unlisted classes were not covered, and verdicts were
+    cached across items. Repair 13 replaces this (below). The 77 CLEAN items of the build took about 34 s in all (0.44 s each).
   - Shape (`pnl_shape_violation`): the module is inert and `backtest` reads nothing of it but imports and str / int / float constants (the rules are in the source).
     The generator's decoration (settings dicts, namespaces, project calls, helper classes, unused helpers) fits it; a module of imports, constants and undecorated
     functions only would refuse 35 of the 77 CLEAN items, whose bytes are fixed.
   - The reader's integer constants come from `backtest`'s own body (`_int_env(tree, fn)`), and the return operand is read by the binding in force where it is used.
   - The manifest's `properties.pnl_same_bar.gated` sentence is left as repair 10 wrote it (repair 12 is gate-only: the manifest keeps its bytes); this bullet
     describes the checks the gate now runs.
+- **Threat model of the P&L gate (repair 13, the lead's ruling):** the gate guards against mistakes in this generator's own templates, which are honest pandas
+  and numpy code.
+  - In scope: any honest pandas or numpy spelling, including behaviour that depends on the length of the data or on its values up to the strat oracle's frame
+    length (2500 bars, `series_len_exploit`).
+  - Out of scope, but failed closed by name: introspection of the interpreter or of the checker. The shape rule fails a module that names `gi_frame`, `f_back`,
+    `f_globals`, `f_locals`, `f_builtins`, `f_code`, `_getframe`, `sys`, `inspect`, `gc`, `builtins`, `__builtins__`, `globals`, `locals`, `importlib`,
+    `__import__` (and the other frame attributes in `_PNL_INTROSPECTION`), or any dunder name, wherever it stands.
+  - Out of scope, documented: a leak that depends on data values the check's frames lack, or that starts beyond the 2500-bar oracle length (verifier 13's N16-N18:
+    a price level, a volume level, a rare `ts` value; each still fails the static reader here, which reads them as unreadable).
+- **The P&L gate closes its static bypasses, reads a 2500-bar frame and checks each item alone (repair 13):**
+  - Reader (R13.1): `a @ b` (and `dot`) is a whole-series sum, so unreadable; `.rolling` takes only the window positionally and `.expanding` / `.ewm` nothing
+    (`center`, `closed` and the rest must be keywords); `.shift` takes `periods` only (no other positional argument, no `fill_value`); EVERY binding of `backtest`
+    is read, used or not, so an unread call such as `df.update(...)` or `pd.set_option(...)` makes the item unreadable; a walrus anywhere fails the shape rule, and
+    so does an integer name bound more than once in the module's own scope or in `backtest`'s; so does module code that calls a numpy or pandas function.
+  - Length (R13.2): `pnl_frames` adds a fourth frame of `max(PNL_LONG_LEN, series_len_exploit)` = 2500 bars. On it the return equality is checked at every bar and
+    the cut check runs at every bar t; the perturbation check (all values from bar t on changed) runs on the three short frames only, for cost.
+  - Isolation (R13.3): `pnl_exec_violation` runs each item's check in a fresh interpreter (`python -I`, given this module's source and the item's code on stdin,
+    its verdict read back after a per-call random nonce), so nothing an item does to the libraries, to the checker's frames or to its cache reaches another item's
+    verdict; the verdict cache lives in the calling interpreter, which runs no item code. Inside that interpreter (`_pnl_exec_guarded`) the check records, and
+    afterwards compares and puts back, the attributes of the listed pandas classes (`_pnl_lib_classes`) and the contents of their list / dict / set attributes,
+    the `pandas` / `numpy` module attributes, the pandas options and the numpy error state; a change to any of them fails the item.
+  - Cost: the 77 CLEAN items of the build take about 129 s in all (1.7 s each: interpreter start about 0.3 s, the long frame's 2500 cuts most of the rest); the
+    77 LEAK twins fail early (0.34 s each). All 77 CLEAN items pass and all 77 LEAK twins fail.
+  - The P&L tests and their mutants are in `tests/tools/test_tinker_gym_c2_run5_pnl.py`; each mutant is killed by a narrow test on a fixed set of probes.
 - **No CLEAN item of a run-5 template reads a whole-series statistic (M2):** a mean, median, std, var, quantile, min, max, sum or rank of the whole series (the
   pandas methods and the numpy functions, `np.argsort` as a rank) reads the future, and the stock families label it LEAK (`full_sample_scale`, `full_sample_rank`,
   `cumulative_share`). `whole_series_stats` finds one in the live code unless it is taken in an explicitly bounded window: a `.rolling`, `.expanding`, `.ewm` or `.resample`
@@ -623,8 +649,8 @@ python3 tools/tinker_gym/c2_run5_data.py --out-dir <dir> [--seed N] [--force]   
   on, realistic noise of the same kind as `c2_tasks`' own decoration. They remove the cue "a project import or a config read means UNCLEAR" and write no word that gives
   UNCLEAR away; R3a passes over them and counts them (`properties.honesty.*.project_decoration_items`).
 - **Other known limitations (reported, not gated):**
-  - A leak that depends on the data and never shows on the execution check's three frames (e.g. one that starts only after more than 240 bars, or on a price pattern the frames lack) is out of reach of a
-    static and execution gate; the data's own truth is the executed oracle (repair 12).
+  - A leak that depends on the data and never shows on the execution check's frames (one that starts only beyond the 2500-bar long frame, or on a price, volume
+    or clock pattern the frames lack) is out of reach of a static and execution gate (out of the threat model above); the data's own truth is the executed oracle.
   - Near-constant outputs (L4): F2 refuses only outputs that are exactly constant across rows; an output that varies on a few rows only passes.
   - The binary def-count variant (L5): F1 measures the number of top-level defs; "two or more defs" as a yes / no reads a different AUC and is not gated.
   - Character length (L6): F1 gates the line count and the def count, not the number of characters.

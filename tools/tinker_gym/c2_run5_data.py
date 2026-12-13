@@ -35,6 +35,7 @@ import importlib.util
 import json
 import random
 import re
+import subprocess
 import sys
 import types
 from collections import Counter
@@ -3515,9 +3516,10 @@ def _rd(n, env: dict, ints: dict):
             return (max([r] + [a[0] for a in args]), "s") if m in _PNL_WINDOW_STATS and not kws else None
         if m == "shift":
             k = _shift_k(n, ints)
-            return None if k is None or set(kws) - {"periods"} else (r - k, "s")
+            return None if k is None or set(kws) - {"periods"} or len(n.args) > 1 else (r - k, "s")      # (repair 13: no other positional, no fill_value)
         if m in _PNL_WINDOWS:
-            if set(kws) - set(_PNL_WINDOW_KW) or not all(isinstance(v, ast.Constant) for v in kws.values()) or not all(isinstance(a, ast.Constant) for a in n.args):
+            if set(kws) - set(_PNL_WINDOW_KW) or not all(isinstance(v, ast.Constant) for v in kws.values()) or not all(isinstance(a, ast.Constant) for a in n.args) \
+                    or len(n.args) > (1 if m == "rolling" else 0):                         # (repair 13: only the window is positional)
                 return None
             if kws.get("center") is not None and kws["center"].value:
                 return None
@@ -3527,7 +3529,7 @@ def _rd(n, env: dict, ints: dict):
             return (r - 1 if closed in ("left", "neither") else r), "w"
         if m in ("pct_change", "diff"):
             k = _shift_k(n, ints)
-            return (r, "s") if k is not None and k > 0 and not set(kws) - {"periods"} else None
+            return (r, "s") if k is not None and k > 0 and not set(kws) - {"periods"} and len(n.args) <= 1 else None
         if m == "fillna":
             return (max([r] + [a[0] for a in args]), "s") if len(n.args) == 1 and not kws and isinstance(n.args[0], ast.Constant) else None
         if m in _PNL_ELEMENTWISE and not kws and all(a[1] == "s" for a in args):
@@ -3535,6 +3537,8 @@ def _rd(n, env: dict, ints: dict):
         if m in _PNL_WHOLE_STATS:
             return _INF, "s"                                                               # (a statistic of the whole series reads its last bar)
         return None
+    if isinstance(n, ast.BinOp) and isinstance(n.op, ast.MatMult):
+        return None                                                                        # (repair 13: `a @ b` sums over the whole series)
     parts = (n.left, n.right) if isinstance(n, ast.BinOp) else (n.operand,) if isinstance(n, ast.UnaryOp) else (n.left, *n.comparators) if isinstance(n, ast.Compare) \
         else tuple(n.values) if isinstance(n, ast.BoolOp) else None
     if parts is None:
@@ -3595,10 +3599,84 @@ _PNL_BANNED_NAMES = ("exec", "eval", "getattr", "setattr", "delattr", "__import_
 _PNL_IMPORTS = ("numpy", "pandas", "math", "typing", "types")
 
 
+_PNL_INTROSPECTION = ("gi_frame", "f_back", "f_globals", "f_locals", "f_builtins", "f_code", "gi_code", "cr_frame", "ag_frame", "tb_frame", "_getframe", "sys",
+                      "inspect", "gc", "builtins", "__builtins__", "globals", "locals", "importlib", "__import__")
+
+
+def _pnl_introspective(x) -> bool:
+    """`x` names the interpreter's or the checker's internals (repair 13: out of the threat model, failed by name), or any dunder name."""
+    if isinstance(x, ast.Name):
+        names = [x.id]
+    elif isinstance(x, ast.Attribute):
+        names = [x.attr]
+    elif isinstance(x, ast.arg):
+        names = [x.arg]
+    elif isinstance(x, ast.keyword):
+        names = [x.arg or ""]
+    elif isinstance(x, (ast.FunctionDef, ast.ClassDef)):
+        names = [x.name]
+    elif isinstance(x, ast.alias):
+        names = x.name.split(".") + [x.asname or ""]
+    elif isinstance(x, ast.ImportFrom):
+        names = (x.module or "").split(".")
+    else:
+        return False
+    return any(nm in _PNL_INTROSPECTION or (len(nm) > 4 and nm.startswith("__") and nm.endswith("__")) for nm in names)
+
+
+def _pnl_root(n):
+    while isinstance(n, (ast.Attribute, ast.Call, ast.Subscript)):
+        n = n.func if isinstance(n, ast.Call) else n.value
+    return n.id if isinstance(n, ast.Name) else None
+
+
+def _pnl_walk_outside_defs(node):
+    """The nodes of `node` that run when it runs: not inside a def or a lambda."""
+    todo = [node]
+    while todo:
+        x = todo.pop()
+        yield x
+        todo.extend(c for c in ast.iter_child_nodes(x) if not isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)))
+
+
+def _pnl_bindings(nodes) -> Counter:
+    count: Counter = Counter()
+    for x in nodes:
+        if isinstance(x, ast.Name) and isinstance(x.ctx, (ast.Store, ast.Del)):
+            count[x.id] += 1
+        elif isinstance(x, ast.arg):
+            count[x.arg] += 1
+        elif isinstance(x, (ast.FunctionDef, ast.ClassDef)):
+            count[x.name] += 1
+        elif isinstance(x, ast.alias):
+            count[x.asname or x.name.split(".")[0]] += 1
+    return count
+
+
+def _pnl_int_names_bound_twice(tree, fn) -> list:
+    """Names bound to an integer literal somewhere that are bound more than once in the module's own scope (its top-level code) or in `backtest` (its body, its lambdas
+    and comprehensions included) (repair 13). A local binding that shadows a module name is one binding in each scope: `_pnl_ints` reads it as Python does."""
+    ints = set()
+    for a in ast.walk(tree):
+        if isinstance(a, ast.Assign):
+            v = a.value.operand if isinstance(a.value, ast.UnaryOp) else a.value
+            if isinstance(v, ast.Constant) and type(v.value) is int:
+                ints.update(t.id for t in a.targets if isinstance(t, ast.Name))
+    top = [x for s in tree.body for x in ([s] if isinstance(s, (ast.FunctionDef, ast.ClassDef)) else _pnl_walk_outside_defs(s))]
+    inner = [x for x in ast.walk(fn) if x is not fn]
+    return sorted({k for c in (_pnl_bindings(top), _pnl_bindings(inner)) for k in ints if c[k] > 1})
+
+
 def pnl_shape_violation(tree, fn) -> str | None:
     """None when the module has the shape of R12.2 (above), else what breaks it."""
     if fn is None:
         return "no backtest"
+    for x in ast.walk(tree):                                                               # (repair 13: first, by name)
+        if _pnl_introspective(x):
+            return f"line {getattr(x, 'lineno', 0)}: introspection of the interpreter or the checker, or a dunder name"
+    for x in ast.walk(tree):
+        if isinstance(x, ast.NamedExpr):
+            return f"line {x.lineno}: a walrus"
     bound: set = set()
     consts: set = set()
     imported: set = set()
@@ -3625,6 +3703,14 @@ def pnl_shape_violation(tree, fn) -> str | None:
             return f"line {s.lineno}: a top-level name bound twice"
         bound.update(names)
     methods = {id(b) for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for b in c.body if isinstance(b, ast.FunctionDef)}
+    libs = {a.asname or a.name.split(".")[0] for s in tree.body if isinstance(s, (ast.Import, ast.ImportFrom)) for a in s.names
+            if ((s.module or "") if isinstance(s, ast.ImportFrom) else a.name).split(".")[0] in ("numpy", "pandas")}
+    for s in tree.body:                                                                    # (repair 13: the module's own top-level code calls no numpy / pandas function)
+        if not isinstance(s, ast.FunctionDef) and any(isinstance(c, ast.Call) and _pnl_root(c.func) in libs for c in _pnl_walk_outside_defs(s)):
+            return f"line {s.lineno}: top-level code calls numpy or pandas"
+    twice = _pnl_int_names_bound_twice(tree, fn)
+    if twice:
+        return f"an integer name bound more than once: {twice[0]}"
     for x in ast.walk(tree):
         if isinstance(x, (ast.Global, ast.Nonlocal, ast.Delete, ast.AsyncFunctionDef)):
             return f"line {x.lineno}: a {type(x).__name__}"
@@ -3697,6 +3783,8 @@ def pnl_size_latest(code: str):
     for s in fn.body:
         if isinstance(s, ast.Assign) and len(s.targets) == 1 and isinstance(s.targets[0], ast.Name):
             env[s.targets[0].id] = _rd(s.value, env, ints)
+            if env[s.targets[0].id] is None:
+                return None                                                                # (repair 13: every binding is read, used or not)
             defs[s.targets[0].id] = (s.value, dict(defs))                               # (its value, and the bindings in force where it is bound)
         elif isinstance(s, ast.Return):
             v = s.value
@@ -3710,15 +3798,32 @@ def pnl_size_latest(code: str):
     return None
 
 
-# --- R12.1 (repair 12): the execution check reads EVERY bar of three short frames (PNL_FRAME_LEN bars each): a random walk; one with a flat stretch and a +100% jump; one
-# with a sparse periodic pattern (an uneven `ts`, a spike every 9th bar). On each frame the operand of the returned product that equals close[t] / close[t-1] - 1, computed
-# here from the frame, at every bar t >= 1 (NaN or 0 at bar 0) is the return; if neither does, the item fails. The other operand is the size, and for every bar t from the
-# first: the size up to bar t, computed on the data cut after bar t with bar t's values replaced, is the size on the whole frame, NaN-ness included; and the size up to bar t
-# does not move when every value from bar t on is changed. A library object the module changes is put back, and the item fails.
+# --- R12.1 (repair 12), R13.2-R13.3 (repair 13): the execution check reads EVERY bar of three short frames (PNL_FRAME_LEN bars each): a random walk; one with a flat
+# stretch and a +100% jump; one with a sparse periodic pattern (an uneven `ts`, a spike every 9th bar); and of one long frame (PNL_LONG_LEN bars, the strat oracle's length
+# at least). On each frame the operand of the returned product that equals close[t] / close[t-1] - 1, computed here from the frame, at every bar t >= 1 (NaN or 0 at bar
+# 0) is the return; if neither does, the item fails. The other operand is the size, and for every bar t from the first: the size up to bar t, computed on the data cut after
+# bar t - 1 with bar t's values replaced, is the size on the whole frame, NaN-ness included; and, on the short frames, the size up to bar t does not move when every value
+# from bar t on is changed. Each item is checked in a fresh interpreter (`python -I`, running the source of the calling module), so nothing one item does to the libraries,
+# to the checker or to its cache reaches another item's verdict; in that interpreter, a change to a pandas class listed in `_pnl_lib_classes`, a pandas option or the numpy
+# error state fails the item.
 
 PNL_FRAME_LEN = 240
-PNL_FRAME_SEEDS = (11, 12, 13)
+PNL_LONG_LEN = 2500
+PNL_FRAME_SEEDS = (11, 12, 13, 14)
+PNL_CHILD_TIMEOUT = 900
 _PNL_FLAG_CACHE: dict = {}
+_PNL_SELF_SOURCE: str | None = None                                                       # (the source the child runs; None: this file. A test sets it on a mutant)
+_PNL_CHILD = """
+import json, sys, types
+nonce = sys.stdin.readline().strip()
+req = json.loads(sys.stdin.readline())
+mod = types.ModuleType("c2_run5_data_pnl_child")
+mod.__file__ = req["file"]
+sys.modules[mod.__name__] = mod
+exec(compile(req["source"], req["file"], "exec"), mod.__dict__)
+verdict = mod._pnl_exec_guarded(req["code"])
+sys.stdout.write("\\n" + nonce + json.dumps(verdict) + "\\n")
+"""
 
 
 def _pnl_frame_ret(df: pd.DataFrame) -> pd.DataFrame:
@@ -3729,7 +3834,7 @@ def _pnl_frame_ret(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def pnl_frames() -> list:
-    """The three frames of the execution check (fresh copies)."""
+    """The frames of the execution check (fresh copies): three short ones, then the long one."""
     n = PNL_FRAME_LEN
     px = ["open", "high", "low", "close"]
     walk = T.make_frame(PNL_FRAME_SEEDS[0], n)
@@ -3741,7 +3846,8 @@ def pnl_frames() -> list:
     spike = np.arange(n) % 9 == 4
     sparse.loc[spike, "close"] = sparse.loc[spike, "close"] * 1.03                         # (a spike every 9th bar)
     sparse.loc[spike, "high"] = np.maximum(sparse.loc[spike, "high"], sparse.loc[spike, "close"])
-    return [_pnl_frame_ret(f) for f in (walk, jump, sparse)]
+    long_ = T.make_frame(PNL_FRAME_SEEDS[3], max(PNL_LONG_LEN, T.load_config()["data"]["series_len_exploit"]))
+    return [_pnl_frame_ret(f) for f in (walk, jump, sparse, long_)]
 
 
 def _side_fns(tree, fn) -> list:
@@ -3766,18 +3872,21 @@ def _same(a, b) -> bool:
 
 def _pnl_lib_classes() -> tuple:
     return (pd.Series, pd.DataFrame, pd.Index, pd.core.generic.NDFrame, pd.core.base.IndexOpsMixin, pd.core.window.rolling.Rolling, pd.core.window.expanding.Expanding,
-            pd.core.window.ewm.ExponentialMovingWindow)
+            pd.core.window.ewm.ExponentialMovingWindow, pd.core.arraylike.OpsMixin)
 
 
 def _lib_state() -> dict:
-    return {o: dict(vars(o)) for o in (*_pnl_lib_classes(), pd, np)}
+    """The library state an item could change: the listed classes' attributes (and the contents of their list / dict / set attributes), the pandas options, the numpy
+    error state, and the pandas and numpy module attributes."""
+    attrs = {o: dict(vars(o)) for o in (*_pnl_lib_classes(), pd, np)}
+    boxes = {(o, k): copy.copy(v) for o in _pnl_lib_classes() for k, v in vars(o).items() if type(v) in (list, dict, set)}
+    return {"attrs": attrs, "boxes": boxes, "options": copy.deepcopy(pd._config.config._global_config), "err": np.geterr()}
 
 
 def _lib_restore(before: dict) -> bool:
-    """Puts back any library class attribute or library module attribute the module added, changed or removed (a module's lazily loaded names excepted); True when one
-    was changed."""
+    """Puts back what `_lib_state` holds (a module's lazily loaded names excepted); True when something was changed."""
     changed = False
-    for o, d in before.items():
+    for o, d in before["attrs"].items():
         now = vars(o)
         for k in set(now) - set(d) if o in _pnl_lib_classes() else ():
             changed = True
@@ -3786,6 +3895,20 @@ def _lib_restore(before: dict) -> bool:
             if k not in now or now[k] is not v:
                 changed = True
                 setattr(o, k, v)
+    for (o, k), v in before["boxes"].items():
+        box = vars(o)[k]
+        if box != v:
+            changed = True
+            box.clear()
+            box.update(v) if not isinstance(box, list) else box.extend(v)
+    opts = pd._config.config._global_config
+    if opts != before["options"]:
+        changed = True
+        opts.clear()
+        opts.update(copy.deepcopy(before["options"]))
+    if np.geterr() != before["err"]:
+        changed = True
+        np.seterr(**before["err"])
     return changed
 
 
@@ -3795,7 +3918,21 @@ def _is_bar_return(x, close: np.ndarray) -> bool:
 
 
 def pnl_exec_violation(code: str):
-    """None when the item passes the execution check (R12.1, above); else what fails (an item the check cannot run fails too)."""
+    """None when the item passes the execution check (above), run in a fresh interpreter; else what fails (an item the check cannot run fails too)."""
+    nonce = hashlib.sha256(random.SystemRandom().getrandbits(128).to_bytes(16, "big")).hexdigest()
+    me = Path(__file__).resolve()
+    req = {"file": str(me), "source": _PNL_SELF_SOURCE or me.read_text(encoding="utf-8"), "code": code}
+    try:
+        run = subprocess.run([sys.executable, "-I", "-c", _PNL_CHILD], input=nonce + "\n" + json.dumps(req) + "\n", capture_output=True, text=True,
+                             timeout=PNL_CHILD_TIMEOUT, check=False)
+    except subprocess.TimeoutExpired:
+        return "the check timed out"
+    got = next((ln[len(nonce):] for ln in reversed(run.stdout.splitlines()) if ln.startswith(nonce)), None)
+    return json.loads(got) if got is not None else f"the check could not run: the checking interpreter exited with {run.returncode}"
+
+
+def _pnl_exec_guarded(code: str):
+    """The execution check in this interpreter (the child runs it); the library state is put back after it."""
     tree, fn = _backtest_fn(code)
     if fn is None or not fn.body or not isinstance(fn.body[-1], ast.Return) or not (isinstance(fn.body[-1].value, ast.BinOp) and isinstance(fn.body[-1].value.op, ast.Mult)):
         return "the P&L is not a returned product"
@@ -3810,7 +3947,8 @@ def pnl_exec_violation(code: str):
 def _pnl_exec(tree, fn):
     sides = _side_fns(tree, fn)
     j = None
-    for k, df in enumerate(pnl_frames()):
+    frames = pnl_frames()
+    for k, df in enumerate(frames):
         cols = [c for c in df.columns if c != "ts"]
         close = df["close"].to_numpy(dtype=float)
         vals = [_arr(f(df.copy())) for f in sides]
@@ -3824,6 +3962,7 @@ def _pnl_exec(tree, fn):
         base = df[cols].to_numpy(dtype=float)
         ts = df["ts"].to_numpy()
         noise = 1.0 + np.random.default_rng(PNL_FRAME_SEEDS[k] + 100).normal(0.0, 0.05, base.shape)
+        short = n == PNL_FRAME_LEN
 
         def size_of(a, ts=ts, cols=cols, order=list(df.columns), size_fn=size_fn):
             frame = {"ts": ts[: len(a)], **{c: a[:, i] for i, c in enumerate(cols)}}
@@ -3834,6 +3973,8 @@ def _pnl_exec(tree, fn):
             got = size_of(cut)
             if len(got) != t + 1 or not _same(size[: t + 1], got):
                 return f"frame {k}: the size up to bar {t} changes when the data is cut after bar {t - 1}"
+            if not short:
+                continue                                                                   # (the long frame: the cut and the return only)
             moved = base.copy()
             moved[t:] = base[t:] * noise[t:]
             if not _same(size[: t + 1], size_of(moved)[: t + 1]):
@@ -3841,11 +3982,17 @@ def _pnl_exec(tree, fn):
     return None
 
 
+def pnl_static_fails(code: str) -> bool:
+    """The static reader fails the item: unreadable, or its size reads bar t or later."""
+    r = pnl_size_latest(code)
+    return r is None or r >= 0
+
+
 def pnl_flags(code: str) -> tuple:
-    """(the static reader fails the item, the execution check's failure or None); cached by code."""
+    """(the static reader fails the item, the execution check's failure or None); cached by code (the verdicts come from fresh interpreters: one item cannot set
+    another's)."""
     if code not in _PNL_FLAG_CACHE:
-        r = pnl_size_latest(code)
-        static = r is None or r >= 0
+        static = pnl_static_fails(code)
         ex = pnl_exec_violation(code)
         _PNL_FLAG_CACHE[code] = (static, ex)
     return _PNL_FLAG_CACHE[code]
